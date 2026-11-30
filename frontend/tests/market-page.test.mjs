@@ -1,0 +1,269 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import ts from "typescript";
+
+const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
+const fields = ["전체", "건설·안전", "물류", "교통", "제조", "농업"];
+const titles = [
+  "공장 화재·연기 감지", "물류센터 지게차·작업자", "야간 교차로 차량·보행자",
+  "금속 부품 표면 결함", "온실 토마토 익은 정도", "택배 허브 상자·송장",
+  "야간 공사장 차량·작업자", "하역장 적재칸·팔레트 영역", "도심 도로 차량 통행량",
+];
+const fixtureRows = titles.map((title, i) => ({ id: i + 1, title,
+  field: ["건설·안전", "물류", "교통", "제조", "농업", "물류", "건설·안전", "물류", "교통"][i],
+  image_count: [2400, 5840, 7200, 2600, 3400, 2900, 2100, 1800, 4300][i],
+  label_type: ["polygon", "bbox", "bbox", "polygon", "polygon", "bbox", "bbox", "polygon", "bbox"][i],
+  price: [89, 129, 149, 109, 119, 59, 49, 69, 89][i] * 10000,
+  class_names: ["flame smoke", "forklift person pallet box", "car bus person", "part scratch dent",
+    "ripe unripe leaf", "parcel label damaged", "truck person cone", "truck_bed pallet zone", "car person"][i].split(" "),
+  seller_name: "AnnoDock", description: "", preview_count: 6,
+}));
+
+
+function elements(tree, predicate) {
+  if (Array.isArray(tree)) return tree.flatMap(child => elements(child, predicate));
+  if (!tree || typeof tree !== "object") return [];
+  return [...(predicate(tree) ? [tree] : []), ...elements(tree.props?.children, predicate)];
+}
+function textOf(tree) {
+  if (Array.isArray(tree)) return tree.map(textOf).join("");
+  if (typeof tree === "string" || typeof tree === "number") return String(tree);
+  return tree && typeof tree === "object" ? textOf(tree.props?.children) : "";
+}
+
+async function harness(t, { shell = false, admin = false, kind = "team", role = "editor", rows = fixtureRows, error = null, pending = false } = {}) {
+  const key = `__market${Math.random().toString(16).slice(2)}`;
+  const slots = [], effects = [], cleanups = new Map();
+  let index = 0;
+  const context = {
+    calls: [], rows, error, pending,
+    workspace: { active: { id: 71, kind, role } },
+    session: { accessToken: "access", refreshToken: "refresh", user: { id: 1 } },
+    useState(initial) {
+      const slot = index++;
+      if (!(slot in slots)) slots[slot] = typeof initial === "function" ? initial() : initial;
+      return [slots[slot], value => { slots[slot] = typeof value === "function" ? value(slots[slot]) : value; }];
+    },
+    useRef(current) { return slots[index++] ??= { current }; },
+    useEffect(callback, deps) {
+      const slot = index++;
+      if (!(slot in slots) || deps.some((value, i) => value !== slots[slot][i])) {
+        effects.push(() => { cleanups.get(slot)?.(); cleanups.set(slot, callback()); slots[slot] = deps; });
+      }
+    },
+  };
+  const previousWindow = globalThis.window;
+  globalThis.window = { addEventListener() {}, removeEventListener() {}, clearTimeout() {} };
+  globalThis[key] = context;
+  t.after(() => {
+    cleanups.forEach(cleanup => cleanup?.());
+    globalThis.window = previousWindow;
+    delete globalThis[key];
+  });
+  const dependency = moduleUrl(`
+    const h = globalThis[${JSON.stringify(key)}];
+    export const { useState, useRef, useEffect } = h;
+    export const getMarketListings = async () => { h.calls.push("list"); if(h.pending) return new Promise(()=>{}); if(h.error) throw new Error(h.error); return {listings:h.rows}; };
+    export const getMarketPreview = async (id,n) => { h.calls.push(["preview",id,n]); return new Blob(["preview"],{type:"image/webp"}); };
+    export const jsx = (type, props) => ({ type, props }), jsxs = jsx, Fragment = "fragment";
+    export const AppShell = () => {}, Icon = () => {}, ThemeToggle = () => {}, WorkspaceSwitcher = () => {};
+    export const useAuthSession = () => h.session, useWorkspace = () => h.workspace;
+    export const appHref = path => path + "?ws=" + h.workspace.active.id;
+    export const probeAdminOverview = async () => ${admin ? "({})" : "null"}, resetAdminProbe = () => {};
+    export const getStorageQuota = async () => ({ used_bytes: 0, limit_bytes: 1024 }), resetStorageQuotaCache = () => {};
+    export const STORAGE_QUOTA_INVALIDATED_EVENT = "quota", logoutCurrentSession = async () => {};
+    export const getAccountPresentation = () => ({ label: "Test", initials: "T" }), formatBytes = String;
+  `);
+  const path = shell ? "../src/components/AppShell.tsx" : "../src/pages/MarketPage.tsx";
+  const source = await readFile(new URL(path, import.meta.url), "utf8");
+  const code = ts.transpileModule(source, { compilerOptions: {
+    module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
+  } }).outputText.replace(/from "[^"]+"/g, `from "${dependency}"`);
+  const loaded = await import(moduleUrl(code));
+  const component = shell ? loaded.AppShell : loaded.MarketPage;
+  const render = () => {
+    index = 0;
+    const tree = component({ active: admin ? "admin" : "market" });
+    effects.splice(0).forEach(effect => effect());
+    return tree;
+  };
+  const find = predicate => elements(render(), predicate);
+  render();
+  await new Promise(resolve => setImmediate(resolve));
+  return {
+    context, render, find,
+    cards: () => find(node => node.type === "article"),
+    titles: () => find(node => node.type === "h3").map(textOf),
+    summary: () => textOf(find(node => node.props?.["aria-live"] === "polite")[0]),
+    search(value) {
+      const input = find(node => node.type === "input" && node.props.type === "search")[0];
+      const handler = input.props.onInput ?? input.props.onChange;
+      assert.equal(typeof handler, "function", "search must respond directly to input");
+      handler({ currentTarget: { value }, target: { value } });
+    },
+    select(label) {
+      const chip = find(node => node.type === "button" && textOf(node) === label)[0];
+      assert.ok(chip, `missing field ${label}`);
+      chip.props.onClick();
+    },
+  };
+}
+
+test("market page uses its shell, breadcrumb, heading and actual nine-item total", async t => {
+  const h = await harness(t);
+  assert.equal(h.render().props.active, "market");
+  assert.equal(h.render().props.breadcrumb, "데이터셋 마켓");
+  assert.equal(h.render().props.mainClassName, "market-page");
+  assert.equal(textOf(h.find(node => node.type === "h1")[0]), "데이터셋 마켓");
+  assert.equal(h.summary(), "등록된 데이터셋 9개");
+  assert.deepEqual(h.titles(), titles);
+});
+
+test("API cards keep counts, labels, prices and authenticated thumbnails", async t => {
+  const h = await harness(t);
+  const metadata = ["2,400장 · polygon", "5,840장 · bbox", "7,200장 · bbox", "2,600장 · polygon",
+    "3,400장 · polygon", "2,900장 · bbox", "2,100장 · bbox", "1,800장 · polygon", "4,300장 · bbox"];
+  const prices = [89, 129, 149, 109, 119, 59, 49, 69, 89];
+  for (const [i, card] of h.cards().entries()) {
+    assert.ok(textOf(card).includes(metadata[i]));
+    assert.equal(textOf(elements(card, node => node.type === "b")[0]), `${prices[i]}만 원`);
+    const image = elements(card, node => node.type === "img")[0];
+    assert.ok(image);
+    assert.match(image.props.src, /^blob:/);
+    assert.equal(image.props.alt, "");
+    assert.equal(image.props["aria-hidden"], true);
+
+  }
+});
+
+test("six field chips keep one selection and calculate each category count", async t => {
+  const h = await harness(t);
+  const chips = () => h.find(node => node.type === "button" && node.props.className === "chip");
+  assert.deepEqual(chips().map(textOf), fields);
+  for (const [i, field] of fields.entries()) {
+    h.select(field);
+    assert.deepEqual(chips().filter(node => node.props["aria-pressed"]).map(textOf), [field]);
+    assert.equal(h.cards().length, [9, 2, 3, 2, 1, 1][i]);
+    assert.equal(h.summary(), i === 0 ? "등록된 데이터셋 9개" : `${field} 데이터셋 ${h.cards().length}개`);
+    assert.equal(chips().flatMap(node => elements(node, child => child.type === "b")).length, 0);
+  }
+});
+
+for (const [query, expected] of [
+  ["지게차", [titles[1]]], ["FLAME", [titles[0]]], ["PaLlEt", [titles[1], titles[7]]],
+  ["건설·안전", [titles[0], titles[6]]], ["AnnoDock", titles],
+]) {
+  test(`search immediately matches title, class, field or team: ${query}`, async t => {
+    const h = await harness(t);
+    h.search(query);
+    assert.deepEqual(h.titles(), expected);
+    assert.equal(h.summary(), `‘${query}’ 검색 결과 ${expected.length}개`);
+  });
+}
+
+test("search and field selection intersect, with search summary taking priority until cleared", async t => {
+  const h = await harness(t);
+  h.search("person");
+  assert.equal(h.cards().length, 4);
+  h.select("교통");
+  assert.deepEqual(h.titles(), [titles[2], titles[8]]);
+  assert.equal(h.summary(), "‘person’ 검색 결과 2개");
+  h.search("  bus  ");
+  assert.deepEqual(h.titles(), [titles[2]]);
+  assert.equal(h.summary(), "‘bus’ 검색 결과 1개");
+  h.search("");
+  assert.equal(h.summary(), "교통 데이터셋 2개");
+  h.search("   ");
+  assert.equal(h.summary(), "교통 데이터셋 2개");
+  h.select("전체");
+  assert.equal(h.summary(), "등록된 데이터셋 9개");
+});
+
+test("empty intersections retain the empty grid and recover when the search is cleared", async t => {
+  const h = await harness(t);
+  const empty = () => h.find(node => node.props?.className === "empty market-empty")[0];
+  h.select("농업");
+  h.search("forklift");
+  assert.deepEqual(h.cards(), []);
+  assert.equal(h.find(node => node.props?.className === "market-grid").length, 1);
+  assert.equal(h.summary(), "‘forklift’ 검색 결과 0개");
+  assert.equal(textOf(empty()), "검색 결과가 없어요");
+  assert.ok(!empty().props.hidden);
+  h.search("");
+  assert.deepEqual(h.titles(), [titles[4]]);
+  assert.ok(!empty() || empty().props.hidden);
+});
+
+test("cards stay noninteractive and show seller without class listings", async t => {
+  const h = await harness(t);
+  for (const card of h.cards()) {
+    assert.equal(card.props.onClick, undefined);
+    assert.equal(card.props.tabIndex, undefined);
+    assert.equal(elements(card, node => ["a", "button"].includes(node.type) || node.props?.onClick).length, 0);
+  }
+  assert.doesNotMatch(textOf(h.render()), /flame|forklift|truck_bed/);
+  assert.match(textOf(h.render()), /AnnoDock/);
+});
+
+test("search, filter group and grid expose their accessible names", async t => {
+  const h = await harness(t);
+  assert.equal(textOf(h.find(node => node.props?.className === "sr-only")[0]), "데이터셋 검색");
+  const input = h.find(node => node.type === "input")[0];
+  assert.equal(input.props.placeholder, "지게차, 화재, 토마토…");
+  assert.equal(input.props.autoComplete, "off");
+  assert.equal(h.find(node => node.props?.role === "group")[0].props["aria-label"], "분야");
+  assert.equal(h.find(node => node.props?.className === "market-grid")[0].props["aria-label"], "데이터셋 목록");
+});
+
+for (const [kind, role] of [["personal", "owner"], ["team", "viewer"], ["team", "editor"], ["team", "admin"], ["team", "owner"]]) {
+  test(`${kind} ${role} sees market as the fourth adjacent workspace link`, async t => {
+    const h = await harness(t, { shell: true, kind, role });
+    const links = h.find(node => node.props?.className === "sidebar-link");
+    assert.deepEqual(links.map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71", "/market?ws=71", "/labeling-market?ws=71"]);
+    assert.equal(textOf(links[4]), "라벨링 마켓");
+    assert.equal(textOf(links[3]), "데이터셋 마켓");
+    assert.equal(links[3].props["aria-current"], "page");
+    assert.ok(links.slice(0, 3).every(node => node.props["aria-current"] === undefined));
+    const icon = elements(links[3], node => node.props?.name === "store")[0];
+    assert.equal(icon.props.size, 15);
+    const nav = h.find(node => node.type === "nav")[0];
+    assert.equal(elements(nav, node => node.type === "hr" || node.props?.role === "separator").length, 0);
+  });
+}
+
+test("site admin shell retains only management links and brand destination", async t => {
+  const h = await harness(t, { shell: true, admin: true });
+  assert.deepEqual(h.find(node => node.props?.className === "sidebar-link").map(node => node.props.href), ["/admin?ws=71", "/admin/market?ws=71"]);
+  assert.equal(h.find(node => node.props?.className === "sidebar-brand")[0].props.href, "/admin?ws=71");
+});
+
+test("the scoped market route resolves to the new page", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const parsed = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const route = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "ScopedRoutes");
+  assert.ok(route);
+  const code = ts.transpileModule(`export ${route.getText(parsed)}`, { compilerOptions: {
+    module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
+  } }).outputText;
+  const runtime = moduleUrl('export const jsx = (type,props) => ({type,props});');
+  const module = await import(moduleUrl(`const MarketPage = "market", NotFound = "not-found";\n${code}`
+    .replace(/from "react\/jsx-runtime"/, `from "${runtime}"`)));
+  assert.equal(module.ScopedRoutes({ path: "/market" }).type, "market");
+  assert.match(source, /import\s*\{\s*MarketPage\s*\}\s*from\s*["']\.\/pages\/MarketPage["']/);
+});
+
+
+test("catalog loading, failure, empty data and actual server totals", async t => {
+  for (const options of [{pending:true}, {error:"목록 오류"}, {rows:[]}, {rows:fixtureRows.slice(0,2)}]) {
+    await t.test(JSON.stringify(options), async t => {
+      const h=await harness(t, options);
+      assert.equal(h.context.calls.filter(c=>c==="list").length, 1);
+      const text=textOf(h.render());
+      if(options.pending) assert.match(text, /불러오는 중/);
+      else if(options.error) assert.match(text, /목록 오류/);
+      else if(!options.rows.length) assert.match(text, /아직 등록된 데이터셋이 없습니다/);
+      else { assert.equal(h.cards().length,2); assert.match(h.summary(),/2개/); }
+    });
+  }
+});

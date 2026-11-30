@@ -1,0 +1,185 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import ts from "typescript";
+
+const moduleUrl = (source) => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+export const BOX = { id: 1, classId: 0, x: 20, y: 20, width: 30, height: 30 };
+export const CLASSES = [
+  { id: 0, name: "person", count: 1, color: "#EF4444" },
+  { id: 1, name: "vehicle", count: 0, color: "#22C55E" },
+];
+export function textOf(node) {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (!node || typeof node !== "object") return "";
+  return [node.props?.children].flat(Infinity).map(textOf).join("");
+}
+function elements(node) {
+  if (!node || typeof node !== "object") return [];
+  return [node, ...[node.props?.children].flat(Infinity).flatMap(elements)];
+}
+
+export async function harness(t, overrides = {}) {
+  const globals = new Map(["window", "document", "Node", "Element", "HTMLElement", "ResizeObserver"]
+    .map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  class HostNode {
+    parentElement = null;
+    contains(node) {
+      for (let current = node; current; current = current.parentElement) if (current === this) return true;
+      return false;
+    }
+  }
+  class HostElement extends HostNode {
+    tagName = "DIV";
+    props = {};
+    isContentEditable = false;
+    captures = new Set();
+    listeners = new Map();
+    closest(selectors) {
+      const matches = (node, selector) => selector.startsWith(".")
+        ? (node.props.className ?? "").split(" ").includes(selector.slice(1))
+        : node.tagName === selector.toUpperCase();
+      for (let node = this; node; node = node.parentElement) {
+        if (selectors.split(",").some((selector) => matches(node, selector.trim()))) return node;
+      }
+      return null;
+    }
+    getBoundingClientRect() {
+      const frame = this.props.className === "image-frame";
+      return { left: 0, top: 0, width: frame ? 100 : 132, height: frame ? 100 : 132 };
+    }
+    setPointerCapture(id) { this.captures.add(id); }
+    hasPointerCapture(id) { return this.captures.has(id); }
+    releasePointerCapture(id) { this.captures.delete(id); }
+    addEventListener(type, callback) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(callback);
+    }
+    removeEventListener(type, callback) { this.listeners.get(type)?.delete(callback); }
+    focus() { globalThis.document.activeElement = this; }
+  }
+  const windowHost = new HostElement();
+  Object.assign(globalThis, {
+    window: windowHost, document: { activeElement: null },
+    Node: HostNode, Element: HostElement, HTMLElement: HostElement,
+    ResizeObserver: class { observe() {} disconnect() {} },
+  });
+  const slots = [], pendingEffects = [];
+  const cleanups = new Map();
+  let cursor = 0, dirty = false;
+  const sameDependencies = (before, after) => before && after
+    && before.length === after.length && after.every((value, index) => Object.is(before[index], value));
+  const react = {
+    useState(initial) {
+      const index = cursor++;
+      if (!(index in slots)) slots[index] = typeof initial === "function" ? initial() : initial;
+      return [slots[index], (value) => {
+        const next = typeof value === "function" ? value(slots[index]) : value;
+        if (!Object.is(next, slots[index])) { slots[index] = next; dirty = true; }
+      }];
+    },
+    useRef(initial) {
+      const index = cursor++;
+      if (!(index in slots)) slots[index] = { current: initial };
+      return slots[index];
+    },
+    useCallback(callback, dependencies) {
+      const index = cursor++;
+      if (!sameDependencies(slots[index]?.dependencies, dependencies)) slots[index] = { callback, dependencies };
+      return slots[index].callback;
+    },
+    useEffect(callback, dependencies) {
+      const index = cursor++;
+      if (!sameDependencies(slots[index], dependencies)) {
+        slots[index] = dependencies;
+        pendingEffects.push(() => { cleanups.get(index)?.(); cleanups.set(index, callback()); });
+      }
+    },
+  };
+  const key = `__canvasReadOnly${Math.random().toString(16).slice(2)}`;
+  globalThis[key] = react;
+  t.after(() => {
+    cleanups.forEach((cleanup) => cleanup?.());
+    for (const [name, descriptor] of globals) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+    delete globalThis[key];
+  });
+  const reactModule = moduleUrl(`export const {useState,useRef,useCallback,useEffect} = globalThis[${JSON.stringify(key)}];`);
+  const jsxModule = moduleUrl(`
+    export const jsx = (type, props) => ({type,props}), jsxs = jsx, Fragment = "fragment";
+    export const Icon = () => null, ClassColorPicker = () => null;
+  `);
+  const source = await readFile(new URL("../../src/components/BboxCanvas.tsx", import.meta.url), "utf8");
+  const compiled = ts.transpileModule(source, { compilerOptions: {
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX,
+  } }).outputText.replace(/from "([^"]+)"/g, (_match, path) => {
+    assert.ok(["react", "react/jsx-runtime", "./Icon", "./ClassColorPicker"].includes(path), `unmapped dependency ${path}`);
+    return `from "${path === "react" ? reactModule : jsxModule}"`;
+  });
+  const { BboxCanvas } = await import(moduleUrl(compiled));
+  const calls = { changes: [], undos: 0, retries: 0, renames: [], colors: [], navigations: [] };
+  const props = {
+    imageSrc: "fixture.jpg", imageWidth: 100, imageHeight: 100,
+    boxes: [{ ...BOX }], classes: CLASSES.map((row) => ({ ...row })), catalogVersion: 5, saveState: "saved", undoDepth: 3,
+    onChange(boxes) { calls.changes.push(structuredClone(boxes)); props.boxes = boxes; },
+    onUndo() { calls.undos++; }, onRetrySave() { calls.retries++; },
+    onRenameClass: async (...args) => { calls.renames.push(args); },
+    onChangeClassColor: (...args) => { calls.colors.push(args); },
+    onNavigate: (...args) => { calls.navigations.push(args); }, ...overrides,
+  };
+  const hosts = new Map();
+  const attachRefs = (element, path = "root", parent = null) => {
+    if (!element || typeof element !== "object") return;
+    let host = parent;
+    if (typeof element.type === "string") {
+      if (!hosts.has(path)) hosts.set(path, new HostElement());
+      host = hosts.get(path);
+      host.parentElement = parent; host.tagName = element.type.toUpperCase(); host.props = element.props;
+      element.host = host;
+      if (element.props.ref) element.props.ref.current = host;
+    }
+    [element.props.children].flat(Infinity).forEach((child, index) => attachRefs(child, `${path}.${index}`, host));
+  };
+  let tree;
+  const render = () => {
+    for (let pass = 0; pass < 20; pass++) {
+      dirty = false; cursor = 0;
+      tree = BboxCanvas(props); attachRefs(tree);
+      pendingEffects.splice(0).forEach((effect) => effect());
+      if (!dirty) return tree;
+    }
+    throw new Error("canvas did not settle after effects");
+  };
+  const find = (predicate) => elements(render()).find(predicate);
+  const labeled = (label) => find((node) => node.props["aria-label"] === label);
+  const button = (label) => find((node) => node.type === "button" && textOf(node) === label);
+  const event = (target, overrides = {}) => ({ target, currentTarget: target, pointerId: 7, button: 0,
+    clientX: 25, clientY: 25, prevented: false, stopped: false,
+    preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; }, ...overrides });
+  const click = (node) => {
+    assert.ok(node, "click target exists");
+    // Native disabled buttons never dispatch click events.
+    if (!node.props.disabled) node.props.onClick?.(event(node.host));
+    render();
+  };
+  const pointer = (node, kind, overrides = {}) => {
+    assert.ok(node, "pointer target exists");
+    node.props[`onPointer${kind}`]?.(event(node.host, overrides)); render();
+  };
+  const keydown = (key, code = key) => {
+    const target = labeled("라벨 편집 캔버스").host;
+    const value = event(target, { key, code, ctrlKey: false, metaKey: false, altKey: false });
+    [...(windowHost.listeners.get("keydown") ?? [])].forEach((listener) => listener(value)); render();
+  };
+  render();
+  return { calls, props, render, find, labeled, button, click, pointer, keydown,
+    doubleClick(node, overrides = {}) { node.props.onDoubleClick?.(event(node.host, overrides)); render(); },
+    setProps(next) { Object.assign(props, next); render(); },
+    stage: () => labeled("라벨 편집 캔버스"),
+    frame: () => find((node) => node.props.className === "image-frame"),
+    box: () => labeled("person 바운딩 박스"),
+  };
+}
+

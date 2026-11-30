@@ -1,0 +1,1826 @@
+"""Checkpointed dataset ingestion from normalized collected files."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import tempfile
+import time
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from pathlib import Path
+from uuid import uuid4
+
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.class_colors import class_color
+from app.config import Settings
+from app.db import is_retryable_lock_error
+from app.models import (
+    Annotation,
+    Dataset,
+    DatasetClass,
+    Image,
+    ImportIssue,
+    MediaObject,
+    Project,
+    ProjectClass,
+    UploadJob,
+    UploadSession,
+)
+from app.services.adapter_coco import CocoAdapterResult, adapt_coco
+from app.services.adapter_labelme import LabelMeAdapterResult, adapt_labelme
+from app.services.adapter_voc import VocAdapterResult, adapt_voc
+from app.services.collect import (
+    CollectedFile,
+    SourceFile,
+    collect_sources,
+    collect_zip,
+)
+from app.services.class_resolution import (
+    ClassResolutionNameConflict,
+    build_class_resolution_plan,
+    project_renames_for_resolutions,
+    validate_class_resolutions,
+)
+from app.services.derive import ImageDecodeError, PreparedImage, prepare_image
+from app.services.dataset_partition import (
+    balanced_image_partition_sizes,
+    dataset_partition_name,
+)
+from app.services.format_detect import (
+    detect_formats,
+    find_voc_annotation_documents,
+)
+from app.services.jobs import claim_upload_job, fail_job, requeue_upload_after_lock_failure, transition_job
+from app.services.image_names import (
+    PairKey,
+    available_pair_key,
+    replace_filename_stem,
+)
+from app.services.labels import (
+    IssueData,
+    ParsedBox,
+    classes_for_ids,
+    load_classes_with_source,
+    parse_yolo_label,
+    yolo_line,
+)
+from app.services.quota import increase_bytes_used
+from app.services.storage import (
+    contained_storage_path,
+    create_dataset_storage,
+    storage_relative_path,
+    storage_root,
+)
+from app.services.split import (
+    training_group_key as build_training_group_key,
+    training_source_key as build_training_source_key,
+)
+from app.services.uploads import (
+    assemble_uploads,
+    assembled_upload_path,
+    upload_directory,
+    upload_ids_match,
+)
+from app.services.validate import RejectedFile, validate_image_file
+from app.services.zipsafe import ZipIssue, ZipLimits, ZipSafetyError
+
+
+BeforeCommit = Callable[[], None]
+FORMAT_PRIORITY = ("yolo", "coco", "voc", "labelme")
+IMAGE_PREPARE_CONCURRENCY = 4
+PROGRESS_PUBLISH_INTERVAL_SECONDS = 0.5
+
+
+class ClassResolutionRequired(RuntimeError):
+    """Signal that ingestion paused before any dataset content was written."""
+
+    def __init__(self, job_id: int) -> None:
+        super().__init__(f"upload job {job_id} requires class resolution")
+        self.job_id = job_id
+
+
+@dataclass(frozen=True)
+class IngestImageWork:
+    key: PairKey
+    source: CollectedFile
+    storage_item: CollectedFile
+    storage_stem: str
+    boxes: tuple[ParsedBox, ...]
+    issues: tuple[IssueData, ...]
+    has_label_source: bool
+
+
+@dataclass(frozen=True)
+class PreparedIngestImage:
+    work: IngestImageWork
+    prepared: PreparedImage | None
+    issues: tuple[IssueData, ...]
+
+
+def _stem(item: CollectedFile) -> str:
+    return Path(item.rel_path).stem
+
+
+def _issue(kind: str, path: str, detail: str) -> IssueData:
+    return IssueData(kind=kind, path=path, detail=detail)
+
+
+def _ignored_detail(item: CollectedFile) -> str:
+    suffix = Path(item.rel_path).suffix.lower()
+    if item.kind == "zip" or suffix == ".zip":
+        return "nested ZIP archives are not extracted"
+    if suffix == ".json":
+        return "COCO/JSON content was not recognized as annotations"
+    if suffix == ".xml":
+        return "VOC/XML content was not recognized as annotations"
+    return "not an image, YOLO label, or supported class metadata file"
+
+
+def _pair_key(item: CollectedFile) -> PairKey:
+    return (item.split, _stem(item))
+
+
+def _replace_item_stem(
+    item: CollectedFile,
+    stem: str,
+) -> CollectedFile:
+    return replace(
+        item,
+        rel_path=replace_filename_stem(item.rel_path, stem),
+    )
+
+
+def _index_pairable_items(
+    items: list[CollectedFile],
+    *,
+    consumed_documents: set[str] | None = None,
+) -> tuple[
+    dict[PairKey, CollectedFile],
+    dict[PairKey, CollectedFile],
+    list[IssueData],
+]:
+    image_candidates: dict[PairKey, list[CollectedFile]] = defaultdict(list)
+    label_candidates: dict[PairKey, list[CollectedFile]] = defaultdict(list)
+    issues: list[IssueData] = []
+    consumed = consumed_documents or set()
+    for item in sorted(items, key=lambda candidate: candidate.rel_path):
+        if item.kind in {"other", "zip"} and item.rel_path not in consumed:
+            issues.append(
+                _issue(
+                    "ignored_file",
+                    item.rel_path,
+                    _ignored_detail(item),
+                )
+            )
+        if item.kind not in {"image", "label"}:
+            continue
+        key = _pair_key(item)
+        target = image_candidates if item.kind == "image" else label_candidates
+        target[key].append(item)
+
+    image_by_key: dict[PairKey, CollectedFile] = {}
+    label_by_key: dict[PairKey, CollectedFile] = {}
+    reserved_keys = set(image_candidates) | set(label_candidates)
+    occupied_keys = set(reserved_keys)
+    ordered_keys = [
+        *image_candidates,
+        *(key for key in label_candidates if key not in image_candidates),
+    ]
+
+    for key in ordered_keys:
+        images = image_candidates.get(key, [])
+        labels = label_candidates.get(key, [])
+        assigned_image_keys: list[PairKey] = []
+        for index, image in enumerate(images):
+            assigned_key = key
+            if index > 0:
+                assigned_key = available_pair_key(
+                    key,
+                    occupied_keys,
+                    Path(image.rel_path).suffix,
+                )
+                occupied_keys.add(assigned_key)
+            image_by_key[assigned_key] = image
+            assigned_image_keys.append(assigned_key)
+
+        if assigned_image_keys:
+            for index, label in enumerate(labels[: len(assigned_image_keys)]):
+                label_by_key[assigned_image_keys[index]] = label
+            extra_labels = labels[len(assigned_image_keys) :]
+        else:
+            if labels:
+                label_by_key[key] = labels[0]
+            extra_labels = labels[1:]
+
+        for label in extra_labels:
+            kept = labels[0]
+            split, stem = key
+            issues.append(
+                _issue(
+                    "ignored_file",
+                    label.rel_path,
+                    (
+                        "duplicate YOLO label for "
+                        f"split={split or 'null'}, stem={stem}; "
+                        f"kept lexicographically first path {kept.rel_path}"
+                    ),
+                )
+            )
+    return image_by_key, label_by_key, issues
+
+
+def _adapter_images(
+    result: CocoAdapterResult | VocAdapterResult | LabelMeAdapterResult | None,
+) -> dict[str, tuple]:
+    if result is None:
+        return {}
+    return {
+        image.rel_path: image.boxes
+        for image in result.ir.images
+    }
+
+
+def _merge_class_catalogs(
+    catalogs: dict[str, dict[int, str]],
+    used_formats: set[str],
+    source_paths: dict[str, str],
+) -> tuple[
+    dict[int, str],
+    dict[str, dict[int, int]],
+    dict[int, str],
+]:
+    classes: dict[int, str] = {}
+    class_id_by_name: dict[str, int] = {}
+    remaps: dict[str, dict[int, int]] = {}
+    class_sources: dict[int, str] = {}
+
+    for annotation_format in FORMAT_PRIORITY:
+        if annotation_format not in used_formats:
+            continue
+        remap: dict[int, int] = {}
+        for source_id, name in sorted(catalogs[annotation_format].items()):
+            class_id = class_id_by_name.get(name)
+            if class_id is None:
+                if source_id not in classes:
+                    class_id = source_id
+                else:
+                    class_id = 0
+                    while class_id in classes:
+                        class_id += 1
+                classes[class_id] = name
+                class_id_by_name[name] = class_id
+                class_sources[class_id] = source_paths[annotation_format]
+            remap[source_id] = class_id
+        remaps[annotation_format] = remap
+    return classes, remaps, class_sources
+
+
+def _remap_boxes(
+    boxes: list[ParsedBox] | tuple,
+    remap: dict[int, int],
+) -> list[ParsedBox]:
+    return [
+        ParsedBox(
+            class_id=remap[box.class_id],
+            cx=box.cx,
+            cy=box.cy,
+            w=box.w,
+            h=box.h,
+            points=box.points,
+        )
+        for box in boxes
+    ]
+
+
+async def ingest_collected(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    job_id: int,
+    items: list[CollectedFile],
+    *,
+    phase_observer: Callable[[str], None] | None = None,
+    initial_phases: tuple[str, ...] = ("uploading",),
+    initial_issues: list[IssueData] | None = None,
+    before_commit: BeforeCommit | None = None,
+    require_class_resolution: bool = False,
+    source_rel_paths: dict[str, str] | None = None,
+) -> None:
+    async with session_factory() as checkpoint_session:
+        durable_cursor = await checkpoint_session.scalar(
+            select(UploadJob.ingest_cursor).where(UploadJob.id == job_id)
+        )
+        # Project label type is immutable; adapters need it before decoding.
+        project_label_type = await checkpoint_session.scalar(
+            select(Project.label_type)
+            .join(Dataset, Dataset.project_id == Project.id)
+            .join(UploadJob, UploadJob.dataset_id == Dataset.id)
+            .where(UploadJob.id == job_id)
+        )
+    if durable_cursor is None:
+        raise LookupError(f"upload job {job_id} does not exist")
+    for index, phase in enumerate(initial_phases):
+        await transition_job(
+            session_factory,
+            job_id,
+            phase,
+            state="running" if index == 0 else None,
+            total=len(items) if index == 0 else None,
+            processed=(0 if index == 0 and durable_cursor == 0 else None),
+            failed=(0 if index == 0 and durable_cursor == 0 else None),
+            observer=phase_observer,
+        )
+    await transition_job(
+        session_factory,
+        job_id,
+        "collecting",
+        observer=phase_observer,
+    )
+
+    issues: list[IssueData] = list(initial_issues or [])
+    try:
+        detection = await detect_formats(items)
+        coco_paths = {
+            path
+            for path, annotation_format in detection.by_path.items()
+            if annotation_format == "coco"
+        }
+        voc_paths = {
+            path
+            for path, annotation_format in detection.by_path.items()
+            if annotation_format == "voc"
+        }
+        if voc_paths:
+            voc_paths.update(await find_voc_annotation_documents(items))
+        labelme_paths = {
+            path for path, annotation_format in detection.by_path.items()
+            if annotation_format == "labelme"
+        }
+        coco_result = (
+            await adapt_coco(items, coco_paths=coco_paths, label_type=project_label_type)
+            if coco_paths
+            else None
+        )
+        voc_result = (
+            await adapt_voc(items, voc_paths=voc_paths)
+            if voc_paths
+            else None
+        )
+        labelme_result = (
+            await adapt_labelme(items, labelme_paths=labelme_paths, label_type=project_label_type)
+            if labelme_paths else None
+        )
+    except Exception as error:
+        if not is_retryable_lock_error(error):
+            await fail_job(session_factory, job_id, str(error))
+        raise
+
+    adapters = {"coco": coco_result, "voc": voc_result, "labelme": labelme_result}
+    consumed_documents = coco_paths | voc_paths | labelme_paths
+    image_by_key, label_by_key, pairing_issues = _index_pairable_items(
+        items,
+        consumed_documents=consumed_documents,
+    )
+    issues.extend(pairing_issues)
+    if coco_result is not None:
+        issues.extend(coco_result.issues)
+    if voc_result is not None:
+        issues.extend(voc_result.issues)
+    if labelme_result is not None:
+        issues.extend(labelme_result.issues)
+
+    await transition_job(
+        session_factory,
+        job_id,
+        "parsing",
+        observer=phase_observer,
+    )
+    loaded_classes = load_classes_with_source(items)
+    uploaded_yolo_classes = loaded_classes.classes
+    parsed_labels: dict[PairKey, list] = {}
+    empty_yolo_label_keys: set[PairKey] = set()
+    rejected_yolo_label_keys: set[PairKey] = set()
+    seen_class_ids: set[int] = set()
+    active_staging: Path | None = None
+    active_final_chunk: Path | None = None
+    active_chunk_end = 0
+    uncommitted_partition_paths: list[Path] = []
+
+    try:
+        async with session_factory() as session:
+            job = await session.scalar(
+                select(UploadJob).where(UploadJob.id == job_id)
+            )
+            if job is None:
+                raise LookupError(f"upload job {job_id} does not exist")
+            # Catalog triggers also update sibling datasets. Serialize on the
+            # project before holding any dataset row, including during planning.
+            dataset = await session.scalar(
+                select(Dataset).where(Dataset.id == job.dataset_id)
+            )
+            if dataset is None:
+                raise LookupError(f"dataset {job.dataset_id} does not exist")
+            project = await session.scalar(
+                select(Project)
+                .where(Project.id == dataset.project_id)
+                .with_for_update()
+            )
+            if project is None:
+                raise LookupError(
+                    f"project {dataset.project_id} does not exist"
+                )
+
+            dataset = await session.scalar(
+                select(Dataset)
+                .where(Dataset.id == job.dataset_id, Dataset.project_id == project.id)
+                .execution_options(populate_existing=True)
+            )
+            if dataset is None:
+                raise LookupError("upload dataset moved or disappeared")
+
+            parts_query = select(Dataset).where(
+                Dataset.project_id == project.id,
+                Dataset.workspace_id == dataset.workspace_id,
+            )
+            if dataset.upload_group_id is None:
+                parts_query = parts_query.where(Dataset.id == dataset.id)
+            else:
+                parts_query = parts_query.where(Dataset.upload_group_id == dataset.upload_group_id)
+            upload_parts = list((await session.scalars(
+                parts_query.order_by(Dataset.id).with_for_update()
+                .execution_options(populate_existing=True)
+            )).all())
+            dataset = next((part for part in upload_parts if part.id == job.dataset_id), None)
+            if dataset is None:
+                raise LookupError("upload dataset moved or disappeared")
+            upload_parts.sort(key=lambda part: part.upload_part_index or 0)
+
+            if dataset.upload_group_id is not None:
+                expected_indexes = list(range(1, len(upload_parts) + 1))
+                if (
+                    not upload_parts
+                    or dataset.upload_part_index != 1
+                    or [part.upload_part_index for part in upload_parts]
+                    != expected_indexes
+                    or any(
+                        part.upload_part_count != len(upload_parts)
+                        for part in upload_parts
+                    )
+                ):
+                    raise RuntimeError("upload dataset partition metadata is invalid")
+
+            def ensure_batch_paths(
+                parts: list[Dataset],
+            ) -> tuple[dict[int, Path], dict[int, Path], dict[int, str]]:
+                parents: dict[int, Path] = {}
+                final_batches: dict[int, Path] = {}
+                prefixes: dict[int, str] = {}
+                for part in parts:
+                    part_path = contained_storage_path(
+                        settings.storage_dir,
+                        part.storage_path,
+                    )
+                    parent = part_path / "batches"
+                    parent.mkdir(parents=True, exist_ok=True)
+                    final = parent / str(job_id)
+                    final.mkdir(parents=True, exist_ok=True)
+                    parents[part.id] = parent
+                    final_batches[part.id] = final
+                    prefixes[part.id] = (
+                        storage_relative_path(settings.storage_dir, final)
+                        + "/%"
+                    )
+                return parents, final_batches, prefixes
+
+            batch_parents, final_batches, final_batch_prefixes = (
+                ensure_batch_paths(upload_parts)
+            )
+            existing_rows = (
+                (
+                    await session.execute(
+                        select(Image.split, Image.stem).where(
+                            or_(
+                                *(
+                                    and_(
+                                        Image.dataset_id == part.id,
+                                        ~Image.file_path.like(
+                                            final_batch_prefixes[part.id]
+                                        ),
+                                    )
+                                    for part in upload_parts
+                                )
+                            )
+                        )
+                    )
+                )
+                .tuples()
+                .all()
+            )
+            existing_image_count = len(existing_rows)
+            existing_keys = set(existing_rows)
+            reserved_incoming_keys = set(image_by_key)
+            occupied_keys = existing_keys | reserved_incoming_keys
+            dataset_class_rows = (
+                await session.scalars(
+                    select(DatasetClass).where(
+                        DatasetClass.dataset_id == dataset.id
+                    )
+                )
+            ).all()
+            dataset_classes = {
+                row.class_id: row.name for row in dataset_class_rows
+            }
+            project_class_rows = (
+                await session.scalars(
+                    select(ProjectClass)
+                    .where(ProjectClass.project_id == project.id)
+                    .with_for_update()
+                )
+            ).all()
+            project_classes = {
+                row.class_id: row.name for row in project_class_rows
+            }
+            # Project names are authoritative when a legacy dataset catalog
+            # disagrees, while dataset-only rows are retained and promoted.
+            existing_classes = {
+                **dataset_classes,
+                **project_classes,
+            }
+            known_yolo_classes = {
+                **uploaded_yolo_classes,
+                **existing_classes,
+            }
+            class_constraint = (
+                known_yolo_classes if uploaded_yolo_classes else None
+            )
+            for key, label in label_by_key.items():
+                parsed = parse_yolo_label(
+                    label.abs_path,
+                    class_constraint,
+                    label.rel_path,
+                    label_type=project.label_type,
+                )
+                parsed_labels[key] = parsed.boxes
+                issues.extend(parsed.issues)
+                if any(issue.kind == "label_type_mismatch" for issue in parsed.issues):
+                    rejected_yolo_label_keys.add(key)
+                if not parsed.boxes and not parsed.issues:
+                    empty_yolo_label_keys.add(key)
+                seen_class_ids.update(box.class_id for box in parsed.boxes)
+
+            for key, label in label_by_key.items():
+                if key not in image_by_key and key not in existing_keys:
+                    issues.append(
+                        _issue(
+                            "label_without_image",
+                            label.rel_path,
+                            "matching image split/stem was not found",
+                        )
+                    )
+
+            voc_boxes = _adapter_images(voc_result)
+            adapter_boxes = {name: _adapter_images(adapter) for name, adapter in adapters.items()}
+            # VOC still represents only boxes. COCO/LabelMe enforce type in
+            # their adapters before returning candidate images.
+            rejected_adapter_sources: set[str] = set()
+            if project.label_type == "polygon":
+                for adapter, boxes_by_image in ((voc_result, voc_boxes),):
+                    if adapter is not None:
+                        rejected_adapter_sources.update(
+                            adapter.source_by_image[path]
+                            for path, boxes in boxes_by_image.items() if boxes
+                        )
+                for source_path in sorted(rejected_adapter_sources):
+                    issues.append(_issue("label_type_mismatch", source_path,
+                                         "bbox annotations in polygon project; entire label file rejected"))
+            selected_sources: dict[PairKey, str] = {}
+            selected_raw_boxes: dict[
+                PairKey,
+                tuple[str, list[ParsedBox] | tuple],
+            ] = {}
+            used_formats: set[str] = set()
+            displaced: dict[tuple[str, str, str], list[int]] = defaultdict(
+                lambda: [0, 0]
+            )
+            for key, image_item in image_by_key.items():
+                candidates: list[tuple[str, list[ParsedBox] | tuple]] = []
+                if key in label_by_key and key not in rejected_yolo_label_keys:
+                    candidates.append(("yolo", parsed_labels.get(key, [])))
+                for annotation_format in FORMAT_PRIORITY[1:]:
+                    adapter = adapters[annotation_format]
+                    if (adapter is not None and image_item.rel_path in adapter.source_by_image
+                            and adapter.source_by_image[image_item.rel_path] not in rejected_adapter_sources):
+                        candidates.append((annotation_format, adapter_boxes[annotation_format].get(image_item.rel_path, ())))
+                if not candidates:
+                    continue
+                winner, winner_boxes = candidates[0]
+                selected_sources[key] = winner
+                selected_raw_boxes[key] = (winner, winner_boxes)
+                used_formats.add(winner)
+                for loser, loser_boxes in candidates[1:]:
+                    adapter = adapters[loser]
+                    assert adapter is not None
+                    source_path = adapter.source_by_image[image_item.rel_path]
+                    counts = displaced[(source_path, winner, loser)]
+                    counts[0] += 1
+                    counts[1] += len(loser_boxes)
+
+            for (
+                source_path,
+                winner,
+                loser,
+            ), counts in sorted(displaced.items()):
+                issues.append(
+                    _issue(
+                        "ignored_file",
+                        source_path,
+                        (
+                            f"{winner.upper()} won for {counts[0]} image(s); "
+                            f"{counts[1]} annotation(s) from "
+                            f"{loser.upper()} source not used"
+                        ),
+                    )
+                )
+
+            catalog_formats = set(used_formats)
+            if label_by_key:
+                catalog_formats.add("yolo")
+            catalogs = {
+                "yolo": (
+                    uploaded_yolo_classes
+                    if uploaded_yolo_classes
+                    else classes_for_ids(seen_class_ids)
+                ),
+                "coco": (
+                    {
+                        item.class_id: item.name
+                        for item in coco_result.ir.classes
+                    }
+                    if coco_result is not None
+                    else {}
+                ),
+                "voc": (
+                    {
+                        item.class_id: item.name
+                        for item in voc_result.ir.classes
+                    }
+                    if voc_result is not None
+                    else {}
+                ),
+                "labelme": ({item.class_id: item.name for item in labelme_result.ir.classes}
+                            if labelme_result is not None else {}),
+            }
+            source_paths = {
+                "yolo": (
+                    loaded_classes.source.rel_path
+                    if loaded_classes.source is not None
+                    else min(
+                        (item.rel_path for item in label_by_key.values()),
+                        default="YOLO labels",
+                    )
+                ),
+                "coco": (
+                    coco_result.documents[0]
+                    if coco_result is not None and coco_result.documents
+                    else "COCO annotations"
+                ),
+                "voc": (
+                    voc_result.documents[0]
+                    if voc_result is not None and voc_result.documents
+                    else "VOC annotations"
+                ),
+                "labelme": (labelme_result.documents[0]
+                            if labelme_result is not None and labelme_result.documents else "LabelMe annotations"),
+            }
+            uploaded_classes, class_remaps, class_sources = (
+                _merge_class_catalogs(
+                    catalogs,
+                    catalog_formats,
+                    source_paths,
+                )
+            )
+            selected_boxes = {
+                key: _remap_boxes(boxes, class_remaps[annotation_format])
+                for key, (annotation_format, boxes)
+                in selected_raw_boxes.items()
+            }
+            resolution_actions: dict[str, str] = {}
+            resolved_conflict_ids: set[int] = set()
+            project_renames: dict[int, str] = {}
+            if require_class_resolution:
+                resolution_plan = build_class_resolution_plan(
+                    dataset_id=dataset.id,
+                    project_id=project.id,
+                    project_classes=project_classes,
+                    uploaded_classes=uploaded_classes,
+                    class_sources=class_sources,
+                )
+                if resolution_plan["conflicts"]:
+                    stored_plan = job.class_resolution_plan
+                    stored_resolutions = job.class_resolutions
+                    should_pause = (
+                        not isinstance(stored_plan, dict)
+                        or stored_plan.get("revision")
+                        != resolution_plan["revision"]
+                        or stored_resolutions is None
+                    )
+                    if not should_pause:
+                        try:
+                            resolution_actions = validate_class_resolutions(
+                                resolution_plan,
+                                stored_resolutions,
+                            )
+                            project_renames = (
+                                project_renames_for_resolutions(
+                                    resolution_plan,
+                                    resolution_actions,
+                                    project_classes,
+                                )
+                            )
+                        except (
+                            ValueError,
+                            ClassResolutionNameConflict,
+                        ):
+                            should_pause = True
+                    else:
+                        project_renames = {}
+
+                    if should_pause:
+                        job.state = "awaiting_class_resolution"
+                        job.phase = "awaiting_class_resolution"
+                        job.class_resolution_plan = resolution_plan
+                        job.class_resolutions = None
+                        await session.commit()
+                        raise ClassResolutionRequired(job_id)
+
+                    project_class_by_id = {
+                        row.class_id: row for row in project_class_rows
+                    }
+                    for class_id, name in project_renames.items():
+                        if class_id not in project_class_by_id:
+                            raise RuntimeError(
+                                f"project class {class_id} disappeared"
+                            )
+                        project_classes[class_id] = name
+                        if class_id in dataset_classes:
+                            dataset_classes[class_id] = name
+                    resolved_conflict_ids = {
+                        conflict["class_id"]
+                        for conflict in resolution_plan["conflicts"]
+                    }
+
+            existing_classes = {
+                **dataset_classes,
+                **project_classes,
+            }
+            existing_id_by_name = {
+                name: class_id
+                for class_id, name in existing_classes.items()
+            }
+            uploaded_class_count = len(uploaded_classes)
+            existing_class_count = len(existing_classes)
+            for class_id, uploaded_name in uploaded_classes.items():
+                if (
+                    existing_classes
+                    and uploaded_name not in existing_id_by_name
+                    and class_id not in resolved_conflict_ids
+                ):
+                    existing_name = existing_classes.get(class_id)
+                    count_detail = (
+                        "; uploaded class count "
+                        f"{uploaded_class_count} exceeds existing "
+                        f"{existing_class_count}"
+                        if uploaded_class_count > existing_class_count
+                        else ""
+                    )
+                    resolution = (
+                        f"existing '{existing_name}' kept; uploaded class "
+                        f"'{uploaded_name}' ignored"
+                        if existing_name is not None
+                        else f"uploaded class '{uploaded_name}' registered"
+                    )
+                    issues.append(
+                        _issue(
+                            "class_conflict",
+                            class_sources[class_id],
+                            (
+                                f"id {class_id}: {resolution}"
+                                f"{count_detail}"
+                            ),
+                        )
+                    )
+
+            uploaded_id_remap = {
+                class_id: existing_id_by_name.get(name, class_id)
+                for class_id, name in uploaded_classes.items()
+            }
+            if any(
+                source_id != target_id
+                for source_id, target_id in uploaded_id_remap.items()
+            ):
+                selected_boxes = {
+                    key: _remap_boxes(boxes, uploaded_id_remap)
+                    for key, boxes in selected_boxes.items()
+                }
+                uploaded_classes = {
+                    uploaded_id_remap[class_id]: name
+                    for class_id, name in uploaded_classes.items()
+                }
+
+            classes_to_register = {
+                **uploaded_classes,
+                **existing_classes,
+            }
+            new_dataset_classes = {
+                class_id: name
+                for class_id, name in classes_to_register.items()
+                if class_id not in dataset_classes
+            }
+            existing_project_names = set(project_classes.values())
+            new_project_classes = {
+                class_id: name
+                for class_id, name in classes_to_register.items()
+                if class_id not in project_classes
+                and name not in existing_project_names
+            }
+
+            work_items: list[IngestImageWork] = []
+            for key, image_item in image_by_key.items():
+                split, _assigned_stem = key
+                original_stem = _stem(image_item)
+                storage_key = key
+                if key in existing_keys:
+                    storage_key = available_pair_key(
+                        key,
+                        occupied_keys,
+                        Path(image_item.rel_path).suffix,
+                    )
+                    occupied_keys.add(storage_key)
+                storage_stem = storage_key[1]
+                storage_item = (
+                    image_item
+                    if storage_stem == original_stem
+                    else _replace_item_stem(image_item, storage_stem)
+                )
+                image_issues: list[IssueData] = []
+                if storage_stem != original_stem:
+                    image_issues.append(
+                        _issue(
+                            "duplicate_skipped",
+                            image_item.rel_path,
+                            (
+                                "incoming image name collision for "
+                                f"split={split or 'null'}, "
+                                f"stem={original_stem}; "
+                                f"stored as {storage_item.rel_path}"
+                            ),
+                        )
+                    )
+                if key not in selected_sources:
+                    image_issues.append(
+                        _issue(
+                            "image_without_label",
+                            image_item.rel_path,
+                            "matching annotation source was not found",
+                        )
+                    )
+                elif (
+                    selected_sources[key] == "yolo"
+                    and key in empty_yolo_label_keys
+                ):
+                    image_issues.append(
+                        _issue(
+                            "empty_label",
+                            label_by_key[key].rel_path,
+                            "matching label file contained no annotations",
+                        )
+                    )
+                work_items.append(
+                    IngestImageWork(
+                        key=key,
+                        source=image_item,
+                        storage_item=storage_item,
+                        storage_stem=storage_stem,
+                        boxes=tuple(selected_boxes.get(key, [])),
+                        issues=tuple(image_issues),
+                        has_label_source=key in selected_sources,
+                    )
+                )
+
+            resume_cursor = int(job.ingest_cursor)
+            if resume_cursor > len(work_items):
+                raise RuntimeError(
+                    f"upload job {job_id} checkpoint exceeds its image count"
+                )
+
+            if dataset.upload_group_id is not None:
+                if resume_cursor == 0 and any(
+                    part.image_count > 0 for part in upload_parts
+                ):
+                    raise RuntimeError(
+                        "automatically partitioned datasets cannot receive "
+                        "additional uploads"
+                    )
+                part_count = len(upload_parts)
+                if len(work_items) < part_count:
+                    raise RuntimeError(
+                        "upload image count no longer matches its dataset parts"
+                    )
+                base_size, larger_part_count = divmod(
+                    len(work_items),
+                    part_count,
+                )
+                partition_sizes = tuple(
+                    base_size + (index < larger_part_count)
+                    for index in range(part_count)
+                )
+                if max(partition_sizes) > settings.dataset_max_images:
+                    raise RuntimeError(
+                        "configured dataset image limit is lower than the "
+                        "existing upload partition plan"
+                    )
+            else:
+                partition_sizes = balanced_image_partition_sizes(
+                    len(work_items),
+                    settings.dataset_max_images,
+                )
+                if len(partition_sizes) > 1:
+                    if (
+                        resume_cursor != 0
+                        or dataset.image_count != 0
+                        or existing_image_count != 0
+                    ):
+                        raise RuntimeError(
+                            "an existing dataset cannot be repartitioned during "
+                            "an upload"
+                        )
+
+                    base_name = dataset.name
+                    part_names = [
+                        dataset_partition_name(base_name, index)
+                        for index in range(1, len(partition_sizes) + 1)
+                    ]
+                    conflicting_name = await session.scalar(
+                        select(Dataset.name)
+                        .where(
+                            Dataset.workspace_id == dataset.workspace_id,
+                            Dataset.id != dataset.id,
+                            Dataset.name.in_(part_names),
+                        )
+                        .limit(1)
+                    )
+                    if conflicting_name is not None:
+                        raise RuntimeError(
+                            "automatic dataset partition name already exists: "
+                            f"{conflicting_name}"
+                        )
+
+                    upload_group_id = uuid4()
+                    part_count = len(partition_sizes)
+                    dataset.name = part_names[0]
+                    dataset.upload_group_id = upload_group_id
+                    dataset.upload_part_index = 1
+                    dataset.upload_part_count = part_count
+                    sibling_parts = [
+                        Dataset(
+                            workspace_id=dataset.workspace_id,
+                            project_id=dataset.project_id,
+                            name=part_names[index - 1],
+                            status="pending",
+                            storage_path="",
+                            image_count=0,
+                            annotation_count=0,
+                            class_count=len(classes_to_register),
+                            is_placeholder=True,
+                            upload_group_id=upload_group_id,
+                            upload_part_index=index,
+                            upload_part_count=part_count,
+                            created_at=dataset.created_at,
+                        )
+                        for index in range(2, part_count + 1)
+                    ]
+                    session.add_all(sibling_parts)
+                    await session.flush()
+                    for part in sibling_parts:
+                        path = create_dataset_storage(
+                            settings.storage_dir,
+                            part.id,
+                        )
+                        uncommitted_partition_paths.append(path)
+                        part.storage_path = storage_relative_path(
+                            settings.storage_dir,
+                            path,
+                        )
+                        session.add_all(
+                            DatasetClass(
+                                dataset_id=part.id,
+                                class_id=class_id,
+                                name=name,
+                            )
+                            for class_id, name in classes_to_register.items()
+                        )
+                    upload_parts = [dataset, *sibling_parts]
+                    (
+                        batch_parents,
+                        final_batches,
+                        final_batch_prefixes,
+                    ) = ensure_batch_paths(upload_parts)
+                elif existing_image_count + len(work_items) > (
+                    settings.dataset_max_images
+                ):
+                    raise RuntimeError(
+                        "upload would exceed the maximum of "
+                        f"{settings.dataset_max_images} images per dataset"
+                    )
+
+            partition_boundaries: list[int] = []
+            boundary = 0
+            for partition_size in partition_sizes:
+                boundary += partition_size
+                partition_boundaries.append(boundary)
+
+            persisted_issues = list(
+                (
+                    await session.scalars(
+                        select(ImportIssue).where(ImportIssue.job_id == job_id)
+                    )
+                ).all()
+            )
+            persisted_issue_keys = {
+                (issue.kind, issue.path, issue.detail)
+                for issue in persisted_issues
+            }
+            rejected_count = sum(
+                issue.kind in {"broken_image", "rejected_file"}
+                for issue in persisted_issues
+            )
+            pending_global_issues = list(issues)
+            base_processed = len(items) - len(work_items)
+            managed_upload_root = storage_root(settings.storage_dir) / "uploads"
+
+            # Release planning locks before CPU work. Class-resolution renames
+            # are applied with the first durable image checkpoint below.
+            await session.commit()
+            uncommitted_partition_paths.clear()
+
+            await transition_job(
+                session_factory,
+                job_id,
+                "storing",
+                total=len(items),
+                processed=base_processed + resume_cursor,
+                failed=rejected_count,
+                image_total=len(work_items),
+                image_processed=resume_cursor,
+                observer=phase_observer,
+            )
+            await transition_job(
+                session_factory,
+                job_id,
+                "deriving",
+                observer=phase_observer,
+            )
+
+            def rejection_issues(
+                work: IngestImageWork,
+                error: RejectedFile | ImageDecodeError,
+            ) -> tuple[IssueData, ...]:
+                rejected = [
+                    _issue(
+                        "broken_image",
+                        work.source.rel_path,
+                        str(error),
+                    )
+                ]
+                label = label_by_key.get(work.key)
+                if label is not None:
+                    rejected.append(
+                        _issue(
+                            "label_without_image",
+                            label.rel_path,
+                            "matching image was rejected",
+                        )
+                    )
+                    return tuple(rejected)
+                selected_format = selected_sources.get(work.key)
+                source_path: str | None = None
+                adapter = adapters.get(selected_format)
+                if adapter is not None:
+                    source_path = adapter.source_by_image[work.source.rel_path]
+                if source_path is not None and selected_format is not None:
+                    rejected.append(
+                        _issue(
+                            "label_without_image",
+                            source_path,
+                            (
+                                f"{selected_format.upper()} annotation image "
+                                f"{work.source.rel_path} was rejected"
+                            ),
+                        )
+                    )
+                return tuple(rejected)
+
+            async def prepare_chunk(
+                chunk_items: list[IngestImageWork],
+                staging_root: Path,
+                chunk_start: int,
+            ) -> list[PreparedIngestImage]:
+                queue: asyncio.Queue[tuple[int, IngestImageWork]] = (
+                    asyncio.Queue()
+                )
+                for index, work in enumerate(chunk_items):
+                    queue.put_nowait((index, work))
+                results: list[PreparedIngestImage | None] = [
+                    None
+                ] * len(chunk_items)
+                progress_lock = asyncio.Lock()
+                completed = 0
+                chunk_rejections = 0
+                last_progress_publish = 0.0
+
+                async def worker() -> None:
+                    nonlocal completed, chunk_rejections, last_progress_publish
+                    while True:
+                        try:
+                            index, work = queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            return
+                        try:
+                            await asyncio.to_thread(
+                                validate_image_file,
+                                work.storage_item.abs_path,
+                                work.storage_item.rel_path,
+                                settings.allowed_image_exts,
+                            )
+                            prepared = await prepare_image(
+                                work.storage_item.abs_path,
+                                staging_root,
+                                work.storage_item.rel_path,
+                                link_original=(
+                                    managed_upload_root
+                                    in work.storage_item.abs_path.resolve().parents
+                                ),
+                            )
+                            result = PreparedIngestImage(
+                                work=work,
+                                prepared=prepared,
+                                issues=work.issues,
+                            )
+                        except (RejectedFile, ImageDecodeError) as error:
+                            result = PreparedIngestImage(
+                                work=work,
+                                prepared=None,
+                                issues=rejection_issues(work, error),
+                            )
+                        results[index] = result
+                        async with progress_lock:
+                            completed += 1
+                            if result.prepared is None:
+                                chunk_rejections += 1
+                            image_index = chunk_start + completed
+                            now = time.monotonic()
+                            if (
+                                last_progress_publish == 0.0
+                                or now - last_progress_publish
+                                >= PROGRESS_PUBLISH_INTERVAL_SECONDS
+                                or image_index == len(work_items)
+                            ):
+                                last_progress_publish = now
+                                await transition_job(
+                                    session_factory,
+                                    job_id,
+                                    "deriving",
+                                    total=len(items),
+                                    processed=base_processed + image_index,
+                                    failed=(
+                                        rejected_count + chunk_rejections
+                                    ),
+                                    image_total=len(work_items),
+                                    image_processed=image_index,
+                                )
+
+                await asyncio.gather(
+                    *(
+                        worker()
+                        for _ in range(
+                            min(IMAGE_PREPARE_CONCURRENCY, len(chunk_items))
+                        )
+                    )
+                )
+                if any(result is None for result in results):
+                    raise RuntimeError("image preparation worker stopped early")
+                return [result for result in results if result is not None]
+
+            def unseen_issues(
+                candidates: list[IssueData],
+            ) -> list[IssueData]:
+                unseen: list[IssueData] = []
+                candidate_keys = set(persisted_issue_keys)
+                for issue in candidates:
+                    key = (issue.kind, issue.path, issue.detail)
+                    if key in candidate_keys:
+                        continue
+                    candidate_keys.add(key)
+                    unseen.append(issue)
+                return unseen
+
+            chunk_start = resume_cursor
+            while chunk_start < len(work_items):
+                part_position = next(
+                    index
+                    for index, part_boundary in enumerate(partition_boundaries)
+                    if chunk_start < part_boundary
+                )
+                target_part = upload_parts[part_position]
+                chunk_end = min(
+                    chunk_start + settings.ingest_batch_size,
+                    partition_boundaries[part_position],
+                    len(work_items),
+                )
+                active_chunk_end = chunk_end
+                active_staging = Path(
+                    tempfile.mkdtemp(
+                        prefix=f".job-{job_id}-{chunk_start:09d}-",
+                        dir=batch_parents[target_part.id],
+                    )
+                )
+                active_final_chunk = final_batches[target_part.id] / (
+                    f"{chunk_start:09d}-{chunk_end:09d}"
+                )
+                prepared_results = await prepare_chunk(
+                    work_items[chunk_start:chunk_end],
+                    active_staging,
+                    chunk_start,
+                )
+                if active_final_chunk.exists():
+                    shutil.rmtree(active_final_chunk)
+
+                current_project = await session.scalar(
+                    select(Project)
+                    .where(Project.id == project.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if project_renames:
+                    await session.execute(select(Dataset.id).where(
+                        Dataset.project_id == project.id,
+                    ).order_by(Dataset.id).with_for_update())
+                current_dataset = await session.scalar(
+                    select(Dataset)
+                    .where(Dataset.id == target_part.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                current_job = await session.scalar(
+                    select(UploadJob)
+                    .where(UploadJob.id == job_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if (
+                    current_dataset is None
+                    or current_project is None
+                    or current_job is None
+                ):
+                    raise LookupError("upload checkpoint dataset disappeared")
+                if current_job.ingest_cursor != chunk_start:
+                    raise RuntimeError("upload checkpoint changed concurrently")
+
+                chunk_image_count = 0
+                chunk_annotation_count = 0
+                chunk_bytes = 0
+                chunk_issues = unseen_issues(
+                    [
+                        *pending_global_issues,
+                        *(
+                            issue
+                            for result in prepared_results
+                            for issue in result.issues
+                        ),
+                    ]
+                )
+                for result in prepared_results:
+                    prepared = result.prepared
+                    if prepared is None:
+                        continue
+                    file_path = active_final_chunk / prepared.file_relative
+                    display_path = (
+                        active_final_chunk / prepared.display_relative
+                        if prepared.display_relative is not None
+                        else None
+                    )
+                    thumb_path = active_final_chunk / prepared.thumb_relative
+                    work = result.work
+                    image_source_key = build_training_source_key(
+                        current_dataset.id,
+                        current_dataset.upload_group_id,
+                    )
+                    # Market inputs use unique storage stems, retaining the NAS
+                    # identity atomically with each image checkpoint for retries.
+                    original_rel_path = (source_rel_paths or {}).get(
+                        work.source.rel_path, work.storage_item.rel_path,
+                    )
+                    image_filename = Path(original_rel_path).name
+                    image = Image(
+                        dataset_id=current_dataset.id,
+                        media_object=MediaObject(
+                            workspace_id=current_dataset.workspace_id,
+                            created_by_dataset_id=current_dataset.id,
+                            original_bytes=prepared.original_bytes,
+                            display_bytes=prepared.display_bytes,
+                            thumb_bytes=prepared.thumb_bytes,
+                        ),
+                        stem=work.storage_stem,
+                        filename=image_filename,
+                        rel_path=original_rel_path,
+                        training_source_key=image_source_key,
+                        training_group_key=build_training_group_key(
+                            image_source_key,
+                            filename=image_filename,
+                            rel_path=original_rel_path,
+                        ),
+                        split=work.storage_item.split,
+                        width=prepared.width,
+                        height=prepared.height,
+                        file_path=storage_relative_path(
+                            settings.storage_dir,
+                            file_path,
+                        ),
+                        display_path=(
+                            storage_relative_path(
+                                settings.storage_dir,
+                                display_path,
+                            )
+                            if display_path is not None
+                            else None
+                        ),
+                        thumb_path=storage_relative_path(
+                            settings.storage_dir,
+                            thumb_path,
+                        ),
+                        original_bytes=prepared.original_bytes,
+                        display_bytes=prepared.display_bytes,
+                        thumb_bytes=prepared.thumb_bytes,
+                        box_count=len(work.boxes),
+                        has_label_source=work.has_label_source,
+                        label_status="labeled" if work.has_label_source or work.boxes else "unlabeled",
+                        is_modified=False,
+                    )
+                    image.annotations = [
+                        Annotation(
+                            class_id=box.class_id,
+                            cx=box.cx,
+                            cy=box.cy,
+                            w=box.w,
+                            h=box.h,
+                            points=list(box.points) if box.points is not None else None,
+                            serialized_bytes=len(yolo_line(box.class_id, box.points or (box.cx, box.cy, box.w, box.h)).encode()),
+                        )
+                        for box in work.boxes
+                    ]
+                    session.add(image)
+                    chunk_image_count += 1
+                    chunk_annotation_count += len(work.boxes)
+                    chunk_bytes += (
+                        prepared.original_bytes
+                        + prepared.display_bytes
+                        + prepared.thumb_bytes
+                    )
+
+                session.add_all(
+                    [
+                        DatasetClass(
+                            dataset_id=current_dataset.id,
+                            class_id=class_id,
+                            name=name,
+                        )
+                        for class_id, name in new_dataset_classes.items()
+                    ]
+                )
+                session.add_all(
+                    [
+                        ProjectClass(
+                            project_id=current_project.id,
+                            class_id=class_id,
+                            name=name,
+                            color=class_color(class_id),
+                        )
+                        for class_id, name in new_project_classes.items()
+                    ]
+                )
+                for class_id, name in project_renames.items():
+                    await session.execute(
+                        update(ProjectClass)
+                        .where(
+                            ProjectClass.project_id == current_project.id,
+                            ProjectClass.class_id == class_id,
+                        )
+                        .values(name=name)
+                    )
+                    await session.execute(
+                        update(DatasetClass)
+                        .where(
+                            DatasetClass.class_id == class_id,
+                            DatasetClass.dataset_id.in_(
+                                select(Dataset.id).where(
+                                    Dataset.project_id == current_project.id,
+                                    Dataset.workspace_id == current_dataset.workspace_id,
+                                    or_(
+                                        Dataset.is_placeholder.is_(False),
+                                        Dataset.id == current_dataset.id,
+                                    ),
+                                )
+                            ),
+                        )
+                        .values(name=name)
+                    )
+                session.add_all(
+                    [
+                        ImportIssue(
+                            job_id=job_id,
+                            kind=issue.kind,
+                            path=issue.path,
+                            detail=issue.detail,
+                        )
+                        for issue in chunk_issues
+                    ]
+                )
+                current_dataset.image_count += chunk_image_count
+                current_dataset.annotation_count += chunk_annotation_count
+                current_dataset.class_count += len(new_dataset_classes)
+                if current_dataset.image_count > settings.dataset_max_images:
+                    raise RuntimeError(
+                        "dataset image limit was exceeded while storing an "
+                        "upload checkpoint"
+                    )
+                if current_dataset.status != "ready":
+                    current_dataset.status = "processing"
+                if new_project_classes or project_renames:
+                    current_project.updated_at = func.now()
+                current_job.ingest_cursor = chunk_end
+                current_job.image_total = len(work_items)
+                current_job.image_processed = chunk_end
+                current_job.total = len(items)
+                current_job.processed = base_processed + chunk_end
+                current_job.failed = rejected_count + sum(
+                    issue.kind in {"broken_image", "rejected_file"}
+                    for issue in chunk_issues
+                )
+                await increase_bytes_used(
+                    session,
+                    current_dataset.workspace_id,
+                    chunk_bytes,
+                )
+
+                os.replace(active_staging, active_final_chunk)
+                active_staging = None
+                if before_commit is not None:
+                    before_commit()
+                await session.commit()
+                active_final_chunk = None
+                persisted_issue_keys.update(
+                    (issue.kind, issue.path, issue.detail)
+                    for issue in chunk_issues
+                )
+                rejected_count = current_job.failed
+                pending_global_issues.clear()
+                new_dataset_classes.clear()
+                new_project_classes.clear()
+                project_renames.clear()
+                chunk_start = chunk_end
+
+            await transition_job(
+                session_factory,
+                job_id,
+                "thumbnailing",
+                observer=phase_observer,
+            )
+            upload_part_ids = [part.id for part in upload_parts]
+            current_project = await session.scalar(
+                select(Project)
+                .where(Project.id == project.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if project_renames:
+                await session.execute(select(Dataset.id).where(
+                    Dataset.project_id == project.id,
+                ).order_by(Dataset.id).with_for_update())
+            current_parts = list(
+                (
+                    await session.scalars(
+                        select(Dataset)
+                        .where(Dataset.id.in_(upload_part_ids))
+                        .order_by(Dataset.id)
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+            current_dataset = next(
+                (part for part in current_parts if part.id == dataset.id),
+                None,
+            )
+            current_job = await session.scalar(
+                select(UploadJob)
+                .where(UploadJob.id == job_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if (
+                current_dataset is None
+                or current_project is None
+                or current_job is None
+                or len(current_parts) != len(upload_parts)
+            ):
+                raise LookupError("upload finalization dataset disappeared")
+
+            final_issues = unseen_issues(pending_global_issues)
+            session.add_all(
+                [
+                    DatasetClass(
+                        dataset_id=current_dataset.id,
+                        class_id=class_id,
+                        name=name,
+                    )
+                    for class_id, name in new_dataset_classes.items()
+                ]
+            )
+            session.add_all(
+                [
+                    ProjectClass(
+                        project_id=current_project.id,
+                        class_id=class_id,
+                        name=name,
+                        color=class_color(class_id),
+                    )
+                    for class_id, name in new_project_classes.items()
+                ]
+            )
+            for class_id, name in project_renames.items():
+                await session.execute(
+                    update(ProjectClass)
+                    .where(
+                        ProjectClass.project_id == current_project.id,
+                        ProjectClass.class_id == class_id,
+                    )
+                    .values(name=name)
+                )
+                await session.execute(
+                    update(DatasetClass)
+                    .where(
+                        DatasetClass.class_id == class_id,
+                        DatasetClass.dataset_id.in_(
+                            select(Dataset.id).where(
+                                Dataset.project_id == current_project.id,
+                                Dataset.workspace_id == current_dataset.workspace_id,
+                                or_(
+                                    Dataset.is_placeholder.is_(False),
+                                    Dataset.id == current_dataset.id,
+                                ),
+                            )
+                        ),
+                    )
+                    .values(name=name)
+                )
+            session.add_all(
+                [
+                    ImportIssue(
+                        job_id=job_id,
+                        kind=issue.kind,
+                        path=issue.path,
+                        detail=issue.detail,
+                    )
+                    for issue in final_issues
+                ]
+            )
+            current_dataset.class_count += len(new_dataset_classes)
+            was_hidden_upload_draft = any(
+                part.is_placeholder for part in current_parts
+            )
+            made_dataset_visible = False
+            for current_part in current_parts:
+                current_part.status = (
+                    "ready" if current_part.image_count > 0 else "failed"
+                )
+                if current_part.status == "ready":
+                    made_dataset_visible = (
+                        current_part.is_placeholder or made_dataset_visible
+                    )
+                    current_part.is_placeholder = False
+            if new_project_classes or project_renames or (
+                was_hidden_upload_draft and made_dataset_visible
+            ):
+                current_project.updated_at = func.now()
+            current_job.state = "done"
+            current_job.phase = "done"
+            current_job.total = len(items)
+            current_job.processed = len(items)
+            current_job.failed = rejected_count + sum(
+                issue.kind in {"broken_image", "rejected_file"}
+                for issue in final_issues
+            )
+            current_job.ingest_cursor = len(work_items)
+            current_job.image_total = len(work_items)
+            current_job.image_processed = len(work_items)
+            current_job.class_resolution_plan = None
+            current_job.class_resolutions = None
+            if not work_items and before_commit is not None:
+                before_commit()
+            await session.commit()
+    except ClassResolutionRequired:
+        raise
+    except asyncio.CancelledError:
+        for partition_path in reversed(uncommitted_partition_paths):
+            shutil.rmtree(partition_path, ignore_errors=True)
+        if active_staging is not None:
+            shutil.rmtree(active_staging, ignore_errors=True)
+        if active_final_chunk is not None:
+            async with session_factory() as checkpoint_session:
+                committed_cursor = await checkpoint_session.scalar(
+                    select(UploadJob.ingest_cursor).where(
+                        UploadJob.id == job_id
+                    )
+                )
+            if (committed_cursor or 0) < active_chunk_end:
+                shutil.rmtree(active_final_chunk, ignore_errors=True)
+        raise
+    except Exception as error:
+        for partition_path in reversed(uncommitted_partition_paths):
+            shutil.rmtree(partition_path, ignore_errors=True)
+        if active_staging is not None:
+            shutil.rmtree(active_staging, ignore_errors=True)
+        if active_final_chunk is not None:
+            async with session_factory() as checkpoint_session:
+                committed_cursor = await checkpoint_session.scalar(
+                    select(UploadJob.ingest_cursor).where(
+                        UploadJob.id == job_id
+                    )
+                )
+            if (committed_cursor or 0) < active_chunk_end:
+                shutil.rmtree(active_final_chunk, ignore_errors=True)
+        if not is_retryable_lock_error(error):
+            await fail_job(session_factory, job_id, str(error))
+        raise
+
+    if phase_observer is not None:
+        phase_observer("done")
+
+
+async def run_upload_job(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    job_id: int,
+    upload_id: int,
+) -> None:
+    await run_upload_batch_job(
+        settings,
+        session_factory,
+        job_id,
+        [upload_id],
+    )
+
+
+async def run_upload_batch_job(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    job_id: int,
+    upload_ids: list[int],
+) -> None:
+    preserve_uploads = False
+    try:
+        if not await claim_upload_job(session_factory, job_id):
+            preserve_uploads = True
+            return
+        async with session_factory() as session:
+            uploads = (
+                await session.scalars(
+                    select(UploadSession)
+                    .where(upload_ids_match(upload_ids))
+                    .order_by(UploadSession.id)
+                )
+            ).all()
+            if len(uploads) != len(upload_ids):
+                raise LookupError("one or more upload sessions do not exist")
+
+        await transition_job(
+            session_factory,
+            job_id,
+            "assembling",
+            state="running",
+            total=len(uploads),
+            processed=0,
+        )
+        last_progress_publish = 0.0
+        for index, upload in enumerate(uploads, start=1):
+            await assemble_uploads(settings, [upload])
+            now = time.monotonic()
+            if (
+                now - last_progress_publish
+                >= PROGRESS_PUBLISH_INTERVAL_SECONDS
+                or index == len(uploads)
+            ):
+                last_progress_publish = now
+                await transition_job(
+                    session_factory,
+                    job_id,
+                    "assembling",
+                    total=len(uploads),
+                    processed=index,
+                )
+
+        groups: list[list[CollectedFile]] = []
+        zip_issues: list[ZipIssue] = []
+        has_zip = False
+        file_sources: list[SourceFile] = []
+        for upload in uploads:
+            source = assembled_upload_path(settings, upload.id)
+            if upload.kind == "zip":
+                has_zip = True
+                extraction_directory = source.parent / "extracted"
+                # A class-resolution pause intentionally retains the upload.
+                # Recreate only this generated extraction on resume; the
+                # assembled source and chunks remain the immutable input.
+                if extraction_directory.exists():
+                    shutil.rmtree(extraction_directory, ignore_errors=True)
+                groups.append(
+                    collect_zip(
+                        source,
+                        extraction_directory,
+                        settings.allowed_image_exts,
+                        ZipLimits(
+                            max_extracted_bytes=settings.max_extracted_bytes,
+                            max_file_count=settings.max_file_count,
+                            max_compression_ratio=settings.max_compression_ratio,
+                        ),
+                        issues=zip_issues,
+                    )
+                )
+            else:
+                file_sources.append(
+                    SourceFile(
+                        rel_path=upload.filename,
+                        abs_path=source,
+                    )
+                )
+        if file_sources:
+            groups.append(
+                collect_sources(
+                    file_sources,
+                    settings.allowed_image_exts,
+                )
+            )
+        items = [item for group in groups for item in group]
+        await ingest_collected(
+            settings,
+            session_factory,
+            job_id,
+            items,
+            initial_phases=(
+                ("extracting",)
+                if has_zip
+                else ()
+            ),
+            initial_issues=[
+                _issue(issue.kind, issue.path, issue.detail)
+                for issue in zip_issues
+            ],
+            require_class_resolution=True,
+        )
+    except ClassResolutionRequired:
+        preserve_uploads = True
+    except asyncio.CancelledError:
+        preserve_uploads = True
+        raise
+    except ZipSafetyError as error:
+        try:
+            await fail_job(
+                session_factory,
+                job_id,
+                str(error),
+                path=error.issue.path,
+            )
+        except BaseException:
+            preserve_uploads = True
+            raise
+    except Exception as error:
+        if is_retryable_lock_error(error):
+            preserve_uploads = True
+            await requeue_upload_after_lock_failure(session_factory, job_id, str(error))
+            raise
+        try:
+            await fail_job(session_factory, job_id, str(error))
+        except BaseException:
+            preserve_uploads = True
+            raise
+    finally:
+        if not preserve_uploads:
+            for upload_id in upload_ids:
+                shutil.rmtree(
+                    upload_directory(settings, upload_id),
+                    ignore_errors=True,
+                )

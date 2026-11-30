@@ -1,0 +1,326 @@
+"""Upload progress and import-issue query endpoints."""
+
+from __future__ import annotations
+
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db import get_session
+from app.deps import CurrentWorkspaceDep, EditorWorkspaceDep
+from app.models import Dataset, ImportIssue, Project, ProjectClass, UploadJob
+from app.services.class_resolution import (
+    ClassResolutionNameConflict,
+    project_renames_for_resolutions,
+    validate_class_resolutions,
+)
+from app.services.jobs import enqueue_upload_batch_job
+
+
+router = APIRouter(tags=["jobs"])
+Session = Annotated[AsyncSession, Depends(get_session)]
+
+
+class ClassNameConflictResponse(BaseModel):
+    key: str
+    class_id: int
+    source_path: str
+    project_name: str
+    uploaded_name: str
+
+
+class ClassResolutionPlanResponse(BaseModel):
+    revision: str
+    conflicts: list[ClassNameConflictResponse]
+
+
+class JobDatasetResponse(BaseModel):
+    id: int
+    name: str
+    status: Literal["pending", "processing", "ready", "failed"]
+    image_count: int
+    annotation_count: int
+    class_count: int
+    part_index: int | None
+    part_count: int | None
+
+
+class JobResponse(BaseModel):
+    job_id: int
+    state: Literal[
+        "queued",
+        "running",
+        "awaiting_class_resolution",
+        "done",
+        "failed",
+    ]
+    total: int
+    processed: int
+    failed: int
+    image_total: int
+    image_processed: int
+    phase: str
+    class_resolution: ClassResolutionPlanResponse | None
+    datasets: list[JobDatasetResponse]
+
+
+class ClassResolutionChoice(BaseModel):
+    key: str = Field(min_length=1, max_length=255)
+    action: Literal["use_project", "use_upload"]
+
+
+class ClassResolutionRequest(BaseModel):
+    revision: str = Field(min_length=64, max_length=64)
+    resolutions: list[ClassResolutionChoice] = Field(max_length=10_000)
+
+
+class JobAccepted(BaseModel):
+    job_id: int
+
+
+class IssueResponse(BaseModel):
+    kind: Literal[
+        "image_without_label",
+        "empty_label",
+        "label_without_image",
+        "broken_image",
+        "broken_label",
+        "label_type_mismatch",
+        "rejected_file",
+        "duplicate_skipped",
+        "ignored_file",
+        "class_conflict",
+        "upload_lock_retry",
+    ]
+    path: str
+    detail: str
+
+
+class IssuePage(BaseModel):
+    items: list[IssueResponse]
+    total: int
+
+
+@router.get(
+    "/api/jobs/{job_id}",
+    response_model=JobResponse,
+    response_model_exclude_none=True,
+)
+async def get_job(
+    job_id: int,
+    session: Session,
+    current_workspace: CurrentWorkspaceDep,
+) -> JobResponse:
+    result = await session.execute(
+        select(UploadJob, Dataset)
+        .join(Dataset, Dataset.id == UploadJob.dataset_id)
+        .where(
+            UploadJob.id == job_id,
+            Dataset.workspace_id == current_workspace.id,
+        )
+    )
+    row = result.one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+    job, dataset = row
+    if dataset.upload_group_id is None:
+        datasets = [dataset]
+    else:
+        datasets = list(
+            (
+                await session.scalars(
+                    select(Dataset)
+                    .where(
+                        Dataset.workspace_id == current_workspace.id,
+                        Dataset.upload_group_id == dataset.upload_group_id,
+                    )
+                    .order_by(Dataset.upload_part_index)
+                )
+            ).all()
+        )
+    return JobResponse(
+        job_id=job.id,
+        state=job.state,
+        total=job.total,
+        processed=job.processed,
+        failed=job.failed,
+        image_total=job.image_total,
+        image_processed=job.image_processed,
+        phase=job.phase,
+        class_resolution=(
+            job.class_resolution_plan
+            if job.state == "awaiting_class_resolution"
+            else None
+        ),
+        datasets=[
+            JobDatasetResponse(
+                id=item.id,
+                name=item.name,
+                status=item.status,
+                image_count=item.image_count,
+                annotation_count=item.annotation_count,
+                class_count=item.class_count,
+                part_index=item.upload_part_index,
+                part_count=item.upload_part_count,
+            )
+            for item in datasets
+        ],
+    )
+
+
+@router.post(
+    "/api/jobs/{job_id}/class-resolution",
+    status_code=202,
+    response_model=JobAccepted,
+)
+async def resolve_class_conflicts(
+    job_id: int,
+    body: ClassResolutionRequest,
+    request: Request,
+    session: Session,
+    current_workspace: EditorWorkspaceDep,
+) -> JobAccepted:
+    job_ref = await session.scalar(
+        select(UploadJob)
+        .join(Dataset, Dataset.id == UploadJob.dataset_id)
+        .where(
+            UploadJob.id == job_id,
+            Dataset.workspace_id == current_workspace.id,
+        )
+    )
+    if job_ref is None:
+        raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+
+    # Resolve the parent without a row lock, then follow Project -> Dataset -> Job.
+    project_id = await session.scalar(select(Dataset.project_id).where(
+        Dataset.id == job_ref.dataset_id, Dataset.workspace_id == current_workspace.id,
+    ))
+    if project_id is None:
+        raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+    project = await session.scalar(select(Project).where(
+        Project.id == project_id, Project.workspace_id == current_workspace.id,
+    ).with_for_update())
+    if project is None:
+        raise HTTPException(status_code=404, detail="프로젝트를 찾을 수 없습니다.")
+    dataset = await session.scalar(select(Dataset).where(
+        Dataset.id == job_ref.dataset_id, Dataset.project_id == project.id,
+        Dataset.workspace_id == current_workspace.id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if dataset is None:
+        raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+    job = await session.scalar(
+        select(UploadJob)
+        .where(
+            UploadJob.id == job_id,
+            UploadJob.dataset_id == dataset.id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if job is None:
+        raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+    if (
+        job.state != "awaiting_class_resolution"
+        or not isinstance(job.class_resolution_plan, dict)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="클래스 명칭 선택을 기다리는 작업이 아닙니다.",
+        )
+
+    plan = job.class_resolution_plan
+    if body.revision != plan.get("revision"):
+        raise HTTPException(
+            status_code=409,
+            detail="클래스 정보가 변경되었습니다. 다시 확인해 주세요.",
+        )
+    serialized = [item.model_dump() for item in body.resolutions]
+    try:
+        actions = validate_class_resolutions(plan, serialized)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    project_classes = {
+        row.class_id: row.name
+        for row in (
+            await session.scalars(
+                select(ProjectClass)
+                .where(ProjectClass.project_id == project.id)
+                .with_for_update()
+            )
+        ).all()
+    }
+    try:
+        project_renames_for_resolutions(
+            plan,
+            actions,
+            project_classes,
+        )
+    except ClassResolutionNameConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+    upload_ids = list(job.upload_ids)
+    if request.app.state.auto_start_jobs and not upload_ids:
+        raise HTTPException(
+            status_code=409,
+            detail="업로드 원본을 찾을 수 없습니다. 다시 업로드해 주세요.",
+        )
+    job.class_resolutions = serialized
+    job.state = "queued"
+    job.phase = "uploading"
+    await session.commit()
+
+    if request.app.state.auto_start_jobs:
+        enqueue_upload_batch_job(request.app, job.id, upload_ids)
+    return JobAccepted(job_id=job.id)
+
+
+@router.get(
+    "/api/datasets/{dataset_id}/issues",
+    response_model=IssuePage,
+)
+async def get_issues(
+    dataset_id: int,
+    session: Session,
+    current_workspace: CurrentWorkspaceDep,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+) -> IssuePage:
+    dataset_exists = await session.scalar(
+        select(Dataset.id).where(
+            Dataset.id == dataset_id,
+            Dataset.workspace_id == current_workspace.id,
+        )
+    )
+    if dataset_exists is None:
+        raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
+    predicate = UploadJob.dataset_id == dataset_id
+    total = await session.scalar(
+        select(func.count(ImportIssue.id))
+        .join(UploadJob, UploadJob.id == ImportIssue.job_id)
+        .where(predicate)
+    )
+    rows = (
+        await session.scalars(
+            select(ImportIssue)
+            .join(UploadJob, UploadJob.id == ImportIssue.job_id)
+            .where(predicate)
+            .order_by(ImportIssue.id)
+            .offset(offset)
+            .limit(limit)
+        )
+    ).all()
+    return IssuePage(
+        items=[
+            IssueResponse(
+                kind=row.kind,
+                path=row.path,
+                detail=row.detail,
+            )
+            for row in rows
+        ],
+        total=total or 0,
+    )
