@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { useAdminNavigation } from "./components/AppShell";
-import { LoginPage, OAuthCallbackPage, PasswordResetPage, SignupPage } from "./pages/AuthPages";
+import { LoginPage, OAuthCallbackPage, PasswordResetPage, SignupPage, VerifyEmailPage } from "./pages/AuthPages";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { RunDetailPage } from "./pages/RunDetailPage";
 import { RunsPage } from "./pages/RunsPage";
@@ -35,6 +35,7 @@ function Screen() {
   const publicPath = path === "/"
     || path === "/login"
     || path === "/signup"
+    || path === "/verify-email"
     || passwordResetPath
     || path === "/auth/callback";
 
@@ -93,6 +94,7 @@ function Screen() {
   if (path === "/" && !authenticated) return <LoginPage />;
   if (path === "/login") return <LoginPage />;
   if (path === "/signup") return <SignupPage />;
+  if (path === "/verify-email") return <VerifyEmailPage />;
   if (passwordResetPath) return <PasswordResetPage />;
   if (path === "/auth/callback") return <OAuthCallbackPage />;
 

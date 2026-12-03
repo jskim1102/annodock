@@ -599,6 +599,17 @@
   border-top: 1px dashed var(--color-divider-strong);
 }
 
+/* auth-service v1.2.1 — h1 바로 아래 배너: 아래 폼·버튼과 띄우고, 긴 이메일·?error= 값은 카드 안에서 접는다 */
+.auth-lead {
+  margin: 0 0 var(--space-7);
+  overflow-wrap: anywhere;
+}
+
+/* 카드 안 링크 버튼(SNS 콜백 "비밀번호 찾기") — 링크 밑줄 없이 버튼 hover 만 */
+.auth-card a.btn:hover {
+  text-decoration: none;
+}
+
 /* Project list and modal */
 .project-stats {
   display: grid;

@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useEffect, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 
 import {
   AuthApiError,
@@ -6,13 +6,17 @@ import {
   exchangeOAuthCodeOnce,
   login,
   oauthAuthorizeUrl,
+  refreshAuthSession,
   requestPasswordReset,
+  resendVerification,
   resetPassword,
   signup,
+  verifyEmail,
   type OAuthProvider,
 } from "../api/auth";
 import { Brand } from "../components/AppShell";
 import { appHref, navigate } from "../navigation";
+import { getAuthSnapshot } from "../store/auth";
 import { useTheme } from "../theme";
 import { adminHomePath, resetAdminProbe } from "../utils/adminAccess";
 
@@ -45,6 +49,11 @@ function authErrorMessage(error: unknown, fallback: string): string {
     return "입력값을 확인해 주세요.";
   }
   return error instanceof Error && error.message ? error.message : fallback;
+}
+
+function requestFailure(error: unknown, fallback: string, messages: Record<number, string> = {}): string {
+  if (!(error instanceof AuthApiError)) return "서버에 연결할 수 없습니다.";
+  return messages[error.status] ?? fallback;
 }
 
 function pathAfterLogin(
@@ -105,7 +114,6 @@ export function LoginPage() {
   const { theme } = useTheme();
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const registered = new URLSearchParams(window.location.search).has("registered");
 
   useEffect(() => { clearStoredOAuthReturnPath(); }, []);
 
@@ -203,7 +211,6 @@ export function LoginPage() {
             <button className="btn btn-primary auth-submit" type="submit" disabled={submitting}>{submitting ? "로그인 중…" : "로그인"}</button>
           </form>
 
-          {registered ? <div className="banner-info auth-banner" role="status">회원가입이 완료되었습니다. 로그인해 주세요.</div> : null}
           {error ? <div className="banner-danger auth-banner" role="alert">{error}</div> : null}
 
           <div className="auth-links">
@@ -224,9 +231,157 @@ function AuthCard({ children }: { children: ReactNode }) {
   );
 }
 
+function ResendVerification({ email }: { email?: string }) {
+  const [submitting, setSubmitting] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const address = email ?? formValue(event.currentTarget, "email").trim();
+    setSubmitting(true);
+    setSent(false);
+    setError(null);
+    try {
+      await resendVerification(address);
+      setSent(true);
+    } catch (reason) {
+      setError(requestFailure(reason, "메일을 요청하지 못했어요. 잠시 후 다시 시도하세요."));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit}>
+      {email === undefined && <div className="field">
+        <label htmlFor="resend-email">가입 이메일</label>
+        <input className="input" id="resend-email" name="email" type="email" placeholder="you@example.com"
+          autoComplete="email" required disabled={submitting} />
+      </div>}
+      <button className={email === undefined ? "btn btn-primary auth-submit" : "btn btn-secondary auth-submit"}
+        type="submit" disabled={submitting}>
+        {submitting ? "전송 중…" : email === undefined ? "인증 메일 다시 받기" : "인증 메일 다시 보내기"}
+      </button>
+      <div role="status">{sent && <div className="banner-info auth-banner">받을 수 있는 주소면 메일을 보냈어요.</div>}</div>
+      {error && <div className="banner-danger auth-banner" role="alert">{error}</div>}
+    </form>
+  );
+}
+
+function VerifyToken({ token }: { token: string }) {
+  const [step, setStep] = useState<"ready" | "verifying" | "login" | "logging-in" | "invalid" | "verified">("ready");
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (step !== "verified") return;
+    let active = true;
+    const timer = window.setTimeout(async () => {
+      const destination = await destinationAfterLogin();
+      if (active) navigate(destination);
+    }, 1200);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [step]);
+
+  async function verify(access: string, allowRefresh: boolean): Promise<void> {
+    try {
+      await verifyEmail(token, access);
+      setStep("verified");
+    } catch (reason) {
+      if (reason instanceof AuthApiError && reason.status === 401) {
+        const renewed = allowRefresh ? await refreshAuthSession(access).catch(() => null) : null;
+        if (renewed) await verify(renewed, false);
+        else setStep("login");
+      } else if (reason instanceof AuthApiError && reason.status === 400) {
+        setStep("invalid");
+      } else {
+        setStep("ready");
+        setError(requestFailure(reason, "인증하지 못했어요. 잠시 후 다시 시도하세요."));
+      }
+    }
+  }
+
+  async function verifySession() {
+    setError(null);
+    const access = getAuthSnapshot().accessToken;
+    if (!access) {
+      setStep("login");
+      return;
+    }
+    setStep("verifying");
+    await verify(access, true);
+  }
+
+  async function loginAndVerify(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const identifier = formValue(event.currentTarget, "identifier").trim();
+    const password = formValue(event.currentTarget, "password");
+    setStep("logging-in");
+    setError(null);
+    try {
+      const tokens = await login(identifier, password);
+      await establishAuthSession(tokens);
+      await verify(tokens.access_token, false);
+    } catch (reason) {
+      setStep("login");
+      setError(requestFailure(reason, "로그인 실패 — 아이디 또는 비밀번호를 확인하세요."));
+    }
+  }
+
+  const notice = step === "verified" ? "이메일 인증이 완료됐어요. 잠시 뒤 이동해요."
+    : step === "login" || step === "logging-in" ? "가입한 계정으로 로그인하면 바로 인증이 끝나요."
+    : null;
+  return <>
+    <div role="status">{notice && <div className="banner-info auth-lead">{notice}</div>}</div>
+    {step === "invalid" && <>
+      <div className="banner-danger auth-lead" role="alert">링크가 만료됐거나 이미 사용됐거나 다른 계정으로 로그인했어요.</div>
+      <ResendVerification />
+    </>}
+    {(step === "login" || step === "logging-in") && <form onSubmit={loginAndVerify}>
+      <div className="field">
+        <label htmlFor="verify-id">아이디</label>
+        <input className="input" id="verify-id" name="identifier" autoComplete="username" required disabled={step === "logging-in"} />
+      </div>
+      <div className="field">
+        <label htmlFor="verify-password">비밀번호</label>
+        <input className="input" id="verify-password" name="password" type="password" autoComplete="current-password" required disabled={step === "logging-in"} />
+      </div>
+      <button className="btn btn-primary auth-submit" type="submit" disabled={step === "logging-in"}>
+        {step === "logging-in" ? "인증 중…" : "로그인하고 인증하기"}
+      </button>
+    </form>}
+    {(step === "ready" || step === "verifying") &&
+      <button className="btn btn-primary auth-submit" type="button" onClick={verifySession} disabled={step === "verifying"}>
+        {step === "verifying" ? "인증 중…" : "이메일 인증하기"}
+      </button>}
+    {error && <div className="banner-danger auth-banner" role="alert">{error}</div>}
+  </>;
+}
+
+export function VerifyEmailPage() {
+  const token = new URLSearchParams(window.location.search).get("token");
+  return (
+    <AuthCard>
+      <Brand />
+      <h1>이메일 인증</h1>
+      {token ? <VerifyToken key={token} token={token} /> : <ResendVerification />}
+      <p className="auth-card-link"><a href={appHref(authPathWithNext("/login"))}>로그인으로 돌아가기</a></p>
+    </AuthCard>
+  );
+}
+
 export function SignupPage() {
+  const [registeredEmail, setRegisteredEmail] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const doneHeadingRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (registeredEmail !== null) doneHeadingRef.current?.focus();
+  }, [registeredEmail]);
 
   const submitSignup = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -241,16 +396,29 @@ export function SignupPage() {
     setSubmitting(true);
     setError(null);
     try {
-      await signup(username, email, password);
-      navigate(authPathWithNext("/login?registered=1"));
+      const registered = await signup(username, email, password);
+      setRegisteredEmail(registered.email);
     } catch (reason: unknown) {
-      setError(reason instanceof AuthApiError && reason.status === 409
-        ? "이미 사용 중인 username 또는 email입니다."
-        : authErrorMessage(reason, "회원가입하지 못했습니다."));
+      setError(requestFailure(reason, "가입하지 못했어요. 잠시 후 다시 시도하세요.", {
+        409: "가입 실패 — 아이디/이메일이 이미 사용 중일 수 있습니다.",
+        422: "아이디(3 ~ 64자, @ 없이) · 이메일 · 비밀번호(8 ~ 128자)를 확인하세요.",
+      }));
     } finally {
       setSubmitting(false);
     }
   };
+
+  if (registeredEmail !== null) return (
+    <AuthCard>
+      <Brand />
+      <h1 tabIndex={-1} ref={doneHeadingRef}>가입 완료</h1>
+      <div className="banner-info auth-lead" role="status">
+        <strong>{registeredEmail}</strong>로 보낸 메일의 링크로 인증하세요. 인증 전에도 아이디 · 비밀번호 로그인은 됩니다.
+      </div>
+      <ResendVerification email={registeredEmail} />
+      <p className="auth-card-link"><a href={appHref(authPathWithNext("/login"))}>로그인하기</a></p>
+    </AuthCard>
+  );
 
   return (
     <AuthCard>
@@ -259,15 +427,9 @@ export function SignupPage() {
       <form onSubmit={(event) => void submitSignup(event)}>
         <div className="field">
           <label htmlFor="signup-username">username</label>
-          <input
-            className="input"
-            id="signup-username"
-            name="username"
-            placeholder="영문 소문자 · 숫자 · 하이픈"
-            autoComplete="username"
-            required
-            disabled={submitting}
-          />
+          <input className="input" id="signup-username" name="username" placeholder="kim"
+            autoComplete="username" aria-describedby="signup-username-hint" required disabled={submitting} />
+          <div className="hint" id="signup-username-hint">3 ~ 64자, @ 없이</div>
         </div>
         <div className="field">
           <label htmlFor="signup-email">email</label>
@@ -357,7 +519,10 @@ export function PasswordResetPage() {
       await resetPassword(token, password);
       navigate("/login");
     } catch (reason: unknown) {
-      setError(authErrorMessage(reason, "비밀번호를 변경하지 못했습니다."));
+      setError(requestFailure(reason, "비밀번호를 변경하지 못했어요. 잠시 후 다시 시도하세요.", {
+        400: "재설정 실패 — 토큰이 만료되었거나 이미 사용되었습니다.",
+        422: "새 비밀번호는 8 ~ 128자로 입력하세요.",
+      }));
     } finally {
       setResetting(false);
     }
@@ -410,7 +575,10 @@ export function PasswordResetPage() {
 
 export function OAuthCallbackPage() {
   const [error, setError] = useState<string | null>(null);
-  const code = new URLSearchParams(window.location.search).get("code");
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get("code");
+  const providerError = params.get("error");
+  const needsRecovery = providerError === "account_exists_unverified";
   const [returnPath] = useState(() => pathAfterLogin(
     new URLSearchParams(window.location.search).get("next") ?? storedOAuthReturnPath(),
     "",
@@ -420,6 +588,12 @@ export function OAuthCallbackPage() {
     // Keep the captured path in state; render-time consumption would lose it
     // when StrictMode calls the initializer again before committing effects.
     clearStoredOAuthReturnPath();
+    if (providerError !== null) {
+      setError(needsRecovery
+        ? "이 이메일로 가입된 계정이 있어요. 비밀번호 찾기로 계정을 되찾은 뒤 다시 SNS 로그인을 시도하세요."
+        : `SNS 로그인 실패: ${providerError}`);
+      return;
+    }
     if (!code) {
       setError("OAuth 인증 코드가 없습니다. 다시 로그인해 주세요.");
       return;
@@ -435,15 +609,16 @@ export function OAuthCallbackPage() {
         if (active) setError(authErrorMessage(reason, "OAuth 로그인을 완료하지 못했습니다."));
       });
     return () => { active = false; };
-  }, [code, returnPath]);
+  }, [code, providerError, needsRecovery, returnPath]);
 
   return (
     <AuthCard>
       <Brand />
       <h1>소셜 로그인</h1>
       {error
-        ? <div className="banner-danger auth-banner" role="alert">{error}</div>
-        : <div className="banner-info auth-banner" role="status">로그인을 완료하는 중입니다…</div>}
+        ? <div className="banner-danger auth-lead" role="alert">{error}</div>
+        : <div className="banner-info auth-lead" role="status">로그인을 완료하는 중입니다…</div>}
+      {needsRecovery && <a className="btn btn-primary auth-submit" href={appHref("/password-reset")}>비밀번호 찾기</a>}
       <p className="auth-card-link"><a href={appHref(authPathWithNext("/login", returnPath))}>로그인으로 돌아가기</a></p>
     </AuthCard>
   );

@@ -20,7 +20,7 @@
 
 접속 : `http://localhost:<FRONTEND_PORT>`
 
-* 개발 서버는 auth · mailhog 만 docker 로, backend · frontend 는 호스트에서 실행.
+* 개발 서버는 auth 만 docker 로, backend · frontend 는 호스트에서 실행 (메일은 auth-service `.env` 의 SMTP 로 보냄).
 * docker 는 두 compose 를 같은 폴더에서 실행 (같은 compose 프로젝트여야 frontend 가 `auth` 에 연결).
 * docker backend 는 GPU 전용 이미지 (NVIDIA GPU · nvidia container toolkit 필요).
 * 컨테이너 안에서는 학습 시작이 막혀 있음 (503) — 학습은 개발 서버에서.

@@ -62,7 +62,7 @@ async function harness(t, { path = "/projects", authUser = user, bootstrap, hydr
   };
   const key = `__workspaceRouting${Math.random().toString(16).slice(2)}`;
   globalThis[key] = { h, hooks };
-  const pageNames = ["LoginPage", "OAuthCallbackPage", "PasswordResetPage", "SignupPage", "ProjectsPage", "RunDetailPage", "RunsPage", "TrainPage", "UploadPage", "ViewerPage", "InviteAcceptPage", "MembersPage", "MarketPage", "LabelingMarketPage", "AdminPage", "AdminMarketPage"];
+  const pageNames = ["LoginPage", "OAuthCallbackPage", "PasswordResetPage", "SignupPage", "VerifyEmailPage", "ProjectsPage", "RunDetailPage", "RunsPage", "TrainPage", "UploadPage", "ViewerPage", "InviteAcceptPage", "MembersPage", "MarketPage", "LabelingMarketPage", "AdminPage", "AdminMarketPage"];
   const stub = url(`
     const { h, hooks } = globalThis[${JSON.stringify(key)}];
     export const {useEffect,useState,useRef,useSyncExternalStore} = hooks;
@@ -186,4 +186,16 @@ test("restored token session hydrates its missing user before workspace bootstra
   resolve(user); await settle(); h.render(); await settle(); h.render();
   assert.deepEqual(h.bootstrapCalls, [[1, null]]);
   assert.deepEqual(h.mounted, ["ProjectsPage"]);
+});
+
+test("email verification stays mounted when a visitor establishes a session", async (t) => {
+  const h = await harness(t, { path: "/verify-email?token=t" });
+  h.session = { accessToken: null, refreshToken: null, user: null };
+  h.render();
+  h.session = { accessToken: "access", refreshToken: "refresh", user };
+  h.render();
+  assert.deepEqual(h.mounted, ["VerifyEmailPage"]);
+  assert.deepEqual(h.unmounted, []);
+  assert.deepEqual(h.bootstrapCalls, []);
+  assert.deepEqual(h.redirects, []);
 });

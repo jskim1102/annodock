@@ -1,6 +1,6 @@
 export function appHref(path: string): string {
   const target = new URL(path, window.location.origin);
-  const authPath = /^\/(?:login|signup|password-reset|reset|auth)(?:\/|$)/.test(target.pathname);
+  const authPath = /^\/(?:login|signup|verify-email|password-reset|reset|auth)(?:\/|$)/.test(target.pathname);
   const workspace = new URLSearchParams(window.location.search).get("ws");
   if (!authPath && workspace !== null && !target.searchParams.has("ws")) {
     target.searchParams.set("ws", workspace);

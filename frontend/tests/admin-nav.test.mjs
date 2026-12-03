@@ -172,7 +172,7 @@ async function harness(t, options = {}) {
       await h.exchange();
     };
     export const oauthAuthorizeUrl = () => "/oauth", requestPasswordReset = async () => {},
-      resetPassword = async () => {}, signup = async () => {};
+      resetPassword = async () => {}, signup = async () => {}, resendVerification = async () => {}, verifyEmail = async () => {};
     export class ApiError extends Error {
       constructor(status, message) { super(message); this.status = status; }
     }
@@ -207,7 +207,7 @@ async function harness(t, options = {}) {
     export const ThemeProvider = ({ children }) => children;
     const page = (name) => () => jsx("page", { name });
     export const LoginPage = page("LoginPage"), OAuthCallbackPage = page("OAuthCallbackPage"),
-      PasswordResetPage = page("PasswordResetPage"), SignupPage = page("SignupPage"),
+      PasswordResetPage = page("PasswordResetPage"), SignupPage = page("SignupPage"), VerifyEmailPage = page("VerifyEmailPage"),
       ProjectsPage = page("ProjectsPage"), RunDetailPage = page("RunDetailPage"),
       RunsPage = page("RunsPage"), TrainPage = page("TrainPage"), UploadPage = page("UploadPage"),
       ViewerPage = page("ViewerPage"), AdminPage = page("AdminPage"), AdminMarketPage = page("AdminMarketPage"),

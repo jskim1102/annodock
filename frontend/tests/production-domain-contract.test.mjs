@@ -100,12 +100,11 @@ test("production OAuth credentials override the auth module's development app", 
   assert.match(devRunner, /OAuth[^\n]*환경변수[^\n]*비어/);
 });
 
-test("auth and its local mail service recover after Docker restarts", () => {
-  const authService = authCompose.split("\n  auth:\n")[1]?.split("\n  mailhog:\n")[0] ?? "";
-  const mailhogService = authCompose.split("\n  mailhog:\n")[1]?.split("\nnetworks:\n")[0] ?? "";
+test("auth recovers after Docker restarts and uses external SMTP", () => {
+  const authService = authCompose.match(/^  auth:\n((?:    .*\n|\n)*)/m)?.[1] ?? "";
 
   assert.match(authService, /^    restart:\s+unless-stopped$/m);
-  assert.match(mailhogService, /^    restart:\s+unless-stopped$/m);
+  assert.doesNotMatch(authCompose, /mailhog/i);
 });
 
 test("the host runner fails closed before Docker when any OAuth credential is blank", async () => {

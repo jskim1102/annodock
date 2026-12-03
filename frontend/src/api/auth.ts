@@ -79,10 +79,10 @@ async function authJson<T>(
   return await response.json() as T;
 }
 
-function jsonPost(body: unknown): RequestInit {
+function jsonPost(body: unknown, headers: Record<string, string> = {}): RequestInit {
   return {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body),
   };
 }
@@ -103,6 +103,14 @@ export function signup(
   password: string,
 ): Promise<SignupResponse> {
   return authJson("/auth/signup", jsonPost({ username, email, password }), 201);
+}
+
+export async function resendVerification(email: string): Promise<void> {
+  await authRequest("/auth/email/verify/resend", jsonPost({ email }), 202);
+}
+
+export async function verifyEmail(token: string, accessToken: string): Promise<void> {
+  await authRequest("/auth/email/verify", jsonPost({ token }, { Authorization: `Bearer ${accessToken}` }), 204);
 }
 
 export async function login(

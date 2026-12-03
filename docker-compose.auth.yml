@@ -33,15 +33,9 @@ services:
       - "${AUTH_PORT:?set AUTH_PORT in .env}:8000"
     volumes:
       - ../../modules/auth-service/keys:/app/keys:ro
-    depends_on:
-      - mailhog
     networks:
       - default
       - harness-shared-pg
-
-  mailhog:
-    image: mailhog/mailhog:latest
-    restart: unless-stopped
 
 networks:
   harness-shared-pg:

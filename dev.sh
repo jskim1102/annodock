@@ -59,7 +59,7 @@ pre_up() {
   docker compose -f docker-compose.auth.yml up -d auth
 }
 post_down() {
-  docker compose -f docker-compose.auth.yml stop auth mailhog
+  docker compose -f docker-compose.auth.yml stop auth
   wait_port_free "${AUTH_PORT}"
 }
 # 선택 훅: up/down 외 프로젝트 전용 서브커맨드 (예: perf-eval-gen 의 `py`).
