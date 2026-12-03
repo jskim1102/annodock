@@ -64,13 +64,15 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
   const dependency = moduleUrl(`
     const h = globalThis[${JSON.stringify(key)}];
     export const { useState, useRef, useEffect } = h;
+    export const subscribeAdminAccess = () => () => {}, useSyncExternalStore = (_, read) => read();
     export const getLabelingMarketListings = async () => { h.calls.push("list"); if(h.pending) return new Promise(()=>{}); if(h.error) throw new Error(h.error); return {listings:h.rows}; };
     export const getLabelingMarketPreview = async (id,n) => { h.calls.push(["preview",id,n]); return new Blob(["preview"],{type:"image/webp"}); };
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx, Fragment = "fragment";
     export const AppShell = () => {}, Icon = () => {}, ThemeToggle = () => {}, WorkspaceSwitcher = () => {};
-    export const useAuthSession = () => h.session, useWorkspace = () => h.workspace;
+    export const useAuthSession = () => h.session, useWorkspace = () => h.workspace, getActiveWorkspaceId = () => h.workspace.active?.id ?? null;
     export const appHref = path => path + "?ws=" + h.workspace.active.id;
-    export const probeAdminOverview = async () => ${admin ? "({})" : "null"}, resetAdminProbe = () => {};
+    export const followAppLink = () => {}, getCachedStorageQuota = () => null, cachedAdminAccess = () => ${admin};
+    export const probeAdminAccess = async () => ${admin}, resetAdminProbe = () => {};
     export const getStorageQuota = async () => ({ used_bytes: 0, limit_bytes: 1024 }), resetStorageQuotaCache = () => {};
     export const STORAGE_QUOTA_INVALIDATED_EVENT = "quota", logoutCurrentSession = async () => {};
     export const getAccountPresentation = () => ({ label: "Test", initials: "T" }), formatBytes = String;

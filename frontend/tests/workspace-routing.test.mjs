@@ -10,10 +10,12 @@ const team = { id: 202, kind: "team", name: "팀", role: "editor" };
 const user = { id: 1, email: "user@example.com", username: "tester", identities: [] };
 
 function elements(tree, predicate) {
+  if (Array.isArray(tree)) return tree.flatMap(child => elements(child, predicate));
   if (!tree || typeof tree !== "object") return [];
   return [predicate(tree) ? tree : null, ...[tree.props?.children].flat(Infinity).flatMap((child) => elements(child, predicate))].filter(Boolean);
 }
 function text(tree) {
+  if (Array.isArray(tree)) return tree.map(text).join("");
   if (typeof tree === "string" || typeof tree === "number") return String(tree);
   return !tree || typeof tree !== "object" ? "" : [tree.props?.children].flat(Infinity).map(text).join("");
 }
@@ -66,9 +68,13 @@ async function harness(t, { path = "/projects", authUser = user, bootstrap, hydr
   const stub = url(`
     const { h, hooks } = globalThis[${JSON.stringify(key)}];
     export const {useEffect,useState,useRef,useSyncExternalStore} = hooks;
-    export const jsx = (type,props,key) => ({type,props,key}), jsxs = jsx, Fragment = "fragment";
+    export const jsx = (type,props,key) => ({type,props,key}), jsxs = jsx, Fragment = ({children}) => children;
     export const ThemeProvider = ({children}) => children;
-    export const useAdminNavigation = () => false;
+    export const useLayoutEffect = useEffect;
+    export const AppShell = props => jsx("div", {className:"app-shell",children:jsx("main",{className:"shell-main",children:props.children})});
+    export const Brand = () => jsx("span",{className:"brand"});
+    export const useAdminNavigation = () => false, resetAdminProbe = () => {};
+    export const selectKnownWorkspace = () => false;
     export const useAuthSession = () => h.session, getAuthSnapshot = () => h.session;
     export const setAuthSession = (tokens,user) => {h.session = {accessToken:tokens.access_token,refreshToken:tokens.refresh_token,user};};
     export const clearAuthSession = () => {h.session = {accessToken:null,refreshToken:null,user:null};};
@@ -80,6 +86,7 @@ async function harness(t, { path = "/projects", authUser = user, bootstrap, hydr
     export const resetWorkspaces = () => {}, dismissWorkspaceMessage = () => {};
     export const getLocationSnapshot = () => window.location.pathname+window.location.search+window.location.hash;
     export const subscribeNavigation = () => () => {};
+    export const followAppLink = () => {}, navigateWithinApp = () => {};
     export const appHref = (path) => {const target = new URL(path,window.location.origin);const ws=new URLSearchParams(window.location.search).get("ws");if(ws&&!target.searchParams.has("ws"))target.searchParams.set("ws",ws);return target.pathname+target.search;};
     ${pageNames.map((name) => `export function ${name}(props){hooks.useEffect(()=>{h.mounted.push("${name}");return()=>h.unmounted.push("${name}");},[]);return jsx("page",{...props,name:"${name}"});}`).join("\n")}
   `);
@@ -187,6 +194,32 @@ test("restored token session hydrates its missing user before workspace bootstra
   assert.deepEqual(h.bootstrapCalls, [[1, null]]);
   assert.deepEqual(h.mounted, ["ProjectsPage"]);
 });
+
+for (const [path, frame] of [["/invites/token", "auth-card-screen"], ["/datasets/3/viewer", "not-found"]]) {
+  test(`${path} keeps its own frame through account and membership loading and errors`, async t => {
+    let resolveProfile, failMembership;
+    const h = await harness(t, {path, authUser: null,
+      hydrate: () => new Promise(resolve => { resolveProfile = resolve; }),
+      bootstrap: (state) => new Promise(resolve => {
+        failMembership = () => { state.workspace = {...state.workspace, status: "error", error: "목록 오류"}; resolve(); };
+      })});
+    const check = (role, message) => {
+      const tree = h.render();
+      const main = elements(tree, node => node.type === "main")[0];
+      assert.equal(main.props.className, frame);
+      const body = frame === "auth-card-screen"
+        ? elements(main, node => node.props.className === "auth-card invite-accept-card")[0] : main;
+      if (frame === "auth-card-screen") assert.equal(body.props.children[0].props.className, "brand");
+      assert.equal(text(elements(body, node => node.type === "p" && node.props.role === role)[0]), message);
+    };
+    check("status", "계정 정보를 불러오는 중…");
+    resolveProfile(user); await settle();
+    check("status", "워크스페이스를 불러오는 중…");
+    failMembership(); await settle();
+    check("alert", "목록 오류");
+    assert.deepEqual(h.mounted, []);
+  });
+}
 
 test("email verification stays mounted when a visitor establishes a session", async (t) => {
   const h = await harness(t, { path: "/verify-email?token=t" });

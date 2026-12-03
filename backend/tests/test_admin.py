@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, select
+from sqlalchemy import delete, event, select
 
 from app.models import (
     AdminUser,
@@ -131,10 +131,27 @@ def fake_directory(monkeypatch):
 async def test_non_admin_gets_bare_404(client: httpx.AsyncClient, fake_directory):
     # Identical body to Starlette's genuine no-route 404 — one request to a
     # real admin path and one to a fake path must be indistinguishable.
-    for path in ("/api/admin/overview", "/api/admin/users", "/api/admin/zzz"):
+    for path in ("/api/admin/access", "/api/admin/overview", "/api/admin/users", "/api/admin/zzz"):
         response = await client.get(path)
         assert response.status_code == 404
         assert response.json() == {"detail": "Not Found"}
+
+
+async def test_access_reads_only_admin_grant(app, client, monkeypatch):
+    await _seed(app, admin_ids=[1], usage={})
+    monkeypatch.setattr("app.services.admin._engine_for", lambda _: pytest.fail("read auth database"))
+    statements = []
+    engine = app.state.engine.sync_engine
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        response = await client.get("/api/admin/access")
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert response.status_code == 204
+    assert response.content == b""
+    assert len(statements) == 1 and "admin_users" in statements[0]
 
 
 async def test_method_mismatch_does_not_reveal_routes(

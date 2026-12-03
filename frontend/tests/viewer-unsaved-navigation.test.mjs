@@ -39,13 +39,34 @@ async function harness(t, save) {
   const originalWindow = globalThis.window;
   const listeners = new Map();
   const destinations = [];
+  const location = new URL("https://annodock.test/projects");
+  const entries = [{ path: "/projects", state: null }];
+  let index = 0;
   globalThis.window = {
     addEventListener(type, callback) {
       if (!listeners.has(type)) listeners.set(type, new Set());
       listeners.get(type).add(callback);
     },
     removeEventListener(type, callback) { listeners.get(type)?.delete(callback); },
-    location: { assign: (path) => destinations.push(path) },
+    dispatchEvent(event) {
+      listeners.get(event.type)?.forEach(callback => callback(event));
+      return !event.defaultPrevented;
+    },
+    location: Object.assign(location, { assign() { assert.fail("unexpected document navigation"); } }),
+    history: {
+      get state() { return entries[index].state; },
+      pushState(state, _, path) {
+        entries.splice(++index, Infinity, {state, path});
+        location.href = new URL(path, location);
+        destinations.push(path);
+      },
+      go(delta) {
+        index += delta;
+        location.href = new URL(entries[index].path, location);
+        window.dispatchEvent(new Event("popstate"));
+      },
+    },
+    scrollTo() {}, confirm: () => false,
   };
   const effects = [];
   const cleanups = [];
@@ -100,6 +121,14 @@ async function harness(t, save) {
     mounted = true;
     return edit;
   };
+  const navSource = await readFile(new URL("../src/navigation.ts", import.meta.url), "utf8");
+  const navModule = moduleUrl(ts.transpileModule(navSource, { compilerOptions: {
+    module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022,
+  } }).outputText) + "#" + key;
+  const navigation = await import(navModule);
+  cleanups.push(navigation.subscribeNavigation(() => {}));
+  navigation.navigateWithinApp("/datasets/1/viewer");
+  destinations.length = 0;
   getEdit();
   effects.splice(0).forEach((effect) => cleanups.push(effect()));
 
@@ -142,7 +171,7 @@ async function harness(t, save) {
       jsx: ts.JsxEmit.ReactJSX,
     },
   }).outputText.replace(/from "([^"]+)"/g, (_match, path) => (
-    `from "${path === "react" ? reactModule : componentModule}"`
+    `from "${path === "react" ? reactModule : path === "../navigation" ? navModule : componentModule}"`
   ));
   const { ViewerPage } = await import(moduleUrl(viewerCompiled));
   const renderViewer = () => ViewerPage({ datasetId: 1 });
@@ -156,7 +185,7 @@ async function harness(t, save) {
   assert.ok(logo);
   const clickLogo = (overrides = {}) => {
     const event = {
-      button: 0,
+      currentTarget: { hasAttribute: () => false }, button: 0,
       prevented: false,
       preventDefault() { this.prevented = true; },
       ...overrides,
@@ -168,7 +197,7 @@ async function harness(t, save) {
   const canvasCompiled = ts.transpileModule(canvasSource, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   }).outputText.replace(/from "([^"]+)"/g, (_match, path) => (
-    `from "${path === "react" ? reactModule : componentModule}"`
+    `from "${path === "react" ? reactModule : path === "../navigation" ? navModule : componentModule}"`
   ));
   const { BboxCanvas } = await import(moduleUrl(canvasCompiled));
   const saveControl = () => findElement(BboxCanvas({
@@ -176,7 +205,7 @@ async function harness(t, save) {
     saveState: getEdit().saveState, undoDepth: 0, onRetrySave: getEdit().retry,
   }), (element) => element.props?.className?.startsWith("save-"));
   return {
-    get edit() { return getEdit(); }, beforeUnload, clickLogo, destinations, saveControl,
+    get edit() { return getEdit(); }, navigation, beforeUnload, clickLogo, destinations, saveControl,
     alert: () => findElement(renderViewer(), (element) => element.props?.role === "alert"),
   };
 }
@@ -345,4 +374,25 @@ test("an authentication 4xx also releases rejected edits", async (t) => {
   assert.equal(state.edit.saveError, "다시 로그인해 주세요.");
   assert.equal(state.beforeUnload(), false);
   assert.equal(await state.edit.flush(), true);
+});
+
+test("Back and Forward preserve pending edits and conflicts until the user agrees to leave", async t => {
+  const save = deferred();
+  const h = await harness(t, () => save.promise);
+  const viewer = "/datasets/1/viewer";
+  h.navigation.navigateWithinApp("/runs");
+  window.history.go(-1);
+  h.edit.applyChange([{ id: 1, classId: 0 }]);
+  window.history.go(-1);
+  assert.equal(h.navigation.getLocationSnapshot(), viewer);
+  assert.equal(window.location.pathname, viewer);
+  save.reject(new api.ApiError(409, "conflict", {code: "version_conflict", current: {version: 2, boxes: []}}));
+  await settle();
+  window.history.go(1);
+  assert.equal(window.location.pathname, viewer);
+  assert.equal(h.edit.conflict.code, "version_conflict");
+  window.confirm = () => true;
+  window.history.go(-1);
+  assert.equal(h.navigation.getLocationSnapshot(), "/projects");
+  assert.equal(window.location.pathname, "/projects");
 });

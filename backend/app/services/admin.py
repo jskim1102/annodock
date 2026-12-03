@@ -132,6 +132,24 @@ async def load_auth_directory(
         raise RuntimeError(f"auth directory unavailable: {error}") from error
 
 
+async def load_member_identities(
+    auth_database_url: str | None, user_ids: list[int],
+) -> dict[int, tuple[str | None, str | None]]:
+    if not user_ids:
+        return {}
+    if not auth_database_url:
+        raise RuntimeError("AUTH_DATABASE_URL is not configured")
+    try:
+        async with _engine_for(auth_database_url).connect() as connection:
+            rows = await connection.execute(
+                text("SELECT id, email, username FROM users WHERE id = ANY(:ids)"),
+                {"ids": user_ids},
+            )
+            return {user_id: (email, username) for user_id, email, username in rows}
+    except (SQLAlchemyError, OSError) as error:
+        raise RuntimeError(f"auth directory unavailable: {error}") from error
+
+
 async def delete_auth_account(
     auth_database_url: str | None,
     user_id: int,

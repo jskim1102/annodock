@@ -2,68 +2,47 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type PropsWithChildren,
   type ReactNode,
 } from "react";
 
 import { logoutCurrentSession } from "../api/auth";
 import {
+  getCachedStorageQuota,
   getStorageQuota,
   resetStorageQuotaCache,
   STORAGE_QUOTA_INVALIDATED_EVENT,
   type StorageQuota,
 } from "../api/client";
-import { appHref } from "../navigation";
+import { appHref, followAppLink } from "../navigation";
 import { useAuthSession } from "../store/auth";
-import { useWorkspace } from "../store/workspace";
+import { getActiveWorkspaceId, useWorkspace } from "../store/workspace";
 import { getAccountPresentation } from "../utils/accountPresentation";
-import { probeAdminOverview, resetAdminProbe } from "../utils/adminAccess";
+import { cachedAdminAccess, probeAdminAccess, resetAdminProbe, subscribeAdminAccess } from "../utils/adminAccess";
 import { formatBytes } from "../utils/formatBytes";
 import { Icon } from "./Icon";
 import { ThemeToggle } from "./ThemeToggle";
 import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 
 interface AppShellProps extends PropsWithChildren {
-  active: "projects" | "runs" | "members" | "market" | "labeling-market" | "admin" | "admin-market";
+  active?: "projects" | "runs" | "members" | "market" | "labeling-market" | "admin" | "admin-market";
+  workspacePlaceholder?: "loading" | "error";
   breadcrumb?: ReactNode;
   mainClassName?: string;
 }
 
 const STORAGE_QUOTA_RETRY_MS = 3_000;
 
-let adminProbeSession: string | null | undefined;
-
-export function useAdminNavigation(enabled = true): boolean {
-  const session = useAuthSession();
-  const sessionKey = session.accessToken && session.refreshToken
-    ? session.accessToken
-    : null;
-  const [confirmedAdminSession, setConfirmedAdminSession] = useState<string | null>(null);
-
+export function useAdminNavigation(enabled = true) {
+  const { accessToken, refreshToken, user } = useAuthSession();
+  const granted = useSyncExternalStore(subscribeAdminAccess, cachedAdminAccess, cachedAdminAccess);
   useEffect(() => {
-    if (!enabled) return;
-    let alive = true;
-    setConfirmedAdminSession(null);
-    // Match the token-based session used for authenticated requests, even if
-    // profile metadata is absent. The shell and root share one server probe.
-    if (adminProbeSession !== sessionKey) {
-      resetAdminProbe();
-      adminProbeSession = sessionKey;
+    if (enabled && accessToken && refreshToken) {
+      void probeAdminAccess().catch(() => { /* The menu falls back to ordinary navigation. */ });
     }
-    if (sessionKey !== null) {
-      probeAdminOverview()
-        .then((overview) => {
-          if (alive) setConfirmedAdminSession(overview === null ? null : sessionKey);
-        })
-        .catch(() => {
-          // Keep ordinary navigation on probe errors; /admin checks access
-          // independently when the user visits it.
-        });
-    }
-    return () => { alive = false; };
-  }, [sessionKey, enabled]);
-
-  return enabled && sessionKey !== null && confirmedAdminSession === sessionKey;
+  }, [enabled, accessToken, refreshToken, user?.id]);
+  return enabled ? granted : null;
 }
 
 export function Brand({ inverse = false }: { inverse?: boolean }) {
@@ -117,19 +96,25 @@ export function AppShell({
   active,
   breadcrumb,
   mainClassName,
+  workspacePlaceholder,
   children,
 }: AppShellProps) {
   const session = useAuthSession();
-  const workspaceId = useWorkspace().active?.id ?? null;
+  const workspace = useWorkspace();
+  const workspaceId = workspacePlaceholder ? null : workspace.active?.id ?? null;
   const [loggingOut, setLoggingOut] = useState(false);
-  const adminVisible = useAdminNavigation();
-  const [storageQuota, setStorageQuota] = useState<StorageQuota | null>(null);
+  const verdict = useAdminNavigation();
+  const adminVisible = verdict === "unavailable" ? false : verdict;
   const storageTokenKey = session.accessToken && session.refreshToken
     ? session.accessToken
     : null;
+  const [loadedQuota, setStorageQuota] = useState<{ token: string; workspaceId: number; quota: StorageQuota } | null>(null);
+  const storageQuota = loadedQuota && loadedQuota.token === storageTokenKey && loadedQuota.workspaceId === workspaceId
+    ? loadedQuota.quota : workspaceId === null ? null : getCachedStorageQuota(storageTokenKey, workspaceId);
 
   useEffect(() => {
     setStorageQuota(null);
+    if (workspaceId === null) return;
     let alive = true;
     let requestVersion = 0;
     let retryTimer: number | null = null;
@@ -147,9 +132,9 @@ export function AppShell({
       clearStorageQuotaRetry();
       const version = requestVersion += 1;
       if (storageTokenKey === null) return;
-      getStorageQuota(storageTokenKey)
+      getStorageQuota(storageTokenKey, workspaceId)
         .then((quota) => {
-          if (alive && version === requestVersion) setStorageQuota(quota);
+          if (alive && version === requestVersion) setStorageQuota({ token: storageTokenKey, workspaceId, quota });
         })
         .catch(() => {
           if (alive && version === requestVersion) scheduleStorageQuotaRetry();
@@ -157,6 +142,7 @@ export function AppShell({
     };
     loadStorageQuota();
     const invalidate = () => {
+      if (getActiveWorkspaceId() !== workspaceId) return;
       setStorageQuota(null);
       loadStorageQuota();
     };
@@ -172,7 +158,9 @@ export function AppShell({
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const accountTriggerRef = useRef<HTMLButtonElement>(null);
   const logoutItemRef = useRef<HTMLButtonElement>(null);
-  const { label: accountLabel, initials } = getAccountPresentation(session.user);
+  const { label: accountLabel, initials } = session.user ? getAccountPresentation(session.user)
+    : { label: workspacePlaceholder === "error" ? "—" : "불러오는 중", initials: "—" };
+  const accountMenuLabel = session.user ? `${accountLabel} 계정 메뉴` : "계정 메뉴";
 
   useEffect(() => {
     if (!accountMenuOpen) return;
@@ -213,16 +201,16 @@ export function AppShell({
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <a className="sidebar-brand" href={appHref(adminVisible ? "/admin" : "/projects")} aria-label="Annodock 홈">
+        <a className="sidebar-brand" onClick={followAppLink} href={appHref(adminVisible ? "/admin" : "/projects")} aria-label="Annodock 홈">
           <Brand inverse />
         </a>
-        <WorkspaceSwitcher />
-        <nav className="sidebar-nav" aria-label="워크스페이스">
-          {!adminVisible && (
+        <WorkspaceSwitcher placeholder={workspacePlaceholder} />
+        <nav className="sidebar-nav" aria-label="워크스페이스" aria-busy={adminVisible === null || undefined}>
+          {adminVisible === false && (
             <>
               <a
                 className="sidebar-link"
-                href={appHref("/projects")}
+                onClick={followAppLink} href={appHref("/projects")}
                 aria-current={active === "projects" ? "page" : undefined}
               >
                 <Icon name="folder" size={15} />
@@ -230,7 +218,7 @@ export function AppShell({
               </a>
               <a
                 className="sidebar-link"
-                href={appHref("/runs")}
+                onClick={followAppLink} href={appHref("/runs")}
                 aria-current={active === "runs" ? "page" : undefined}
               >
                 <Icon name="cpu" size={15} />
@@ -238,7 +226,7 @@ export function AppShell({
               </a>
               <a
                 className="sidebar-link"
-                href={appHref("/members")}
+                onClick={followAppLink} href={appHref("/members")}
                 aria-current={active === "members" ? "page" : undefined}
               >
                 <Icon name="users" size={15} />
@@ -246,13 +234,13 @@ export function AppShell({
               </a>
               <a
                 className="sidebar-link"
-                href={appHref("/market")}
+                onClick={followAppLink} href={appHref("/market")}
                 aria-current={active === "market" ? "page" : undefined}
               >
                 <Icon name="store" size={15} />
                 데이터셋 마켓
               </a>
-              <a className="sidebar-link" href={appHref("/labeling-market")}
+              <a className="sidebar-link" onClick={followAppLink} href={appHref("/labeling-market")}
                 aria-current={active === "labeling-market" ? "page" : undefined}>
                 <Icon name="polygon" size={15} />
                 라벨링 마켓
@@ -263,7 +251,7 @@ export function AppShell({
             <>
               <a
                 className="sidebar-link"
-                href={appHref("/admin")}
+                onClick={followAppLink} href={appHref("/admin")}
                 aria-current={active === "admin" ? "page" : undefined}
               >
                 <Icon name="users" size={15} />
@@ -271,7 +259,7 @@ export function AppShell({
               </a>
               <a
                 className="sidebar-link"
-                href={appHref("/admin/market")}
+                onClick={followAppLink} href={appHref("/admin/market")}
                 aria-current={active === "admin-market" ? "page" : undefined}
               >
                 <Icon name="store" size={15} />
@@ -293,11 +281,11 @@ export function AppShell({
               <button
                 className="user-chip"
                 type="button"
-                aria-label={`${accountLabel} 계정 메뉴`}
+                aria-label={accountMenuLabel}
                 aria-haspopup="menu"
                 aria-expanded={accountMenuOpen}
                 aria-controls="account-menu-popover"
-                disabled={loggingOut}
+                disabled={loggingOut || (!session.user && workspacePlaceholder !== "error")}
                 ref={accountTriggerRef}
                 onClick={() => setAccountMenuOpen((open) => !open)}
               >
@@ -312,7 +300,7 @@ export function AppShell({
                   className="account-menu-popover"
                   id="account-menu-popover"
                   role="menu"
-                  aria-label={`${accountLabel} 계정 메뉴`}
+                  aria-label={accountMenuLabel}
                 >
                   <button
                     className="account-menu-item"
@@ -338,5 +326,5 @@ export function AppShell({
 }
 
 export function BreadcrumbLink({ href, children }: PropsWithChildren<{ href: string }>) {
-  return <a href={appHref(href)}>{children}</a>;
+  return <a onClick={followAppLink} href={appHref(href)}>{children}</a>;
 }

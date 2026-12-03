@@ -5,7 +5,6 @@ import test from "node:test";
 import ts from "typescript";
 
 const moduleUrl = (source) => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
-const adminOverview = { user_count: 2, storage_total_bytes: 0 };
 const anonymous = { accessToken: null, refreshToken: null, user: null };
 const account = (id) => ({
   accessToken: `access-${id}`,
@@ -28,6 +27,13 @@ async function harness(t, options = {}) {
   const previousFormData = globalThis.FormData;
   const location = new URL(options.path ?? "/", "https://annodock.example");
   const destinations = [];
+  const historyCalls = [];
+  const scrolls = [];
+  function visit(method, path) {
+    historyCalls.push([method, path]);
+    const url = new URL(path, location.origin);
+    Object.assign(window.location, {pathname: url.pathname, search: url.search, hash: url.hash});
+  }
   globalThis.window = {
     location: {
       origin: location.origin,
@@ -37,6 +43,8 @@ async function harness(t, options = {}) {
       replace: (path) => destinations.push(path),
       assign: (path) => destinations.push(path),
     },
+    history: { pushState: (_, __, path) => visit("push", path), replaceState: (_, __, path) => visit("replace", path) },
+    scrollTo: (...args) => scrolls.push(args), dispatchEvent: () => true,
     addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout,
   };
   globalThis.document = { addEventListener() {}, removeEventListener() {} };
@@ -51,7 +59,7 @@ async function harness(t, options = {}) {
   let dirty = false;
   let disposed = false;
   let updatesAfterUnmount = 0;
-  let tree;
+  let tree, firstPaint;
   const equalDeps = (left, right) => left !== undefined && right !== undefined
     && left.length === right.length && left.every((value, index) => Object.is(value, right[index]));
   const slot = (initialize) => {
@@ -96,9 +104,9 @@ async function harness(t, options = {}) {
     if (!element || typeof element !== "object") return element;
     if (typeof element.type === "function") {
       let instance = instances.get(path);
-      if (instance?.type !== element.type) {
+      if (instance?.type !== element.type || instance?.key !== element.key) {
         if (instance) cleanup(instance);
-        instance = { type: element.type, slots: [], cursor: 0, unmounted: false };
+        instance = { type: element.type, key: element.key, slots: [], cursor: 0, unmounted: false };
         instances.set(path, instance);
       }
       seen.add(path);
@@ -107,7 +115,7 @@ async function harness(t, options = {}) {
       current = instance;
       const result = element.type(element.props);
       current = previous;
-      return expand(result, `${path}.rendered`, seen);
+      return expand(result, `${path}.${element.type.name}.${element.key ?? ""}.rendered`, seen);
     }
     return { ...element, props: { ...element.props, children: expand(element.props?.children, `${path}.children`, seen) } };
   }
@@ -116,14 +124,15 @@ async function harness(t, options = {}) {
   const state = {
     hooks,
     session: options.session ?? account(1),
-    authCalls: [],
+    authCalls: [], workspaceCalls: [], seenPages: [], quotas: new Map(), meCalls: 0, storageCalls: [],
+    profile: options.profile, loadWorkspaces: options.loadWorkspaces,
     flushCalls: 0,
     exchange: options.exchange ?? (() => undefined),
     probeCalls: [],
     probe: options.probe ?? (() => {
       if (options.failure === "network") throw new TypeError("network unavailable");
       if (typeof options.failure === "number") throw new state.ApiError(options.failure, "probe failed");
-      return options.overview ?? null;
+      return options.granted ?? false;
     }),
   };
   state.annotation = {
@@ -135,26 +144,22 @@ async function harness(t, options = {}) {
   const dependency = moduleUrl(`
     const h = globalThis[${JSON.stringify(key)}];
     export const { useState, useRef, useMemo, useCallback, useEffect, useSyncExternalStore } = h.hooks;
-    export const jsx = (type, props) => ({ type, props }), jsxs = jsx;
-    export const Fragment = "fragment";
+    export const jsx = (type, props, key) => ({ type, props, key }), jsxs = jsx;
+    export const Fragment = ({children}) => children, useLayoutEffect = useEffect;
     export const useAuthSession = () => h.session;
     export const getAuthSnapshot = () => h.session;
     export const setAuthSession = (tokens, user) => {
       h.session = { accessToken: tokens.access_token, refreshToken: tokens.refresh_token, user };
     };
-    export const getCurrentUser = async () => h.session.user;
+    export const getCurrentUser = async () => { h.meCalls++; return h.profile ? h.profile() : {id: 1}; };
     export const refreshAuthSession = async () => h.session;
-    export const getWorkspaceSnapshot = () => ({
-      userId: h.session.user?.id ?? null, status: "ready", notFound: false,
-      active: { id: 1, kind: "personal", my_role: "owner" }, message: null,
-    });
-    export const useWorkspace = getWorkspaceSnapshot;
-    export const initializeWorkspaces = async () => getWorkspaceSnapshot();
-    export const resetWorkspaces = () => {}, dismissWorkspaceMessage = () => {};
-    export const getLocationSnapshot = () => window.location.pathname + window.location.search + window.location.hash;
-    export const subscribeNavigation = () => () => {};
-    export const appHref = (path) => path;
-    export const navigate = (path) => window.location.assign(path);
+    export const requestJson = async path => {
+      h.workspaceCalls.push(path);
+      if (h.loadWorkspaces) return h.loadWorkspaces();
+      return {items: [{id: 1, kind: "personal", role: "owner", name: "개인"}, {id: 2, kind: "team", role: "editor", name: "팀"}]};
+    };
+    export const readStoredString = () => null, writeStoredString = () => {};
+    export const clearAuthenticatedResourceCache = () => {}, invalidateStorageQuotaCache = () => h.quotas.clear();
     export const useTheme = () => ({ theme: "light" });
     export class AuthApiError extends Error {
       constructor(status, message) { super(message); this.status = status; }
@@ -177,18 +182,24 @@ async function harness(t, options = {}) {
       constructor(status, message) { super(message); this.status = status; }
     }
     h.ApiError = ApiError;
-    export const getAdminOverview = () => {
+    export const getAdminAccess = async () => {
       const session = h.session;
       h.probeCalls.push(session);
-      return Promise.resolve().then(() => h.probe(session));
+      if (!await h.probe(session)) throw new ApiError(404, "Not Found");
     };
-    export const getStorageQuota = async () => ({ used_bytes: 0, limit_bytes: 1024 });
+    export const getCachedStorageQuota = (_, ws) => h.quotas.get(ws) ?? null;
+    export const getStorageQuota = async (_, ws) => {
+      h.storageCalls.push(ws);
+      const quota = { used_bytes: ws * 10, limit_bytes: 1024 };
+      h.quotas.set(ws, quota);
+      return quota;
+    };
     export const resetStorageQuotaCache = () => {};
     export const STORAGE_QUOTA_INVALIDATED_EVENT = "storage-quota-invalidated";
     export const logoutCurrentSession = async () => {};
     export const getAccountPresentation = () => ({ label: "test user", initials: "TU" });
     export const formatBytes = (value) => String(value);
-    export const Icon = props => jsx("icon", props), ThemeToggle = () => null, WorkspaceSwitcher = () => null;
+    export const Icon = props => jsx("icon", props), ThemeToggle = () => jsx("button", { "aria-label": "테마" }), NewWorkspaceDialog = () => null;
     export const useAnnotationEdit = () => h.annotation;
     export const useAuthenticatedObjectUrl = () => ({ url: null });
     export const getDataset = async () => ({ id: 1, name: "empty", image_count: 0, splits: [], project_id: 1, workspace_id: 1, my_role: "owner" });
@@ -205,7 +216,12 @@ async function harness(t, options = {}) {
       prefetchAuthenticatedResource = async () => {}, CLASS_COLOR_PRESETS = [];
     export const BboxCanvas = () => null, ThumbStrip = () => null;
     export const ThemeProvider = ({ children }) => children;
-    const page = (name) => () => jsx("page", { name });
+    const page = (name) => () => {
+      const workspaceId = h.workspace.getActiveWorkspaceId();
+      h.seenPages.push([name, workspaceId]);
+      const body = jsx("page", {name, workspaceId});
+      return h.shellPages ? jsx(h.AppShell, {active: name === "RunsPage" ? "runs" : "projects", children: body}) : body;
+    };
     export const LoginPage = page("LoginPage"), OAuthCallbackPage = page("OAuthCallbackPage"),
       PasswordResetPage = page("PasswordResetPage"), SignupPage = page("SignupPage"), VerifyEmailPage = page("VerifyEmailPage"),
       ProjectsPage = page("ProjectsPage"), RunDetailPage = page("RunDetailPage"),
@@ -213,18 +229,27 @@ async function harness(t, options = {}) {
       ViewerPage = page("ViewerPage"), AdminPage = page("AdminPage"), AdminMarketPage = page("AdminMarketPage"),
       InviteAcceptPage = page("InviteAcceptPage"), MembersPage = page("MembersPage"), MarketPage = page("MarketPage"), LabelingMarketPage = page("LabelingMarketPage");
   `);
+  let navModule, workspaceModule, switcherModule;
   const compile = async (path, adminModule = dependency, appShellModule = dependency) => {
     const source = await readFile(new URL(path, import.meta.url), "utf8");
     return moduleUrl(ts.transpileModule(source, {
       compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
     }).outputText.replace(/from "([^"]+)"/g, (_match, name) => (
       `from "${name.endsWith("/adminAccess") ? adminModule
-        : name.endsWith("/AppShell") ? appShellModule : dependency}"`
+        : name.endsWith("/AppShell") ? appShellModule : name.endsWith("/navigation") ? navModule
+        : name.endsWith("/store/workspace") ? workspaceModule
+        : name.endsWith("/WorkspaceSwitcher") ? switcherModule : dependency}"`
     )));
   };
+  navModule = (await compile("../src/navigation.ts")) + "#" + key;
+  workspaceModule = await compile("../src/store/workspace.ts");
+  state.workspace = await import(workspaceModule);
+  switcherModule = await compile("../src/components/WorkspaceSwitcher.tsx");
   const adminModule = await compile("../src/utils/adminAccess.ts");
   const appShellModule = await compile("../src/components/AppShell.tsx", adminModule);
   const { AppShell } = await import(appShellModule);
+  state.AppShell = AppShell;
+  state.shellPages = options.shellPages;
   const { App } = await import(await compile("../src/App.tsx", adminModule, appShellModule));
   let component = options.shell ? AppShell : App;
   let props = options.shell ? { active: options.active ?? "projects", children: "content" } : {};
@@ -244,6 +269,7 @@ async function harness(t, options = {}) {
       effects = [];
       const seen = new Set();
       tree = expand({ type: component, props }, "root", seen);
+      if (passes === 1) firstPaint = tree;
       for (const [path, instance] of instances) {
         if (!seen.has(path)) { cleanup(instance); instances.delete(path); }
       }
@@ -265,9 +291,11 @@ async function harness(t, options = {}) {
   });
   render();
   return {
+    historyCalls, scrolls, state, workspace: state.workspace, navigation: await import(navModule),
     destinations, probeCalls: state.probeCalls, authCalls: state.authCalls, render, unmount,
     get flushCalls() { return state.flushCalls; },
     get tree() { return tree; },
+    get firstPaint() { return firstPaint; },
     get updatesAfterUnmount() { return updatesAfterUnmount; },
     setSession(session) { state.session = session; render(); },
     async settle() { await new Promise((resolve) => setImmediate(resolve)); render(); },
@@ -282,10 +310,134 @@ function elements(tree, predicate) {
 const sidebarLinks = (h) => elements(h.tree, (node) => node.props?.className === "sidebar-link").map((node) => node.props.href);
 const brandHref = (h) => elements(h.tree, (node) => node.props?.className === "sidebar-brand")[0]?.props.href;
 const pageName = (h) => elements(h.tree, (node) => node.type === "page")[0]?.props.name;
+const byClass = (h, name) => elements(h.tree, node => node.props?.className === name)[0];
+const bodyStatus = h => elements(byClass(h, "shell-main"), node => node.type === "p" && node.props.role === "status")
+  .map(node => node.props.children);
+
+test("account and workspace loading retain the sidebar and wait for a scope before loading storage", async t => {
+  const profile = deferred(), memberships = deferred();
+  const h = await harness(t, {path: "/runs", session: {...account(1), user: null},
+    profile: () => profile.promise, loadWorkspaces: () => memberships.promise, shellPages: true});
+  assert.deepEqual(bodyStatus(h), ["계정 정보를 불러오는 중…"]);
+  assert.ok(byClass(h, "sidebar"));
+  assert.equal(byClass(h, "breadcrumbs").props.children, "");
+  assert.equal(byClass(h, "ws-switcher").props.disabled, true);
+  assert.equal(byClass(h, "ws-role").props.children, "불러오는 중");
+  assert.equal(byClass(h, "user-chip").props.disabled, true);
+  assert.equal(byClass(h, "user-chip").props["aria-label"], "계정 메뉴");
+  assert.equal(byClass(h, "avatar").props.children, "—");
+  assert.deepEqual(h.state.workspaceCalls, []);
+  assert.deepEqual(h.state.storageCalls, []);
+
+  profile.resolve(account(1).user);
+  await h.settle();
+  assert.deepEqual(bodyStatus(h), ["워크스페이스를 불러오는 중…"]);
+  assert.equal(byClass(h, "ws-switcher").props.disabled, true);
+  assert.equal(byClass(h, "user-chip").props.disabled, false);
+  assert.equal(byClass(h, "storage-pill").props["aria-label"], "워크스페이스 용량 정보 없음");
+  assert.deepEqual(h.state.storageCalls, []);
+  memberships.resolve({items: [{id: 5, kind: "personal", role: "owner", name: "개인"}]});
+  await h.settle();
+  assert.equal(pageName(h), "RunsPage");
+  assert.equal(byClass(h, "ws-name").props.children, "개인");
+  assert.deepEqual(h.state.storageCalls, [5]);
+});
+
+test("a profile error exposes logout and retry inside the shell", async t => {
+  const h = await harness(t, {path: "/runs", session: {...account(1), user: null},
+    profile: async () => { throw new Error("계정 오류"); }});
+  await h.settle();
+  assert.equal(elements(byClass(h, "shell-main"), node => node.props.role === "alert")[0].props.children, "계정 오류");
+  assert.equal(byClass(h, "ws-role").props.children, "—");
+  assert.equal(byClass(h, "ws-switcher").props.disabled, true);
+  const chip = byClass(h, "user-chip");
+  assert.equal(chip.props.disabled, false);
+  assert.equal(chip.props["aria-label"], "계정 메뉴");
+  assert.equal(chip.props.children[1].props.children, "—");
+  chip.props.onClick();
+  h.render();
+  assert.equal(elements(h.tree, node => node.props.role === "menuitem")[0].props.children, "로그아웃");
+  h.state.profile = async () => account(1).user;
+  elements(byClass(h, "shell-main"), node => node.type === "button" && node.props.type === "button")[0].props.onClick();
+  h.render();
+  assert.deepEqual(bodyStatus(h), ["계정 정보를 불러오는 중…"]);
+  assert.deepEqual(h.state.storageCalls, []);
+  await h.settle();
+  await h.settle();
+  assert.equal(pageName(h), "RunsPage");
+});
+
+test("a mounted shell clears the previous workspace's quota on the first render after a switch", async t => {
+  const h = await harness(t, {shell: true});
+  await h.workspace.initializeWorkspaces(1);
+  h.render();
+  await h.settle();
+  assert.equal(byClass(h, "storage-pill").props["aria-label"], "워크스페이스 용량 사용 중 10 / 1024");
+  h.workspace.switchWorkspace(2);
+  h.render();
+  assert.equal(byClass({tree: h.firstPaint}, "storage-pill").props["aria-label"], "워크스페이스 용량 정보 없음");
+  await h.settle();
+  assert.equal(byClass(h, "storage-pill").props["aria-label"], "워크스페이스 용량 사용 중 20 / 1024");
+});
+
+test("known workspace navigation mounts only the new scope and an unknown link waits for membership", async t => {
+  const h = await harness(t, {path: "/runs?ws=1", shellPages: true});
+  await h.settle();
+  assert.equal(pageName(h), "RunsPage");
+  h.state.seenPages.length = 0;
+  h.workspace.switchWorkspace(2);
+  h.render();
+  assert.equal(byClass(h, "ws-name").props.children, "팀");
+  assert.equal(pageName(h), "ProjectsPage");
+  assert.ok(h.state.seenPages.every(([name, ws]) => name === "ProjectsPage" && ws === 2));
+  assert.deepEqual(h.state.workspaceCalls, ["/api/workspaces"]);
+  h.state.seenPages.length = 0;
+  h.navigation.navigateWithinApp("/members?ws=1");
+  h.render();
+  assert.equal(pageName(h), "MembersPage");
+  assert.ok(h.state.seenPages.every(([name, ws]) => name === "MembersPage" && ws === 1));
+  assert.equal(byClass(h, "toast workspace-toast").props.children[0], "워크스페이스 개인 로 전환됨");
+  assert.deepEqual(h.state.workspaceCalls, ["/api/workspaces"]);
+
+  const lookup = deferred();
+  h.state.loadWorkspaces = () => lookup.promise;
+  h.navigation.navigateWithinApp("/runs?ws=99");
+  h.render();
+  assert.equal(pageName(h), undefined);
+  assert.deepEqual(bodyStatus(h), ["워크스페이스를 불러오는 중…"]);
+  assert.deepEqual(h.state.workspaceCalls, ["/api/workspaces", "/api/workspaces"]);
+  lookup.resolve({items: []});
+  await h.settle();
+  assert.ok(byClass(h, "not-found"));
+  assert.equal(byClass(h, "sidebar"), undefined);
+});
+
+test("denied administration routes and missing routes render identical loading and 404 screens", async t => {
+  let reference;
+  for (const path of ["/missing", "/admin", "/admin/market"]) {
+    await t.test(path, async t => {
+      const verdict = deferred(), memberships = deferred();
+      const h = await harness(t, {path, probe: () => verdict.promise, loadWorkspaces: () => memberships.promise});
+      const frames = [JSON.stringify(h.tree)];
+      assert.deepEqual(bodyStatus(h), ["계정 정보를 불러오는 중…"]);
+      memberships.resolve({items: [{id: 1, kind: "personal", role: "owner", name: "개인"}]});
+      await h.settle();
+      assert.deepEqual(sidebarLinks(h), []);
+      frames.push(JSON.stringify(h.tree));
+      verdict.resolve(false);
+      await h.settle();
+      assert.ok(byClass(h, "not-found"));
+      assert.equal(byClass(h, "sidebar"), undefined);
+      frames.push(JSON.stringify(h.tree));
+      if (reference) assert.deepEqual(frames, reference);
+      else reference = frames;
+    });
+  }
+});
 
 for (const [active, path] of [["admin", "/admin"], ["admin-market", "/admin/market"], ["labeling-market", "/labeling-market"]]) {
   test(`admin menus keep their order, labels, icons and current location at ${path}`, async t => {
-    const h = await harness(t, { shell: true, active, overview: adminOverview });
+    const h = await harness(t, { shell: true, active, granted: true });
     await h.settle();
     const links = elements(h.tree, node => node.props?.className === "sidebar-link");
     assert.deepEqual(links.map(node => node.props.href), ["/admin", "/admin/market"]);
@@ -297,7 +449,7 @@ for (const [active, path] of [["admin", "/admin"], ["admin-market", "/admin/mark
 
 for (const [path, expected] of [["/labeling-market", "LabelingMarketPage"], ["/labeling-market/?ws=1", "LabelingMarketPage"], ["/admin", "AdminPage"], ["/admin/market", "AdminMarketPage"], ["/admin/market/?ws=1", "AdminMarketPage"]]) {
   test(`direct navigation keeps ${path} on its own admin page`, async t => {
-    const h = await harness(t, { path, overview: adminOverview });
+    const h = await harness(t, { path, granted: true });
     await h.settle();
     assert.equal(pageName(h), expected);
     assert.deepEqual(h.destinations, []);
@@ -310,30 +462,34 @@ test("unauthenticated market management navigation preserves its login destinati
   assert.deepEqual(h.destinations, ["/login?next=%2Fadmin%2Fmarket"]);
 });
 
-test("the sidebar keeps existing links while pending, then shows only admin and its home link", async (t) => {
+test("the sidebar waits without links, then shows only admin and its home link", async (t) => {
   const verdict = deferred();
   const h = await harness(t, { shell: true, probe: () => verdict.promise });
-  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/market", "/labeling-market"]);
+  assert.deepEqual(sidebarLinks(h), []);
+  assert.equal(elements(h.tree, node => node.type === "nav")[0].props["aria-busy"], true);
   assert.equal(brandHref(h), "/projects");
-  verdict.resolve(adminOverview);
+  verdict.resolve(true);
   await h.settle();
   assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market"]);
   assert.equal(brandHref(h), "/admin");
 });
 
-test("an authenticated admin root redirects only after the server verdict, without hiding the pending page", async (t) => {
+test("an authenticated admin root redirects only after the server verdict, without mounting projects", async (t) => {
   const verdict = deferred();
   const h = await harness(t, { probe: () => verdict.promise });
   await h.settle(); // Workspace bootstrap completes independently of the pending admin probe.
-  assert.equal(pageName(h), "ProjectsPage");
+  assert.equal(pageName(h), undefined);
+  assert.ok(elements(h.tree, node => node.props?.children === "계정 정보를 불러오는 중…").length);
   assert.deepEqual(h.destinations, []);
-  verdict.resolve(adminOverview);
+  verdict.resolve(true);
   await h.settle();
-  assert.deepEqual(h.destinations, ["/admin"]);
+  assert.deepEqual(h.destinations, []);
+  assert.deepEqual(h.historyCalls, [["replace", "/admin"]]);
+  assert.ok(h.state.seenPages.every(([name]) => name !== "ProjectsPage"));
 });
 
 for (const [name, options] of [
-  ["a non-admin null verdict", { overview: null }],
+  ["a non-admin null verdict", { granted: false }],
   ["a non-admin 404", { failure: 404 }],
   ["a network failure", { failure: "network" }],
   ["a server 503", { failure: 503 }],
@@ -353,7 +509,7 @@ for (const [name, options] of [
 }
 
 test("the unauthenticated root stays on login without an admin probe", async (t) => {
-  const h = await harness(t, { session: anonymous, overview: adminOverview });
+  const h = await harness(t, { session: anonymous, granted: true });
   await h.settle();
   assert.equal(pageName(h), "LoginPage");
   assert.deepEqual(h.destinations, []);
@@ -361,7 +517,7 @@ test("the unauthenticated root stays on login without an admin probe", async (t)
 });
 
 test("an unauthenticated shell never adopts an admin menu", async (t) => {
-  const h = await harness(t, { shell: true, session: anonymous, overview: adminOverview });
+  const h = await harness(t, { shell: true, session: anonymous, granted: true });
   await h.settle();
   assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/market", "/labeling-market"]);
   assert.equal(brandHref(h), "/projects");
@@ -369,7 +525,7 @@ test("an unauthenticated shell never adopts an admin menu", async (t) => {
 
 for (const [path, expectedPage] of [["/projects", "ProjectsPage"], ["/runs", "RunsPage"]]) {
   test(`a direct admin visit to ${path} stays on its requested route`, async (t) => {
-    const h = await harness(t, { path, overview: adminOverview });
+    const h = await harness(t, { path, granted: true });
     await h.settle(); // Wait for the workspace bootstrap before checking its scoped route.
     assert.equal(pageName(h), expectedPage);
     await h.settle();
@@ -383,7 +539,7 @@ test("a late admin root response cannot redirect after unmount", async (t) => {
   const h = await harness(t, { probe: () => verdict.promise });
   await h.settle();
   h.unmount();
-  verdict.resolve(adminOverview);
+  verdict.resolve(true);
   await h.settle();
   assert.deepEqual(h.destinations, []);
   assert.equal(h.updatesAfterUnmount, 0);
@@ -394,7 +550,7 @@ test("a late admin shell response cannot update an unmounted page", async (t) =>
   const h = await harness(t, { shell: true, probe: () => verdict.promise });
   await h.settle();
   h.unmount();
-  verdict.resolve(adminOverview);
+  verdict.resolve(true);
   await h.settle();
   assert.equal(h.updatesAfterUnmount, 0);
 });
@@ -402,12 +558,12 @@ test("a late admin shell response cannot update an unmounted page", async (t) =>
 test("a previous account's pending admin verdict cannot redirect the new account", async (t) => {
   const previous = deferred();
   const h = await harness(t, {
-    probe: (session) => session.user.id === 1 ? previous.promise : null,
+    probe: (session) => session.user.id === 1 ? previous.promise : false,
   });
   await h.settle();
   h.setSession(account(2));
   await h.settle();
-  previous.resolve(adminOverview);
+  previous.resolve(true);
   await h.settle();
   assert.equal(pageName(h), "ProjectsPage");
   assert.deepEqual(h.destinations, []);
@@ -417,36 +573,42 @@ test("switching accounts clears the admin sidebar while the new verdict is pendi
   const next = deferred();
   const h = await harness(t, {
     shell: true,
-    probe: (session) => session.user.id === 1 ? adminOverview : next.promise,
+    probe: (session) => session.user.id === 1 ? true : next.promise,
   });
   await h.settle();
   assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market"]);
   h.setSession(account(2));
-  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/market", "/labeling-market"]);
+  assert.deepEqual(sidebarLinks(h), []);
   assert.equal(brandHref(h), "/projects");
-  next.resolve(null);
+  next.resolve(false);
   await h.settle();
   assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/market", "/labeling-market"]);
 });
 
 test("valid tokens can confirm admin navigation without profile metadata", async (t) => {
   const h = await harness(t, {
-    shell: true, session: { ...account(1), user: null }, overview: adminOverview,
+    shell: true, session: { ...account(1), user: null }, granted: true,
   });
   await h.settle();
   assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market"]);
   assert.equal(brandHref(h), "/admin");
 });
 
-test("a refreshed session rechecks the server verdict instead of keeping the old grant", async (t) => {
+test("a rotating token keeps the same user’s menu until the new server verdict arrives", async (t) => {
+  const refreshed = deferred();
   const h = await harness(t, {
-    shell: true,
-    probe: (session) => session.accessToken === "refreshed-access" ? null : adminOverview,
+    path: "/runs", shellPages: true,
+    probe: (session) => session.accessToken === "refreshed-access" ? refreshed.promise : true,
   });
   await h.settle();
   assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market"]);
   h.setSession({ ...account(1), accessToken: "refreshed-access", refreshToken: "refreshed-refresh" });
-  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/market", "/labeling-market"]);
+  assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market"]);
+  h.navigation.navigateWithinApp("/projects");
+  await h.settle();
+  assert.equal(pageName(h), "ProjectsPage");
+  assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market"]);
+  refreshed.resolve(false);
   await h.settle();
   assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/market", "/labeling-market"]);
   assert.equal(h.probeCalls.length, 2);
@@ -470,8 +632,8 @@ async function authHarness(t, screen, options = {}) {
 
 for (const screen of ["login", "oauth"]) {
   for (const [verdict, options, destination] of [
-    ["admin", { overview: adminOverview }, "/admin"],
-    ["ordinary", { overview: null }, "/projects"],
+    ["admin", { granted: true }, "/admin"],
+    ["ordinary", { granted: false }, "/projects"],
     ["404", { failure: 404 }, "/projects"],
     ["network error", { failure: "network" }, "/projects"],
     ["503", { failure: 503 }, "/projects"],
@@ -494,7 +656,7 @@ for (const screen of ["login", "oauth"]) {
   for (const next of ["/projects", "/datasets/42?split=train#image-2"]) {
     test(`${screen} preserves the admin's explicit next=${next}`, async (t) => {
       const path = `${screen === "login" ? "/login?" : "/auth/callback?code=one-time-code&"}next=${encodeURIComponent(next)}`;
-      const h = await authHarness(t, screen, { path, overview: adminOverview });
+      const h = await authHarness(t, screen, { path, granted: true });
       await h.settle();
       assert.deepEqual(h.destinations, [next]);
     });
@@ -502,7 +664,7 @@ for (const screen of ["login", "oauth"]) {
 
   test(`${screen} preserves an ordinary user's explicit local destination`, async (t) => {
     const path = `${screen === "login" ? "/login?" : "/auth/callback?code=one-time-code&"}next=%2Fruns%2F42`;
-    const h = await authHarness(t, screen, { path, overview: null });
+    const h = await authHarness(t, screen, { path, granted: false });
     await h.settle();
     assert.deepEqual(h.destinations, ["/runs/42"]);
   });
@@ -510,7 +672,7 @@ for (const screen of ["login", "oauth"]) {
   for (const next of ["https://other.example/projects", "//other.example/projects", "/\\other.example/projects"]) {
     test(`${screen} rejects unsafe next=${next} and uses the admin landing`, async (t) => {
       const path = `${screen === "login" ? "/login?" : "/auth/callback?code=one-time-code&"}next=${encodeURIComponent(next)}`;
-      const h = await authHarness(t, screen, { path, overview: adminOverview });
+      const h = await authHarness(t, screen, { path, granted: true });
       await h.settle();
       assert.deepEqual(h.destinations, ["/admin"]);
     });
@@ -522,7 +684,7 @@ for (const screen of ["login", "oauth"]) {
     await h.settle();
     assert.deepEqual(h.destinations, []);
     assert.equal(h.probeCalls.length, 1);
-    verdict.resolve(adminOverview);
+    verdict.resolve(true);
     await h.settle();
     assert.deepEqual(h.destinations, ["/admin"]);
   });
@@ -530,7 +692,7 @@ for (const screen of ["login", "oauth"]) {
 
 test("an OAuth exchange completing after unmount cannot probe or navigate", async (t) => {
   const exchange = deferred();
-  const h = await authHarness(t, "oauth", { exchange: () => exchange.promise, overview: adminOverview });
+  const h = await authHarness(t, "oauth", { exchange: () => exchange.promise, granted: true });
   h.unmount();
   exchange.resolve();
   await h.settle();
@@ -545,7 +707,7 @@ test("an OAuth admin verdict completing after unmount cannot navigate", async (t
   await h.settle();
   assert.equal(h.probeCalls.length, 1);
   h.unmount();
-  verdict.resolve(adminOverview);
+  verdict.resolve(true);
   await h.settle();
   assert.deepEqual(h.destinations, []);
   assert.equal(h.updatesAfterUnmount, 0);
@@ -556,7 +718,7 @@ function clickViewerBrand(h, overrides = {}) {
   const logo = viewerBrand(h);
   assert.ok(logo, "render the real viewer logo");
   const event = {
-    button: 0, prevented: false,
+    button: 0, prevented: false, currentTarget: {hasAttribute: () => false},
     preventDefault() { this.prevented = true; },
     ...overrides,
   };
@@ -565,8 +727,8 @@ function clickViewerBrand(h, overrides = {}) {
 }
 
 for (const [verdict, options, destination] of [
-  ["admin", { overview: adminOverview }, "/admin"],
-  ["ordinary", { overview: null }, "/projects"],
+  ["admin", { granted: true }, "/admin"],
+  ["ordinary", { granted: false }, "/projects"],
   ["404", { failure: 404 }, "/projects"],
   ["network error", { failure: "network" }, "/projects"],
   ["503", { failure: 503 }, "/projects"],
@@ -579,34 +741,37 @@ for (const [verdict, options, destination] of [
     assert.equal(clickViewerBrand(h).prevented, true);
     await h.settle();
     assert.equal(h.flushCalls, 1);
-    assert.deepEqual(h.destinations, [destination]);
+    assert.deepEqual(h.destinations, []);
+    assert.deepEqual(h.historyCalls, [["push", destination]]);
   });
 }
 
 test("the admin viewer logo stays on the editor if flushing fails", async (t) => {
-  const h = await harness(t, { screen: "viewer", overview: adminOverview, flush: () => false });
+  const h = await harness(t, { screen: "viewer", granted: true, flush: () => false });
   await h.settle();
   clickViewerBrand(h);
   await h.settle();
   assert.equal(h.flushCalls, 1);
+  assert.deepEqual(h.historyCalls, []);
   assert.deepEqual(h.destinations, []);
 });
 
 test("the admin viewer logo waits for a pending flush before navigating to admin", async (t) => {
   const save = deferred();
-  const h = await harness(t, { screen: "viewer", overview: adminOverview, flush: () => save.promise });
+  const h = await harness(t, { screen: "viewer", granted: true, flush: () => save.promise });
   await h.settle();
   clickViewerBrand(h);
   await h.settle();
   assert.equal(h.flushCalls, 1);
+  assert.deepEqual(h.historyCalls, []);
   assert.deepEqual(h.destinations, []);
   save.resolve(true);
   await h.settle();
-  assert.deepEqual(h.destinations, ["/admin"]);
+  assert.deepEqual(h.historyCalls, [["push", "/admin"]]);
 });
 
 test("modified clicks on the admin viewer logo retain native navigation without flushing", async (t) => {
-  const h = await harness(t, { screen: "viewer", overview: adminOverview });
+  const h = await harness(t, { screen: "viewer", granted: true });
   await h.settle();
   assert.equal(viewerBrand(h).props.href, "/admin");
   for (const event of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
@@ -622,8 +787,73 @@ test("a late viewer admin verdict cannot update an unmounted editor", async (t) 
   const h = await harness(t, { screen: "viewer", probe: () => verdict.promise });
   await h.settle();
   h.unmount();
-  verdict.resolve(adminOverview);
+  verdict.resolve(true);
   await h.settle();
   assert.equal(h.updatesAfterUnmount, 0);
   assert.deepEqual(h.destinations, []);
+});
+
+function clickLink(link, overrides = {}, attributes = {}) {
+  const attrs = { href: link.props.href, ...attributes };
+  const event = {
+    button: 0, defaultPrevented: false,
+    currentTarget: { hasAttribute: key => key in attrs, getAttribute: key => attrs[key] },
+    preventDefault() { this.defaultPrevented = true; },
+    ...overrides,
+  };
+  link.props.onClick(event);
+  return event;
+}
+
+for (const admin of [false, true]) {
+  test(`sidebar navigation keeps the account, workspace and first-paint sidebar (admin=${admin})`, async t => {
+    const h = await harness(t, {session: { ...account(1), user: null }, path: "/projects?ws=1",
+      shellPages: true, granted: admin});
+    for (let i = 0; i < 3; i++) await h.settle();
+    const path = admin ? "/admin/market?ws=1" : "/runs?ws=1";
+    const link = elements(h.tree, node => node.type === "a" && node.props.href === path)[0];
+    for (const key of ["ctrlKey", "metaKey", "shiftKey", "altKey"]) {
+      assert.equal(clickLink(link, {[key]: true}).defaultPrevented, false);
+    }
+    assert.equal(clickLink(link, {button: 1}).defaultPrevented, false);
+    for (const attr of [{target: "_blank"}, {target: ""}, {download: ""}]) {
+      assert.equal(clickLink(link, {}, attr).defaultPrevented, false);
+    }
+    clickLink(link, {defaultPrevented: true, preventDefault() { assert.fail("already handled"); }});
+    assert.deepEqual(h.historyCalls, []);
+    assert.equal(clickLink(link).defaultPrevented, true);
+    h.render();
+    assert.equal(pageName(h), admin ? "AdminMarketPage" : "RunsPage");
+    assert.equal(elements(h.firstPaint, node => node.props?.className === "sidebar-brand")[0].props.href,
+      admin ? "/admin?ws=1" : "/projects?ws=1");
+    assert.equal(sidebarLinks({tree: h.firstPaint}).length, admin ? 2 : 5);
+    assert.ok(elements(h.firstPaint, node => node.props?.children === "10 / 1024").length);
+    await h.settle();
+    assert.deepEqual(h.historyCalls, [["push", path]]);
+    assert.deepEqual(h.destinations, []);
+    assert.deepEqual(h.scrolls, [[0, 0]]);
+    assert.equal(h.probeCalls.length, 1);
+    assert.deepEqual(h.state.workspaceCalls, ["/api/workspaces"]);
+    assert.equal(h.state.meCalls, 1);
+  });
+}
+
+test("OAuth and login-page anchors retain browser navigation", async t => {
+  const h = await harness(t, {screen: "login", path: "/login"});
+  const authLinks = elements(h.tree, node => node.type === "a");
+  assert.deepEqual(authLinks.map(node => node.props.href), ["/signup", "/password-reset"]);
+  assert.ok(authLinks.every(node => node.props.onClick === undefined));
+  elements(h.tree, node => node.props?.className?.includes("oauth-button") && !node.props.disabled)[0].props.onClick();
+  assert.deepEqual(h.destinations, ["/oauth"]);
+  assert.deepEqual(h.historyCalls, []);
+});
+
+test("logout still replaces the document", async t => {
+  const h = await harness(t, {shell: true});
+  elements(h.tree, node => node.props?.["aria-controls"] === "account-menu-popover")[0].props.onClick();
+  h.render();
+  elements(h.tree, node => node.props?.role === "menuitem")[0].props.onClick();
+  await h.settle();
+  assert.deepEqual(h.destinations, ["/login"]);
+  assert.deepEqual(h.historyCalls, []);
 });

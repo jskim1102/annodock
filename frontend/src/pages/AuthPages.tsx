@@ -77,9 +77,9 @@ function pathAfterLogin(
 // was requested (phase15). The probe is reset because the completed login may
 // belong to a different account than a cached probe.
 async function destinationAfterLogin(candidate?: string | null): Promise<string> {
+  resetAdminProbe();
   const path = pathAfterLogin(candidate, "");
   if (path) return path;
-  resetAdminProbe();
   return adminHomePath();
 }
 

@@ -1,6 +1,6 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { Fragment, useEffect, useLayoutEffect, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
 
-import { useAdminNavigation } from "./components/AppShell";
+import { AppShell, Brand, useAdminNavigation } from "./components/AppShell";
 import { LoginPage, OAuthCallbackPage, PasswordResetPage, SignupPage, VerifyEmailPage } from "./pages/AuthPages";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { RunDetailPage } from "./pages/RunDetailPage";
@@ -12,22 +12,36 @@ import { InviteAcceptPage } from "./pages/InviteAcceptPage";
 import { MembersPage } from "./pages/MembersPage";
 import { MarketPage } from "./pages/MarketPage";
 import { LabelingMarketPage } from "./pages/LabelingMarketPage";
-import { appHref, getLocationSnapshot, subscribeNavigation } from "./navigation";
+import { appHref, followAppLink, getLocationSnapshot, navigateWithinApp, subscribeNavigation } from "./navigation";
 import { AdminMarketPage, AdminPage } from "./pages/AdminPage";
 import { AuthApiError, getCurrentUser, refreshAuthSession } from "./api/auth";
 import { getAuthSnapshot, setAuthSession, useAuthSession } from "./store/auth";
-import { dismissWorkspaceMessage, getWorkspaceSnapshot, initializeWorkspaces, resetWorkspaces, useWorkspace } from "./store/workspace";
+import { dismissWorkspaceMessage, getWorkspaceSnapshot, initializeWorkspaces, resetWorkspaces, selectKnownWorkspace, useWorkspace } from "./store/workspace";
+import { resetAdminProbe } from "./utils/adminAccess";
 import { ThemeProvider } from "./theme";
 
+type RouteSection = ComponentProps<typeof AppShell>["active"] | "viewer" | "invite";
+type AppRoute = { section?: RouteSection; page: ReactNode };
+
+function LoadingFrame({ section, placeholder, children }: {
+  section: RouteSection; placeholder?: "loading" | "error"; children: ReactNode;
+}) {
+  if (section === "viewer") return <main className="not-found">{children}</main>;
+  if (section === "invite") return <main className="auth-card-screen">
+    <section className="auth-card invite-accept-card"><Brand />{children}</section>
+  </main>;
+  return <AppShell active={section} breadcrumb="" workspacePlaceholder={placeholder}>{children}</AppShell>;
+}
+
 function Screen() {
-  useSyncExternalStore(subscribeNavigation, getLocationSnapshot, getLocationSnapshot);
+  const href = useSyncExternalStore(subscribeNavigation, getLocationSnapshot, getLocationSnapshot);
+  const location = new URL(href, window.location.origin);
   const [roleMessage, setRoleMessage] = useState<string | null>(null);
   const [accountError, setAccountError] = useState<string | null>(null);
   const [accountRetry, setAccountRetry] = useState(0);
-  const path = window.location.pathname.replace(/\/+$/, "") || "/";
+  const path = location.pathname.replace(/\/+$/, "") || "/";
   const session = useAuthSession();
   const authenticated = Boolean(session.accessToken && session.refreshToken);
-  const adminVisible = useAdminNavigation(path === "/");
   // auth-service currently sends reset emails to /reset?token=... while the
   // public product route is /password-reset. Accept both without exposing a
   // second navigation link or changing the read-only auth module.
@@ -38,6 +52,11 @@ function Screen() {
     || path === "/verify-email"
     || passwordResetPath
     || path === "/auth/callback";
+  const route = matchRoute(path, location.searchParams);
+  const { section } = route;
+  const adminRoute = section === "admin" || section === "admin-market";
+  const checkAdmin = path === "/" || (!publicPath && (!section || adminRoute));
+  const verdict = useAdminNavigation(authenticated && checkAdmin);
 
   useEffect(() => {
     if (authenticated || publicPath) return;
@@ -46,7 +65,10 @@ function Screen() {
   }, [authenticated, publicPath]);
 
   useEffect(() => {
-    if (!authenticated) resetWorkspaces();
+    if (!authenticated) {
+      resetWorkspaces();
+      resetAdminProbe();
+    }
   }, [authenticated]);
   useEffect(() => {
     if (!authenticated || session.user || !session.accessToken) return;
@@ -84,10 +106,10 @@ function Screen() {
   }, []);
 
   useEffect(() => {
-    if (path === "/" && authenticated && adminVisible) {
-      window.location.replace(appHref("/admin"));
+    if (path === "/" && authenticated && verdict === true) {
+      navigateWithinApp(appHref("/admin"), true);
     }
-  }, [path, authenticated, adminVisible]);
+  }, [path, authenticated, verdict]);
 
   if (!authenticated && !publicPath) return null;
 
@@ -98,77 +120,84 @@ function Screen() {
   if (passwordResetPath) return <PasswordResetPage />;
   if (path === "/auth/callback") return <OAuthCallbackPage />;
 
-  if (!session.user) return <main className="not-found">{accountError
-    ? <><p role="alert">{accountError}</p><button className="btn btn-secondary" onClick={() => setAccountRetry(value => value + 1)}>다시 시도</button></>
-    : <p role="status">계정 정보를 불러오는 중…</p>}</main>;
-  const requestedId = new URLSearchParams(window.location.search).get("ws");
+  if (!session.user) return <LoadingFrame section={section} placeholder={accountError ? "error" : "loading"}>{accountError
+    ? <><p role="alert">{accountError}</p><button className="btn btn-secondary" type="button" onClick={() => { setAccountError(null); setAccountRetry(value => value + 1); }}>다시 시도</button></>
+    : <p role="status">계정 정보를 불러오는 중…</p>}</LoadingFrame>;
+  const requestedId = location.searchParams.get("ws");
   return <>
-    <WorkspaceScreen key={`${session.user.id}:${requestedId ?? "default"}`} userId={session.user.id} requestedId={requestedId} path={path} />
+    <WorkspaceScreen key={session.user.id} userId={session.user.id} requestedId={requestedId} section={section}
+      waitingForAdmin={checkAdmin && (verdict === null || (path === "/" && verdict === true))}>
+      {adminRoute && verdict === false ? <NotFound /> : route.page}
+    </WorkspaceScreen>
     {roleMessage && <div className="toast workspace-toast" role="alert">{roleMessage}<button className="toast-action" onClick={() => setRoleMessage(null)}>닫기</button></div>}
   </>;
 }
 
-function WorkspaceScreen({ userId, requestedId, path }: { userId: number; requestedId: string | null; path: string }) {
+function WorkspaceScreen({ userId, requestedId, section, waitingForAdmin, children }: {
+  userId: number; requestedId: string | null; section: RouteSection; waitingForAdmin: boolean; children: ReactNode;
+}) {
   const workspace = useWorkspace();
-  const [resolved, setResolved] = useState(false);
-  const [bootError, setBootError] = useState(false);
+  const [resolved, setResolved] = useState<{ id: string | null; error: boolean } | null>(null);
   const [retry, setRetry] = useState(0);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (selectKnownWorkspace(userId, requestedId)) {
+      setResolved({ id: requestedId, error: false });
+      return;
+    }
     let alive = true;
-    setResolved(false);
-    setBootError(false);
+    setResolved(null);
     void initializeWorkspaces(userId, requestedId).then(() => {
       if (alive) {
-        setBootError(getWorkspaceSnapshot().status === "error");
-        setResolved(true);
+        setResolved({ id: requestedId, error: getWorkspaceSnapshot().status === "error" });
       }
     });
     return () => { alive = false; };
   }, [userId, requestedId, retry]);
-  if (!resolved || workspace.userId !== userId) {
-    return <main className="not-found" role="status">워크스페이스를 불러오는 중…</main>;
-  }
-  if (workspace.notFound) return <NotFound clearWorkspaceQuery />;
-  if (bootError) return <main className="not-found"><p role="alert">{workspace.error}</p><button className="btn btn-secondary" onClick={() => setRetry(value => value + 1)}>다시 시도</button></main>;
+  const ready = resolved?.id === requestedId && workspace.userId === userId;
+  if (ready && resolved.error) return <LoadingFrame section={section} placeholder="error">
+    <p role="alert">{workspace.error}</p><button className="btn btn-secondary" type="button" onClick={() => setRetry(value => value + 1)}>다시 시도</button>
+  </LoadingFrame>;
+  if (ready && workspace.notFound) return <NotFound clearWorkspaceQuery />;
+  if (!ready || !workspace.active || waitingForAdmin) return <LoadingFrame section={section} placeholder={ready && workspace.active ? undefined : "loading"}>
+    <p role="status">{waitingForAdmin ? "계정 정보를 불러오는 중…" : "워크스페이스를 불러오는 중…"}</p>
+  </LoadingFrame>;
   return <>
-    <ScopedRoutes key={workspace.active?.id} path={path} />
+    <Fragment key={workspace.active.id}>{children}</Fragment>
     {workspace.message && <div className="toast workspace-toast" role="status">{workspace.message}<button className="toast-action" onClick={dismissWorkspaceMessage}>닫기</button></div>}
   </>;
 }
 
-function ScopedRoutes({ path }: { path: string }) {
-  if (path === "/" || path === "/projects" || path === "/datasets") return <ProjectsPage />;
-  if (path === "/projects/new") return <ProjectsPage initialDialogOpen />;
-  if (path === "/upload") return <UploadPage />;
-  if (path === "/admin") return <AdminPage />;
-  if (path === "/admin/market") return <AdminMarketPage />;
-  if (path === "/members") return <MembersPage />;
-  if (path === "/market") return <MarketPage />;
-  if (path === "/labeling-market") return <LabelingMarketPage />;
+function matchRoute(path: string, search: URLSearchParams): AppRoute {
+  if (path === "/" || path === "/projects" || path === "/datasets") return { section: "projects", page: <ProjectsPage /> };
+  if (path === "/projects/new") return { section: "projects", page: <ProjectsPage key="new" initialDialogOpen /> };
+  if (path === "/upload") return { section: "projects", page: <UploadPage key={search.get("project_id")} /> };
+  if (path === "/admin") return { section: "admin", page: <AdminPage /> };
+  if (path === "/admin/market") return { section: "admin-market", page: <AdminMarketPage /> };
+  if (path === "/members") return { section: "members", page: <MembersPage /> };
+  if (path === "/market") return { section: "market", page: <MarketPage /> };
+  if (path === "/labeling-market") return { section: "labeling-market", page: <LabelingMarketPage /> };
   const inviteMatch = path.match(/^\/invites\/([^/]+)$/);
-  if (inviteMatch) return <InviteAcceptPage token={inviteMatch[1]} />;
+  if (inviteMatch) return { section: "invite", page: <InviteAcceptPage token={inviteMatch[1]} /> };
   const datasetMatch = path.match(/^\/datasets\/(\d+)\/(viewer|train)$/);
   if (datasetMatch) {
     const datasetId = Number(datasetMatch[1]);
     if (Number.isSafeInteger(datasetId) && datasetId > 0) {
       return datasetMatch[2] === "viewer"
-        ? <ViewerPage datasetId={datasetId} />
-        : <TrainPage datasetId={datasetId} />;
+        ? { section: "viewer", page: <ViewerPage key={datasetId} datasetId={datasetId} /> }
+        : { section: "projects", page: <TrainPage key={datasetId} datasetId={datasetId} /> };
     }
   }
-  if (path === "/runs") return <RunsPage />;
-
+  if (path === "/runs") return { section: "runs", page: <RunsPage /> };
   const runMatch = path.match(/^\/runs\/(\d+)$/);
-  if (runMatch) return <RunDetailPage runId={Number(runMatch[1])} />;
-
-  return <NotFound />;
+  if (runMatch) return { section: "runs", page: <RunDetailPage key={runMatch[1]} runId={Number(runMatch[1])} /> };
+  return { page: <NotFound /> };
 }
 
 function NotFound({ clearWorkspaceQuery = false }: { clearWorkspaceQuery?: boolean }) {
   return (
     <main className="not-found">
       <h1>페이지를 찾을 수 없습니다</h1>
-      <a href={clearWorkspaceQuery ? "/projects" : appHref("/projects")}>프로젝트로 돌아가기</a>
+      <a onClick={followAppLink} href={clearWorkspaceQuery ? "/projects" : appHref("/projects")}>프로젝트로 돌아가기</a>
     </main>
   );
 }

@@ -17,7 +17,7 @@ from app.deps import (
     ensure_personal_workspace,
 )
 from app.models import Workspace, WorkspaceMember
-from app.services.admin import load_auth_directory
+from app.services.admin import load_member_identities
 from app.services.workspaces import (
     change_workspace_member_role,
     create_team_workspace,
@@ -153,18 +153,19 @@ async def list_members(
         ).order_by(WorkspaceMember.created_at, WorkspaceMember.user_id)
     )).all()
     try:
-        directory = await load_auth_directory(request.app.state.settings.auth_database_url)
+        identities = await load_member_identities(
+            request.app.state.settings.auth_database_url, [member.user_id for member in members],
+        )
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
-    users = {user.id: user for user in directory}
-    return MemberList(items=[
-        MemberRow(
+    items = []
+    for member in members:
+        email, username = identities.get(member.user_id, (None, None))
+        items.append(MemberRow(
             user_id=member.user_id, role=member.role, joined_at=member.created_at,
-            email=users[member.user_id].email if member.user_id in users else None,
-            username=users[member.user_id].username if member.user_id in users else None,
-        )
-        for member in members
-    ])
+            email=email, username=username,
+        ))
+    return MemberList(items=items)
 
 
 @router.patch("/{workspace_id}/members/{user_id}", response_model=MemberRoleRow)

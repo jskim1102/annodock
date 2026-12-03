@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import { harness } from "./helpers/page-harness.mjs";
+
 const uploadPage = await readFile(
   new URL("../src/pages/UploadPage.tsx", import.meta.url),
   "utf8",
@@ -71,4 +73,29 @@ test("the drop zone shows live collection and upload progress", () => {
   assert.match(appCss, /\.drop-live-progress \.bar/);
   assert.doesNotMatch(appCss, /\.drop-live-progress \.bar\.is-indeterminate > i/);
   assert.doesNotMatch(uploadPage, />확인 중<\/strong>/);
+});
+
+test("an active upload blocks internal navigation and a paused upload asks before leaving", async t => {
+  let rejectCreate;
+  const view = await harness(t, "UploadPage", "editor", {}, {
+    createDatasetForUpload: () => new Promise((_, reject) => { rejectCreate = reject; }),
+    invalidateStorageQuotaCache: () => {},
+  });
+  const alerts = [];
+  window.alert = message => alerts.push(message);
+  const canLeave = () => window.dispatchEvent(new Event("annodock:before-navigate", {cancelable: true}));
+  assert.equal(canLeave(), true);
+  const input = view.find(node => node.type === "input" && node.props.type === "file");
+  input.props.onChange({target: {files: [new File(["x"], "sample.jpg")]}});
+  await view.flush();
+  view.button("업로드 시작").props.onClick();
+  view.render();
+  assert.equal(canLeave(), false);
+  assert.match(alerts[0], /업로드가 진행 중/);
+  rejectCreate(new TypeError("network unavailable"));
+  await view.flush();
+  window.confirm = () => false;
+  assert.equal(canLeave(), false);
+  window.confirm = () => true;
+  assert.equal(canLeave(), true);
 });

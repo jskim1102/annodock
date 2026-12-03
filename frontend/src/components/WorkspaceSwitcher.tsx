@@ -4,8 +4,9 @@ import { switchWorkspace, useWorkspace, WORKSPACE_ROLE_LABELS } from "../store/w
 import { Icon } from "./Icon";
 import { NewWorkspaceDialog } from "./NewWorkspaceDialog";
 
-export function WorkspaceSwitcher() {
-  const { items, active } = useWorkspace();
+export function WorkspaceSwitcher({ placeholder }: { placeholder?: "loading" | "error" }) {
+  const { items, active: selected } = useWorkspace();
+  const active = placeholder ? null : selected;
   const [open, setOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -65,11 +66,11 @@ export function WorkspaceSwitcher() {
         <span className="ws-avatar" aria-hidden="true">{active?.name.slice(0, 1) ?? "—"}</span>
         <span className="ws-label">
           <span className="ws-name">{active?.name ?? "워크스페이스"}</span>
-          <span className="ws-role">{active ? WORKSPACE_ROLE_LABELS[active.role] : "불러오는 중"}</span>
+          <span className="ws-role">{active ? WORKSPACE_ROLE_LABELS[active.role] : placeholder === "error" ? "—" : "불러오는 중"}</span>
         </span>
         <span className="ws-caret"><Icon name="chevron-down" size={14} /></span>
       </button>
-      {open ? (
+      {open && active ? (
         <div className="ws-menu" role="menu" aria-label="워크스페이스" ref={menuRef} onKeyDown={moveFocus}>
           <div className="ws-menu-label">워크스페이스</div>
           {items.map((item) => (
@@ -93,7 +94,7 @@ export function WorkspaceSwitcher() {
           </div>
         </div>
       ) : null}
-      {creating ? <NewWorkspaceDialog onClose={() => { setCreating(false); triggerRef.current?.focus(); }} /> : null}
+      {creating && active ? <NewWorkspaceDialog onClose={() => { setCreating(false); triggerRef.current?.focus(); }} /> : null}
     </div>
   );
 }

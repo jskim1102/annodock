@@ -190,6 +190,11 @@ async def _directory(request: Request) -> list[AuthDirectoryUser]:
         raise HTTPException(status_code=503, detail=str(error)) from error
 
 
+@router.get("/access", status_code=204)
+async def admin_access(_admin: AdminDep) -> Response:
+    return Response(status_code=204)
+
+
 @router.get("/overview", response_model=AdminOverview)
 async def admin_overview(
     request: Request,

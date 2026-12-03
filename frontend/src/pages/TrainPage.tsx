@@ -19,7 +19,7 @@ import {
 import { AppShell, BreadcrumbLink } from "../components/AppShell";
 import { Icon } from "../components/Icon";
 import { SelectMenu } from "../components/SelectMenu";
-import { appHref, navigate } from "../navigation";
+import { appHref, followAppLink, navigateWithinApp } from "../navigation";
 import {
   hasTrainingFormNumericErrors,
   validateTrainingFormNumericValues,
@@ -283,6 +283,7 @@ export function TrainPage({ datasetId }: { datasetId: number }) {
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const form = event.currentTarget;
     if (!canManage) return;
     const numericErrors = validateTrainingFormNumericValues({
       trainRatio: ratioInputs.train,
@@ -367,9 +368,10 @@ export function TrainPage({ datasetId }: { datasetId: number }) {
         ratios: Object.fromEntries(splitKeys.map((key) => [key, ratios[key] / 100])),
         ...(parsedSeed === undefined ? {} : { seed: parsedSeed }),
       });
+      if (!form.isConnected) return;
       setWarnings(result.warnings);
       setRunId(result.run_id);
-      if (result.warnings.length === 0) navigate(`/runs/${result.run_id}`);
+      if (result.warnings.length === 0) navigateWithinApp(appHref(`/runs/${result.run_id}`));
     } catch (reason: unknown) {
       setError(reason instanceof Error ? reason.message : "학습을 시작하지 못했습니다.");
     } finally {
@@ -629,10 +631,10 @@ export function TrainPage({ datasetId }: { datasetId: number }) {
         </div>
 
         <div className="training-actions">
-          {warnings.length > 0 && runId !== null ? <div className="banner-danger">{warnings.map((warning) => <div key={warning}>{warning}</div>)}<a href={appHref(`/runs/${runId}`)}>run 보기 →</a></div> : null}
+          {warnings.length > 0 && runId !== null ? <div className="banner-danger">{warnings.map((warning) => <div key={warning}>{warning}</div>)}<a onClick={followAppLink} href={appHref(`/runs/${runId}`)}>run 보기 →</a></div> : null}
           <button className="btn btn-primary" type="submit" disabled={submitting || !dataset || models.length === 0}><Icon name="cpu" size={14} />{submitting ? "제출 중…" : "학습 시작"}</button>
         </div>
-        {error ? <p className="training-error" role="alert">{error}{error.includes("학습 중") ? <> · <a href={appHref("/runs")}>현재 run 보기</a></> : null}</p> : null}
+        {error ? <p className="training-error" role="alert">{error}{error.includes("학습 중") ? <> · <a onClick={followAppLink} href={appHref("/runs")}>현재 run 보기</a></> : null}</p> : null}
       </form>
     </AppShell>
   );

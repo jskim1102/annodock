@@ -85,7 +85,7 @@ export async function harness(t, path, handle) {
     if (url === "/auth/signup") return response(member, 201);
     if (url === "/auth/me") return response({ ...member, identities: ["local"] });
     if (url === "/auth/login" || url === "/auth/oauth/exchange") return response(tokens);
-    if (url === "/api/admin/overview") return response({ detail: "Not Found" }, 404);
+    if (url === "/api/admin/access") return response({ detail: "Not Found" }, 404);
     unexpected.push(url);
     throw new Error("unexpected request " + url);
   };

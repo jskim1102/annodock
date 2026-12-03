@@ -408,7 +408,32 @@ async function retryApiOnce(
   return fetchApiOnce(path, init, accessToken);
 }
 
+// backend/app/deps.py get_current_workspace — the scope's 404 when this user is not (or no longer) a member.
+const LOST_WORKSPACE = "워크스페이스를 찾을 수 없습니다.";
+export const WORKSPACE_LOST_EVENT = "annodock:workspace-lost";
+
+/** A cached workspace switch never asked the server; a membership 404 for the scope tells the store
+ *  (store/workspace.ts listens) to re-check the list once. */
+async function noticeLostWorkspace(
+  response: Response, workspaceId: number | null, method: string,
+): Promise<Response> {
+  // Reads only: a write can name another workspace (project transfer's target answers the same 404).
+  if (response.status !== 404 || workspaceId === null || method !== "GET" || typeof window === "undefined") return response;
+  const detail = await response.clone().json()
+    .then((body: { detail?: unknown }) => body?.detail, () => undefined);
+  if (detail === LOST_WORKSPACE) window.dispatchEvent?.(new CustomEvent(WORKSPACE_LOST_EVENT, { detail: workspaceId }));
+  return response;
+}
+
 export async function apiFetch(
+  path: string,
+  init?: ApiRequestInit,
+): Promise<Response> {
+  const { workspaceId = captureWorkspaceId() } = init ?? {};
+  return noticeLostWorkspace(await scopedApiFetch(path, init), workspaceId, (init?.method ?? "GET").toUpperCase());
+}
+
+async function scopedApiFetch(
   path: string,
   init?: ApiRequestInit,
 ): Promise<Response> {
@@ -777,35 +802,50 @@ export interface StorageQuota {
   limit_bytes: number;
 }
 
-let storageQuotaCache: {
-  tokenKey: string;
-  workspaceId: number | null;
+interface CachedQuota {
   request: Promise<StorageQuota>;
-} | null = null;
+  value?: StorageQuota;
+}
+
+let storageQuotaToken: string | null = null;
+const storageQuotas = new Map<number | null, CachedQuota>();
 
 export const STORAGE_QUOTA_INVALIDATED_EVENT = "annodock:storage-quota-invalidated";
+
+export function getCachedStorageQuota(tokenKey: string | null, workspaceId: number | null): StorageQuota | null {
+  return tokenKey === storageQuotaToken ? storageQuotas.get(workspaceId)?.value ?? null : null;
+}
 
 export function getStorageQuota(
   tokenKey: string, workspaceId: number | null = captureWorkspaceId(),
 ): Promise<StorageQuota> {
-  if (storageQuotaCache?.tokenKey === tokenKey && storageQuotaCache.workspaceId === workspaceId) {
-    return storageQuotaCache.request;
+  if (storageQuotaToken !== tokenKey) {
+    storageQuotas.clear();
+    storageQuotaToken = tokenKey;
   }
+  const cached = storageQuotas.get(workspaceId);
+  if (cached) return cached.request;
   const request = requestJson<StorageQuota>("/api/storage", { workspaceId });
-  storageQuotaCache = { tokenKey, workspaceId, request };
-  void request.catch(() => {
-    if (storageQuotaCache?.request === request) storageQuotaCache = null;
+  const entry: CachedQuota = { request };
+  storageQuotas.set(workspaceId, entry);
+  void request.then(quota => { entry.value = quota; }, () => {
+    if (storageQuotas.get(workspaceId) === entry) storageQuotas.delete(workspaceId);
   });
   return request;
 }
 
 export function resetStorageQuotaCache(): void {
-  storageQuotaCache = null;
+  storageQuotaToken = null;
+  storageQuotas.clear();
 }
 
 export function invalidateStorageQuotaCache(): void {
   resetStorageQuotaCache();
   window.dispatchEvent(new Event(STORAGE_QUOTA_INVALIDATED_EVENT));
+}
+
+export function getAdminAccess(): Promise<void> {
+  return requestJson("/api/admin/access", { workspaceId: null });
 }
 
 export function getAdminOverview(): Promise<AdminOverview> {

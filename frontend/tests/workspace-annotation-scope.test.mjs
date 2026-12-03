@@ -292,6 +292,7 @@ test("Viewer's captured save callback keeps the original image, workspace, and c
       catalog_version: args[4], classes: [], label_status: "labeled", assignee_id: null }; };
     export const imageResourceUrl = (id) => "/api/images/" + id + "/file";
     export const useAuthenticatedObjectUrl = () => ({ url: null });
+    export const navigateWithinApp = () => {}, isAppLinkClick = () => true;
     export const appHref = (path) => path;
     export const adminHomePath = async () => "/projects";
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx;

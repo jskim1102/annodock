@@ -44,6 +44,10 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
       listeners.get(name).add(listener);
     },
     removeEventListener(name, listener) { listeners.get(name)?.delete(listener); },
+    dispatchEvent(event) {
+      listeners.get(event.type)?.forEach(listener => listener(event));
+      return !event.defaultPrevented;
+    },
   };
   globalThis.window = browser; globalThis.document = browser;
   const frames = new Map(), pendingEffects = [];
@@ -101,6 +105,8 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
         const names = bindings.replace(/[{}]/g, "").split(",").map((name) => name.trim()).filter(Boolean);
         url = moduleUrl(`const c = globalThis[${JSON.stringify(key)}];\n${names.map((name) => {
           if (name === "ApiError") return "export class ApiError extends Error {}";
+          if (name === "resumeUploadDatasetTarget") return "export const resumeUploadDatasetTarget = () => null;";
+          if (name === "isResumableUploadError") return "export const isResumableUploadError = error => error instanceof TypeError;";
           if (name === "captureWorkspaceId") return "export const captureWorkspaceId = () => c.workspace.active.id;";
           return `export const ${name} = (...args) => c.call(${JSON.stringify(name)}, args);`;
         }).join("\n")}`);
@@ -109,7 +115,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
         url = moduleUrl(names.map((name) => name === "Icon" ? "export const Icon = () => null;"
           : `export const ${name} = (props) => ({type:${JSON.stringify(name)},props});`).join("\n"));
       } else if (dependency === "../navigation") {
-        url = moduleUrl(`const c=globalThis[${JSON.stringify(key)}]; export const appHref=(path)=>path; export const navigate=(path)=>c.navigated.push(path);`);
+        url = moduleUrl(`const c=globalThis[${JSON.stringify(key)}]; export const appHref=(path)=>path; export const followAppLink=()=>{}, navigateWithinApp=(path)=>c.navigated.push(path);`);
       } else {
         assert.ok(dependency.startsWith("."), `unexpected dependency ${dependency}`);
         url = await compile(new URL(`${dependency}.ts`, file));

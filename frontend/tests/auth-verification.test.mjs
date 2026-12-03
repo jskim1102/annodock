@@ -156,7 +156,7 @@ for (const afterTimer of [false, true]) {
     const lookup = new Promise((resolve) => { finish = resolve; });
     const h = await harness(t, tokenPath, (url) => {
       if (url === verify) return noContent();
-      if (url === "/api/admin/overview") return lookup;
+      if (url === "/api/admin/access") return lookup;
     });
     h.store.setAuthSession(tokens, user);
     h.mount("VerifyEmailPage");
@@ -167,7 +167,7 @@ for (const afterTimer of [false, true]) {
     finish(response({ detail: "Not Found" }, 404));
     t.mock.timers.tick(1200);
     await settle();
-    assert.deepEqual(urls(h), afterTimer ? [verify, "/api/admin/overview"] : [verify]);
+    assert.deepEqual(urls(h), afterTimer ? [verify, "/api/admin/access"] : [verify]);
     assert.deepEqual(h.destinations, []);
   });
 }

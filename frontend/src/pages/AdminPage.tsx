@@ -30,7 +30,8 @@ import {
 } from "../api/client";
 import { AppShell } from "../components/AppShell";
 import { Icon } from "../components/Icon";
-import { probeAdminOverview } from "../utils/adminAccess";
+import { appHref, followAppLink } from "../navigation";
+import { cachedAdminAccess, probeAdminAccess } from "../utils/adminAccess";
 import { formatBytes } from "../utils/formatBytes";
 import { quotaBytesFromGiB, quotaGiBFromBytes } from "../utils/quotaLimit";
 import { WORKSPACE_ROLE_LABELS } from "../store/workspace";
@@ -57,7 +58,7 @@ function NotFoundScreen() {
   return (
     <main className="not-found">
       <h1>페이지를 찾을 수 없습니다</h1>
-      <a href="/projects">프로젝트로 돌아가기</a>
+      <a onClick={followAppLink} href={appHref("/projects")}>프로젝트로 돌아가기</a>
     </main>
   );
 }
@@ -166,13 +167,13 @@ export function AdminPage() {
     let alive = true;
     (async () => {
       try {
-        const overview = await probeAdminOverview();
+        const granted = await probeAdminAccess();
         if (!alive) return;
-        if (overview === null) {
+        if (!granted) {
           setState({ phase: "denied" });
           return;
         }
-        const [{ users }, { workspaces }] = await Promise.all([getAdminUsers(), getAdminWorkspaces()]);
+        const [overview, { users }, { workspaces }] = await Promise.all([getAdminOverview(), getAdminUsers(), getAdminWorkspaces()]);
         if (!alive) return;
         setState({ phase: "ready", overview, users, workspaces });
       } catch (error) {
@@ -320,10 +321,11 @@ export function AdminPage() {
   };
 
   if (state.phase === "denied") return <NotFoundScreen />;
-  // While the server verdict is pending, render nothing: a non-admin visit
-  // must be indistinguishable from a nonexistent route, and flashing the
-  // admin shell before the 404 would give the page away.
-  if (state.phase === "loading") return null;
+  if (state.phase === "loading") {
+    const access = cachedAdminAccess();
+    if (access === false) return <NotFoundScreen />;
+    return access === true ? <AppShell active="admin" breadcrumb="계정 관리"><p role="status">불러오는 중…</p></AppShell> : null;
+  }
   if (state.phase === "error") {
     return (
       <AppShell active="admin" breadcrumb="계정 관리">
@@ -785,12 +787,12 @@ const importActive = (source: MarketSource) => jobActive(source.last_import) || 
 export function AdminMarketPage() {
   const [state, setState] = useState<
     { phase: "loading" | "ready" | "denied" } | { phase: "error"; message: string }
-  >({ phase: "loading" });
+  >(() => ({ phase: cachedAdminAccess() === true ? "ready" : "loading" }));
 
   useEffect(() => {
     let alive = true;
-    void probeAdminOverview().then(overview => {
-      if (alive) setState({ phase: overview === null ? "denied" : "ready" });
+    void probeAdminAccess().then(granted => {
+      if (alive) setState({ phase: granted ? "ready" : "denied" });
     }).catch(error => {
       if (!alive) return;
       if (error instanceof ApiError && error.status === 404) {
@@ -804,7 +806,7 @@ export function AdminMarketPage() {
   }, []);
 
   if (state.phase === "denied") return <NotFoundScreen />;
-  if (state.phase === "loading") return null;
+  if (state.phase === "loading") return cachedAdminAccess() === false ? <NotFoundScreen /> : null;
   if (state.phase === "error") return <AppShell active="admin-market" breadcrumb="마켓 관리">
     <p className="card-meta" role="alert">{state.message}</p>
   </AppShell>;

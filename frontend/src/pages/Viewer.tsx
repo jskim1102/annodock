@@ -30,7 +30,7 @@ import { BboxCanvas, type EditorClass } from "../components/BboxCanvas";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { ThumbStrip } from "../components/ThumbStrip";
 import { type EditorBox, useAnnotationEdit } from "../hooks/useAnnotationEdit";
-import { appHref } from "../navigation";
+import { appHref, isAppLinkClick, navigateWithinApp } from "../navigation";
 import { CLASS_COLOR_PRESETS } from "../utils/classColors";
 import * as adminAccess from "../utils/adminAccess";
 
@@ -425,9 +425,10 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
   }, [imageIndex, navigate]);
 
   const leaveViewer = async (event: MouseEvent<HTMLAnchorElement>) => {
-    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (!isAppLinkClick(event)) return;
     event.preventDefault();
-    if (!busyRef.current && await flush()) window.location.assign(appHref(homePath));
+    const context = datasetContextRef.current;
+    if (!busyRef.current && await flush() && context === datasetContextRef.current) navigateWithinApp(appHref(homePath));
   };
 
   useEffect(() => {

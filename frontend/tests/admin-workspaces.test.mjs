@@ -43,12 +43,13 @@ async function harness(t, options = {}) {
   class ApiError extends Error {
     constructor(status, message, detail) { super(message); this.status = status; this.detail = detail; }
   }
-  const context = { ApiError, calls: [], updatesAfterUnmount: 0, users: structuredClone(options.users ?? userRows),
+  const context = { cachedAdmin: options.cachedAdmin ?? null, ApiError, calls: [], updatesAfterUnmount: 0, users: structuredClone(options.users ?? userRows),
     workspaces: structuredClone(options.workspaces ?? workspaceRows) };
   context.call = async (name, args) => {
     context.calls.push([name, ...args]);
     if (options.api?.[name]) return options.api[name](...args, context);
-    if (name === "probeAdminOverview" || name === "getAdminOverview") return overview;
+    if (name === "probeAdminAccess") return true;
+    if (name === "getAdminOverview") return overview;
     if (name === "getAdminUsers") return { users: structuredClone(context.users) };
     if (name === "getAdminWorkspaces") return { workspaces: structuredClone(context.workspaces) };
     if (name === "invalidateStorageQuotaCache") return;
@@ -129,6 +130,7 @@ async function harness(t, options = {}) {
       else if (dependency === "../api/client" || dependency === "../utils/adminAccess") {
         dependencyUrl = moduleUrl(`${bridge}\n${names.map(name => name === "ApiError"
           ? "export const ApiError=c.ApiError;"
+          : name === "cachedAdminAccess" ? "export const cachedAdminAccess=()=>c.cachedAdmin;"
           : `export const ${name}=(...args)=>c.call(${JSON.stringify(name)},args);`).join("\n")}`);
       } else if (dependency.endsWith("/AppShell")) {
         dependencyUrl = moduleUrl("export const AppShell=props=>({type:'app-shell',props});");
@@ -199,9 +201,9 @@ function deletionConfirmation() {
 
 test("pending and denied admin probes keep workspace management hidden", async t => {
   const pending = deferred();
-  const h = await harness(t, { api: { probeAdminOverview: () => pending.promise } });
+  const h = await harness(t, { api: { probeAdminAccess: () => pending.promise } });
   assert.equal(h.render(), null);
-  assert.deepEqual(h.context.calls.map(([name]) => name), ["probeAdminOverview"]);
+  assert.deepEqual(h.context.calls.map(([name]) => name), ["probeAdminAccess"]);
   pending.resolve(null); await h.flush();
   assert.match(h.text(), /페이지를 찾을 수 없습니다/);
   assert.equal(h.find(node => node.type === "app-shell"), undefined);
@@ -382,4 +384,18 @@ test("admin workspace client uses global authenticated endpoints and preserves r
   for (const { init } of calls) {
     assert.equal(init.headers.get("Authorization"), "Bearer admin-token");
   }
+});
+
+test("returning to account management keeps its shell while fresh statistics load", async t => {
+  const pending = deferred();
+  const h = await harness(t, {cachedAdmin: true, api: {getAdminOverview: () => pending.promise}});
+  assert.equal(h.render().type, "app-shell");
+  await h.flush();
+  assert.deepEqual(h.context.calls.map(([name]) => name),
+    ["probeAdminAccess", "getAdminOverview", "getAdminUsers", "getAdminWorkspaces"]);
+  assert.equal(textOf(h.find(node => node.type === "p" && node.props.role === "status")), "불러오는 중…");
+  assert.equal(h.find(node => node.type === "table"), undefined);
+  pending.resolve(overview);
+  await h.flush();
+  assert.ok(h.find(node => node.type === "table"));
 });

@@ -106,6 +106,25 @@ test("a full reload with the already stored workspace query does not announce a 
   assert.equal(reloaded.getWorkspaceSnapshot().message, null);
 });
 
+test("known selection uses the current account's last membership list and supersedes a pending lookup", async t => {
+  const w = await harness(t);
+  await w.initializeWorkspaces(7);
+  assert.equal(w.selectKnownWorkspace(8, "202"), false);
+  assert.equal(w.selectKnownWorkspace(7, "999"), false);
+  let finish;
+  w.h.load = () => new Promise(resolve => { finish = resolve; });
+  const lookup = w.initializeWorkspaces(7, "999");
+  assert.equal(w.selectKnownWorkspace(7, "202"), true);
+  assert.equal(w.h.calls, 2);
+  finish([personal]);
+  await lookup;
+  assert.equal(w.getActiveWorkspaceId(), 202);
+  assert.equal(w.getWorkspaceSnapshot().notFound, false);
+  w.h.load = () => [personal];
+  await w.initializeWorkspaces(7, "999");
+  assert.equal(w.selectKnownWorkspace(7, null), false, "the last server list removed the previous selection");
+});
+
 test("a dismissed switch notice stays dismissed across same-workspace menu navigation", async (t) => {
   const w = await harness(t);
   await w.initializeWorkspaces(7);
@@ -203,6 +222,7 @@ test("app links preserve ws and hash; workspace navigation never reloads the doc
   const assigned = [];
   globalThis.window = Object.assign(target, {
     location: Object.assign(location, { assign: path => assigned.push(path) }),
+    scrollTo() {},
     history: { pushState: (_data, _title, path) => { location.href = new URL(path, location).href; } },
   });
   t.after(() => { globalThis.window = original; });
@@ -218,4 +238,53 @@ test("app links preserve ws and hash; workspace navigation never reloads the doc
   assert.equal(updates, 1);
   assert.deepEqual(assigned, []);
   unsubscribe();
+});
+
+test("a membership loss after a cached switch re-checks the list once and lands on 404", async (t) => {
+  const w = await harness(t);
+  await w.initializeWorkspaces(7);
+  assert.equal(w.selectKnownWorkspace(7, "202"), true);   // cached switch — no server request
+  const before = w.h.calls;
+  w.h.items = [personal];                                 // removed from the team while the tab was open
+  w.revalidateWorkspace(202);
+  w.revalidateWorkspace(202);                             // a second 404 while re-checking does not ask again
+  w.revalidateWorkspace(101);                             // not the active scope — ignored
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(w.h.calls, before + 1);
+  assert.equal(w.getWorkspaceSnapshot().notFound, true);
+  w.revalidateWorkspace(101);
+  w.revalidateWorkspace(202);                             // a late 404 after the 404 is shown does not re-check
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(w.h.calls, before + 1, "the inactive scope and a settled 404 never re-check");
+  assert.equal(w.getWorkspaceSnapshot().notFound, true);
+});
+
+test("a membership 404 while another link is being checked does not discard that check", async (t) => {
+  const w = await harness(t);
+  await w.initializeWorkspaces(7);
+  let release;
+  w.h.load = () => new Promise((resolve) => { release = resolve; });
+  const pending = w.initializeWorkspaces(7, "101");       // a new link is being checked (status loading)
+  const before = w.h.calls;
+  w.revalidateWorkspace(w.getActiveWorkspaceId());
+  release([personal, team]);
+  await pending;
+  assert.equal(w.h.calls, before, "no second list request during a check");
+  assert.equal(w.getActiveWorkspaceId(), 101);
+  assert.equal(w.getWorkspaceSnapshot().notFound, false);
+});
+
+test("a failed re-check retries on the next membership 404 and then lands on 404", async (t) => {
+  const w = await harness(t);
+  await w.initializeWorkspaces(7);
+  assert.equal(w.selectKnownWorkspace(7, "202"), true);
+  w.h.load = async () => { throw new Error("offline"); };
+  w.revalidateWorkspace(202);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(w.getWorkspaceSnapshot().status, "error");
+  w.h.load = undefined;
+  w.h.items = [personal];
+  w.revalidateWorkspace(202);                             // the next 404 after the server is back
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(w.getWorkspaceSnapshot().notFound, true);
 });

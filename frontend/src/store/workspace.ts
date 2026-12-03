@@ -106,13 +106,51 @@ export async function reloadWorkspaces(): Promise<void> {
   if (snapshot.status === "error") throw new Error(snapshot.error ?? "워크스페이스를 불러오지 못했어요.");
 }
 
+function activateWorkspace(active: WorkspaceRow, userId: number, message: string | null): void {
+  generation++;
+  persist(active, userId);
+  publish({ ...snapshot, active, status: "ready", notFound: false, error: null, message });
+}
+
+/** A validated membership from this account can be used before the next paint. */
+export function selectKnownWorkspace(userId: number, requestedId: string | null): boolean {
+  if (snapshot.userId !== userId) return false;
+  const id = requestedId === null ? snapshot.active?.id : workspaceId(requestedId);
+  const active = snapshot.items.find(item => item.id === id);
+  if (!active) return false;
+  if (active.id !== snapshot.active?.id || snapshot.notFound || snapshot.status !== "ready") {
+    activateWorkspace(active, userId, active.id === snapshot.active?.id
+      ? snapshot.message : `워크스페이스 ${active.name} 로 전환됨`);
+  }
+  return true;
+}
+
+let revalidating: number | null = null;
+/** A cached switch (selectKnownWorkspace) skips the server. When a request scoped to the active workspace answers
+ *  "not a member" (removed while this tab was open), re-check the list once — boot then shows the existing 404. */
+export function revalidateWorkspace(id: number): void {
+  // Only a settled, still-valid scope: not while another link is being checked (it would discard that result)
+  // and not after the 404 is already shown (a late 404 would re-run the check). A failed re-check ("error")
+  // may try again on the next 404 — one at a time.
+  if (snapshot.active?.id !== id || snapshot.userId === null || snapshot.status === "loading"
+    || snapshot.notFound || revalidating === id) return;
+  revalidating = id;
+  void initializeWorkspaces(snapshot.userId, String(id)).finally(() => {
+    if (revalidating === id) revalidating = null;
+  });
+}
+// api/client.ts sends this (WORKSPACE_LOST_EVENT) — an event instead of an import keeps client → store one-way.
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("annodock:workspace-lost", (event) => {
+    const id = (event as CustomEvent<unknown>).detail;
+    if (typeof id === "number") revalidateWorkspace(id);
+  });
+}
+
 /** Same-document navigation lets captured uploads/saves finish in their original scope. */
 export function switchWorkspace(id: number, message?: string): void {
   const active = snapshot.items.find((item) => item.id === id);
   if (!active || snapshot.userId === null) return;
-  generation++;
-  persist(active, snapshot.userId);
-  publish({ ...snapshot, active, status: "ready", notFound: false, error: null,
-    message: message ?? `워크스페이스 ${active.name} 로 전환됨` });
-  navigateWithinApp(`/projects?ws=${active.id}`);
+  if (!navigateWithinApp(`/projects?ws=${active.id}`)) return;
+  activateWorkspace(active, snapshot.userId, message ?? `워크스페이스 ${active.name} 로 전환됨`);
 }

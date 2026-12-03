@@ -187,6 +187,7 @@ async function harness(t, {
     export const useAuthenticatedObjectUrl = (path) => ({ url: path ? "blob:"+path : null });
     export const prefetchAuthenticatedResource = async () => {};
     export const adminHomePath = async () => "/projects";
+    export const navigateWithinApp = () => {}, isAppLinkClick = () => true;
     export const appHref = (path) => path, CLASS_COLOR_PRESETS = [{value:"#123456"}];
   `);
   const viewerModule = await compile("../src/pages/Viewer.tsx", (name) => {

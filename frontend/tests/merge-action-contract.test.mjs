@@ -68,7 +68,7 @@ test("one selected merged dataset becomes the fixed append target", () => {
   assert.match(projectsPage, /await extendMergedDataset\(targetDataset\.id, \{/);
   assert.match(
     projectsPage,
-    /const continueMergedAction[\s\S]*?await syncProjectsAfterDatasetMutation\(\);[\s\S]*?if \(purpose === "train"\) navigate/,
+    /const continueMergedAction[\s\S]*?await syncProjectsAfterDatasetMutation\(\);[\s\S]*?if \(mounted\.current && purpose === "train"\) navigate/,
   );
   assert.match(projectsPage, /<strong>\{targetDataset\.name\}<\/strong>에 추가/);
   assert.doesNotMatch(projectsPage, /병합 데이터셋은 다른 데이터셋과 다시 합칠 수 없습니다/);
@@ -94,7 +94,7 @@ test("a merged result drives one train route or a plain merge", () => {
     /await mergeDatasets\(\{[\s\S]*?purpose:\s*target\.purpose/,
   );
   assert.match(projectsPage, /continueMergedAction\(merged\.id, target\.purpose\)/);
-  assert.match(projectsPage, /navigate\(`\/datasets\/\$\{datasetId\}\/train`\)/);
+  assert.match(projectsPage, /navigateWithinApp\(appHref\(`\/datasets\/\$\{datasetId\}\/train`\)/);
   assert.doesNotMatch(projectsPage, /startDatasetExport/);
 });
 

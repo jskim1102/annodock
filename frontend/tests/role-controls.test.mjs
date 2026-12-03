@@ -37,7 +37,7 @@ for (const role of roles) {
     assert.equal(Boolean(view.button("학습 시작")), manage);
     if (manage) {
       assert.equal(Boolean(view.button("학습 시작").props.disabled), false);
-      await form.props.onSubmit({ preventDefault() {} });
+      await form.props.onSubmit({ preventDefault() {}, currentTarget: { isConnected: true } });
       await view.flush();
       const requests = view.context.calls.filter(([name]) => name === "startTraining");
       assert.equal(requests.length, 1);

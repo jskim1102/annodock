@@ -35,18 +35,6 @@ test("the API client exposes the authenticated storage quota endpoint", () => {
   assert.match(client, /requestJson<StorageQuota>\("\/api\/storage", \{ workspaceId \}\)/);
 });
 
-test("one quota request is cached per token and workspace and rejected requests are evicted", () => {
-  assert.match(client, /storageQuotaCache\?\.tokenKey === tokenKey/);
-  assert.match(client, /return storageQuotaCache\.request/);
-  assert.match(client, /storageQuotaCache\.workspaceId === workspaceId/);
-  assert.match(client, /storageQuotaCache = \{ tokenKey, workspaceId, request \}/);
-  assert.match(
-    client,
-    /void request\.catch\(\(\) => \{[\s\S]*?storageQuotaCache\?\.request === request[\s\S]*?storageQuotaCache = null/,
-  );
-  assert.match(client, /export function resetStorageQuotaCache\(\)/);
-});
-
 test("the shell fetches once and shares the result with both meter variants", () => {
   assert.equal(
     appShell.match(/getStorageQuota\(/g)?.length,
@@ -57,20 +45,20 @@ test("the shell fetches once and shares the result with both meter variants", ()
   assert.match(appShell, /<StorageMeter compact quota=\{storageQuota\} \/>/);
 });
 
-test("a valid token pair loads quota even when user validation is unavailable", () => {
+test("quota loads with a token pair and a known workspace", () => {
   assert.match(
     appShell,
     /const storageTokenKey = session\.accessToken && session\.refreshToken[\s\S]*?\? session\.accessToken[\s\S]*?: null/,
   );
-  assert.match(appShell, /getStorageQuota\(storageTokenKey\)/);
-  assert.doesNotMatch(appShell, /session\.user\?\.id/);
+  assert.match(appShell, /getStorageQuota\(storageTokenKey, workspaceId\)/);
+  assert.match(appShell, /if \(workspaceId === null\) return/);
 });
 
 test("every started upload attempt invalidates quota from finally", () => {
   assert.match(client, /export const STORAGE_QUOTA_INVALIDATED_EVENT/);
   assert.match(client, /export function invalidateStorageQuotaCache\(\)/);
   assert.match(client, /dispatchEvent\(new Event\(STORAGE_QUOTA_INVALIDATED_EVENT\)\)/);
-  assert.match(appShell, /const invalidate = \(\) => \{\s*setStorageQuota\(null\);\s*loadStorageQuota\(\);\s*\}/);
+  assert.match(appShell, /const invalidate = \(\) => \{\s*if \(getActiveWorkspaceId\(\) !== workspaceId\) return;\s*setStorageQuota\(null\);\s*loadStorageQuota\(\);\s*\}/);
   assert.match(appShell, /addEventListener\(STORAGE_QUOTA_INVALIDATED_EVENT, invalidate\)/);
   assert.match(appShell, /removeEventListener\(STORAGE_QUOTA_INVALIDATED_EVENT, invalidate\)/);
 

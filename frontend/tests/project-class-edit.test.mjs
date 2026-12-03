@@ -105,7 +105,7 @@ async function harness(t, { classes = originalClasses, save } = {}) {
       else if (dependency.endsWith("/ClassColorPicker")) url = await compile(new URL(`${dependency}.tsx`, file));
       else if (dependency.includes("/components/")) url = moduleUrl(names.map(name =>
         `export const ${name}=()=>null;`).join("\n"));
-      else if (dependency === "../navigation") url = moduleUrl("export const appHref=path=>path,navigate=()=>{};");
+      else if (dependency === "../navigation") url = moduleUrl("export const appHref=path=>path,followAppLink=()=>{},navigateWithinApp=()=>{};");
       else {
         assert.ok(dependency.startsWith("."), `unmapped dependency ${dependency}`);
         url = await compile(new URL(`${dependency}.ts`, file));

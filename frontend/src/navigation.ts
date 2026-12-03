@@ -1,3 +1,5 @@
+import type { MouseEvent } from "react";
+
 export function appHref(path: string): string {
   const target = new URL(path, window.location.origin);
   const authPath = /^\/(?:login|signup|verify-email|password-reset|reset|auth)(?:\/|$)/.test(target.pathname);
@@ -10,22 +12,71 @@ export function appHref(path: string): string {
 
 const NAVIGATION_EVENT = "annodock:navigate";
 
-export function getLocationSnapshot(): string {
+// Only switch the rendered route after its current page agrees to leave.
+let committedHref: string | null = null;
+let position = 0;
+
+function currentHref(): string {
   return `${window.location.pathname}${window.location.search}${window.location.hash}`;
 }
 
+export function getLocationSnapshot(): string {
+  return committedHref ?? currentHref();
+}
+
+function canLeave(): boolean {
+  return window.dispatchEvent(new Event("annodock:before-navigate", { cancelable: true }));
+}
+
 export function subscribeNavigation(listener: () => void): () => void {
-  window.addEventListener("popstate", listener);
+  const { history } = window;
+  committedHref = currentHref();
+  position = history.state?.annodockPosition ?? 0;
+  history.scrollRestoration = "manual";
+  const onPop = () => {
+    const next = currentHref();
+    const nextPosition = history.state?.annodockPosition ?? 0;
+    if (next === committedHref && position === nextPosition) return;
+    if (!canLeave()) {
+      const delta = position - nextPosition;
+      if (delta) history.go(delta);
+      else history.pushState({ annodockPosition: position }, "", committedHref);
+      return;
+    }
+    position = nextPosition;
+    committedHref = next;
+    listener();
+    window.scrollTo(0, 0);
+  };
+  window.addEventListener("popstate", onPop);
   window.addEventListener(NAVIGATION_EVENT, listener);
   return () => {
-    window.removeEventListener("popstate", listener);
+    window.removeEventListener("popstate", onPop);
     window.removeEventListener(NAVIGATION_EVENT, listener);
   };
 }
 
-export function navigateWithinApp(path: string): void {
-  window.history.pushState(null, "", appHref(path));
+/** Use the resolved anchor href so a recovery link can deliberately drop an invalid ws. */
+export function navigateWithinApp(href: string, replace = false): boolean {
+  if (!canLeave()) return false;
+  if (!replace) position++;
+  window.history[replace ? "replaceState" : "pushState"]({ annodockPosition: position }, "", href);
+  committedHref = currentHref();
   window.dispatchEvent(new Event(NAVIGATION_EVENT));
+  window.scrollTo(0, 0);
+  return true;
+}
+
+export function isAppLinkClick(event: MouseEvent<HTMLAnchorElement>): boolean {
+  return !event.defaultPrevented && event.button === 0
+    && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey
+    && !event.currentTarget.hasAttribute("target") && !event.currentTarget.hasAttribute("download");
+}
+
+export function followAppLink(event: MouseEvent<HTMLAnchorElement>): void {
+  if (!isAppLinkClick(event)) return;
+  event.preventDefault();
+  navigateWithinApp(event.currentTarget.getAttribute("href")!);
 }
 
 export function navigate(path: string): void {

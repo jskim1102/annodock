@@ -64,13 +64,15 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
   const dependency = moduleUrl(`
     const h = globalThis[${JSON.stringify(key)}];
     export const { useState, useRef, useEffect } = h;
+    export const subscribeAdminAccess = () => () => {}, useSyncExternalStore = (_, read) => read();
     export const getMarketListings = async () => { h.calls.push("list"); if(h.pending) return new Promise(()=>{}); if(h.error) throw new Error(h.error); return {listings:h.rows}; };
     export const getMarketPreview = async (id,n) => { h.calls.push(["preview",id,n]); return new Blob(["preview"],{type:"image/webp"}); };
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx, Fragment = "fragment";
     export const AppShell = () => {}, Icon = () => {}, ThemeToggle = () => {}, WorkspaceSwitcher = () => {};
-    export const useAuthSession = () => h.session, useWorkspace = () => h.workspace;
+    export const useAuthSession = () => h.session, useWorkspace = () => h.workspace, getActiveWorkspaceId = () => h.workspace.active?.id ?? null;
     export const appHref = path => path + "?ws=" + h.workspace.active.id;
-    export const probeAdminOverview = async () => ${admin ? "({})" : "null"}, resetAdminProbe = () => {};
+    export const followAppLink = () => {}, getCachedStorageQuota = () => null, cachedAdminAccess = () => ${admin};
+    export const probeAdminAccess = async () => ${admin}, resetAdminProbe = () => {};
     export const getStorageQuota = async () => ({ used_bytes: 0, limit_bytes: 1024 }), resetStorageQuotaCache = () => {};
     export const STORAGE_QUOTA_INVALIDATED_EVENT = "quota", logoutCurrentSession = async () => {};
     export const getAccountPresentation = () => ({ label: "Test", initials: "T" }), formatBytes = String;
@@ -241,7 +243,7 @@ test("site admin shell retains only management links and brand destination", asy
 test("the scoped market route resolves to the new page", async () => {
   const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
   const parsed = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const route = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "ScopedRoutes");
+  const route = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "matchRoute");
   assert.ok(route);
   const code = ts.transpileModule(`export ${route.getText(parsed)}`, { compilerOptions: {
     module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
@@ -249,7 +251,7 @@ test("the scoped market route resolves to the new page", async () => {
   const runtime = moduleUrl('export const jsx = (type,props) => ({type,props});');
   const module = await import(moduleUrl(`const MarketPage = "market", NotFound = "not-found";\n${code}`
     .replace(/from "react\/jsx-runtime"/, `from "${runtime}"`)));
-  assert.equal(module.ScopedRoutes({ path: "/market" }).type, "market");
+  assert.equal(module.matchRoute("/market", new URLSearchParams()).page.type, "market");
   assert.match(source, /import\s*\{\s*MarketPage\s*\}\s*from\s*["']\.\/pages\/MarketPage["']/);
 });
 

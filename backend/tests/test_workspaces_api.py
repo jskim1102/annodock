@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -14,7 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import (
     Dataset, Project, TrainingRun, Workspace, WorkspaceInvite, WorkspaceMember, WorkspaceStorage,
 )
-from app.services.admin import AuthDirectoryUser
 
 
 pytestmark = pytest.mark.asyncio
@@ -373,17 +373,14 @@ async def test_failed_owner_transfer_commit_rolls_back_both_role_changes(client,
         assert (await session.get(WorkspaceMember, (team_id, USERS["editor"]))).role == "editor"
 
 
-def _directory_rows():
-    return [AuthDirectoryUser(id=user_id, email=f"{role}@example.test", username=role,
-                              created_at=datetime(2026, 1, 1, tzinfo=timezone.utc), login_methods=("이메일",))
-            for role, user_id in {**USERS, "outsider": 929_999}.items()]
-
-
 @pytest.fixture
-def fake_directory(monkeypatch):
-    async def load(_auth_database_url):
-        return _directory_rows()
-    monkeypatch.setattr("app.routers.workspaces.load_auth_directory", load)
+def fake_directory(app, monkeypatch):
+    app.state.settings = app.state.settings.model_copy(update={"auth_database_url": "mock"})
+    engine = MagicMock()
+    execute = AsyncMock(return_value=[(uid, f"{role}@example.test", role) for role, uid in USERS.items()])
+    engine.connect.return_value.__aenter__.return_value.execute = execute
+    monkeypatch.setattr("app.services.admin._engine_for", lambda _: engine)
+    return execute
 
 
 @pytest.mark.parametrize("role", USERS)
@@ -393,7 +390,11 @@ async def test_every_member_can_read_member_directory_ignoring_selected_header(c
                                 headers={**auth_headers(USERS[role]), "X-Workspace-Id": "invalid"})
     assert response.status_code == 200, response.text
     members = response.json()["items"]
-    assert {row["user_id"] for row in members} == set(USERS.values())
+    assert [row["user_id"] for row in members] == list(USERS.values())
+    fake_directory.assert_awaited_once()
+    query, params = fake_directory.await_args.args
+    assert "WHERE id = ANY(:ids)" in str(query)
+    assert sorted(params["ids"]) == sorted(USERS.values())
     for row in members:
         expected_role = next(role for role, user_id in USERS.items() if user_id == row["user_id"])
         assert row["role"] == expected_role
@@ -402,11 +403,9 @@ async def test_every_member_can_read_member_directory_ignoring_selected_header(c
         assert datetime.fromisoformat(row["joined_at"]).tzinfo is not None
 
 
-async def test_member_directory_outage_is_503(client, app, auth_headers, monkeypatch):
+async def test_member_directory_outage_is_503(client, app, auth_headers, fake_directory):
     team_id = await _team(app)
-    async def unavailable(_auth_database_url):
-        raise RuntimeError("fixture auth directory unavailable")
-    monkeypatch.setattr("app.routers.workspaces.load_auth_directory", unavailable)
+    fake_directory.side_effect = OSError("fixture auth directory unavailable")
     response = await client.get(f"/api/workspaces/{team_id}/members", headers=auth_headers(USERS["viewer"]))
     assert response.status_code == 503, response.text
 

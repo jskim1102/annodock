@@ -85,7 +85,7 @@ for (const labelType of ["bbox", "polygon"]) {
     const select = h.find(node => node.type === "SelectMenu" && node.props.value === `yolo26s${suffix}.pt`);
     assert.ok(select);
     assert.deepEqual(select.props.options.map(option => option.value), models.map(model => model.name));
-    await h.find(node => node.type === "form").props.onSubmit({ preventDefault() {} });
+    await h.find(node => node.type === "form").props.onSubmit({ preventDefault() {}, currentTarget: { isConnected: true } });
     await h.flush();
     const submit = h.context.calls.find(([name]) => name === "startTraining");
     assert.equal(submit[2].weights, `yolo26s${suffix}.pt`);

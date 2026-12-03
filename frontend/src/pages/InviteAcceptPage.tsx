@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError } from "../api/client";
 import { acceptInvite, getInvitePreview, type InvitePreview } from "../api/workspaces";
 import { Brand } from "../components/AppShell";
-import { navigateWithinApp } from "../navigation";
+import { appHref, navigateWithinApp } from "../navigation";
 import { useAuthSession } from "../store/auth";
 import { reloadWorkspaces, switchWorkspace, WORKSPACE_ROLE_LABELS } from "../store/workspace";
 
@@ -79,7 +79,7 @@ export function InviteAcceptPage({ token }: { token: string }) {
         {error ? (
           <>
             <p className="banner banner-danger" role="alert">{error}</p>
-            <button className="btn btn-secondary auth-submit" type="button" onClick={() => navigateWithinApp("/projects")}>프로젝트로 가기</button>
+            <button className="btn btn-secondary auth-submit" type="button" onClick={() => navigateWithinApp(appHref("/projects"))}>프로젝트로 가기</button>
           </>
         ) : preview ? (
           <>
@@ -90,7 +90,7 @@ export function InviteAcceptPage({ token }: { token: string }) {
             <hr />
             <p className="invite-question">{preview.workspace_name} 워크스페이스에 들어가시겠어요?</p>
             <button className="btn btn-primary auth-submit" type="button" disabled={busy} onClick={accept}>{busy ? "들어가는 중…" : "들어가기"}</button>
-            <button className="btn btn-ghost auth-submit" type="button" disabled={busy} onClick={() => navigateWithinApp("/projects")}>나중에</button>
+            <button className="btn btn-ghost auth-submit" type="button" disabled={busy} onClick={() => navigateWithinApp(appHref("/projects"))}>나중에</button>
             <p className="auth-card-link">{user?.email ?? user?.username ?? "현재 계정"} 으로 로그인됨</p>
           </>
         ) : <p role="status">초대 정보를 불러오는 중…</p>}

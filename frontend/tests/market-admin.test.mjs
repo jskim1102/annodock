@@ -43,12 +43,13 @@ async function harness(t, options = {}) {
   class ApiError extends Error {
     constructor(status, message, detail) { super(message); this.status = status; this.detail = detail; }
   }
-  const context = { ApiError, calls: [], updatesAfterUnmount: 0, users: structuredClone(options.users ?? userRows),
+  const context = { cachedAdmin: options.cachedAdmin ?? null, ApiError, calls: [], updatesAfterUnmount: 0, users: structuredClone(options.users ?? userRows),
     workspaces: structuredClone(options.workspaces ?? workspaceRows) };
   context.call = async (name, args) => {
     context.calls.push([name, ...args]);
     if (options.api?.[name]) return options.api[name](...args, context);
-    if (name === "probeAdminOverview" || name === "getAdminOverview") return overview;
+    if (name === "probeAdminAccess") return true;
+    if (name === "getAdminOverview") return overview;
     if (name === "getAdminUsers") return { users: structuredClone(context.users) };
     if (name === "getAdminWorkspaces") return { workspaces: structuredClone(context.workspaces) };
     if (name === "invalidateStorageQuotaCache") return;
@@ -132,6 +133,7 @@ async function harness(t, options = {}) {
       else if (dependency === "../api/client" || dependency === "../utils/adminAccess") {
         dependencyUrl = moduleUrl(`${bridge}\n${names.map(name => name === "ApiError"
           ? "export const ApiError=c.ApiError;"
+          : name === "cachedAdminAccess" ? "export const cachedAdminAccess=()=>c.cachedAdmin;"
           : `export const ${name}=(...args)=>c.call(${JSON.stringify(name)},args);`).join("\n")}`);
       } else if (dependency.endsWith("/AppShell")) {
         dependencyUrl = moduleUrl("export const AppShell=props=>({type:'app-shell',props});");
@@ -217,14 +219,14 @@ test('three tabs show counts and current folder figures, not the previous added 
  assert.match(h.text(),/6,602/);assert.doesNotMatch(h.text(),/새로 추가/);assert.equal(sheet(h),undefined);
  row(h,'[1]_fire').props.onClick();h.render();assert.match(textOf(sheet(h)),/그때 새로 추가120장/);assert.match(textOf(sheet(h)),/외 5장/);
  assert.match(textOf(sheet(h)),/277장 · 다각형 742개 · 빈 라벨 2장/);
- assert.equal(h.context.calls.some(([name])=>['getAdminUsers','getAdminWorkspaces'].includes(name)),false);
+ assert.equal(h.context.calls.some(([name])=>['getAdminOverview','getAdminUsers','getAdminWorkspaces'].includes(name)),false);
 });
 for(const denied of ['null','404'])test(`admin verdict ${denied} hides the market and performs no catalog calls`,async t=>{
- const h=await market(t,{probeAdminOverview:c=>{if(denied==='404')throw new c.ApiError(404,'Not Found');return null;}});
+ const h=await market(t,{probeAdminAccess:c=>{if(denied==='404')throw new c.ApiError(404,'Not Found');return null;}});
  assert.match(h.text(),/페이지를 찾을 수 없습니다/);assert.equal(h.find(n=>n.type==='app-shell'),undefined);assert.equal(h.context.calls.some(([n])=>n==='getAdminMarketSources'),false);
 });
-test('late access verdict never updates an unmounted page',async t=>{const d=deferred();const h=await market(t,{probeAdminOverview:()=>d.promise});assert.equal(h.render(),null);h.unmount();d.resolve(overview);await h.flush();assert.equal(h.context.updatesAfterUnmount,0);});
-test('access errors retain the market management breadcrumb',async t=>{const h=await market(t,{probeAdminOverview:()=>{throw {unavailable:true};}});assert.match(h.text(),/마켓 관리 정보를 불러오지 못했습니다/);assert.equal(h.find(n=>n.type==='app-shell').props.breadcrumb,'마켓 관리');});
+test('late access verdict never updates an unmounted page',async t=>{const d=deferred();const h=await market(t,{probeAdminAccess:()=>d.promise});assert.equal(h.render(),null);h.unmount();d.resolve(overview);await h.flush();assert.equal(h.context.updatesAfterUnmount,0);});
+test('access errors retain the market management breadcrumb',async t=>{const h=await market(t,{probeAdminAccess:()=>{throw {unavailable:true};}});assert.match(h.text(),/마켓 관리 정보를 불러오지 못했습니다/);assert.equal(h.find(n=>n.type==='app-shell').props.breadcrumb,'마켓 관리');});
 test('each tab handles loading, failed fetch and an empty list independently',async t=>{
  const d=deferred();const h=await market(t,{getAdminMarketSources:()=>d.promise,getAdminMarketListings:()=>{throw Error('상품 오류');},getAdminLabelingListings:()=>({listings:[]})});
  assert.equal(String(h.find(n=>n.type==='table').props['aria-busy']),'true');d.resolve({sources:[]});await h.flush();assert.match(h.text(),/NAS 에 원본 폴더가 없습니다/);

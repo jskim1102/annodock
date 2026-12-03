@@ -123,6 +123,7 @@ test("quota cache isolates the same token between workspaces and ignores a stale
   const old = deferred();
   const h = await harness(t, (call) => call.headers.get("X-Workspace-Id") === "11"
     ? old.promise : json({ used_bytes: 220, referenced_bytes: 220, limit_bytes: 1000 }));
+  assert.equal(h.client.getCachedStorageQuota("same-token", 11), null);
   const first = h.client.getStorageQuota("same-token");
   assert.equal(h.client.getStorageQuota("same-token"), first);
   h.workspaceId = 22;
@@ -132,9 +133,13 @@ test("quota cache isolates the same token between workspaces and ignores a stale
   assert.notEqual(first, second);
   assert.equal((await second).used_bytes, 220);
   assert.equal((await first).used_bytes, 110);
+  assert.equal(h.client.getCachedStorageQuota("same-token", 11).used_bytes, 110);
+  assert.equal(h.client.getCachedStorageQuota("same-token", 22).used_bytes, 220);
+  assert.equal(h.client.getCachedStorageQuota("other-token", 22), null);
   assert.equal(h.client.getStorageQuota("same-token"), second);
   assert.deepEqual(h.calls.map((call) => call.headers.get("X-Workspace-Id")), ["11", "22"]);
   h.client.invalidateStorageQuotaCache();
+  assert.equal(h.client.getCachedStorageQuota("same-token", 22), null);
   assert.deepEqual(h.events, [h.client.STORAGE_QUOTA_INVALIDATED_EVENT]);
   assert.notEqual(h.client.getStorageQuota("same-token"), second);
 });
@@ -269,4 +274,29 @@ test("hidden viewer denial preserves the security response without displaying a 
   });
   assert.deepEqual(h.events, ["annodock:role-error"]);
   assert.equal(h.calls.length, 1, "a role denial must not retry the mutation");
+});
+
+test("a failed quota read can be retried in the same workspace", async t => {
+  const h = await harness(t, (_, state) => state.calls.length === 1
+    ? json({}, 503) : json({used_bytes: 1, referenced_bytes: 1, limit_bytes: 10}));
+  await assert.rejects(h.client.getStorageQuota("token"));
+  assert.equal(h.client.getCachedStorageQuota("token", 11), null);
+  assert.equal((await h.client.getStorageQuota("token")).used_bytes, 1);
+  assert.equal(h.calls.length, 2);
+});
+
+test("a membership 404 for the request scope announces the lost workspace once per response", async (t) => {
+  const details = [];
+  const h = await harness(t, (call) => (call.path === "/api/projects"
+    ? json({ detail: "워크스페이스를 찾을 수 없습니다." }, 404)
+    : json({ detail: "Not Found" }, 404)));
+  globalThis.window.dispatchEvent = (event) => { h.events.push(event.type); details.push(event.detail); return true; };
+  const response = await h.client.apiFetch("/api/projects");
+  assert.equal(response.status, 404);
+  assert.equal((await response.json()).detail, "워크스페이스를 찾을 수 없습니다.", "the body stays readable for the caller");
+  await h.client.apiFetch("/api/datasets/9");              // other 404s are ordinary missing resources
+  await h.client.apiFetch("/api/projects", { workspaceId: null });
+  await h.client.apiFetch("/api/projects", { method: "POST" });   // writes can name another workspace (transfer target)
+  assert.deepEqual(h.events, ["annodock:workspace-lost"]);
+  assert.deepEqual(details, [11]);
 });

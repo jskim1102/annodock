@@ -95,13 +95,23 @@ export function useAnnotationEdit(
   }, [save]);
 
   useEffect(() => {
+    const hasUnsavedEdits = () => !!(pendingRef.current || conflictRef.current || inFlightRef.current);
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (!pendingRef.current && !conflictRef.current && inFlightRef.current === null) return;
+      if (!hasUnsavedEdits()) return;
       event.preventDefault();
       event.returnValue = "";
     };
+    const onNavigate = (event: Event) => {
+      if (hasUnsavedEdits() && !window.confirm("저장이 끝나지 않은 변경 사항이 있어요. 그래도 이동할까요?")) {
+        event.preventDefault();
+      }
+    };
     window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+    window.addEventListener("annodock:before-navigate", onNavigate);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("annodock:before-navigate", onNavigate);
+    };
   }, []);
 
   const flush = useCallback(async (options: { requireSaved?: boolean } = {}): Promise<boolean> => {

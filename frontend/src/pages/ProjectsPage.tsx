@@ -33,7 +33,7 @@ import { ClassColorPicker } from "../components/ClassColorPicker";
 import { NewProjectDialog } from "../components/NewProjectDialog";
 import { ProjectTransferDialog } from "../components/ProjectTransferDialog";
 import { SelectMenu } from "../components/SelectMenu";
-import { appHref, navigate } from "../navigation";
+import { appHref, followAppLink, navigateWithinApp } from "../navigation";
 import {
   getDatasetSelectionSummary,
   getProjectSelectionRows,
@@ -259,6 +259,12 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   const [renamingDatasetId, setRenamingDatasetId] = useState<number | null>(null);
   const [datasetMutationError, setDatasetMutationError] = useState<string | null>(null);
   const [deletingDatasetId, setDeletingDatasetId] = useState<number | null>(null);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -402,12 +408,13 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     datasetId: number,
     purpose: MergeActionPurpose,
   ) => {
+    if (!mounted.current) return;
     try {
       await syncProjectsAfterDatasetMutation();
     } catch {
       setError("병합은 완료되었지만 프로젝트 목록을 새로고침하지 못했습니다.");
     }
-    if (purpose === "train") navigate(`/datasets/${datasetId}/train`);
+    if (mounted.current && purpose === "train") navigateWithinApp(appHref(`/datasets/${datasetId}/train`));
   };
 
   const openProjectMergeDialog = () => {
@@ -724,7 +731,7 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
 
           {createdProject ? <div className="created-toast" role="status"><span className="tag tag-ok"><span className="dot" />생성됨</span>{createdProject}</div> : null}
           {transferredTo ? <div className="created-toast" role="status">
-            {transferredTo.name}으로 옮겼어요 · <a href={appHref(`/projects?ws=${transferredTo.id}`)}>{transferredTo.name}에서 보기 →</a>
+            {transferredTo.name}으로 옮겼어요 · <a onClick={followAppLink} href={appHref(`/projects?ws=${transferredTo.id}`)}>{transferredTo.name}에서 보기 →</a>
           </div> : null}
           {error && projects.length > 0 ? <div className="created-toast" role="alert">{error}</div> : null}
 
@@ -1137,7 +1144,7 @@ function ProjectRows({
             {canManage ? <>{selectedRows.length === 0 ? (
               <button className="btn btn-primary btn-sm" type="button" disabled><Icon name="cpu" size={13} />AI 학습</button>
             ) : selectedRows.length === 1 ? (
-              <a className="btn btn-primary btn-sm" href={appHref(`/datasets/${selectedRows[0].id}/train`)}><Icon name="cpu" size={13} />AI 학습</a>
+              <a className="btn btn-primary btn-sm" onClick={followAppLink} href={appHref(`/datasets/${selectedRows[0].id}/train`)}><Icon name="cpu" size={13} />AI 학습</a>
             ) : (
               <button className="btn btn-primary btn-sm" type="button" onClick={() => onMergeAction("train")}><Icon name="cpu" size={13} />AI 학습</button>
             )}
@@ -1153,7 +1160,7 @@ function ProjectRows({
               disabled={selectedRows.length === 0 || project.classes.length === 0}
               onClick={onExtractAction}
             ><Icon name="filter" size={13} />분리</button></> : null}
-            {canUpload ? <a className="btn btn-secondary btn-sm" href={appHref(`/upload?project_id=${project.id}`)}><Icon name="plus" size={13} />데이터셋</a> : null}
+            {canUpload ? <a className="btn btn-secondary btn-sm" onClick={followAppLink} href={appHref(`/upload?project_id=${project.id}`)}><Icon name="plus" size={13} />데이터셋</a> : null}
           </span>
         ) : null}
         {canManage ? <ProjectRowMenu
@@ -1299,8 +1306,8 @@ function ProjectRows({
                                 <Icon name={mergeSourcesExpanded ? "chevron-down" : "chevron-right"} size={16} />
                               </button>
                             ) : <span className="merged-dataset-toggle-spacer" aria-hidden="true">−</span>}
-                            {ready ? <a className="dataset-thumb" href={appHref(`/datasets/${dataset.id}/viewer`)}>{thumbs.get(dataset.id) ? <AuthenticatedImage resourcePath={thumbs.get(dataset.id)} alt="" /> : null}</a> : <span className="dataset-thumb" />}
-                            {ready ? <a className="dataset-name" href={appHref(`/datasets/${dataset.id}/viewer`)}><strong>{dataset.name}{dataset.is_merged ? <span className="merged-dataset-badge">{dataset.merge_purpose === "train" ? "학습용" : "병합"}</span> : null}</strong><span>이미지 {dataset.image_count.toLocaleString()} · 라벨 {dataset.annotation_count.toLocaleString()}</span></a> : <span className="dataset-name"><strong>{dataset.name}{dataset.is_merged ? <span className="merged-dataset-badge">{dataset.merge_purpose === "train" ? "학습용" : "병합"}</span> : null}</strong><span>이미지 {dataset.image_count.toLocaleString()} · 라벨 {dataset.annotation_count.toLocaleString()}</span></span>}
+                            {ready ? <a className="dataset-thumb" onClick={followAppLink} href={appHref(`/datasets/${dataset.id}/viewer`)}>{thumbs.get(dataset.id) ? <AuthenticatedImage resourcePath={thumbs.get(dataset.id)} alt="" /> : null}</a> : <span className="dataset-thumb" />}
+                            {ready ? <a className="dataset-name" onClick={followAppLink} href={appHref(`/datasets/${dataset.id}/viewer`)}><strong>{dataset.name}{dataset.is_merged ? <span className="merged-dataset-badge">{dataset.merge_purpose === "train" ? "학습용" : "병합"}</span> : null}</strong><span>이미지 {dataset.image_count.toLocaleString()} · 라벨 {dataset.annotation_count.toLocaleString()}</span></a> : <span className="dataset-name"><strong>{dataset.name}{dataset.is_merged ? <span className="merged-dataset-badge">{dataset.merge_purpose === "train" ? "학습용" : "병합"}</span> : null}</strong><span>이미지 {dataset.image_count.toLocaleString()} · 라벨 {dataset.annotation_count.toLocaleString()}</span></span>}
                           </div>
                         </td>
                         <td>
@@ -1367,7 +1374,7 @@ function ProjectRows({
                                       ) : null}
                                     </td>
                                     <td>
-                                      <a className="merged-source-name" href={appHref(`/datasets/${source.id}/viewer`)}>
+                                      <a className="merged-source-name" onClick={followAppLink} href={appHref(`/datasets/${source.id}/viewer`)}>
                                         <strong>{source.name}</strong>
                                         <span>이미지 {source.image_count.toLocaleString()} · 라벨 {source.annotation_count.toLocaleString()}</span>
                                       </a>

@@ -38,7 +38,7 @@ import {
 import { AppShell, BreadcrumbLink } from "../components/AppShell";
 import { ClassConflictResolutionPanel } from "../components/ClassConflictResolutionPanel";
 import { Icon } from "../components/Icon";
-import { appHref } from "../navigation";
+import { appHref, followAppLink } from "../navigation";
 import {
   choicesWithRememberedPreferences,
   rememberClassResolutions,
@@ -188,6 +188,21 @@ export function UploadPage() {
   const [classResolutionError, setClassResolutionError] = useState<string | null>(null);
   const [project, setProject] = useState<ProjectRow | null>(null);
   const [projectLoading, setProjectLoading] = useState(true);
+
+  useEffect(() => {
+    const processing = busy || classResolutionBusy;
+    if (!processing && !pendingClassResolution && !canResume) return;
+    const onNavigate = (event: Event) => {
+      if (processing) {
+        event.preventDefault();
+        window.alert("업로드가 진행 중이에요. 처리가 끝난 뒤 이동해 주세요.");
+      } else if (!window.confirm("아직 끝나지 않은 업로드가 있어요. 이 화면을 떠날까요?")) {
+        event.preventDefault();
+      }
+    };
+    window.addEventListener("annodock:before-navigate", onNavigate);
+    return () => window.removeEventListener("annodock:before-navigate", onNavigate);
+  }, [busy, classResolutionBusy, pendingClassResolution, canResume]);
 
   useEffect(() => {
     folderRef.current?.setAttribute("webkitdirectory", "");
@@ -1281,8 +1296,8 @@ export function UploadPage() {
           <div className="upload-result-actions" aria-label="업로드 완료 후 이동">
             {canNavigateAfterUpload ? (
               <>
-                <a className="btn btn-secondary" href={appHref("/projects")}>프로젝트</a>
-                <a className="btn btn-primary" href={appHref(`/datasets/${labelingDataset.id}/viewer`)}>라벨링</a>
+                <a className="btn btn-secondary" onClick={followAppLink} href={appHref("/projects")}>프로젝트</a>
+                <a className="btn btn-primary" onClick={followAppLink} href={appHref(`/datasets/${labelingDataset.id}/viewer`)}>라벨링</a>
               </>
             ) : (
               <>

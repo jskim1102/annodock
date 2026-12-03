@@ -37,7 +37,7 @@ test("admin API client exposes overview and users", () => {
 
 test("the /admin route renders AdminPage", () => {
   assert.match(app, /path === "\/admin"/);
-  assert.match(app, /<AdminPage \/>/);
+  assert.match(app, /<AdminPage\b/);
 });
 
 test("a non-admin visit falls back to the not-found screen", () => {
@@ -47,10 +47,8 @@ test("a non-admin visit falls back to the not-found screen", () => {
   assert.match(adminPage, /error\.status === 404/);
 });
 
-test("nothing renders while the server verdict is pending", () => {
-  // Flashing the admin shell before the 404 would reveal the page to
-  // non-admins; loading must render null, not AppShell.
-  assert.match(adminPage, /phase === "loading"\) return null/);
+test("the confirmed account management shell announces statistics loading", () => {
+  assert.match(adminPage, /<p role="status">불러오는 중…<\/p>/);
 });
 
 test("logout clears the cached admin probe", () => {
@@ -67,7 +65,7 @@ test("admin access is never persisted client-side", () => {
 
 test("the sidebar link is hidden until the server confirms the grant", () => {
   assert.match(appShell, /adminVisible && \(/);
-  assert.match(appShell, /probeAdminOverview\(\)/);
+  assert.match(appShell, /probeAdminAccess\(\)/);
   assert.match(appShell, /useState\(false\)/);
 });
 
@@ -187,7 +185,7 @@ test("bulk deletion refreshes canonical data and preserves failed selections", (
 });
 
 test("account-management breadcrumbs and fallback distinguish the page from team roles", () => {
-  assert.equal((adminPage.match(/breadcrumb="계정 관리"/g) ?? []).length, 2);
+  assert.equal((adminPage.match(/breadcrumb="계정 관리"/g) ?? []).length, 3);
   assert.match(adminPage, /계정 관리 정보를 불러오지 못했습니다\./);
   assert.doesNotMatch(adminPage, /breadcrumb="관리자"|"관리자 정보를 불러오지 못했습니다\."/);
 });
