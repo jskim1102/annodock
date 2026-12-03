@@ -147,3 +147,17 @@ test("renamed image collisions are counted one row per image", async () => {
   assert.equal(summary.counts.get("duplicate_skipped"), 2);
   assert.equal(summary.total, 2);
 });
+
+test("class registration notices show their detail without increasing review or conflict counts", async () => {
+  const { getImportIssueSummary, groupImportIssueDetails } = await loadImportIssueSummary();
+  const issues = [
+    { kind: "class_registered", path: "obj.names", detail: "새 클래스 등록" },
+    { kind: "class_conflict", path: "obj.names", detail: "기존 클래스 유지" },
+  ];
+  const { total, counts } = getImportIssueSummary(issues);
+  assert.equal(total, 1);
+  assert.equal(counts.get("class_conflict"), 1);
+  assert.equal(counts.get("class_registered"), 1);
+  assert.deepEqual(groupImportIssueDetails(issues, "class_registered")[0].details, ["새 클래스 등록"]);
+  assert.match(uploadPage, /class_registered: "새 클래스 등록 안내"/);
+});

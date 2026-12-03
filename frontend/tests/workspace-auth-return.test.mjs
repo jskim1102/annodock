@@ -164,3 +164,19 @@ test("ordinary login and signup links retain their existing default paths", asyn
   assert.deepEqual(h.destinations, []);
   assert.equal(authLink(h.render(), "/login"), "/login");
 });
+
+test("a personal viewer link sends the personal workspace header after visiting a team", async (t) => {
+  const h = await harness(t, "/projects?ws=152", url => {
+    if (url === "/api/workspaces") return response({ items: [
+      { id: 12, kind: "personal", name: "개인", role: "owner" },
+      { id: 152, kind: "team", name: "팀", role: "editor" },
+    ] });
+    if (url === "/api/datasets/440") return response({ id: 440 });
+  });
+  await h.workspace.initializeWorkspaces(5, "152");
+  assert.equal(h.workspace.getActiveWorkspaceId(), 152);
+  h.visit("/datasets/440/viewer");
+  assert.equal(h.workspace.selectKnownWorkspace(5, new URLSearchParams(window.location.search).get("ws")), true);
+  await h.client.getDataset(440);
+  assert.equal(new Headers(h.requests.at(-1).init.headers).get("X-Workspace-Id"), "12");
+});

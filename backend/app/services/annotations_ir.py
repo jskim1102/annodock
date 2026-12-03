@@ -16,22 +16,22 @@ from app.services.derive import DERIVE_EXECUTOR, _decoded_rgb
 def normalize_pixel_points(points: Sequence[Any], width: int, height: int) -> tuple[float, ...]:
     """Clamp annotation rounding drift up to one pixel, then normalize."""
     if len(points) < 4 or len(points) % 2:
-        raise ValueError("points require coordinate pairs")
+        raise ValueError("각 점에는 x, y 좌표가 필요합니다.")
     normalized = []
     for index, value in enumerate(points):
         number = float(value)
         bound = width if index % 2 == 0 else height
         if not math.isfinite(number) or number < -1 or number > bound + 1:
-            raise ValueError("point is more than one pixel outside the image or non-finite")
+            raise ValueError("좌표가 이미지 경계를 1픽셀 넘게 벗어났거나 유한한 수가 아닙니다.")
         normalized.append(min(bound, max(0.0, number)) / bound)
     return tuple(normalized)
 
 
 def polygon_bounds(points: Sequence[float]) -> tuple[float, float, float, float]:
     if len(points) < 6 or len(points) % 2:
-        raise ValueError("polygon requires at least three coordinate pairs")
+        raise ValueError("다각형에는 꼭짓점이 3개 이상 필요합니다.")
     if not all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in points):
-        raise ValueError("polygon coordinates must be finite and normalized to 0..1")
+        raise ValueError("다각형 좌표는 0~1 범위의 유한한 수여야 합니다.")
     xs, ys = points[::2], points[1::2]
     left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
     # Translate before the shoelace sum to limit cancellation for small shapes.
@@ -41,7 +41,7 @@ def polygon_bounds(points: Sequence[float]) -> tuple[float, float, float, float]
         for i in range(len(xs))
     )
     if right == left or bottom == top or abs(area_twice) <= 1e-12:
-        raise ValueError("polygon must have non-zero area")
+        raise ValueError("다각형의 면적은 0보다 커야 합니다.")
     return ((left + right) / 2, (top + bottom) / 2, right - left, bottom - top)
 
 
@@ -58,13 +58,13 @@ class IRBox:
         if self.points is not None:
             polygon_bounds(self.points)
         if self.class_id < 0:
-            raise ValueError("class_id must be non-negative")
+            raise ValueError("클래스 ID는 0 이상이어야 합니다.")
         coordinates = (self.cx, self.cy, self.w, self.h)
         if not all(
             math.isfinite(value) and 0.0 <= value <= 1.0
             for value in coordinates
         ):
-            raise ValueError("box coordinates must be normalized to 0..1")
+            raise ValueError("박스 좌표는 0~1 범위의 유한한 수여야 합니다.")
 
 
 @dataclass(frozen=True)
@@ -76,9 +76,9 @@ class IRImage:
 
     def __post_init__(self) -> None:
         if not self.rel_path:
-            raise ValueError("rel_path must not be empty")
+            raise ValueError("이미지의 상대 경로가 비어 있습니다.")
         if self.width <= 0 or self.height <= 0:
-            raise ValueError("image dimensions must be positive")
+            raise ValueError("이미지의 너비와 높이는 0보다 커야 합니다.")
 
 
 @dataclass(frozen=True)
@@ -119,22 +119,22 @@ def normalize_source_classes(
     if not source_classes:
         return NormalizedClasses(classes=(), mappings=())
     if any(not item.name.strip() for item in source_classes):
-        raise ValueError("class names must not be empty")
+        raise ValueError("클래스 이름이 비어 있습니다.")
 
     has_ids = [item.source_id is not None for item in source_classes]
     if any(has_ids) and not all(has_ids):
-        raise ValueError("source classes cannot mix ids with name-only entries")
+        raise ValueError("원본 클래스 목록에 ID가 있는 항목과 이름만 있는 항목이 섞여 있습니다.")
 
     if all(has_ids):
         by_id: dict[int, str] = {}
         for item in source_classes:
             assert item.source_id is not None
             if item.source_id < 0:
-                raise ValueError("source class ids must be non-negative")
+                raise ValueError("원본 클래스 ID는 0 이상이어야 합니다.")
             previous = by_id.setdefault(item.source_id, item.name.strip())
             if previous != item.name.strip():
                 raise ValueError(
-                    f"source class id {item.source_id} has conflicting names"
+                    f"원본 클래스 ID {item.source_id}에 서로 다른 이름이 지정되었습니다."
                 )
         ordered = [
             SourceClass(source_id=source_id, name=name)

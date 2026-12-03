@@ -51,7 +51,7 @@ def _safe_relative(rel_path: str) -> PurePosixPath:
         or normalized.startswith("/")
         or ".." in relative.parts
     ):
-        raise ImageDecodeError("unsafe image relative path")
+        raise ImageDecodeError("안전하지 않은 이미지 상대 경로입니다.")
     return relative
 
 
@@ -76,7 +76,7 @@ def _decoded_rgb(source: Path, extension: str) -> PillowImage.Image:
                     if corrected is not opened:
                         corrected.close()
     except Exception as error:
-        raise ImageDecodeError(f"cannot decode image: {error}") from error
+        raise ImageDecodeError(f"이미지를 읽을 수 없습니다: {error}") from error
 
 
 def _link_or_copy(source: Path, target: Path) -> None:

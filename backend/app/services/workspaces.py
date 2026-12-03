@@ -36,9 +36,13 @@ async def create_team_workspace(
     personal = await ensure_personal_workspace(session, user_id)
     # All team creation by this account shares a persistent serialization row,
     # including accounts that have not created their personal workspace yet.
-    await session.execute(
+    locked_personal = await session.execute(
         select(Workspace.id).where(Workspace.id == personal.id).with_for_update()
     )
+    if locked_personal.scalar_one_or_none() is None:
+        raise HTTPException(
+            status_code=409, detail="계정 상태가 바뀌어 팀을 만들지 못했어요. 다시 시도해 주세요.",
+        )
     created_count = await session.scalar(
         select(func.count()).select_from(Workspace).where(
             Workspace.kind == "team", Workspace.created_by == user_id,

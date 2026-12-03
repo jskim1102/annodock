@@ -39,7 +39,7 @@ export default defineConfig(({ command, mode }) => {
             strictPort: true,
             proxy: {
               "/api": { target: apiTarget, changeOrigin: true },
-              "/auth": { target: authTarget, changeOrigin: true },
+              "^/auth(?!/callback(?:[?]|$))": { target: authTarget, changeOrigin: true },
             },
           };
         })()

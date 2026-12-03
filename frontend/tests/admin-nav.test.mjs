@@ -185,7 +185,7 @@ async function harness(t, options = {}) {
     export const getAdminAccess = async () => {
       const session = h.session;
       h.probeCalls.push(session);
-      if (!await h.probe(session)) throw new ApiError(404, "Not Found");
+      return { admin: await h.probe(session) };
     };
     export const getCachedStorageQuota = (_, ws) => h.quotas.get(ws) ?? null;
     export const getStorageQuota = async (_, ws) => {
@@ -396,7 +396,7 @@ test("known workspace navigation mounts only the new scope and an unknown link w
   h.render();
   assert.equal(pageName(h), "MembersPage");
   assert.ok(h.state.seenPages.every(([name, ws]) => name === "MembersPage" && ws === 1));
-  assert.equal(byClass(h, "toast workspace-toast").props.children[0], "워크스페이스 개인 로 전환됨");
+  assert.equal(byClass(h, "toast workspace-toast").props.children[0], "개인 워크스페이스로 전환됨");
   assert.deepEqual(h.state.workspaceCalls, ["/api/workspaces"]);
 
   const lookup = deferred();
@@ -489,8 +489,7 @@ test("an authenticated admin root redirects only after the server verdict, witho
 });
 
 for (const [name, options] of [
-  ["a non-admin null verdict", { granted: false }],
-  ["a non-admin 404", { failure: 404 }],
+  ["a non-admin false verdict", { granted: false }],
   ["a network failure", { failure: "network" }],
   ["a server 503", { failure: 503 }],
 ]) {
@@ -634,7 +633,7 @@ for (const screen of ["login", "oauth"]) {
   for (const [verdict, options, destination] of [
     ["admin", { granted: true }, "/admin"],
     ["ordinary", { granted: false }, "/projects"],
-    ["404", { failure: 404 }, "/projects"],
+    ["unexpected endpoint 404", { failure: 404 }, "/projects"],
     ["network error", { failure: "network" }, "/projects"],
     ["503", { failure: 503 }, "/projects"],
   ]) {
@@ -729,7 +728,7 @@ function clickViewerBrand(h, overrides = {}) {
 for (const [verdict, options, destination] of [
   ["admin", { granted: true }, "/admin"],
   ["ordinary", { granted: false }, "/projects"],
-  ["404", { failure: 404 }, "/projects"],
+  ["unexpected endpoint 404", { failure: 404 }, "/projects"],
   ["network error", { failure: "network" }, "/projects"],
   ["503", { failure: 503 }, "/projects"],
 ]) {

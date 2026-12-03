@@ -67,9 +67,9 @@ def test_ir_uses_normalized_cxcywh_and_rejects_out_of_range_values() -> None:
     )
 
     assert image.boxes == (box,)
-    with pytest.raises(ValueError, match="normalized"):
+    with pytest.raises(ValueError, match="박스 좌표는 0~1 범위"):
         IRBox(class_id=0, cx=1.1, cy=0.5, w=0.25, h=0.5)
-    with pytest.raises(ValueError, match="positive"):
+    with pytest.raises(ValueError, match="너비와 높이는 0보다 커야"):
         IRImage(
             rel_path="images/frame.jpg",
             width=0,

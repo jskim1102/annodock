@@ -1,6 +1,6 @@
 """Admin dashboard API (F26) plus admin-only user deletion.
 
-Non-admin callers get the same 404 a nonexistent route produces (identical
+Except for their own access status, non-admin callers get the same 404 a nonexistent route produces (identical
 "Not Found" body, and a catch-all absorbs unknown paths/methods so no 405
 betrays the router) — the dashboard is not observable from the outside.
 """
@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from app.db import get_session, set_local_lock_timeout
 from app.deps import (
     CurrentUser,
+    CurrentUserDep,
     ensure_personal_workspace,
     find_personal_workspace,
     get_current_user,
@@ -190,9 +191,12 @@ async def _directory(request: Request) -> list[AuthDirectoryUser]:
         raise HTTPException(status_code=503, detail=str(error)) from error
 
 
-@router.get("/access", status_code=204)
-async def admin_access(_admin: AdminDep) -> Response:
-    return Response(status_code=204)
+@router.get("/access")
+async def admin_access(
+    current_user: CurrentUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> dict[str, bool]:
+    return {"admin": await is_admin(session, current_user.id)}
 
 
 @router.get("/overview", response_model=AdminOverview)

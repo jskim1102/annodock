@@ -43,7 +43,8 @@ test("the /admin route renders AdminPage", () => {
 test("a non-admin visit falls back to the not-found screen", () => {
   assert.match(adminPage, /phase === "denied"/);
   assert.match(adminPage, /페이지를 찾을 수 없습니다/);
-  // The 404 from the server is what flips the page into denied state.
+  assert.match(adminPage, /if \(!granted\)/);
+  // A grant can also be revoked before the privileged data request.
   assert.match(adminPage, /error\.status === 404/);
 });
 

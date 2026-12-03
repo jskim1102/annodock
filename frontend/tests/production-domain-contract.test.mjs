@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+
+const deployOnly = { skip: !existsSync(new URL("../../deploy/", import.meta.url)) && "deploy/ is absent" };
 
 async function readProjectFile(relativePath) {
   return await readFile(new URL(`../../${relativePath}`, import.meta.url), "utf8")
@@ -162,12 +165,19 @@ test("the host runner fails closed before Docker when any OAuth credential is bl
   }
 });
 
+test("auth-service build, environment and keys share the configurable module directory", () => {
+  const moduleDir = "${AUTH_SERVICE_DIR:-../../modules/auth-service}";
+  assert.ok(authCompose.includes(`context: ${moduleDir}`));
+  assert.ok(authCompose.includes(`- ${moduleDir}/.env`));
+  assert.ok(authCompose.includes(`- ${moduleDir}/keys:/app/keys:ro`));
+});
+
 test("non-OAuth auth deployment inputs stay mandatory at compose interpolation", () => {
   assert.match(authCompose, /PUBLIC_APP_URL:\?set PUBLIC_APP_URL in \.env/);
   assert.match(authCompose, /AUTH_PORT:\?set AUTH_PORT in \.env/);
 });
 
-test("Caddy routes APIs and exact SPA callbacks without exposing Vite", () => {
+test("Caddy routes APIs and exact SPA callbacks without exposing Vite", deployOnly, () => {
   assert.match(envExample, /^PROXY_PORT=$/m);
   assert.match(caddyfile, /http:\/\/:\{\$PROXY_PORT\}\s*\{/);
   assert.match(caddyfile, /\bbind\s+127\.0\.0\.1\b/);
@@ -179,7 +189,7 @@ test("Caddy routes APIs and exact SPA callbacks without exposing Vite", () => {
   assert.doesNotMatch(caddyfile, /5188|vite/i);
 });
 
-test("the production runner builds static assets and owns a paired up/down lifecycle", () => {
+test("the production runner builds static assets and owns a paired up/down lifecycle", deployOnly, () => {
   assert.match(productionRunner, /npm\s+--prefix\s+frontend\s+run\s+build/);
   assert.match(productionRunner, /\bup\)/);
   assert.match(productionRunner, /\bdown\)/);
@@ -187,7 +197,7 @@ test("the production runner builds static assets and owns a paired up/down lifec
   assert.doesNotMatch(productionRunner, /vite|dev\.sh/);
 });
 
-test("the named tunnel is a user service and only publishes the approved app hostname", () => {
+test("the named tunnel is a user service and only publishes the approved app hostname", deployOnly, () => {
   assert.match(cloudflaredConfig, /hostname:\s+app\.annodock\.com/);
   assert.match(cloudflaredConfig, /service:\s+http:\/\/127\.0\.0\.1:__PROXY_PORT__/);
   assert.doesNotMatch(cloudflaredConfig, /:8090/);
@@ -203,7 +213,7 @@ test("the named tunnel is a user service and only publishes the approved app hos
   assert.doesNotMatch(cloudflaredConfig, /api\.annodock\.com|auth\.annodock\.com/);
 });
 
-test("the user services recover the static proxy before reconnecting the tunnel", () => {
+test("the user services recover the static proxy before reconnecting the tunnel", deployOnly, () => {
   assert.match(proxyService, /EnvironmentFile=.*\/\.env/);
   assert.match(proxyService, /ExecStartPre=.*npm.*--prefix frontend.*run build/);
   assert.match(proxyService, /ExecStart=.*caddy run.*deploy\/Caddyfile/);

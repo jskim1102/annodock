@@ -46,7 +46,7 @@ def _normalized_relative(value: str) -> PurePosixPath:
         or ".." in path.parts
         or "\x00" in normalized
     ):
-        raise ValueError(f"unsafe relative path: {value}")
+        raise ValueError(f"허용되지 않는 상대 경로입니다: {value}")
     return path
 
 
@@ -86,9 +86,9 @@ def collect_sources(
         relative = _normalized_relative(source.rel_path)
         absolute = source.abs_path.resolve()
         if source.abs_path.is_symlink():
-            raise ValueError(f"symbolic source is not allowed: {source.rel_path}")
+            raise ValueError(f"심볼릭 링크는 업로드할 수 없습니다: {source.rel_path}")
         if not absolute.is_file():
-            raise ValueError(f"source is not a file: {source.rel_path}")
+            raise ValueError(f"업로드 경로가 파일을 가리키지 않습니다: {source.rel_path}")
         prepared.append((relative, absolute))
 
     image_stems = frozenset(
@@ -114,13 +114,13 @@ def collect_directory(
     allowed_extensions: tuple[str, ...],
 ) -> list[CollectedFile]:
     if root.is_symlink():
-        raise ValueError(f"symbolic directory is not allowed: {root}")
+        raise ValueError(f"심볼릭 링크로 연결된 폴더는 업로드할 수 없습니다: {root}")
     root = root.resolve()
     entries = list(root.rglob("*"))
     symbolic = next((path for path in entries if path.is_symlink()), None)
     if symbolic is not None:
         raise ValueError(
-            "symbolic source is not allowed: "
+            "심볼릭 링크는 업로드할 수 없습니다: "
             f"{symbolic.relative_to(root).as_posix()}"
         )
     sources = [

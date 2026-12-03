@@ -1,12 +1,12 @@
 """Delete accumulated test accounts from the auth directory.
 
-Targets accounts that look machine-generated (QA/smoke signups):
-  - *@example.com / *@annodock.internal
-  - <word>-<digits>@* (rv-27791@..., hint-752531353@gmail.com, ...)
+Targets QA accounts on example.com and annodock.internal only.
 
 Safety gates — an account is deleted only when ALL hold:
   - not in KEEP_EMAILS
+  - not an administrator
   - signed up more than GRACE_HOURS ago
+  - has no team ownership or membership outside its own personal workspace
   - has no personal-workspace resources or accounted storage in annodock
 
 Usage:
@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
-import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,12 +32,11 @@ KEEP_EMAILS = {
     "weave.contact.us@gmail.com",
     "epfam126@naver.com",
     "deepi.contact.us@gmail.com",
+    "seedqa1@annodock.internal",
+    "seedqa2@annodock.internal",
 }
-TEST_EMAIL_PATTERN = re.compile(
-    r"(@example\.com$|@annodock\.internal$|^[a-z]+-\d+@)",
-    re.IGNORECASE,
-)
 GRACE_HOURS = 24
+SET_LOCAL_LOCK_TIMEOUT = "SET LOCAL lock_timeout = '5s'"
 
 
 def _read_env(name: str) -> str:
@@ -53,6 +51,81 @@ def _read_env(name: str) -> str:
 
 def _dsn(url: str) -> str:
     return url.replace("postgresql+asyncpg://", "postgresql://", 1)
+
+
+async def _cleanup_account(auth, app, user_id: int, email: str, cutoff: datetime, dry_run: bool) -> bool:
+    async with app.transaction():
+        await app.execute(SET_LOCAL_LOCK_TIMEOUT)
+        # Team membership can be inserted even when the user has no personal workspace to lock.
+        await app.execute(
+            "LOCK TABLE workspaces, workspace_members, workspace_invites, workspace_storage "
+            "IN SHARE ROW EXCLUSIVE MODE"
+        )
+        owns = await app.fetchval(
+            """
+            WITH personal_workspaces AS (
+                SELECT id FROM workspaces
+                WHERE kind = 'personal' AND created_by = $1
+            )
+            SELECT EXISTS (
+                SELECT 1 FROM admin_users WHERE user_id = $1
+            ) OR EXISTS (
+                SELECT 1 FROM workspaces WHERE kind = 'team' AND created_by = $1
+            ) OR EXISTS (
+                SELECT 1 FROM workspace_members
+                WHERE user_id = $1 AND workspace_id NOT IN (SELECT id FROM personal_workspaces)
+            ) OR EXISTS (
+                SELECT 1 FROM workspace_members
+                WHERE user_id <> $1 AND workspace_id IN (SELECT id FROM personal_workspaces)
+            ) OR EXISTS (
+                SELECT 1 FROM workspace_invites
+                WHERE created_by <> $1 AND workspace_id IN (SELECT id FROM personal_workspaces)
+            ) OR EXISTS (
+                SELECT 1 FROM projects
+                WHERE workspace_id IN (SELECT id FROM personal_workspaces)
+            ) OR EXISTS (
+                SELECT 1 FROM datasets
+                WHERE workspace_id IN (SELECT id FROM personal_workspaces)
+            ) OR EXISTS (
+                SELECT 1 FROM training_runs
+                WHERE workspace_id IN (SELECT id FROM personal_workspaces)
+            ) OR EXISTS (
+                SELECT 1 FROM media_objects
+                WHERE workspace_id IN (SELECT id FROM personal_workspaces)
+            ) OR EXISTS (
+                SELECT 1 FROM workspace_storage
+                WHERE workspace_id IN (SELECT id FROM personal_workspaces)
+                  AND bytes_used > 0
+            )
+            """,
+            user_id,
+        )
+        if owns:
+            return False
+
+        async with auth.transaction():
+            await auth.execute(SET_LOCAL_LOCK_TIMEOUT)
+            # The address may have changed since the initial candidate scan.
+            if not await auth.fetchval(
+                "SELECT id FROM users WHERE id = $1 AND email = $2 AND created_at < $3 FOR UPDATE",
+                user_id, email, cutoff,
+            ):
+                return False
+            if dry_run:
+                return True
+            await app.execute("DELETE FROM workspaces WHERE kind = 'personal' AND created_by = $1", user_id)
+            for table in (
+                "refresh_tokens",
+                "password_resets",
+                "oauth_codes",
+                "auth_identities",
+                "email_verifications",
+            ):
+                await auth.execute(
+                    f"DELETE FROM {table} WHERE user_id = $1", user_id
+                )
+            await auth.execute("DELETE FROM users WHERE id = $1", user_id)
+    return True
 
 
 async def main() -> None:
@@ -72,57 +145,22 @@ async def main() -> None:
         candidates = [
             row
             for row in rows
-            if row["email"] not in KEEP_EMAILS
-            and TEST_EMAIL_PATTERN.search(row["email"])
+            if row["email"].lower() not in KEEP_EMAILS
+            and row["email"].lower().endswith(("@example.com", "@annodock.internal"))
         ]
         deleted = 0
         for row in candidates:
             user_id = row["id"]
-            owns = await app.fetchval(
-                """
-                WITH personal_workspaces AS (
-                    SELECT id FROM workspaces
-                    WHERE kind = 'personal' AND created_by = $1
-                )
-                SELECT EXISTS (
-                    SELECT 1 FROM projects
-                    WHERE workspace_id IN (SELECT id FROM personal_workspaces)
-                ) OR EXISTS (
-                    SELECT 1 FROM datasets
-                    WHERE workspace_id IN (SELECT id FROM personal_workspaces)
-                ) OR EXISTS (
-                    SELECT 1 FROM training_runs
-                    WHERE workspace_id IN (SELECT id FROM personal_workspaces)
-                ) OR EXISTS (
-                    SELECT 1 FROM media_objects
-                    WHERE workspace_id IN (SELECT id FROM personal_workspaces)
-                ) OR EXISTS (
-                    SELECT 1 FROM workspace_storage
-                    WHERE workspace_id IN (SELECT id FROM personal_workspaces)
-                      AND bytes_used > 0
-                )
-                """,
-                user_id,
-            )
-            if owns:
-                print(f"skip {row['email']} (id={user_id}): owns data")
+            try:
+                eligible = await _cleanup_account(auth, app, user_id, row["email"], cutoff, args.dry_run)
+            except (asyncpg.LockNotAvailableError, asyncpg.DeadlockDetectedError):
+                print(f"skip {row['email']} (id={user_id}) (lock busy)")
                 continue
-            if args.dry_run:
-                print(f"would delete {row['email']} (id={user_id})")
-                deleted += 1
+            if not eligible:
+                print(f"skip {row['email']} (id={user_id})")
                 continue
-            async with auth.transaction():
-                for table in (
-                    "auth_identities",
-                    "oauth_codes",
-                    "password_resets",
-                    "refresh_tokens",
-                ):
-                    await auth.execute(
-                        f"DELETE FROM {table} WHERE user_id = $1", user_id
-                    )
-                await auth.execute("DELETE FROM users WHERE id = $1", user_id)
-            print(f"deleted {row['email']} (id={user_id})")
+            action = "would delete" if args.dry_run else "deleted"
+            print(f"{action} {row['email']} (id={user_id})")
             deleted += 1
         print(f"{'candidates' if args.dry_run else 'deleted'}: {deleted}")
     finally:

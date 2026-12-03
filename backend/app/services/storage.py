@@ -39,7 +39,7 @@ def contained_storage_path(root: Path, candidate: str | Path) -> Path:
     resolved_root = storage_root(root)
     raw_candidate = Path(candidate).expanduser()
     if not str(candidate) or "\x00" in str(candidate):
-        raise StorageBoundaryError("storage path is empty or invalid")
+        raise StorageBoundaryError("저장 경로가 비어 있거나 올바르지 않습니다.")
     resolved_candidate = (
         raw_candidate.resolve()
         if raw_candidate.is_absolute()
@@ -49,7 +49,7 @@ def contained_storage_path(root: Path, candidate: str | Path) -> Path:
         resolved_candidate == resolved_root
         or resolved_root not in resolved_candidate.parents
     ):
-        raise StorageBoundaryError("storage path is outside STORAGE_DIR")
+        raise StorageBoundaryError("저장 경로는 지정된 저장 폴더(STORAGE_DIR) 안에 있어야 합니다.")
     return resolved_candidate
 
 

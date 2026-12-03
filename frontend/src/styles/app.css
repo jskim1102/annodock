@@ -4053,7 +4053,7 @@
 .training-class-image-list {
   display: grid;
   grid-auto-flow: column;
-  grid-auto-columns: minmax(96px, 1fr);
+  grid-auto-columns: minmax(max-content, 1fr);
   margin-top: var(--space-6);
   overflow-x: auto;
   background: var(--color-surface);
@@ -4097,6 +4097,12 @@
   font-size: var(--text-lg);
   font-weight: 500;
   white-space: nowrap;
+}
+
+.training-class-stat.is-total {
+  position: sticky;
+  right: 0;
+  background: var(--color-surface);
 }
 
 .training-class-stat.is-total .training-class-stat-value {

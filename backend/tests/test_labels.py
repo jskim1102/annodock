@@ -2,8 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from app.services.collect import CollectedFile
 from app.services.labels import (
+    ClassFileError,
+    _classes_from_yaml,
     classes_for_ids,
     load_classes,
     parse_yolo_label,
@@ -17,6 +21,19 @@ def class_file(path: Path, relative: str) -> CollectedFile:
         kind="classfile",
         split=None,
     )
+
+
+@pytest.mark.parametrize(("names", "reason"), [
+    ("{abc: 고양이}", "labels.yaml의 클래스 ID는 정수여야 합니다."),
+    ("{-1: 고양이}", "labels.yaml에 음수인 클래스 ID가 있습니다."),
+    ("고양이", "labels.yaml의 names 항목은 목록이거나 클래스 ID와 이름의 대응표여야 합니다."),
+])
+def test_invalid_yaml_class_catalog_reports_filename_and_reason(tmp_path, names, reason):
+    path = tmp_path / "labels.yaml"
+    path.write_text(f"names: {names}", encoding="utf-8")
+    with pytest.raises(ClassFileError) as error:
+        _classes_from_yaml(path)
+    assert str(error.value) == reason
 
 
 def test_valid_and_empty_yolo_labels(tmp_path: Path) -> None:
@@ -64,9 +81,9 @@ def test_broken_lines_are_skipped_not_clamped_and_original_is_unchanged(
         "labels/broken.txt",
         "labels/broken.txt",
     ]
-    assert "line 2" in parsed.issues[0].detail
-    assert "line 3" in parsed.issues[1].detail
-    assert "line 4" in parsed.issues[2].detail
+    assert "2행" in parsed.issues[0].detail
+    assert "3행" in parsed.issues[1].detail
+    assert "4행" in parsed.issues[2].detail
     assert label.read_text(encoding="utf-8") == original
 
 

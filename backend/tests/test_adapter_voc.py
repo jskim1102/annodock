@@ -98,8 +98,8 @@ async def test_voc_adapter_uses_xml_names_and_decoded_dimensions(
         "JPEGImages/frame.jpg": "Annotations/frame.xml"
     }
     assert result.documents == ("Annotations/frame.xml",)
-    assert any("metadata dimensions" in issue.detail for issue in result.issues)
-    assert any("outside 0..1" in issue.detail for issue in result.issues)
+    assert any("메타데이터의 크기" in issue.detail for issue in result.issues)
+    assert any("0~1 범위를 벗어났습니다." in issue.detail for issue in result.issues)
 
 
 async def test_voc_adapter_reports_missing_filename_image(

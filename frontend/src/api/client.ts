@@ -263,6 +263,7 @@ export type IssueKind =
   | "duplicate_skipped"
   | "ignored_file"
   | "class_conflict"
+  | "class_registered"
   | "upload_lock_retry";
 
 export interface IssueRow {
@@ -844,7 +845,7 @@ export function invalidateStorageQuotaCache(): void {
   window.dispatchEvent(new Event(STORAGE_QUOTA_INVALIDATED_EVENT));
 }
 
-export function getAdminAccess(): Promise<void> {
+export function getAdminAccess(): Promise<{ admin: boolean }> {
   return requestJson("/api/admin/access", { workspaceId: null });
 }
 

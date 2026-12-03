@@ -204,7 +204,7 @@ test("pending and denied admin probes keep workspace management hidden", async t
   const h = await harness(t, { api: { probeAdminAccess: () => pending.promise } });
   assert.equal(h.render(), null);
   assert.deepEqual(h.context.calls.map(([name]) => name), ["probeAdminAccess"]);
-  pending.resolve(null); await h.flush();
+  pending.resolve(false); await h.flush();
   assert.match(h.text(), /페이지를 찾을 수 없습니다/);
   assert.equal(h.find(node => node.type === "app-shell"), undefined);
   assert.equal(h.context.calls.some(([name]) => name === "getAdminWorkspaces"), false);

@@ -30,6 +30,14 @@ for (const role of roles) {
     assert.equal(view.context.calls.some(([name]) => /^(create|delete|rename|merge|start)/.test(name)), false);
   });
 
+  test(`ProjectsPage gives ${role} actionable guidance when the team has no projects`, async (t) => {
+    const view = await harness(t, "ProjectsPage", role, {}, { getProjects: { items: [] } });
+    const emptyState = view.find((node) => node.props?.className === "card project-empty-state");
+    assert.equal(textOf(emptyState), "프로젝트가 없습니다." + (
+      manage ? "새 프로젝트를 만들어 시작하세요." : "팀 관리자가 프로젝트를 만들면 여기에 보여요."
+    ));
+  });
+
   test(`TrainPage direct access by ${role} requires admin before a training mutation`, async (t) => {
     const view = await harness(t, "TrainPage", role, { datasetId: 91 });
     const form = view.find((node) => node.type === "form");

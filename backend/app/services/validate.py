@@ -33,11 +33,11 @@ def validate_upload_capacity(
     expected_extracted_size: int,
 ) -> None:
     if size > settings.max_zip_bytes:
-        raise UploadLimitExceeded("upload exceeds MAX_ZIP_BYTES")
+        raise UploadLimitExceeded(f"업로드 용량이 최대 {settings.max_zip_bytes:,}바이트를 초과합니다.")
     if file_count > settings.max_file_count:
-        raise UploadLimitExceeded("upload exceeds MAX_FILE_COUNT")
+        raise UploadLimitExceeded(f"업로드 파일 수가 최대 {settings.max_file_count:,}개를 초과합니다.")
     if expected_extracted_size > settings.max_extracted_bytes:
-        raise UploadLimitExceeded("upload exceeds MAX_EXTRACTED_BYTES")
+        raise UploadLimitExceeded(f"압축 해제 후 예상 크기가 최대 {settings.max_extracted_bytes:,}바이트를 초과합니다.")
 
     root = storage_root(settings.storage_dir)
     available = shutil.disk_usage(root).free
@@ -94,10 +94,10 @@ def validate_image_file(
     extension = Path(logical_path).suffix.removeprefix(".").lower()
     allowed = frozenset(item.lower() for item in allowed_extensions)
     if extension not in allowed:
-        raise RejectedFile(f"extension is not allowed: {extension or '(none)'}")
+        raise RejectedFile(f"허용되지 않는 확장자입니다: {extension or '(없음)'}")
 
     with content_path.open("rb") as source:
         header = source.read(32)
     if not _matches_signature(extension, header):
-        raise RejectedFile(f"signature does not match .{extension}")
+        raise RejectedFile(f"파일 시그니처가 .{extension} 형식과 일치하지 않습니다.")
     return extension

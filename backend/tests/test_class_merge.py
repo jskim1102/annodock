@@ -124,7 +124,7 @@ async def test_merge_keeps_conflicting_names_and_adds_new_ids(
                 select(ImportIssue)
                 .where(
                     ImportIssue.job_id == job_id,
-                    ImportIssue.kind == "class_conflict",
+                    ImportIssue.kind.in_(("class_conflict", "class_registered")),
                 )
                 .order_by(ImportIssue.id)
             )
@@ -137,23 +137,43 @@ async def test_merge_keeps_conflicting_names_and_adds_new_ids(
             (2, "helmet"),
         ]
         assert dataset.class_count == 3
+        assert [issue.kind for issue in issues] == ["class_conflict", "class_conflict", "class_registered"]
         assert [issue.path for issue in issues] == [
             "obj.names",
             "obj.names",
             "obj.names",
         ]
-        assert "id 0" in issues[0].detail
+        assert "ID 0" in issues[0].detail
         assert "cat" in issues[0].detail
         assert "person" in issues[0].detail
-        assert "id 1" in issues[1].detail
+        assert "ID 1" in issues[1].detail
         assert "dog" in issues[1].detail
         assert "forklift" in issues[1].detail
-        assert "id 2" in issues[2].detail
+        assert "ID 2" in issues[2].detail
         assert "helmet" in issues[2].detail
-        assert "uploaded class count 3 exceeds existing 2" in issues[2].detail
+        assert "업로드한 클래스는 3개로 기존 2개보다 많습니다." in issues[2].detail
         annotation = await session.scalar(select(Annotation))
         assert annotation is not None
         assert annotation.class_id == 2
+
+
+async def test_existing_class_issue_rows_report_registrations_separately(client, app):
+    dataset_id, job_id = await dataset_with_classes_and_job(client, app, {})
+    async with app.state.session_factory() as session:
+        for detail in [
+            "id 2: uploaded class 'bird' registered; uploaded class count 3 exceeds existing 2",
+            "id 0: existing 'cat' kept; uploaded class 'lion' ignored",
+        ]:
+            session.add(ImportIssue(job_id=job_id, kind="class_conflict", path="obj.names", detail=detail))
+        await session.commit()
+
+    response = await client.get(f"/api/datasets/{dataset_id}/issues")
+    assert response.status_code == 200
+    registered, ignored = response.json()["items"]
+    assert registered["kind"] == "class_registered"
+    assert registered["detail"] == "ID 2: 'bird' 클래스를 새로 등록했습니다. 업로드한 클래스는 3개로 기존 2개보다 많습니다."
+    assert ignored["kind"] == "class_conflict"
+    assert ignored["detail"] == "ID 0: 'cat' 클래스를 유지하고 업로드한 'lion' 클래스는 제외했습니다."
 
 
 async def test_upload_reuses_project_class_id_when_name_matches(
@@ -277,9 +297,9 @@ async def test_upload_reports_unknown_name_when_class_count_matches(
         ).all()
         assert len(issues) == 1
         assert issues[0].path == "classes.txt"
-        assert "id 1" in issues[0].detail
+        assert "ID 1" in issues[0].detail
         assert "person" in issues[0].detail
-        assert "exceeds existing" not in issues[0].detail
+        assert "개보다 많습니다" not in issues[0].detail
 
 
 async def test_upload_reports_extra_class_beyond_project_catalog(
@@ -339,15 +359,15 @@ async def test_upload_reports_extra_class_beyond_project_catalog(
             await session.scalars(
                 select(ImportIssue).where(
                     ImportIssue.job_id == job_id,
-                    ImportIssue.kind == "class_conflict",
+                    ImportIssue.kind == "class_registered",
                 )
             )
         ).all()
         assert len(issues) == 1
         assert issues[0].path == "classes.txt"
-        assert "id 2" in issues[0].detail
+        assert "ID 2" in issues[0].detail
         assert "helmet" in issues[0].detail
-        assert "uploaded class count 3 exceeds existing 2" in issues[0].detail
+        assert "업로드한 클래스는 3개로 기존 2개보다 많습니다." in issues[0].detail
 
 
 async def test_merge_without_class_file_adds_observed_numeric_ids(
@@ -388,10 +408,10 @@ async def test_merge_without_class_file_adds_observed_numeric_ids(
             await session.scalars(
                 select(ImportIssue).where(
                     ImportIssue.job_id == job_id,
-                    ImportIssue.kind == "class_conflict",
+                    ImportIssue.kind == "class_registered",
                 )
             )
         ).all()
         assert len(issues) == 1
-        assert "id 5" in issues[0].detail
-        assert "uploaded class '5' registered" in issues[0].detail
+        assert "ID 5" in issues[0].detail
+        assert "'5' 클래스를 새로 등록했습니다." in issues[0].detail

@@ -759,7 +759,7 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
             <section className="card project-empty-state">
               <Icon name="folder" size={24} />
               <strong>프로젝트가 없습니다.</strong>
-              <span>새 프로젝트를 만들어 시작하세요.</span>
+              <span>{canManage ? "새 프로젝트를 만들어 시작하세요." : "팀 관리자가 프로젝트를 만들면 여기에 보여요."}</span>
             </section>
           ) : (
             <section className="card project-list-card" aria-labelledby="project-list-title">
@@ -1133,6 +1133,7 @@ function ProjectRows({
               <span>이미지 {project.image_count.toLocaleString()}</span>
               <span aria-hidden="true">·</span>
               <span>클래스 {project.class_count.toLocaleString()}</span>
+              <span aria-hidden="true">·</span>
               <span>{project.label_type === "polygon" ? "다각형 · 세그멘테이션" : "박스 · 객체 탐지"}</span>
               <span aria-hidden="true">·</span>
               <span>생성 <time dateTime={project.created_at}>{dateLabel(project.created_at)}</time></span>
@@ -2678,10 +2679,7 @@ function DeleteProjectDialog({
         <h2 className="dialog-title" id="delete-project-title">프로젝트 삭제</h2>
         <div className="project-delete-warning" id="delete-project-warning">
           <Icon name="warning" size={18} />
-          <div>
-            <strong>이 작업은 되돌릴 수 없습니다.</strong>
-            <p>{deleteConfirmation.warning}</p>
-          </div>
+          <strong>{deleteConfirmation.warning || "이 작업은 되돌릴 수 없습니다."}</strong>
         </div>
         <p className="project-delete-copy">
           <strong>{deleteConfirmation.project.name}</strong> 프로젝트와 다음 데이터셋의 원본·라벨·학습 산출물이 모두 삭제됩니다.

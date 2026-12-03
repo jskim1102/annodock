@@ -46,7 +46,7 @@ async def test_same_stem_wins_over_stale_reference_and_uses_actual_size(tmp_path
     assert result.source_by_image == {"frame.jpg": "frame.json"}
     assert result.ir.images[0].boxes[0].points == pytest.approx([.1, .1, .9, .2, .4, .8])
     assert [(c.class_id, c.name) for c in result.ir.classes] == [(0, "object")]
-    assert len(result.issues) == 1 and "decoded dimensions used" in result.issues[0].detail
+    assert len(result.issues) == 1 and "실제 이미지 크기를 사용했습니다." in result.issues[0].detail
 
 
 @pytest.mark.parametrize(("reference", "target", "matched"), [
@@ -82,7 +82,7 @@ async def test_mixed_shape_types_reject_entire_file_once(tmp_path, label_type):
     result = await adapt(tmp_path, label_type=label_type)
     assert not result.ir.images and not result.ir.classes
     assert [issue.kind for issue in result.issues] == ["label_type_mismatch"]
-    assert "entire label file rejected" in result.issues[0].detail
+    assert "라벨 파일 전체를 제외했습니다." in result.issues[0].detail
 
 
 async def test_rectangle_extrema_and_boundary_clamping(tmp_path):
@@ -151,7 +151,7 @@ async def test_other_falsey_shape_types_remain_unsupported(tmp_path, kind):
     result = await adapt(tmp_path)
     assert len(result.ir.images[0].boxes) == 1
     assert len(result.issues) == 1
-    assert "1 unsupported LabelMe shape(s)" in result.issues[0].detail
+    assert "지원하지 않는 LabelMe 도형 1개" in result.issues[0].detail
 
 
 @pytest.mark.parametrize("reference", ["frame.jpg", "frame.png", "missing.jpg"])

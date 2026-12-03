@@ -64,6 +64,7 @@ from app.services.image_names import (
 from app.services.labels import (
     IssueData,
     ParsedBox,
+    class_catalog_issue,
     classes_for_ids,
     load_classes_with_source,
     parse_yolo_label,
@@ -133,12 +134,12 @@ def _issue(kind: str, path: str, detail: str) -> IssueData:
 def _ignored_detail(item: CollectedFile) -> str:
     suffix = Path(item.rel_path).suffix.lower()
     if item.kind == "zip" or suffix == ".zip":
-        return "nested ZIP archives are not extracted"
+        return "ZIP 안에 중첩된 ZIP 파일은 풀지 않았습니다."
     if suffix == ".json":
-        return "COCO/JSON content was not recognized as annotations"
+        return "COCO/JSON 파일에서 라벨 정보를 찾지 못했습니다."
     if suffix == ".xml":
-        return "VOC/XML content was not recognized as annotations"
-    return "not an image, YOLO label, or supported class metadata file"
+        return "VOC/XML 파일에서 라벨 정보를 찾지 못했습니다."
+    return "이미지, YOLO 라벨 또는 지원하는 클래스 정보 파일이 아니어서 제외했습니다."
 
 
 def _pair_key(item: CollectedFile) -> PairKey:
@@ -225,9 +226,8 @@ def _index_pairable_items(
                     "ignored_file",
                     label.rel_path,
                     (
-                        "duplicate YOLO label for "
-                        f"split={split or 'null'}, stem={stem}; "
-                        f"kept lexicographically first path {kept.rel_path}"
+                        f"분할 {split or 'null'}에서 파일명 {stem}의 YOLO 라벨이 중복됩니다. "
+                        f"경로 이름순으로 첫 번째인 {kept.rel_path} 파일을 사용했습니다."
                     ),
                 )
             )
@@ -322,7 +322,7 @@ async def ingest_collected(
             .where(UploadJob.id == job_id)
         )
     if durable_cursor is None:
-        raise LookupError(f"upload job {job_id} does not exist")
+        raise LookupError(f"업로드 작업을 찾을 수 없습니다 (ID {job_id}).")
     for index, phase in enumerate(initial_phases):
         await transition_job(
             session_factory,
@@ -416,14 +416,14 @@ async def ingest_collected(
                 select(UploadJob).where(UploadJob.id == job_id)
             )
             if job is None:
-                raise LookupError(f"upload job {job_id} does not exist")
+                raise LookupError(f"업로드 작업을 찾을 수 없습니다 (ID {job_id}).")
             # Catalog triggers also update sibling datasets. Serialize on the
             # project before holding any dataset row, including during planning.
             dataset = await session.scalar(
                 select(Dataset).where(Dataset.id == job.dataset_id)
             )
             if dataset is None:
-                raise LookupError(f"dataset {job.dataset_id} does not exist")
+                raise LookupError(f"데이터셋을 찾을 수 없습니다 (ID {job.dataset_id}).")
             project = await session.scalar(
                 select(Project)
                 .where(Project.id == dataset.project_id)
@@ -431,7 +431,7 @@ async def ingest_collected(
             )
             if project is None:
                 raise LookupError(
-                    f"project {dataset.project_id} does not exist"
+                    f"프로젝트를 찾을 수 없습니다 (ID {dataset.project_id})."
                 )
 
             dataset = await session.scalar(
@@ -440,7 +440,7 @@ async def ingest_collected(
                 .execution_options(populate_existing=True)
             )
             if dataset is None:
-                raise LookupError("upload dataset moved or disappeared")
+                raise LookupError("업로드 대상 데이터셋이 이동하거나 삭제되었습니다.")
 
             parts_query = select(Dataset).where(
                 Dataset.project_id == project.id,
@@ -456,7 +456,7 @@ async def ingest_collected(
             )).all())
             dataset = next((part for part in upload_parts if part.id == job.dataset_id), None)
             if dataset is None:
-                raise LookupError("upload dataset moved or disappeared")
+                raise LookupError("업로드 대상 데이터셋이 이동하거나 삭제되었습니다.")
             upload_parts.sort(key=lambda part: part.upload_part_index or 0)
 
             if dataset.upload_group_id is not None:
@@ -471,7 +471,7 @@ async def ingest_collected(
                         for part in upload_parts
                     )
                 ):
-                    raise RuntimeError("upload dataset partition metadata is invalid")
+                    raise RuntimeError("업로드 대상 데이터셋의 분할 정보가 올바르지 않습니다.")
 
             def ensure_batch_paths(
                 parts: list[Dataset],
@@ -578,7 +578,7 @@ async def ingest_collected(
                         _issue(
                             "label_without_image",
                             label.rel_path,
-                            "matching image split/stem was not found",
+                            "같은 분할에서 이름이 일치하는 이미지를 찾지 못했습니다.",
                         )
                     )
 
@@ -596,7 +596,7 @@ async def ingest_collected(
                         )
                 for source_path in sorted(rejected_adapter_sources):
                     issues.append(_issue("label_type_mismatch", source_path,
-                                         "bbox annotations in polygon project; entire label file rejected"))
+                                         "polygon 프로젝트에 bbox 라벨이 있어 라벨 파일 전체를 제외했습니다."))
             selected_sources: dict[PairKey, str] = {}
             selected_raw_boxes: dict[
                 PairKey,
@@ -639,9 +639,8 @@ async def ingest_collected(
                         "ignored_file",
                         source_path,
                         (
-                            f"{winner.upper()} won for {counts[0]} image(s); "
-                            f"{counts[1]} annotation(s) from "
-                            f"{loser.upper()} source not used"
+                            f"이미지 {counts[0]}장에는 {winner.upper()} 라벨을 우선 적용했습니다. "
+                            f"{loser.upper()} 라벨 {counts[1]}개는 제외했습니다."
                         ),
                     )
                 )
@@ -763,7 +762,7 @@ async def ingest_collected(
                     for class_id, name in project_renames.items():
                         if class_id not in project_class_by_id:
                             raise RuntimeError(
-                                f"project class {class_id} disappeared"
+                                f"프로젝트에서 클래스 ID {class_id}를 찾을 수 없습니다."
                             )
                         project_classes[class_id] = name
                         if class_id in dataset_classes:
@@ -789,30 +788,10 @@ async def ingest_collected(
                     and uploaded_name not in existing_id_by_name
                     and class_id not in resolved_conflict_ids
                 ):
-                    existing_name = existing_classes.get(class_id)
-                    count_detail = (
-                        "; uploaded class count "
-                        f"{uploaded_class_count} exceeds existing "
-                        f"{existing_class_count}"
-                        if uploaded_class_count > existing_class_count
-                        else ""
-                    )
-                    resolution = (
-                        f"existing '{existing_name}' kept; uploaded class "
-                        f"'{uploaded_name}' ignored"
-                        if existing_name is not None
-                        else f"uploaded class '{uploaded_name}' registered"
-                    )
-                    issues.append(
-                        _issue(
-                            "class_conflict",
-                            class_sources[class_id],
-                            (
-                                f"id {class_id}: {resolution}"
-                                f"{count_detail}"
-                            ),
-                        )
-                    )
+                    issues.append(class_catalog_issue(
+                        class_sources[class_id], class_id, uploaded_name, existing_classes.get(class_id),
+                        uploaded_class_count, existing_class_count,
+                    ))
 
             uploaded_id_remap = {
                 class_id: existing_id_by_name.get(name, class_id)
@@ -873,10 +852,8 @@ async def ingest_collected(
                             "duplicate_skipped",
                             image_item.rel_path,
                             (
-                                "incoming image name collision for "
-                                f"split={split or 'null'}, "
-                                f"stem={original_stem}; "
-                                f"stored as {storage_item.rel_path}"
+                                f"분할 {split or 'null'}에 이름이 {original_stem}인 이미지가 있어 "
+                                f"새 경로에 저장했습니다: {storage_item.rel_path}"
                             ),
                         )
                     )
@@ -885,7 +862,7 @@ async def ingest_collected(
                         _issue(
                             "image_without_label",
                             image_item.rel_path,
-                            "matching annotation source was not found",
+                            "이미지에 맞는 라벨 파일을 찾지 못했습니다.",
                         )
                     )
                 elif (
@@ -896,7 +873,7 @@ async def ingest_collected(
                         _issue(
                             "empty_label",
                             label_by_key[key].rel_path,
-                            "matching label file contained no annotations",
+                            "이미지에 맞는 라벨 파일에 주석이 없습니다.",
                         )
                     )
                 work_items.append(
@@ -914,7 +891,7 @@ async def ingest_collected(
             resume_cursor = int(job.ingest_cursor)
             if resume_cursor > len(work_items):
                 raise RuntimeError(
-                    f"upload job {job_id} checkpoint exceeds its image count"
+                    f"업로드 작업 {job_id}의 저장된 진행 위치가 전체 이미지 수를 초과합니다."
                 )
 
             if dataset.upload_group_id is not None:
@@ -922,13 +899,12 @@ async def ingest_collected(
                     part.image_count > 0 for part in upload_parts
                 ):
                     raise RuntimeError(
-                        "automatically partitioned datasets cannot receive "
-                        "additional uploads"
+                        "자동 분할된 데이터셋에는 새 업로드를 추가할 수 없습니다."
                     )
                 part_count = len(upload_parts)
                 if len(work_items) < part_count:
                     raise RuntimeError(
-                        "upload image count no longer matches its dataset parts"
+                        "업로드할 이미지 수가 분할된 데이터셋 수보다 적습니다."
                     )
                 base_size, larger_part_count = divmod(
                     len(work_items),
@@ -940,8 +916,7 @@ async def ingest_collected(
                 )
                 if max(partition_sizes) > settings.dataset_max_images:
                     raise RuntimeError(
-                        "configured dataset image limit is lower than the "
-                        "existing upload partition plan"
+                        f"기존 분할 계획에 데이터셋당 상한인 {settings.dataset_max_images:,}장을 넘는 부분이 있습니다."
                     )
             else:
                 partition_sizes = balanced_image_partition_sizes(
@@ -955,8 +930,7 @@ async def ingest_collected(
                         or existing_image_count != 0
                     ):
                         raise RuntimeError(
-                            "an existing dataset cannot be repartitioned during "
-                            "an upload"
+                            "업로드 중에는 기존 데이터셋을 다시 분할할 수 없습니다."
                         )
 
                     base_name = dataset.name
@@ -975,8 +949,7 @@ async def ingest_collected(
                     )
                     if conflicting_name is not None:
                         raise RuntimeError(
-                            "automatic dataset partition name already exists: "
-                            f"{conflicting_name}"
+                            f"자동 분할에 사용할 데이터셋 이름이 이미 있습니다: {conflicting_name}"
                         )
 
                     upload_group_id = uuid4()
@@ -1033,8 +1006,7 @@ async def ingest_collected(
                     settings.dataset_max_images
                 ):
                     raise RuntimeError(
-                        "upload would exceed the maximum of "
-                        f"{settings.dataset_max_images} images per dataset"
+                        f"이 업로드를 추가하면 데이터셋당 이미지 상한인 {settings.dataset_max_images:,}장을 초과합니다."
                     )
 
             partition_boundaries: list[int] = []
@@ -1058,7 +1030,8 @@ async def ingest_collected(
                 issue.kind in {"broken_image", "rejected_file"}
                 for issue in persisted_issues
             )
-            pending_global_issues = list(issues)
+            # Global issues were committed with the first image checkpoint, possibly in an older format.
+            pending_global_issues = [] if resume_cursor else list(issues)
             base_processed = len(items) - len(work_items)
             managed_upload_root = storage_root(settings.storage_dir) / "uploads"
 
@@ -1102,7 +1075,7 @@ async def ingest_collected(
                         _issue(
                             "label_without_image",
                             label.rel_path,
-                            "matching image was rejected",
+                            "연결된 이미지를 가져올 수 없어 라벨을 제외했습니다.",
                         )
                     )
                     return tuple(rejected)
@@ -1117,8 +1090,8 @@ async def ingest_collected(
                             "label_without_image",
                             source_path,
                             (
-                                f"{selected_format.upper()} annotation image "
-                                f"{work.source.rel_path} was rejected"
+                                f"{work.source.rel_path} 이미지를 가져올 수 없어 "
+                                f"{selected_format.upper()} 라벨을 제외했습니다."
                             ),
                         )
                     )
@@ -1212,7 +1185,7 @@ async def ingest_collected(
                     )
                 )
                 if any(result is None for result in results):
-                    raise RuntimeError("image preparation worker stopped early")
+                    raise RuntimeError("이미지 준비가 끝나기 전에 작업이 중단되었습니다.")
                 return [result for result in results if result is not None]
 
             def unseen_issues(
@@ -1286,9 +1259,9 @@ async def ingest_collected(
                     or current_project is None
                     or current_job is None
                 ):
-                    raise LookupError("upload checkpoint dataset disappeared")
+                    raise LookupError("업로드 진행 상태를 저장할 데이터셋을 찾을 수 없습니다.")
                 if current_job.ingest_cursor != chunk_start:
-                    raise RuntimeError("upload checkpoint changed concurrently")
+                    raise RuntimeError("다른 작업이 업로드 진행 상태를 변경했습니다.")
 
                 chunk_image_count = 0
                 chunk_annotation_count = 0
@@ -1454,8 +1427,7 @@ async def ingest_collected(
                 current_dataset.class_count += len(new_dataset_classes)
                 if current_dataset.image_count > settings.dataset_max_images:
                     raise RuntimeError(
-                        "dataset image limit was exceeded while storing an "
-                        "upload checkpoint"
+                        f"업로드 진행 상태를 저장하는 중에 데이터셋당 이미지 상한인 {settings.dataset_max_images:,}장을 초과했습니다."
                     )
                 if current_dataset.status != "ready":
                     current_dataset.status = "processing"
@@ -1537,7 +1509,7 @@ async def ingest_collected(
                 or current_job is None
                 or len(current_parts) != len(upload_parts)
             ):
-                raise LookupError("upload finalization dataset disappeared")
+                raise LookupError("업로드를 마칠 데이터셋을 찾을 수 없습니다.")
 
             final_issues = unseen_issues(pending_global_issues)
             session.add_all(
@@ -1705,7 +1677,7 @@ async def run_upload_batch_job(
                 )
             ).all()
             if len(uploads) != len(upload_ids):
-                raise LookupError("one or more upload sessions do not exist")
+                raise LookupError("요청한 업로드 세션 중 일부를 찾을 수 없습니다.")
 
         await transition_job(
             session_factory,

@@ -39,7 +39,7 @@ def _issue(kind: str, path: str, detail: str) -> IssueData:
 def _as_number(value: Any) -> float:
     number = float(value)
     if not math.isfinite(number):
-        raise ValueError("non-finite number")
+        raise ValueError("유한한 수가 아닙니다.")
     return number
 
 
@@ -50,7 +50,7 @@ def _normalized_box(
     class_id: int,
 ) -> IRBox:
     if not isinstance(bbox, list) or len(bbox) != 4:
-        raise ValueError("bbox must contain [x, y, width, height]")
+        raise ValueError("bbox는 [x, y, width, height] 형식이어야 합니다.")
     x, y, box_width, box_height = (_as_number(value) for value in bbox)
     if (
         x < 0.0
@@ -60,7 +60,7 @@ def _normalized_box(
         or x + box_width > width
         or y + box_height > height
     ):
-        raise ValueError("converted bbox is outside 0..1")
+        raise ValueError("변환한 bbox가 0~1 범위를 벗어났습니다.")
     return IRBox(
         class_id=class_id,
         cx=(x + box_width / 2.0) / width,
@@ -88,7 +88,7 @@ async def adapt_coco(
         payload = await load_json_document(item_by_path[path].abs_path)
         if not isinstance(payload, dict):
             issues.append(
-                _issue("broken_label", path, "COCO document could not be parsed")
+                _issue("broken_label", path, "COCO 문서를 읽지 못했습니다.")
             )
             continue
         if label_type == "polygon" and not any(
@@ -99,7 +99,7 @@ async def adapt_coco(
             for annotation in payload.get("annotations", [])
         ):
             issues.append(_issue("label_type_mismatch", path,
-                "COCO has no supported polygons (bbox-only, RLE or iscrowd); entire label file rejected in polygon project"))
+                "COCO 문서에 지원하는 다각형이 없어 라벨 파일 전체를 제외했습니다. bbox만 있는 라벨, RLE 및 iscrowd는 다각형 프로젝트에서 지원하지 않습니다."))
             continue
         payloads.append((path, payload))
 
@@ -108,7 +108,7 @@ async def adapt_coco(
         for category in payload.get("categories", []):
             if not isinstance(category, dict):
                 issues.append(
-                    _issue("broken_label", path, "invalid COCO category entry")
+                    _issue("broken_label", path, "COCO 클래스 항목의 형식이 올바르지 않습니다.")
                 )
                 continue
             try:
@@ -116,12 +116,12 @@ async def adapt_coco(
                 name = str(category["name"]).strip()
             except (KeyError, TypeError, ValueError):
                 issues.append(
-                    _issue("broken_label", path, "invalid COCO category entry")
+                    _issue("broken_label", path, "COCO 클래스 항목의 형식이 올바르지 않습니다.")
                 )
                 continue
             if not name:
                 issues.append(
-                    _issue("broken_label", path, "empty COCO category name")
+                    _issue("broken_label", path, "COCO 클래스 이름이 비어 있습니다.")
                 )
                 continue
             source_classes.append(SourceClass(source_id=source_id, name=name))
@@ -141,7 +141,7 @@ async def adapt_coco(
         for metadata in payload.get("images", []):
             if not isinstance(metadata, dict) or "id" not in metadata:
                 issues.append(
-                    _issue("broken_label", source_path, "invalid COCO image entry")
+                    _issue("broken_label", source_path, "COCO 이미지 항목의 형식이 올바르지 않습니다.")
                 )
                 continue
             reference = safe_image_reference(metadata.get("file_name"))
@@ -158,7 +158,7 @@ async def adapt_coco(
                         "label_without_image",
                         source_path,
                         (
-                            "COCO file_name did not match exactly one image: "
+                            "COCO의 file_name으로 이미지를 하나로 특정할 수 없습니다: "
                             f"{metadata.get('file_name')!r}"
                         ),
                     )
@@ -185,7 +185,7 @@ async def adapt_coco(
             _issue(
                 "broken_label",
                 source_by_image[rel_path],
-                f"{rel_path}: actual image dimensions unavailable: {detail}",
+                f"{rel_path}: 이미지 크기를 읽지 못했습니다: {detail}",
             )
         )
     for rel_path, actual in dimensions.items():
@@ -196,9 +196,8 @@ async def adapt_coco(
                     "broken_label",
                     source_by_image[rel_path],
                     (
-                        f"{rel_path}: metadata dimensions {declared!r} "
-                        f"differ from decoded dimensions {actual!r}; "
-                        "decoded dimensions used"
+                        f"{rel_path}: 메타데이터의 크기 {declared!r}와 실제 크기 {actual!r}가 달라 "
+                        "실제 이미지 크기를 사용했습니다."
                     ),
                 )
             )
@@ -209,7 +208,7 @@ async def adapt_coco(
         for annotation in payload.get("annotations", []):
             if not isinstance(annotation, dict):
                 issues.append(
-                    _issue("broken_label", source_path, "invalid COCO annotation")
+                    _issue("broken_label", source_path, "COCO 라벨의 형식이 올바르지 않습니다.")
                 )
                 continue
             metadata_entry = metadata_by_source_id.get(
@@ -230,34 +229,34 @@ async def adapt_coco(
                     polygon_skips["RLE"] += 1
                     continue
                 if not isinstance(segmentation, list) or not segmentation:
-                    polygon_skips["bbox-only or missing segmentation"] += 1
+                    polygon_skips["bbox만 있거나 segmentation 누락"] += 1
                     continue
                 converted = []
                 try:
                     class_id = class_id_by_source[int(annotation["category_id"])]
                     for part in segmentation:
                         if not isinstance(part, list) or len(part) < 6 or len(part) % 2:
-                            polygon_skips["invalid polygon fragment"] += 1
+                            polygon_skips["잘못된 다각형 좌표열"] += 1
                             continue
                         points = normalize_pixel_points(part, *actual)
                         try:
                             bounds = polygon_bounds(points)
                         except ValueError:
-                            polygon_skips["zero-area polygon"] += 1
+                            polygon_skips["면적이 0인 다각형"] += 1
                             continue
                         converted.append(IRBox(class_id, *bounds, points=points))
                 except (KeyError, TypeError, ValueError, OverflowError) as error:
                     # A point beyond the pixel tolerance invalidates the entire
                     # object, even if an earlier fragment was valid.
-                    polygon_skips[f"invalid polygon object ({error})"] += 1
+                    polygon_skips[f"잘못된 다각형 객체 ({error})"] += 1
                     continue
                 boxes_by_image[image_item.rel_path].extend(converted)
                 continue
             if "bbox" not in annotation:
                 detail = (
-                    "segmentation-only annotation skipped because bbox is missing"
+                    "bbox 없이 segmentation만 있는 라벨을 제외했습니다."
                     if annotation.get("segmentation")
-                    else "annotation skipped because bbox is missing"
+                    else "bbox가 없는 라벨을 제외했습니다."
                 )
                 issues.append(_issue("broken_label", source_path, detail))
                 continue
@@ -276,7 +275,7 @@ async def adapt_coco(
                         "broken_label",
                         source_path,
                         (
-                            f"annotation {annotation.get('id')!r} skipped: "
+                            f"라벨 ID {annotation.get('id')!r} 항목을 제외했습니다: "
                             f"{error}"
                         ),
                     )
@@ -284,7 +283,7 @@ async def adapt_coco(
                 continue
             boxes_by_image[image_item.rel_path].append(box)
         if polygon_skips:
-            issues.append(_issue("broken_label", source_path, "COCO polygon entries skipped: " + "; ".join(
+            issues.append(_issue("broken_label", source_path, "제외한 COCO 다각형 라벨: " + "; ".join(
                 f"{reason}: {count}" for reason, count in sorted(polygon_skips.items())
             )))
 

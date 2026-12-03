@@ -70,6 +70,6 @@ export function getImportIssueSummary(
 
   return {
     counts,
-    total: [...counts.values()].reduce((sum, count) => sum + count, 0),
+    total: [...counts].reduce((sum, [kind, count]) => kind === "class_registered" ? sum : sum + count, 0),
   };
 }

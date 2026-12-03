@@ -1,4 +1,4 @@
-import { ApiError, getAdminAccess } from "../api/client";
+import { getAdminAccess } from "../api/client";
 import { getAuthSnapshot } from "../store/auth";
 
 // The server response is the only source of truth. Keep the last menu visible
@@ -31,10 +31,7 @@ export function probeAdminAccess(): Promise<boolean> {
   }
   if (cachedAdminAccess() === null) answer = null;
 
-  const request = getAdminAccess().then(() => true, (error: unknown) => {
-    if (error instanceof ApiError && error.status === 404) return false;
-    throw error;
-  });
+  const request = getAdminAccess().then(({ admin }) => admin);
   probe = { token: accessToken, userId: user?.id, request };
   const publish = (verdict: AdminVerdict) => {
     if (probe?.request !== request) return;

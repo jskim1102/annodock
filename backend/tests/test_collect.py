@@ -163,7 +163,7 @@ def test_null_byte_relative_path_is_rejected(tmp_path: Path) -> None:
     source = tmp_path / "sample.jpg"
     source.write_bytes(b"image")
 
-    with pytest.raises(ValueError, match="unsafe relative path"):
+    with pytest.raises(ValueError, match="허용되지 않는 상대 경로"):
         collect_sources(
             [SourceFile(rel_path="sample\x00.jpg", abs_path=source)],
             ALLOWED,
@@ -180,5 +180,5 @@ def test_directory_collection_rejects_nested_symbolic_links(
     (outside / "image.jpg").write_bytes(b"image")
     (root / "linked").symlink_to(outside, target_is_directory=True)
 
-    with pytest.raises(ValueError, match="symbolic source"):
+    with pytest.raises(ValueError, match="심볼릭 링크는 업로드할 수 없습니다"):
         collect_directory(root, ALLOWED)

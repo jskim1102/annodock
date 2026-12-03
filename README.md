@@ -10,7 +10,7 @@
 준비
 
 * 하네스 공용 postgres 기동 (`harness-shared-pg` 망, DB `annodock` · `auth`).
-* auth-service 모듈이 `../../modules/auth-service` 에 있어야 함 (키 · `.env` 포함).
+* auth-service 모듈 디렉터리(기본 `../../modules/auth-service`)에 키와 `.env`가 있어야 함.
 * `.env.example` 을 `.env` 로 복사 후 값 입력 (아래 "환경변수" 참고).
 
 | 방법 | 실행 | 학습 |
@@ -44,6 +44,7 @@
 |---|---|---|
 | `BACKEND_PORT` | 필수 | 백엔드 API 포트 |
 | `FRONTEND_PORT` | 필수 | 웹 화면 포트 (브라우저 접속 주소) |
+| `AUTH_SERVICE_DIR` | 선택 | auth-service 모듈 경로 (기본 `../../modules/auth-service`) |
 | `AUTH_PORT` | 필수 | auth-service 포트 |
 | `DATABASE_URL` | 필수 | 앱 DB 주소 (공용 postgres 의 `annodock`) |
 | `TEST_DATABASE_URL` | 선택 | 시험용 DB 주소 (`annodock_test`) |

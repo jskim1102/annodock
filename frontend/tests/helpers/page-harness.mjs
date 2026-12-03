@@ -3,6 +3,12 @@ import { readFile } from "node:fs/promises";
 import ts from "typescript";
 
 const moduleUrl = (source) => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
+export class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
 export const settle = () => new Promise((resolve) => setImmediate(resolve));
 export const dataset = {
   id: 91, project_id: 31, name: "합친 데이터", status: "ready", is_merged: true,
@@ -32,6 +38,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
   const key = `__roleControls${Math.random().toString(16).slice(2)}`;
   const active = { id: 71, kind: "team", role };
   const context = {
+    ApiError,
     workspace: { active, items: [active] }, calls: [], navigated: [],
   };
   const originalWindow = globalThis.window, originalDocument = globalThis.document;
@@ -104,7 +111,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
       else if (dependency.includes("/api/")) {
         const names = bindings.replace(/[{}]/g, "").split(",").map((name) => name.trim()).filter(Boolean);
         url = moduleUrl(`const c = globalThis[${JSON.stringify(key)}];\n${names.map((name) => {
-          if (name === "ApiError") return "export class ApiError extends Error {}";
+          if (name === "ApiError") return "export const ApiError = c.ApiError;";
           if (name === "resumeUploadDatasetTarget") return "export const resumeUploadDatasetTarget = () => null;";
           if (name === "isResumableUploadError") return "export const isResumableUploadError = error => error instanceof TypeError;";
           if (name === "captureWorkspaceId") return "export const captureWorkspaceId = () => c.workspace.active.id;";

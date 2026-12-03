@@ -38,10 +38,10 @@ def _issue(kind: str, path: str, detail: str) -> IssueData:
 def _number(node: ElementTree.Element, name: str) -> float:
     text = node.findtext(name)
     if text is None:
-        raise ValueError(f"missing {name}")
+        raise ValueError(f"{name} 값이 없습니다.")
     number = float(text)
     if not math.isfinite(number):
-        raise ValueError(f"non-finite {name}")
+        raise ValueError(f"{name} 값은 유한한 수여야 합니다.")
     return number
 
 
@@ -79,7 +79,7 @@ def _normalized_box(
         or xmax > width
         or ymax > height
     ):
-        raise ValueError("converted bbox is outside 0..1")
+        raise ValueError("변환한 bbox가 0~1 범위를 벗어났습니다.")
     return IRBox(
         class_id=class_id,
         cx=(xmin + xmax) / 2.0 / width,
@@ -106,7 +106,7 @@ async def adapt_voc(
         root = await load_xml_document(item_by_path[path].abs_path)
         if root is None or root.tag != "annotation":
             issues.append(
-                _issue("broken_label", path, "VOC document could not be parsed")
+                _issue("broken_label", path, "VOC 문서를 읽지 못했습니다.")
             )
             continue
         roots.append((path, root))
@@ -144,7 +144,7 @@ async def adapt_voc(
                     "label_without_image",
                     source_path,
                     (
-                        "VOC filename did not match exactly one image: "
+                        "VOC의 filename으로 이미지를 하나로 특정할 수 없습니다: "
                         f"{root.findtext('filename')!r}"
                     ),
                 )
@@ -165,7 +165,7 @@ async def adapt_voc(
             _issue(
                 "broken_label",
                 source_by_image[rel_path],
-                f"{rel_path}: actual image dimensions unavailable: {detail}",
+                f"{rel_path}: 이미지 크기를 읽지 못했습니다: {detail}",
             )
         )
     for rel_path, actual in dimensions.items():
@@ -176,9 +176,8 @@ async def adapt_voc(
                     "broken_label",
                     source_by_image[rel_path],
                     (
-                        f"{rel_path}: metadata dimensions {declared!r} "
-                        f"differ from decoded dimensions {actual!r}; "
-                        "decoded dimensions used"
+                        f"{rel_path}: 메타데이터의 크기 {declared!r}와 실제 크기 {actual!r}가 달라 "
+                        "실제 이미지 크기를 사용했습니다."
                     ),
                 )
             )
@@ -196,7 +195,7 @@ async def adapt_voc(
                     _issue(
                         "broken_label",
                         source_path,
-                        f"object {object_index} skipped: missing name or bndbox",
+                        f"{object_index}번째 객체에 name 또는 bndbox가 없어 제외했습니다.",
                     )
                 )
                 continue
@@ -212,7 +211,7 @@ async def adapt_voc(
                     _issue(
                         "broken_label",
                         source_path,
-                        f"object {object_index} skipped: {error}",
+                        f"{object_index}번째 객체를 제외했습니다: {error}",
                     )
                 )
                 continue

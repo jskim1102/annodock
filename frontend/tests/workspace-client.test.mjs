@@ -41,13 +41,13 @@ async function harness(t, initial = {}) {
   return { h, cache, ...mod };
 }
 
-test("boot restores only a current membership and keeps storage per user", async (t) => {
+test("boot without ws selects personal even when the saved workspace is a team", async (t) => {
   const w = await harness(t, { values: new Map([["workspace:7", "202"], ["workspace:8", "999"]]) });
   await w.initializeWorkspaces(7);
-  assert.equal(w.getActiveWorkspaceId(), 202);
+  assert.equal(w.getActiveWorkspaceId(), 101);
   await w.initializeWorkspaces(8);
   assert.equal(w.getActiveWorkspaceId(), 101);
-  assert.equal(w.h.values.get("workspace:7"), "202");
+  assert.equal(w.h.values.get("workspace:7"), "101");
   assert.equal(w.h.values.get("workspace:8"), "101");
 });
 
@@ -72,7 +72,7 @@ test("switch clears blobs and quota and navigates within document to unmount Vie
   assert.equal(w.getWorkspaceKind(101), "personal");
   assert.deepEqual([w.h.clears, w.h.quota], before.map(n => n + 1));
   assert.deepEqual(w.h.paths, ["/projects?ws=202"]);
-  assert.equal(w.getWorkspaceSnapshot().message, "워크스페이스 팀 A 로 전환됨");
+  assert.equal(w.getWorkspaceSnapshot().message, "팀 A 워크스페이스로 전환됨");
   assert.equal(w.h.values.get("workspace:7"), "202");
 });
 
@@ -84,7 +84,7 @@ test("deep link revalidates membership, preserves its route, and rejects outside
   assert.equal(w.h.calls, count + 1);
   assert.equal(w.getActiveWorkspaceId(), 202);
   assert.deepEqual(w.h.paths, []);
-  assert.equal(w.getWorkspaceSnapshot().message, "워크스페이스 팀 A 로 전환됨");
+  assert.equal(w.getWorkspaceSnapshot().message, "팀 A 워크스페이스로 전환됨");
   w.h.items = [personal];
   await w.initializeWorkspaces(7, "303");
   assert.equal(w.getWorkspaceSnapshot().notFound, true);
@@ -115,6 +115,7 @@ test("known selection uses the current account's last membership list and supers
   w.h.load = () => new Promise(resolve => { finish = resolve; });
   const lookup = w.initializeWorkspaces(7, "999");
   assert.equal(w.selectKnownWorkspace(7, "202"), true);
+  assert.equal(w.getWorkspaceSnapshot().message, "팀 A 워크스페이스로 전환됨");
   assert.equal(w.h.calls, 2);
   finish([personal]);
   await lookup;
@@ -122,14 +123,15 @@ test("known selection uses the current account's last membership list and supers
   assert.equal(w.getWorkspaceSnapshot().notFound, false);
   w.h.load = () => [personal];
   await w.initializeWorkspaces(7, "999");
-  assert.equal(w.selectKnownWorkspace(7, null), false, "the last server list removed the previous selection");
+  assert.equal(w.selectKnownWorkspace(7, null), true);
+  assert.equal(w.getActiveWorkspaceId(), 101);
 });
 
 test("a dismissed switch notice stays dismissed across same-workspace menu navigation", async (t) => {
   const w = await harness(t);
   await w.initializeWorkspaces(7);
   w.switchWorkspace(202);
-  assert.equal(w.getWorkspaceSnapshot().message, "워크스페이스 팀 A 로 전환됨");
+  assert.equal(w.getWorkspaceSnapshot().message, "팀 A 워크스페이스로 전환됨");
   w.dismissWorkspaceMessage();
   await w.initializeWorkspaces(7, "202");
   assert.equal(w.getWorkspaceSnapshot().message, null);
@@ -141,7 +143,7 @@ test("a different workspace query announces once and persists its selection", as
   const w = await harness(t, { values: new Map([["workspace:7", "101"]]) });
   await w.initializeWorkspaces(7, "202");
   assert.equal(w.getActiveWorkspaceId(), 202);
-  assert.equal(w.getWorkspaceSnapshot().message, "워크스페이스 팀 A 로 전환됨");
+  assert.equal(w.getWorkspaceSnapshot().message, "팀 A 워크스페이스로 전환됨");
   assert.equal(w.h.values.get("workspace:7"), "202");
   w.dismissWorkspaceMessage();
   await w.initializeWorkspaces(7, "202");
@@ -154,7 +156,7 @@ test("same-workspace initialization preserves explicit switch and invitation not
   await w.initializeWorkspaces(7);
   w.switchWorkspace(202);
   await w.initializeWorkspaces(7, "202");
-  assert.equal(w.getWorkspaceSnapshot().message, "워크스페이스 팀 A 로 전환됨");
+  assert.equal(w.getWorkspaceSnapshot().message, "팀 A 워크스페이스로 전환됨");
   const custom = "'팀 A'으로 이동했어요";
   w.switchWorkspace(202, custom);
   await w.initializeWorkspaces(7, "202");
@@ -165,7 +167,7 @@ test("same-workspace initialization preserves explicit switch and invitation not
 
 test("a nonmember query remains 404 without changing the stored selection or announcing", async (t) => {
   const w = await harness(t, { values: new Map([["workspace:7", "202"]]) });
-  await w.initializeWorkspaces(7);
+  await w.initializeWorkspaces(7, "202");
   await w.initializeWorkspaces(7, "999");
   assert.equal(w.getWorkspaceSnapshot().notFound, true);
   assert.equal(w.getWorkspaceSnapshot().message, null);

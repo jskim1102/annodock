@@ -336,12 +336,12 @@ async def test_empty_yolo_label_is_separate_from_missing_label(
         (
             "image_without_label",
             "images/missing.jpg",
-            "matching annotation source was not found",
+            "이미지에 맞는 라벨 파일을 찾지 못했습니다.",
         ),
         (
             "empty_label",
             "labels/empty.txt",
-            "matching label file contained no annotations",
+            "이미지에 맞는 라벨 파일에 주석이 없습니다.",
         ),
     }
 
@@ -606,7 +606,7 @@ async def test_batch_zip_upload_suffixes_duplicate_image_and_label_stems(
         "images/train/repeated.jpg",
         "images/train/repeated.jpg",
     ]
-    assert [issue.detail.rsplit("stored as ", 1)[-1] for issue in duplicate_issues] == [
+    assert [issue.detail.rsplit("새 경로에 저장했습니다: ", 1)[-1] for issue in duplicate_issues] == [
         "images/train/repeated (1).jpg",
         "images/train/repeated (2).jpg",
     ]
@@ -935,7 +935,7 @@ async def test_unconsumed_files_are_reported_with_specific_reasons(
         assert "COCO/JSON" in details[
             "annotations/instances_default.json"
         ]
-        assert "nested ZIP" in details["archives/nested.zip"]
+        assert "중첩된 ZIP" in details["archives/nested.zip"]
         assert not any(
             issue.path in {
                 "images/kept.jpg",

@@ -164,8 +164,8 @@ async def test_mixed_sources_choose_yolo_then_report_displaced_sources(
             "Annotations/frame.xml",
             "annotations/instances.json",
         }
-        assert all("YOLO won" in detail for detail in displaced.values())
-        assert all("1 annotation(s)" in detail for detail in displaced.values())
+        assert all("YOLO 라벨을 우선 적용" in detail for detail in displaced.values())
+        assert all("라벨 1개는 제외" in detail for detail in displaced.values())
 
 
 async def test_pure_coco_flows_through_existing_storage_pipeline(

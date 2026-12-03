@@ -83,11 +83,11 @@ async def adapt_labelme(
             payload = {key: payload.get(key) for key in ("shapes", "imageWidth", "imageHeight", "imagePath")}
         if (not isinstance(payload, dict) or not isinstance(payload.get("shapes"), list)
                 or not isinstance(payload.get("imagePath"), str)):
-            issues.append(IssueData("broken_label", path, "invalid LabelMe document"))
+            issues.append(IssueData("broken_label", path, "LabelMe 문서 형식이 올바르지 않습니다."))
             continue
         if label_type is not None and any(isinstance(shape, dict) and _shape_type(shape) == wrong_type for shape in payload["shapes"]):
             issues.append(IssueData("label_type_mismatch", path,
-                                   f"{wrong_type} annotations in {label_type} project; entire label file rejected"))
+                                   f"{label_type} 프로젝트에 {wrong_type} 라벨이 있어 라벨 파일 전체를 제외했습니다."))
             continue
         image = same_stem_matches[path]
         if image is None:
@@ -95,10 +95,10 @@ async def adapt_labelme(
             if image is not None and image.rel_path in reserved_images:
                 image = None
         if image is None:
-            issues.append(IssueData("label_without_image", path, "LabelMe same-stem image or exact relative imagePath was not found"))
+            issues.append(IssueData("label_without_image", path, "LabelMe 파일과 이름이 같거나 imagePath의 상대 경로와 일치하는 이미지를 찾지 못했습니다."))
             continue
         if image.rel_path in source_by_image:
-            issues.append(IssueData("ignored_file", path, "another LabelMe file already supplies this image"))
+            issues.append(IssueData("ignored_file", path, "다른 LabelMe 파일에 이 이미지의 라벨이 있어 중복 파일을 제외했습니다."))
             continue
         matched[image.rel_path] = image
         source_by_image[image.rel_path] = path
@@ -107,7 +107,7 @@ async def adapt_labelme(
     dimensions, failures = await load_decoded_dimensions(list(matched.values()))
     for rel_path, error in failures.items():
         issues.append(IssueData("broken_label", source_by_image[rel_path],
-                                f"{rel_path}: actual image dimensions unavailable: {error}"))
+                                f"{rel_path}: 이미지 크기를 읽지 못했습니다: {error}"))
     shapes_by_image: dict[str, list[tuple[str, tuple[float, ...], tuple[float, ...] | None]]] = {}
     for rel_path, (width, height) in dimensions.items():
         payload = payloads[rel_path]
@@ -115,12 +115,12 @@ async def adapt_labelme(
         declared = (payload.get("imageWidth"), payload.get("imageHeight"))
         if declared != (width, height):
             issues.append(IssueData("broken_label", source_path,
-                f"{rel_path}: metadata dimensions {declared!r} differ from decoded dimensions {(width, height)!r}; decoded dimensions used"))
+                f"{rel_path}: 메타데이터의 크기 {declared!r}와 실제 크기 {(width, height)!r}가 달라 실제 이미지 크기를 사용했습니다."))
         accepted = shapes_by_image[rel_path] = []
         unsupported: Counter[str] = Counter()
         for index, shape in enumerate(payload["shapes"]):
             if not isinstance(shape, dict):
-                issues.append(IssueData("broken_label", source_path, f"shape {index}: invalid shape entry"))
+                issues.append(IssueData("broken_label", source_path, f"도형 {index}의 형식이 올바르지 않습니다."))
                 continue
             kind = _shape_type(shape)
             if kind not in ("polygon", "rectangle"):
@@ -129,10 +129,10 @@ async def adapt_labelme(
             try:
                 name = shape.get("label")
                 if not isinstance(name, str) or not name.strip():
-                    raise ValueError("empty or invalid class label")
+                    raise ValueError("클래스 이름이 비었거나 올바르지 않습니다.")
                 pairs = shape.get("points")
                 if not isinstance(pairs, list) or not all(isinstance(pair, list) and len(pair) == 2 for pair in pairs):
-                    raise ValueError("points must be coordinate pairs")
+                    raise ValueError("점은 x, y 좌표 쌍이어야 합니다.")
                 points = normalize_pixel_points([v for pair in pairs for v in pair], width, height)
                 if kind == "polygon":
                     bounds = polygon_bounds(points)
@@ -141,14 +141,14 @@ async def adapt_labelme(
                     left, right = min(points[::2]), max(points[::2])
                     top, bottom = min(points[1::2]), max(points[1::2])
                     if right == left or bottom == top:
-                        raise ValueError("rectangle must have non-zero size")
+                        raise ValueError("사각형의 너비와 높이는 0보다 커야 합니다.")
                     accepted.append((name.strip(), ((left + right) / 2, (top + bottom) / 2, right - left, bottom - top), None))
             except (TypeError, ValueError, OverflowError) as error:
-                issues.append(IssueData("broken_label", source_path, f"shape {index} skipped: {error}"))
+                issues.append(IssueData("broken_label", source_path, f"도형 {index} 항목을 제외했습니다: {error}"))
         if unsupported:
             detail = ", ".join(f"{kind}: {count}" for kind, count in sorted(unsupported.items()))
             issues.append(IssueData("broken_label", source_path,
-                                    f"{sum(unsupported.values())} unsupported LabelMe shape(s) skipped ({detail})"))
+                                    f"지원하지 않는 LabelMe 도형 {sum(unsupported.values())}개를 제외했습니다 ({detail})."))
     normalized = normalize_source_classes([
         SourceClass(None, name) for shapes in shapes_by_image.values() for name, _, _ in shapes
     ])

@@ -34,9 +34,9 @@ async def test_extension_and_magic_bytes_must_both_match(
     disallowed.write_bytes(b"MZ")
 
     assert validate_image_file(jpeg, jpeg.name, allowed) == "jpg"
-    with pytest.raises(RejectedFile, match="signature"):
+    with pytest.raises(RejectedFile, match="시그니처"):
         validate_image_file(disguised, disguised.name, allowed)
-    with pytest.raises(RejectedFile, match="extension"):
+    with pytest.raises(RejectedFile, match="확장자"):
         validate_image_file(disallowed, disallowed.name, allowed)
 
 
@@ -81,8 +81,33 @@ async def test_session_creation_enforces_size_and_file_count_limits(
         },
     )
 
+    too_large_extracted = await client.post(
+        f"/api/datasets/{dataset_id}/uploads",
+        json={
+            "filename": "large.zip", "size": 1, "chunk_size": 1, "kind": "zip",
+            "expected_extracted_size": app.state.settings.max_extracted_bytes + 1,
+        },
+    )
     assert too_large.status_code == 413
+    assert too_large.json()["detail"] == f"업로드 용량이 최대 {app.state.settings.max_zip_bytes:,}바이트를 초과합니다."
     assert too_many.status_code == 413
+    assert too_many.json()["detail"] == f"업로드 파일 수가 최대 {app.state.settings.max_file_count:,}개를 초과합니다."
+    assert too_large_extracted.status_code == 413
+    assert too_large_extracted.json()["detail"] == (
+        f"압축 해제 후 예상 크기가 최대 {app.state.settings.max_extracted_bytes:,}바이트를 초과합니다."
+    )
+
+
+async def test_chunk_batch_reports_multipart_errors_in_korean(client: httpx.AsyncClient) -> None:
+    dataset_id = await create_dataset(client)
+    url = f"/api/datasets/{dataset_id}/uploads/chunks/batch"
+    missing_boundary = await client.post(url, headers={"Content-Type": "multipart/form-data"}, content=b"")
+    duplicate_metadata = await client.post(url, files=[("metadata", (None, "{}"))] * 2)
+
+    assert missing_boundary.status_code == 400
+    assert "경계 문자열" in missing_boundary.json()["detail"]
+    assert duplicate_metadata.status_code == 413
+    assert "메타데이터 필드를 1개까지" in duplicate_metadata.json()["detail"]
 
 
 async def test_session_creation_rejects_insufficient_disk_before_writing(
@@ -210,4 +235,5 @@ async def test_upload_filename_rejects_null_bytes_with_422(
     )
 
     assert response.status_code == 422
+    assert "파일 이름에 널 문자를 사용할 수 없습니다." in response.json()["detail"][0]["msg"]
     assert (await client.get("/api/health")).status_code == 200

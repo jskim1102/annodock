@@ -83,6 +83,25 @@ async def test_team_creation_initializes_owner_and_free_quota_and_default_limit(
     assert detail["code"] == "team_limit_reached" and detail["limit"] == 2
 
 
+async def test_team_creation_stops_when_personal_workspace_was_deleted(client, app, auth_headers, monkeypatch):
+    user_id = USERS["owner"]
+    personal = Workspace(kind="personal", name="개인", created_by=user_id)
+    async with app.state.session_factory() as session:
+        session.add(personal)
+        await session.flush()
+        await session.delete(personal)
+        await session.commit()
+    monkeypatch.setattr("app.services.workspaces.ensure_personal_workspace", AsyncMock(return_value=personal))
+
+    response = await client.post("/api/workspaces", headers=auth_headers(user_id), json={"name": _name()})
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "계정 상태가 바뀌어 팀을 만들지 못했어요. 다시 시도해 주세요."
+    async with app.state.session_factory() as session:
+        assert await session.scalar(select(Workspace.id).where(Workspace.created_by == user_id)) is None
+        assert await session.scalar(select(WorkspaceMember.user_id).where(WorkspaceMember.user_id == user_id)) is None
+
+
 @pytest.mark.parametrize("role,expected", [("viewer", 403), ("editor", 403), ("admin", 200), ("owner", 200)])
 async def test_rename_uses_path_scope_and_requires_admin(client, app, auth_headers, role, expected):
     team_id = await _team(app)

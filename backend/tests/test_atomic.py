@@ -256,7 +256,7 @@ async def test_merge_suffixes_existing_stem_and_preserves_edits(
         ]
         assert len(duplicate_issues) == 1
         assert duplicate_issues[0].path == "replacement/same.jpg"
-        assert "stored as replacement/same (1).jpg" in duplicate_issues[0].detail
+        assert "새 경로에 저장했습니다: replacement/same (1).jpg" in duplicate_issues[0].detail
 
 
 async def test_completed_zip_job_removes_temporary_upload_files(

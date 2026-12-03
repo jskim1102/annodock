@@ -47,7 +47,7 @@ def _relative_member(info: zipfile.ZipInfo) -> PurePosixPath:
         or ".." in path.parts
         or "\x00" in normalized
     ):
-        raise ZipSafetyError(info.filename, "unsafe archive path")
+        raise ZipSafetyError(info.filename, "ZIP 내부 경로가 안전하지 않습니다.")
     return path
 
 
@@ -76,12 +76,12 @@ def _validated_members(
             if file_count > limits.max_file_count:
                 raise ZipSafetyError(
                     info.filename,
-                    "archive file-count limit exceeded",
+                    "ZIP의 파일 수가 제한을 초과했습니다.",
                 )
             if total_size > limits.max_extracted_bytes:
                 raise ZipSafetyError(
                     info.filename,
-                    "archive extracted-size limit exceeded",
+                    "ZIP 압축 해제 용량이 제한을 초과했습니다.",
                 )
             if (
                 member_ratio > limits.max_compression_ratio
@@ -89,7 +89,7 @@ def _validated_members(
             ):
                 raise ZipSafetyError(
                     info.filename,
-                    "archive compression ratio exceeded",
+                    "ZIP 압축률이 제한을 초과했습니다.",
                 )
 
         try:
@@ -102,14 +102,14 @@ def _validated_members(
                 ZipIssue(
                     kind="rejected_file",
                     path=info.filename,
-                    detail="symbolic links are not allowed",
+                    detail="심볼릭 링크 파일은 가져올 수 없습니다.",
                 )
             )
             continue
         if info.is_dir():
             continue
         if info.flag_bits & 0x1:
-            raise ZipSafetyError(info.filename, "encrypted files are not allowed")
+            raise ZipSafetyError(info.filename, "암호화된 ZIP 파일은 가져올 수 없습니다.")
         validated.append((info, relative))
     return validated
 
@@ -126,7 +126,7 @@ def safe_extract_zip(
     destination = destination.resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
-        raise ZipSafetyError(str(destination), "extraction destination exists")
+        raise ZipSafetyError(str(destination), "압축 해제 대상 경로가 이미 존재합니다.")
 
     staging = Path(
         tempfile.mkdtemp(
@@ -151,7 +151,7 @@ def safe_extract_zip(
                         if extracted_size > limits.max_extracted_bytes:
                             raise ZipSafetyError(
                                 info.filename,
-                                "archive extracted-size limit exceeded",
+                                "ZIP 압축 해제 용량이 제한을 초과했습니다.",
                             )
                         output.write(chunk)
                 written_relative.append(relative)
@@ -162,7 +162,7 @@ def safe_extract_zip(
             raise
         raise ZipSafetyError(
             current_path,
-            f"invalid zip archive: {error}",
+            f"ZIP 파일을 읽을 수 없습니다: {error}",
         ) from error
 
     return [destination.joinpath(*relative.parts) for relative in written_relative]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -18,6 +19,7 @@ from app.services.class_resolution import (
     validate_class_resolutions,
 )
 from app.services.jobs import enqueue_upload_batch_job
+from app.services.labels import class_catalog_issue
 
 
 router = APIRouter(tags=["jobs"])
@@ -93,10 +95,28 @@ class IssueResponse(BaseModel):
         "duplicate_skipped",
         "ignored_file",
         "class_conflict",
+        "class_registered",
         "upload_lock_retry",
     ]
     path: str
     detail: str
+
+    @classmethod
+    def from_row(cls, row: ImportIssue) -> IssueResponse:
+        # Older uploads recorded new classes and ignored names under the same kind.
+        if row.kind == "class_conflict":
+            legacy = re.fullmatch(
+                r"id (\d+): (?:uploaded class '(.*)' registered|existing '(.*)' kept; uploaded class '(.*)' ignored)"
+                r"(?:; uploaded class count (\d+) exceeds existing (\d+))?", row.detail, re.DOTALL,
+            )
+            if legacy:
+                class_id, registered, existing, ignored, uploaded_count, existing_count = legacy.groups()
+                issue = class_catalog_issue(
+                    row.path, int(class_id), ignored if registered is None else registered, existing,
+                    int(uploaded_count or 0), int(existing_count or 0),
+                )
+                return cls(kind=issue.kind, path=issue.path, detail=issue.detail)
+        return cls(kind=row.kind, path=row.path, detail=row.detail)
 
 
 class IssuePage(BaseModel):
@@ -314,13 +334,6 @@ async def get_issues(
         )
     ).all()
     return IssuePage(
-        items=[
-            IssueResponse(
-                kind=row.kind,
-                path=row.path,
-                detail=row.detail,
-            )
-            for row in rows
-        ],
+        items=[IssueResponse.from_row(row) for row in rows],
         total=total or 0,
     )

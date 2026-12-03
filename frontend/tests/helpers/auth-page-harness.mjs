@@ -40,6 +40,8 @@ function loadAuthPages(boundaries) {
     pages: load(new URL("pages/AuthPages.tsx", source)),
     store: load(new URL("store/auth.ts", source)),
     navigation: load(new URL("navigation.ts", source)),
+    workspace: load(new URL("store/workspace.ts", source)),
+    client: load(new URL("api/client.ts", source)),
   };
 }
 
@@ -70,7 +72,7 @@ export async function harness(t, path, handle) {
       removeItem: (key) => local.delete(key),
     },
     setTimeout: (...args) => setTimeout(...args), clearTimeout: (id) => clearTimeout(id),
-    addEventListener() {},
+    addEventListener() {}, dispatchEvent() { return true; },
   };
   h.visit(path);
   globalThis.FormData = class {
@@ -85,7 +87,7 @@ export async function harness(t, path, handle) {
     if (url === "/auth/signup") return response(member, 201);
     if (url === "/auth/me") return response({ ...member, identities: ["local"] });
     if (url === "/auth/login" || url === "/auth/oauth/exchange") return response(tokens);
-    if (url === "/api/admin/access") return response({ detail: "Not Found" }, 404);
+    if (url === "/api/admin/access") return response({ admin: false });
     unexpected.push(url);
     throw new Error("unexpected request " + url);
   };
@@ -110,11 +112,11 @@ export async function harness(t, path, handle) {
     },
   };
   const jsx = (type, props, key) => ({ type, props, key });
-  const { pages, store, navigation } = loadAuthPages({
+  const { pages, store, navigation, workspace, client } = loadAuthPages({
     react: hooks, "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" },
     "../theme": { useTheme: () => ({ theme: "light" }) }, "../components/AppShell": { Brand: () => null },
   });
-  Object.assign(h, { store, navigation });
+  Object.assign(h, { store, navigation, workspace, client });
   h.unmount = () => {
     for (const slots of frames.values()) slots.forEach((slot) => slot?.cleanup?.());
     frames.clear();

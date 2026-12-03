@@ -103,7 +103,7 @@ async def test_labelme_loses_to_existing_formats_with_notice(client, app, winner
     assert len(boxes) == 1
     assert boxes[0].w == pytest.approx(.8 if winner == 'coco' else .2)
     displaced = [i for i in issues if i['kind'] == 'ignored_file' and i['path'].endswith('frame.json')]
-    assert len(displaced) == 1 and f'{winner.upper()} won' in displaced[0]['detail']
+    assert len(displaced) == 1 and f'{winner.upper()} 라벨을 우선 적용' in displaced[0]['detail']
     assert 'LABELME' in displaced[0]['detail']
 
 

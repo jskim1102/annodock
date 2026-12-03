@@ -84,7 +84,7 @@ def test_symbolic_link_member_is_rejected(tmp_path: Path) -> None:
         "images/train/valid.jpg"
     ]
     assert [(issue.path, issue.detail) for issue in issues] == [
-        ("images/train/link.jpg", "symbolic links are not allowed")
+        ("images/train/link.jpg", "심볼릭 링크 파일은 가져올 수 없습니다.")
     ]
 
 @pytest.mark.parametrize(

@@ -39,6 +39,21 @@ class IssueData:
     detail: str
 
 
+def class_catalog_issue(
+    path: str, class_id: int, uploaded_name: str, existing_name: str | None,
+    uploaded_count: int, existing_count: int,
+) -> IssueData:
+    if existing_name is None:
+        kind = "class_registered"
+        detail = f"ID {class_id}: '{uploaded_name}' 클래스를 새로 등록했습니다."
+    else:
+        kind = "class_conflict"
+        detail = f"ID {class_id}: '{existing_name}' 클래스를 유지하고 업로드한 '{uploaded_name}' 클래스는 제외했습니다."
+    if uploaded_count > existing_count:
+        detail += f" 업로드한 클래스는 {uploaded_count}개로 기존 {existing_count}개보다 많습니다."
+    return IssueData(kind, path, detail)
+
+
 @dataclass(frozen=True)
 class ParsedLabel:
     boxes: list[ParsedBox]
@@ -59,7 +74,7 @@ def _broken(path: str, line_number: int, reason: str) -> IssueData:
     return IssueData(
         kind="broken_label",
         path=path,
-        detail=f"line {line_number}: {reason}",
+        detail=f"{line_number}행: {reason}",
     )
 
 
@@ -82,34 +97,34 @@ def parse_yolo_label(
         tokens = line.split()
         is_polygon = len(tokens) >= 7 and len(tokens) % 2 == 1
         if len(tokens) != 5 and not is_polygon:
-            issues.append(_broken(issue_path, line_number, "expected 5 box tokens or class plus at least 3 point pairs"))
+            issues.append(_broken(issue_path, line_number, "박스는 클래스 ID와 좌표 4개, 다각형은 클래스 ID와 꼭짓점 3개 이상이 필요합니다."))
             continue
         actual_type = "polygon" if is_polygon else "bbox"
         if label_type is not None and label_type != actual_type:
             issues.append(IssueData(
                 "label_type_mismatch", issue_path,
-                f"line {line_number}: {actual_type} label in {label_type} project; entire label file rejected",
+                f"{line_number}행: {label_type} 프로젝트에 {actual_type} 라벨이 있어 라벨 파일 전체를 제외했습니다.",
             ))
             return ParsedLabel(boxes=[], issues=issues)
         try:
             class_id = int(tokens[0])
             values = tuple(float(token) for token in tokens[1:])
         except ValueError:
-            issues.append(_broken(issue_path, line_number, "invalid number"))
+            issues.append(_broken(issue_path, line_number, "숫자를 읽을 수 없습니다."))
             continue
         if class_id < 0:
-            issues.append(_broken(issue_path, line_number, "negative class id"))
+            issues.append(_broken(issue_path, line_number, "클래스 ID가 음수입니다."))
             continue
         if not all(math.isfinite(value) for value in values):
-            issues.append(_broken(issue_path, line_number, "non-finite coordinate"))
+            issues.append(_broken(issue_path, line_number, "좌표는 유한한 수여야 합니다."))
             continue
         if not all(0.0 <= value <= 1.0 for value in values):
             issues.append(
-                _broken(issue_path, line_number, "coordinate outside 0..1")
+                _broken(issue_path, line_number, "좌표가 0~1 범위를 벗어났습니다.")
             )
             continue
         if known_classes is not None and class_id not in known_classes:
-            issues.append(_broken(issue_path, line_number, "unknown class id"))
+            issues.append(_broken(issue_path, line_number, "등록되지 않은 클래스 ID입니다."))
             continue
         if is_polygon:
             try:
@@ -149,11 +164,11 @@ def _classes_from_yaml(path: Path) -> dict[int, str]:
         try:
             classes = {int(key): str(value) for key, value in names.items()}
         except (TypeError, ValueError) as error:
-            raise ClassFileError(f"{path.name} has invalid class ids") from error
+            raise ClassFileError(f"{path.name}의 클래스 ID는 정수여야 합니다.") from error
         if any(class_id < 0 for class_id in classes):
-            raise ClassFileError(f"{path.name} has negative class ids")
+            raise ClassFileError(f"{path.name}에 음수인 클래스 ID가 있습니다.")
         return dict(sorted(classes.items()))
-    raise ClassFileError(f"{path.name} names must be a list or mapping")
+    raise ClassFileError(f"{path.name}의 names 항목은 목록이거나 클래스 ID와 이름의 대응표여야 합니다.")
 
 
 def _class_file_priority(item: CollectedFile) -> int | None:

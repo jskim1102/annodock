@@ -136,7 +136,7 @@ async def test_mismatch_stops_at_first_wrong_line_and_discards_earlier_shapes(tm
     assert len(parsed.issues) == 1
     assert parsed.issues[0].kind == "label_type_mismatch"
     assert parsed.issues[0].path == "labels/mixed.txt"
-    assert parsed.issues[0].detail.startswith("line 2:")
+    assert parsed.issues[0].detail.startswith("2행:")
 
 
 async def test_upload_reports_degenerate_lines_and_preserves_valid_polygons(client, app, tmp_path):
@@ -162,7 +162,8 @@ async def test_upload_reports_degenerate_lines_and_preserves_valid_polygons(clie
     issues = response.json()["items"]
     assert len(issues) == len(DEGENERATE_POINTS)
     assert all(issue["kind"] == "broken_label" and issue["path"] == "labels/shapes.txt" for issue in issues)
-    assert [int(issue["detail"].split(":")[0].split()[1]) for issue in issues] == list(range(2, 2 + len(DEGENERATE_POINTS)))
+    for line_number, issue in enumerate(issues, start=2):
+        assert issue["detail"].startswith(f"{line_number}행:")
     async with app.state.session_factory() as session:
         rows = (await session.scalars(select(Annotation).join(Image).where(Image.dataset_id == data["id"]))).all()
         assert len(rows) == 2
@@ -198,7 +199,7 @@ async def test_upload_rejects_mismatched_file_and_continues_others(client, app, 
     mismatches = [issue for issue in response.json()["items"] if issue["kind"] == "label_type_mismatch"]
     assert len(mismatches) == 1
     assert mismatches[0]["path"] == "labels/mixed.txt"
-    assert "entire label file rejected" in mismatches[0]["detail"]
+    assert "라벨 파일 전체를 제외했습니다." in mismatches[0]["detail"]
 
 
 async def test_project_merge_rejects_mixed_types_before_changes(client, app):

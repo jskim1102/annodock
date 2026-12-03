@@ -1,7 +1,7 @@
 import { useWorkspace } from "../store/workspace";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { imageResourceUrl, invalidateStorageQuotaCache } from "../api/client";
+import { ApiError, imageResourceUrl, invalidateStorageQuotaCache } from "../api/client";
 import {
   cancelRun,
   deleteRunArtifacts,
@@ -19,6 +19,7 @@ import { AppShell, BreadcrumbLink } from "../components/AppShell";
 import { AuthenticatedImage } from "../components/AuthenticatedImage";
 import { Icon } from "../components/Icon";
 import { SelectMenu } from "../components/SelectMenu";
+import { appHref, followAppLink } from "../navigation";
 import { downloadArtifact } from "../utils/download";
 import {
   formatMetricValue,
@@ -251,7 +252,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
   const [run, setRun] = useState<RunDetail | null>(null);
   const [metrics, setMetrics] = useState<RunMetric[]>([]);
   const [log, setLog] = useState("");
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | 404 | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -312,6 +313,10 @@ export function RunDetailPage({ runId }: { runId: number }) {
         observedRunStateRef.current = nextState;
         setRun(runResult.value);
         lastKnownActive = ACTIVE_STATES.has(nextState);
+      } else if (runResult.reason instanceof ApiError && runResult.reason.status === 404) {
+        setRun(null);
+        setLoadError(404);
+        return;
       } else {
         errors.push(errorMessage(runResult.reason, "run 정보를 불러오지 못했습니다."));
       }
@@ -434,6 +439,15 @@ export function RunDetailPage({ runId }: { runId: number }) {
       if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
     };
   }, [canInfer, runId, selectedInferenceImage]);
+
+  if (loadError === 404) {
+    return (
+      <main className="not-found">
+        <h1>학습 run을 찾을 수 없습니다.</h1>
+        <a onClick={followAppLink} href={appHref("/runs")}>AI 학습 목록으로 돌아가기</a>
+      </main>
+    );
+  }
 
   const progress = run && run.epochs > 0
     ? Math.min(100, Math.max(0, Math.round(run.epoch / run.epochs * 100)))

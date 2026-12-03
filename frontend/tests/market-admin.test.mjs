@@ -221,8 +221,8 @@ test('three tabs show counts and current folder figures, not the previous added 
  assert.match(textOf(sheet(h)),/277장 · 다각형 742개 · 빈 라벨 2장/);
  assert.equal(h.context.calls.some(([name])=>['getAdminOverview','getAdminUsers','getAdminWorkspaces'].includes(name)),false);
 });
-for(const denied of ['null','404'])test(`admin verdict ${denied} hides the market and performs no catalog calls`,async t=>{
- const h=await market(t,{probeAdminAccess:c=>{if(denied==='404')throw new c.ApiError(404,'Not Found');return null;}});
+test('a false admin verdict hides the market and performs no catalog calls',async t=>{
+ const h=await market(t,{probeAdminAccess:()=>false});
  assert.match(h.text(),/페이지를 찾을 수 없습니다/);assert.equal(h.find(n=>n.type==='app-shell'),undefined);assert.equal(h.context.calls.some(([n])=>n==='getAdminMarketSources'),false);
 });
 test('late access verdict never updates an unmounted page',async t=>{const d=deferred();const h=await market(t,{probeAdminAccess:()=>d.promise});assert.equal(h.render(),null);h.unmount();d.resolve(overview);await h.flush();assert.equal(h.context.updatesAfterUnmount,0);});

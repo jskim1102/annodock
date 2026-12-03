@@ -50,7 +50,11 @@ test("dataset rows expose a confirmed delete flow backed by the dataset DELETE A
 
 test("non-empty project deletion requires a destructive confirmation dialog", () => {
   assert.match(projectsPage, /requires_confirmation/);
-  assert.match(projectsPage, /되돌릴 수 없습니다/);
+  assert.match(projectsPage, /aria-describedby="delete-project-warning"/);
+  assert.match(
+    projectsPage,
+    /id="delete-project-warning">\s*<Icon[^>]*\/>\s*<strong>\{deleteConfirmation\.warning \|\| "이 작업은 되돌릴 수 없습니다\."\}<\/strong>\s*<\/div>/,
+  );
   assert.match(projectsPage, /deleteConfirmation\.datasets\.map/);
   assert.match(projectsPage, /aria-modal="true"/);
 });

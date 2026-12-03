@@ -164,7 +164,7 @@ for (const afterTimer of [false, true]) {
     h.render();
     if (afterTimer) t.mock.timers.tick(1200);
     h.unmount();
-    finish(response({ detail: "Not Found" }, 404));
+    finish(response({ admin: false }));
     t.mock.timers.tick(1200);
     await settle();
     assert.deepEqual(urls(h), afterTimer ? [verify, "/api/admin/access"] : [verify]);

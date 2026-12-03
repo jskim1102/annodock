@@ -131,14 +131,20 @@ def fake_directory(monkeypatch):
 async def test_non_admin_gets_bare_404(client: httpx.AsyncClient, fake_directory):
     # Identical body to Starlette's genuine no-route 404 — one request to a
     # real admin path and one to a fake path must be indistinguishable.
-    for path in ("/api/admin/access", "/api/admin/overview", "/api/admin/users", "/api/admin/zzz"):
+    for path in ("/api/admin/overview", "/api/admin/users", "/api/admin/zzz"):
         response = await client.get(path)
         assert response.status_code == 404
         assert response.json() == {"detail": "Not Found"}
 
 
-async def test_access_reads_only_admin_grant(app, client, monkeypatch):
-    await _seed(app, admin_ids=[1], usage={})
+async def test_access_requires_login(app):
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as guest:
+        assert (await guest.get("/api/admin/access")).status_code == 401
+
+
+@pytest.mark.parametrize("granted", [False, True])
+async def test_access_reads_only_admin_grant(app, client, monkeypatch, granted):
+    await _seed(app, admin_ids=[1] if granted else [], usage={})
     monkeypatch.setattr("app.services.admin._engine_for", lambda _: pytest.fail("read auth database"))
     statements = []
     engine = app.state.engine.sync_engine
@@ -149,8 +155,8 @@ async def test_access_reads_only_admin_grant(app, client, monkeypatch):
         response = await client.get("/api/admin/access")
     finally:
         event.remove(engine, "before_cursor_execute", record)
-    assert response.status_code == 204
-    assert response.content == b""
+    assert response.status_code == 200
+    assert response.json() == {"admin": granted}
     assert len(statements) == 1 and "admin_users" in statements[0]
 
 

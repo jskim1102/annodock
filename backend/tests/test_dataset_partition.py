@@ -8,7 +8,7 @@ import pytest
 from PIL import Image as PillowImage
 from sqlalchemy import select
 
-from app.models import Dataset, Image, UploadJob
+from app.models import Dataset, Image, ImportIssue, UploadJob
 from app.services.collect import CollectedFile
 from app.services.dataset_partition import (
     balanced_image_partition_sizes,
@@ -299,7 +299,7 @@ async def test_existing_dataset_cannot_exceed_the_server_image_limit(
 
     extra_path = tmp_path / "extra.jpg"
     _make_jpeg(extra_path, (200, 80, 40))
-    with pytest.raises(RuntimeError, match="maximum of 3 images"):
+    with pytest.raises(RuntimeError, match="데이터셋당 이미지 상한인 3장") as error:
         await ingest_collected(
             settings,
             app.state.session_factory,
@@ -314,3 +314,7 @@ async def test_existing_dataset_cannot_exceed_the_server_image_limit(
         assert dataset.image_count == 3
         assert dataset.status == "ready"
         assert failed_job is not None and failed_job.state == "failed"
+        detail = await session.scalar(select(ImportIssue.detail).where(
+            ImportIssue.job_id == next_job_id, ImportIssue.kind == "rejected_file",
+        ))
+        assert detail == str(error.value)

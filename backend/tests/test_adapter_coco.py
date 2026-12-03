@@ -114,9 +114,9 @@ async def test_coco_adapter_uses_decoded_dimensions_and_reports_skips(
         "broken_label",
         "broken_label",
     ]
-    assert any("metadata dimensions" in issue.detail for issue in result.issues)
-    assert any("segmentation-only" in issue.detail for issue in result.issues)
-    assert any("outside 0..1" in issue.detail for issue in result.issues)
+    assert any("메타데이터의 크기" in issue.detail for issue in result.issues)
+    assert any("segmentation만 있는" in issue.detail for issue in result.issues)
+    assert any("0~1 범위를 벗어났습니다." in issue.detail for issue in result.issues)
 
 
 async def test_coco_adapter_reports_missing_image_reference(

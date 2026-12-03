@@ -68,7 +68,7 @@ class UploadCreate(BaseModel):
     @classmethod
     def reject_null_filename(cls, value: str) -> str:
         if "\x00" in value:
-            raise ValueError("filename must not contain null bytes")
+            raise ValueError("파일 이름에 널 문자를 사용할 수 없습니다.")
         return value
 
 
@@ -114,7 +114,7 @@ class UploadBatchPreflight(BaseModel):
     @model_validator(mode="after")
     def validate_sizes(self) -> "UploadBatchPreflight":
         if self.largest_file_size > self.total_size:
-            raise ValueError("largest_file_size must not exceed total_size")
+            raise ValueError("가장 큰 파일의 크기가 전체 업로드 크기를 초과합니다.")
         return self
 
 
@@ -204,8 +204,15 @@ async def _parse_chunk_batch(
             detail="청크 배치 본문이 허용 크기를 초과했습니다.",
         ) from error
     except MultiPartException as error:
-        status_code = 413 if "Too many" in str(error) else 400
-        raise HTTPException(status_code=status_code, detail=str(error)) from error
+        if "Too many" in str(error):
+            raise HTTPException(
+                status_code=413,
+                detail=f"청크 배치에는 파일을 최대 {MAX_CHUNK_BATCH_FILES}개, 메타데이터 필드를 1개까지 보낼 수 있습니다.",
+            ) from error
+        raise HTTPException(
+            status_code=400,
+            detail="청크 배치의 multipart 형식이 올바르지 않습니다. 경계 문자열, 필드 이름과 메타데이터 크기를 확인해 주세요.",
+        ) from error
 
     try:
         entries = form.multi_items()

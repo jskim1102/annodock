@@ -30,8 +30,10 @@ test("projects render as expandable cards with metadata and header actions", () 
   assert.match(headerMarkup, /project\.dataset_count\.toLocaleString\(\)/);
   assert.match(headerMarkup, /이미지/);
   assert.match(headerMarkup, /project\.image_count\.toLocaleString\(\)/);
-  assert.match(headerMarkup, /클래스/);
-  assert.match(headerMarkup, /project\.class_count\.toLocaleString\(\)/);
+  assert.match(
+    headerMarkup,
+    /클래스 \{project\.class_count\.toLocaleString\(\)\}<\/span>\s*<span aria-hidden="true">·<\/span>\s*<span>\{project\.label_type/,
+  );
   assert.match(headerMarkup, /생성/);
   assert.match(headerMarkup, /dateLabel\(project\.created_at\)/);
   assert.match(headerMarkup, /AI 학습[\s\S]*병합[\s\S]*데이터셋/);

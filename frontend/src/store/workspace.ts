@@ -64,6 +64,11 @@ export function dismissWorkspaceMessage(): void { publish({ ...snapshot, message
 function persist(active: WorkspaceRow, userId: number) {
   writeStoredString(`workspace:${userId}`, String(active.id));
 }
+
+function workspaceSwitchMessage(name: string): string {
+  return `${name} 워크스페이스로 전환됨`;
+}
+
 function workspaceId(value: string): number | null {
   if (!/^[1-9]\d*$/.test(value)) return null;
   const id = Number(value);
@@ -71,7 +76,7 @@ function workspaceId(value: string): number | null {
 }
 
 /** Revalidate deep links against the server before mounting a scoped page. */
-export async function initializeWorkspaces(userId: number, requestedId?: string | null): Promise<void> {
+export async function initializeWorkspaces(userId: number, requestedId?: string | null, preferredId?: number): Promise<void> {
   const version = ++generation;
   const sameUser = snapshot.userId === userId;
   publish({ ...(sameUser ? snapshot : EMPTY), userId, status: "loading", notFound: false, error: null });
@@ -85,16 +90,16 @@ export async function initializeWorkspaces(userId: number, requestedId?: string 
       publish({ ...snapshot, items, status: "ready", notFound: true });
       return;
     }
-    const stored = readStoredString(`workspace:${userId}`);
     const active = selected
-      ?? items.find((item) => item.id === snapshot.active?.id)
-      ?? items.find((item) => String(item.id) === stored)
+      ?? items.find((item) => item.id === preferredId)
       ?? items.find((item) => item.kind === "personal");
     if (!active) throw new Error("워크스페이스를 불러오지 못했어요. 다시 시도해 주세요.");
+    // The saved ID only suppresses duplicate switch notices across a full reload.
+    const announce = selected && String(selected.id) !== readStoredString(`workspace:${userId}`);
     persist(active, userId);
     publish({ ...snapshot, items, active, status: "ready", notFound: false,
-      message: selected && String(selected.id) !== stored
-        ? `워크스페이스 ${selected.name} 로 전환됨` : snapshot.message });
+      message: announce
+        ? workspaceSwitchMessage(selected.name) : snapshot.message });
   } catch (error: unknown) {
     if (version !== generation) return;
     publish({ ...snapshot, status: "error", error: error instanceof Error ? error.message : "워크스페이스를 불러오지 못했어요." });
@@ -102,7 +107,7 @@ export async function initializeWorkspaces(userId: number, requestedId?: string 
 }
 
 export async function reloadWorkspaces(): Promise<void> {
-  if (snapshot.userId !== null) await initializeWorkspaces(snapshot.userId);
+  if (snapshot.userId !== null) await initializeWorkspaces(snapshot.userId, null, snapshot.active?.id);
   if (snapshot.status === "error") throw new Error(snapshot.error ?? "워크스페이스를 불러오지 못했어요.");
 }
 
@@ -115,12 +120,12 @@ function activateWorkspace(active: WorkspaceRow, userId: number, message: string
 /** A validated membership from this account can be used before the next paint. */
 export function selectKnownWorkspace(userId: number, requestedId: string | null): boolean {
   if (snapshot.userId !== userId) return false;
-  const id = requestedId === null ? snapshot.active?.id : workspaceId(requestedId);
-  const active = snapshot.items.find(item => item.id === id);
+  const id = requestedId === null ? null : workspaceId(requestedId);
+  const active = snapshot.items.find(item => requestedId === null ? item.kind === "personal" : item.id === id);
   if (!active) return false;
   if (active.id !== snapshot.active?.id || snapshot.notFound || snapshot.status !== "ready") {
     activateWorkspace(active, userId, active.id === snapshot.active?.id
-      ? snapshot.message : `워크스페이스 ${active.name} 로 전환됨`);
+      ? snapshot.message : workspaceSwitchMessage(active.name));
   }
   return true;
 }
@@ -152,5 +157,5 @@ export function switchWorkspace(id: number, message?: string): void {
   const active = snapshot.items.find((item) => item.id === id);
   if (!active || snapshot.userId === null) return;
   if (!navigateWithinApp(`/projects?ws=${active.id}`)) return;
-  activateWorkspace(active, snapshot.userId, message ?? `워크스페이스 ${active.name} 로 전환됨`);
+  activateWorkspace(active, snapshot.userId, message ?? workspaceSwitchMessage(active.name));
 }

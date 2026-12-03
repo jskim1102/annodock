@@ -81,6 +81,7 @@ const ISSUE_LABELS: Record<IssueKind, string> = {
   duplicate_skipped: "중복 이미지",
   ignored_file: "사용하지 않은 파일",
   class_conflict: "클래스 오류",
+  class_registered: "새 클래스 등록 안내",
   rejected_file: "거부된 파일",
   upload_lock_retry: "잠금 충돌로 재시도",
 };

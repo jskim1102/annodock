@@ -254,7 +254,7 @@ async def test_duplicate_image_stems_are_renamed_stored_and_counted(
     ]
     assert len(collision_issues) == 1
     assert collision_issues[0].path == "camera_b/train/0001.png"
-    assert "stored as camera_b/train/0001 (1).png" in collision_issues[0].detail
+    assert "새 경로에 저장했습니다: camera_b/train/0001 (1).png" in collision_issues[0].detail
 
 
 async def test_flat_cvat_layout_still_pairs_image_and_label(
