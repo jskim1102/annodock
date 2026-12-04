@@ -8,9 +8,10 @@ import shutil
 import tempfile
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any, TypeVar
 from uuid import uuid4
 
 from sqlalchemy import and_, func, or_, select, update
@@ -297,6 +298,24 @@ def _remap_boxes(
     ]
 
 
+_FileResult = TypeVar("_FileResult")
+
+
+async def _finish_file_write(operation: Coroutine[Any, Any, _FileResult]) -> _FileResult:
+    # Executor threads can still create files after cancellation. Join the write
+    # before a canceled ingest releases its directories to discard.
+    write = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(write)
+    except asyncio.CancelledError:
+        while not write.done():
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                continue
+        raise
+
+
 async def ingest_collected(
     settings: Settings,
     session_factory: async_sessionmaker[AsyncSession],
@@ -457,6 +476,7 @@ async def ingest_collected(
             dataset = next((part for part in upload_parts if part.id == job.dataset_id), None)
             if dataset is None:
                 raise LookupError("업로드 대상 데이터셋이 이동하거나 삭제되었습니다.")
+            draft_id = dataset.id if dataset.is_placeholder and dataset.created_by is not None else None
             upload_parts.sort(key=lambda part: part.upload_part_index or 0)
 
             if dataset.upload_group_id is not None:
@@ -814,6 +834,11 @@ async def ingest_collected(
                 **uploaded_classes,
                 **existing_classes,
             }
+            # All reservations participate in conflict resolution. Only classes
+            # used by this upload belong in its resulting dataset catalog.
+            reserved_ids = {row.class_id for row in project_class_rows if row.upload_dataset_id is not None}
+            for class_id in reserved_ids - uploaded_classes.keys() - dataset_classes.keys():
+                del classes_to_register[class_id]
             new_dataset_classes = {
                 class_id: name
                 for class_id, name in classes_to_register.items()
@@ -969,6 +994,7 @@ async def ingest_collected(
                             annotation_count=0,
                             class_count=len(classes_to_register),
                             is_placeholder=True,
+                            created_by=dataset.created_by,
                             upload_group_id=upload_group_id,
                             upload_part_index=index,
                             upload_part_count=part_count,
@@ -1037,6 +1063,11 @@ async def ingest_collected(
 
             # Release planning locks before CPU work. Class-resolution renames
             # are applied with the first durable image checkpoint below.
+            # Record uses of another draft's classes before its owner can discard them.
+            for class_id in reserved_ids.intersection(new_dataset_classes):
+                session.add(DatasetClass(dataset_id=dataset.id, class_id=class_id,
+                                         name=new_dataset_classes.pop(class_id)))
+                dataset.class_count += 1
             await session.commit()
             uncommitted_partition_paths.clear()
 
@@ -1224,11 +1255,11 @@ async def ingest_collected(
                 active_final_chunk = final_batches[target_part.id] / (
                     f"{chunk_start:09d}-{chunk_end:09d}"
                 )
-                prepared_results = await prepare_chunk(
+                prepared_results = await _finish_file_write(prepare_chunk(
                     work_items[chunk_start:chunk_end],
                     active_staging,
                     chunk_start,
-                )
+                ))
                 if active_final_chunk.exists():
                     shutil.rmtree(active_final_chunk)
 
@@ -1378,6 +1409,7 @@ async def ingest_collected(
                     [
                         ProjectClass(
                             project_id=current_project.id,
+                            upload_dataset_id=draft_id,
                             class_id=class_id,
                             name=name,
                             color=class_color(class_id),
@@ -1431,7 +1463,7 @@ async def ingest_collected(
                     )
                 if current_dataset.status != "ready":
                     current_dataset.status = "processing"
-                if new_project_classes or project_renames:
+                if (new_project_classes or project_renames) and draft_id is None:
                     current_project.updated_at = func.now()
                 current_job.ingest_cursor = chunk_end
                 current_job.image_total = len(work_items)
@@ -1526,6 +1558,7 @@ async def ingest_collected(
                 [
                     ProjectClass(
                         project_id=current_project.id,
+                        upload_dataset_id=draft_id,
                         class_id=class_id,
                         name=name,
                         color=class_color(class_id),
@@ -1571,23 +1604,21 @@ async def ingest_collected(
                 ]
             )
             current_dataset.class_count += len(new_dataset_classes)
-            was_hidden_upload_draft = any(
-                part.is_placeholder for part in current_parts
-            )
             made_dataset_visible = False
             for current_part in current_parts:
                 current_part.status = (
                     "ready" if current_part.image_count > 0 else "failed"
                 )
-                if current_part.status == "ready":
-                    made_dataset_visible = (
-                        current_part.is_placeholder or made_dataset_visible
-                    )
+                if current_part.status == "ready" and current_part.is_placeholder and current_part.created_by is None:
                     current_part.is_placeholder = False
-            if new_project_classes or project_renames or (
-                was_hidden_upload_draft and made_dataset_visible
-            ):
+                    made_dataset_visible = True
+            if made_dataset_visible or ((new_project_classes or project_renames) and draft_id is None):
                 current_project.updated_at = func.now()
+            if reserved_ids and not current_dataset.is_placeholder and current_dataset.status == "ready":
+                await session.execute(update(ProjectClass).where(
+                    ProjectClass.project_id == project.id,
+                    ProjectClass.class_id.in_(reserved_ids.intersection(classes_to_register)),
+                ).values(upload_dataset_id=None))
             current_job.state = "done"
             current_job.phase = "done"
             current_job.total = len(items)
@@ -1689,7 +1720,7 @@ async def run_upload_batch_job(
         )
         last_progress_publish = 0.0
         for index, upload in enumerate(uploads, start=1):
-            await assemble_uploads(settings, [upload])
+            await _finish_file_write(assemble_uploads(settings, [upload]))
             now = time.monotonic()
             if (
                 now - last_progress_publish
@@ -1765,8 +1796,10 @@ async def run_upload_batch_job(
         )
     except ClassResolutionRequired:
         preserve_uploads = True
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as error:
         preserve_uploads = True
+        if error.args == ("upload-discard",):
+            await fail_job(session_factory, job_id, "사용자가 업로드를 중단했습니다.")
         raise
     except ZipSafetyError as error:
         try:

@@ -405,7 +405,7 @@ async def _project_rows(
     class_rows = (
         await session.scalars(
             select(ProjectClass)
-            .where(ProjectClass.project_id.in_(project_ids))
+            .where(ProjectClass.project_id.in_(project_ids), ProjectClass.upload_dataset_id.is_(None))
             .order_by(ProjectClass.project_id, ProjectClass.class_id)
         )
     ).all()
@@ -816,7 +816,7 @@ async def get_project_class_image_counts(
                 func.coalesce(counts.c.image_count, 0),
             )
             .outerjoin(counts, counts.c.class_id == ProjectClass.class_id)
-            .where(ProjectClass.project_id == project_id)
+            .where(ProjectClass.project_id == project_id, ProjectClass.upload_dataset_id.is_(None))
             .order_by(ProjectClass.class_id)
         )
     ).all()
@@ -876,7 +876,7 @@ async def rename_project(
 
 async def _catalog_versions(session: AsyncSession, project_id: int) -> list[DatasetCatalogVersion]:
     rows = (await session.execute(select(Dataset.id, Dataset.class_catalog_version)
-        .where(Dataset.project_id == project_id).order_by(Dataset.id))).all()
+        .where(Dataset.project_id == project_id, Dataset.is_placeholder.is_(False)).order_by(Dataset.id))).all()
     return [DatasetCatalogVersion(dataset_id=row.id, catalog_version=row.class_catalog_version) for row in rows]
 
 
@@ -908,7 +908,7 @@ async def update_project_class(
             ).order_by(Dataset.id).with_for_update())
         if body.expected_catalog_version is not None:
             current_version = await session.scalar(select(Dataset.class_catalog_version).where(
-                Dataset.id == body.dataset_id, Dataset.project_id == project_id,
+                Dataset.id == body.dataset_id, Dataset.project_id == project_id, Dataset.is_placeholder.is_(False),
                 Dataset.workspace_id == current_workspace.id,
             ))
             if current_version is None:
@@ -916,7 +916,7 @@ async def update_project_class(
             if body.expected_catalog_version != current_version:
                 raise HTTPException(status_code=409, detail={"code": "class_catalog_changed"})
         project_class = await session.get(ProjectClass, (project_id, class_id))
-        if project_class is None:
+        if project_class is None or project_class.upload_dataset_id is not None:
             raise HTTPException(status_code=404, detail="클래스를 찾을 수 없습니다.")
         try:
             if body.name is not None:
@@ -1028,13 +1028,20 @@ async def replace_project_classes(
                 ProjectClass.class_id,
                 ProjectClass.name,
                 ProjectClass.color,
+                ProjectClass.upload_dataset_id,
             )
             .where(ProjectClass.project_id == project_id)
             .order_by(ProjectClass.class_id)
         )
     ).all()
     current_class_ids = [row.class_id for row in current_classes]
-    requested_class_ids = [row.class_id for row in body.classes if row.class_id is not None]
+    # Preserve unpublished classes and their references through an administrator's reorder.
+    reserved = {row.class_id: row.upload_dataset_id for row in current_classes if row.upload_dataset_id is not None}
+    classes = [*body.classes, *(
+        ProjectClassReplacement(class_id=row.class_id, name=row.name, color=row.color)
+        for row in current_classes if row.class_id in reserved
+    )]
+    requested_class_ids = [row.class_id for row in classes if row.class_id is not None]
     if (
         len(requested_class_ids) != len(current_class_ids)
         or set(requested_class_ids) != set(current_class_ids)
@@ -1044,7 +1051,7 @@ async def replace_project_classes(
             detail="클래스 목록이 변경되었습니다. 새로고침 후 다시 시도해주세요.",
         )
 
-    requested_names = [row.name for row in body.classes]
+    requested_names = [row.name for row in classes]
     if len(requested_names) != len(set(requested_names)):
         raise HTTPException(
             status_code=409,
@@ -1120,11 +1127,11 @@ async def replace_project_classes(
 
     class_id_remap = {
         row.class_id: new_class_id
-        for new_class_id, row in enumerate(body.classes)
+        for new_class_id, row in enumerate(classes)
         if row.class_id is not None
     }
     added_classes = [
-        (class_id, row) for class_id, row in enumerate(body.classes)
+        (class_id, row) for class_id, row in enumerate(classes)
         if row.class_id is None
     ]
     project_image_ids = select(Image.id).where(Image.dataset_id.in_(dataset_ids))
@@ -1173,7 +1180,7 @@ async def replace_project_classes(
         changed_dataset_ids = {
             row.dataset_id for row in dataset_classes
             if class_id_remap[row.class_id] != row.class_id
-            or body.classes[class_id_remap[row.class_id]].name != row.name
+            or classes[class_id_remap[row.class_id]].name != row.name
         }
         datasets_by_catalog: dict[frozenset[int], list[int]] = {}
         for dataset_id, class_ids in class_ids_by_dataset.items():
@@ -1193,7 +1200,7 @@ async def replace_project_classes(
                 .values(
                     class_id=case(row_targets, value=DatasetClass.class_id, else_=DatasetClass.class_id),
                     name=case(
-                        {old_id: body.classes[new_id].name for old_id, new_id in row_targets.items()},
+                        {old_id: classes[new_id].name for old_id, new_id in row_targets.items()},
                         value=DatasetClass.class_id, else_=DatasetClass.name,
                     ),
                 )
@@ -1209,8 +1216,9 @@ async def replace_project_classes(
                     class_id=new_class_id,
                     name=row.name,
                     color=row.color,
+                    upload_dataset_id=reserved.get(row.class_id),
                 )
-                for new_class_id, row in enumerate(body.classes)
+                for new_class_id, row in enumerate(classes)
             ]
         )
         # Preserve sparse child catalogs, while making every new class available

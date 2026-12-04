@@ -141,6 +141,8 @@ class ProjectClass(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     color: Mapped[str] = mapped_column(String(7), nullable=False)
 
+    upload_dataset_id: Mapped[int | None] = mapped_column(ForeignKey("datasets.id", ondelete="SET NULL"))
+
     project: Mapped[Project] = relationship(back_populates="classes")
 
 
@@ -204,6 +206,7 @@ class Dataset(Base):
     # Rows created by the pre-project UI are retained during migration. Empty,
     # untouched rows become hidden placeholders so no user data is deleted or
     # misclassified as an uploaded dataset.
+    created_by: Mapped[int | None] = mapped_column(Integer)
     is_placeholder: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )

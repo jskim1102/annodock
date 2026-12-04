@@ -37,6 +37,7 @@ async def dataset_or_404(session: AsyncSession, dataset_id: int, workspace_id: i
         raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
     dataset = await session.scalar(select(Dataset).where(
         Dataset.id == dataset_id, Dataset.workspace_id == workspace_id,
+        Dataset.is_placeholder.is_(False),
     ))
     if dataset is None:
         raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
@@ -48,6 +49,7 @@ async def locked_image_or_404(session: AsyncSession, image_id: int, workspace_id
         raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")
     image = await session.scalar(select(Image).join(Dataset).where(
         Image.id == image_id, Dataset.workspace_id == workspace_id,
+        Dataset.is_placeholder.is_(False),
     ).with_for_update(of=Image))
     if image is None:
         raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")

@@ -146,7 +146,12 @@ test("quota cache isolates the same token between workspaces and ignores a stale
 
 test("manifest upload creation, sessions, chunks, completion and polling retain their original scope", async (t) => {
   const h = await harness(t, (call) => {
-    if (call.path === "/api/datasets") return json({ id: 51, name: "dataset" }, 201);
+    if (call.path === "/api/datasets") {
+      assert.deepEqual(JSON.parse(call.init.body), {
+        name: "dataset", project_id: 9, upload_draft: true, await_commit: true,
+      });
+      return json({ id: 51, name: "dataset" }, 201);
+    }
     if (call.init.method === "PUT" && call.path.includes("/upload-batches/")) {
       return json({ batch_id: call.path.split("/").at(-1), state: "open", job_id: null });
     }
@@ -299,4 +304,17 @@ test("a membership 404 for the request scope announces the lost workspace once p
   await h.client.apiFetch("/api/projects", { method: "POST" });   // writes can name another workspace (transfer target)
   assert.deepEqual(h.events, ["annodock:workspace-lost"]);
   assert.deepEqual(details, [11]);
+});
+
+test("pagehide sends an authenticated keepalive discard to the original workspace", async t => {
+  const h = await harness(t);
+  h.workspaceId = 22;
+  await h.client.discardUploadDatasets([17, 18], 11, true);
+  const [call] = h.calls;
+  assert.equal(call.path, "/api/datasets/upload-discard");
+  assert.equal(call.init.method, "POST");
+  assert.equal(call.init.keepalive, true);
+  assert.equal(call.headers.get("X-Workspace-Id"), "11");
+  assert.equal(call.headers.get("Authorization"), "Bearer old-token");
+  assert.deepEqual(JSON.parse(call.init.body), { dataset_ids: [17, 18] });
 });

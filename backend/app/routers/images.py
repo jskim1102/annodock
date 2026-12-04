@@ -62,6 +62,7 @@ async def _dataset_or_404(
         select(Dataset).where(
             Dataset.id == dataset_id,
             Dataset.workspace_id == workspace_id,
+            Dataset.is_placeholder.is_(False),
         )
     )
     if dataset is None:
@@ -80,6 +81,7 @@ async def _image_or_404(
         .where(
             Image.id == image_id,
             Dataset.workspace_id == workspace_id,
+            Dataset.is_placeholder.is_(False),
         )
     )
     if image is None:

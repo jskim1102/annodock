@@ -326,13 +326,13 @@ test("source changes preserve a dataset name entered by the user", async () => {
 test("the one upload button picks when nothing is selected and otherwise starts, validating on click", () => {
   const actionsStart = uploadPage.indexOf('className="drop-actions"');
   const actionsEnd = uploadPage.indexOf("<input ref={fileRef}", actionsStart);
-  const buttonStart = uploadPage.indexOf("<button", actionsStart);
+  const buttonStart = uploadPage.indexOf("<button", uploadPage.indexOf("</button>", actionsStart));
   const buttonEnd = uploadPage.indexOf("</button>", buttonStart);
   assert.notEqual(actionsStart, -1);
   assert.notEqual(buttonStart, -1);
   assert.notEqual(buttonEnd, -1);
   // 한 번에 하나만 보인다 — 끝나기 전의 버튼, 끝난 뒤의 "업로드 완료"
-  assert.match(uploadPage.slice(actionsStart, buttonStart), /\{done \? \(\s*<a className="btn btn-primary"[^>]*>업로드 완료<\/a>\s*\) : \(/);
+  assert.match(uploadPage.slice(actionsStart, buttonStart), /\{done \? \(\s*<button className="btn btn-primary".*?>업로드 완료<\/button>\s*\) : \(/);
   assert.equal(uploadPage.slice(actionsStart, actionsEnd).match(/className="btn /g).length, 2);
 
   const uploadStartButton = uploadPage.slice(buttonStart, buttonEnd);
@@ -402,7 +402,7 @@ test("the upload page chooses grouping automatically and uploads each source seq
   assert.match(uploadPage, /createDatasetForUpload\(candidateName, project\.id, workspaceId\)/);
   assert.match(uploadPage, /reason instanceof ApiError && reason\.status === 409/);
   assert.match(uploadPage, /prepareUploadBatch\(targetId, batchFiles, transferState\.operation, \(\{/);
-  assert.match(uploadPage, /const targetIds = \{ \.\.\.uploadTargets \}/);
+  assert.match(uploadPage, /const targetIds = targetsRef\.current/);
   assert.match(uploadPage, /let targetId = targetIds\[unit\.key\]/);
   assert.match(uploadPage, /setUploadTargets\(\{ \.\.\.targetIds \}\)/);
   assert.match(uploadPage, /const \[completedBatchCounts, setCompletedBatchCounts\]/);
@@ -462,9 +462,9 @@ test("uploads can append to one of the project's ready merged datasets", () => {
   assert.match(appCss, /\.upload-merge-target-option:has\(input:checked\)/);
 });
 
-test("upload-created datasets remain hidden drafts until ingest succeeds", () => {
+test("upload-created datasets request a hidden draft", () => {
   assert.match(
     uploadApi,
-    /body: JSON\.stringify\(\{ name, project_id: projectId, upload_draft: true \}\)/,
+    /body: JSON\.stringify\(\{ name, project_id: projectId, upload_draft: true, await_commit: true \}\)/,
   );
 });

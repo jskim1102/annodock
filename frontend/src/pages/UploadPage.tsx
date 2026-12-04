@@ -5,7 +5,8 @@ import {
   ApiError,
   captureWorkspaceId,
   getAllIssues,
-  getDataset,
+  commitUploadDatasets,
+  discardUploadDatasets,
   getProject,
   invalidateStorageQuotaCache,
   extendMergedDataset,
@@ -38,7 +39,7 @@ import {
 import { AppShell, BreadcrumbLink } from "../components/AppShell";
 import { ClassConflictResolutionPanel } from "../components/ClassConflictResolutionPanel";
 import { Icon } from "../components/Icon";
-import { appHref, followAppLink } from "../navigation";
+import { appHref, navigateWithinApp } from "../navigation";
 import {
   choicesWithRememberedPreferences,
   rememberClassResolutions,
@@ -166,6 +167,11 @@ export function UploadPage() {
   const [datasetName, setDatasetName] = useState("");
   const [mergeIntoDatasetId, setMergeIntoDatasetId] = useState<number | null>(null);
   const [sources, setSources] = useState<UploadSource[]>([]);
+  const targetsRef = useRef<Record<string, number>>({});
+  const committedRef = useRef<CompletedDataset[] | null>(null);
+  const discardedRef = useRef(false);
+  const finishingRef = useRef(false);
+  const [finishing, setFinishing] = useState(false);
   const [uploadTargets, setUploadTargets] = useState<Record<string, number>>({});
   const [uploadDatasetResults, setUploadDatasetResults] = useState<Record<string, JobDataset[]>>({});
   const [completedBatchCounts, setCompletedBatchCounts] = useState<Record<string, number>>({});
@@ -193,21 +199,6 @@ export function UploadPage() {
   const [classResolutionError, setClassResolutionError] = useState<string | null>(null);
   const [project, setProject] = useState<ProjectRow | null>(null);
   const [projectLoading, setProjectLoading] = useState(true);
-
-  useEffect(() => {
-    const processing = busy || classResolutionBusy;
-    if (!processing && !pendingClassResolution && !canResume) return;
-    const onNavigate = (event: Event) => {
-      if (processing) {
-        event.preventDefault();
-        window.alert("업로드가 진행 중이에요. 처리가 끝난 뒤 이동해 주세요.");
-      } else if (!window.confirm("아직 끝나지 않은 업로드가 있어요. 이 화면을 떠날까요?")) {
-        event.preventDefault();
-      }
-    };
-    window.addEventListener("annodock:before-navigate", onNavigate);
-    return () => window.removeEventListener("annodock:before-navigate", onNavigate);
-  }, [busy, classResolutionBusy, pendingClassResolution, canResume]);
 
   useEffect(() => {
     folderRef.current?.setAttribute("webkitdirectory", "");
@@ -362,6 +353,113 @@ export function UploadPage() {
     [completedDatasets],
   );
 
+  const clearResumeRecords = () => {
+    if (project === null) return;
+    uploadPlan.forEach((unit) => {
+      const targetId = targetsRef.current[unit.key];
+      if (targetId !== undefined) {
+        clearUploadDatasetTarget(
+          project.id,
+          uploadPlan.length > 1 ? null : unit.name,
+          targetId,
+          unit.batches.flat(),
+          uploadWorkspaceRef.current,
+        );
+      }
+      delete unitTransfersRef.current[unit.key];
+    });
+  };
+
+  useEffect(() => {
+    if (!busy && !hasUploadTargets) return;
+    const hasDrafts = () => committedRef.current === null && !discardedRef.current
+      && Object.keys(targetsRef.current).length > 0;
+    const discard = (keepalive: boolean) => {
+      if (hasDrafts() && !finishingRef.current) {
+        discardedRef.current = true;
+        void discardUploadDatasets(Object.values(targetsRef.current), uploadWorkspaceRef.current, keepalive)
+          .then(() => {
+            invalidateStorageQuotaCache();
+            if (keepalive) clearResumeRecords();
+          }).catch(() => {}); // The reaper retries abandoned uploads.
+      }
+      if (!keepalive || committedRef.current !== null) clearResumeRecords();
+    };
+    const onNavigate = (event: Event) => {
+      if (busy || classResolutionBusy || finishingRef.current) {
+        event.preventDefault();
+        window.alert("업로드가 진행 중이에요. 처리가 끝난 뒤 이동해 주세요.");
+      } else if (hasDrafts()) {
+        if (window.confirm("업로드 완료를 누르지 않고 떠나면 올린 데이터가 지워져요. 이 화면을 떠날까요?")) {
+          discard(false);
+        } else {
+          event.preventDefault();
+        }
+      } else if (committedRef.current !== null) {
+        clearResumeRecords();
+      }
+    };
+    const onUnload = (event: BeforeUnloadEvent) => {
+      if (hasDrafts()) {
+        event.preventDefault();
+        event.returnValue = true;
+      }
+    };
+    const onPageHide = () => discard(true);
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted && discardedRef.current) window.location.reload();
+    };
+    window.addEventListener("annodock:before-navigate", onNavigate);
+    window.addEventListener("beforeunload", onUnload);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      window.removeEventListener("annodock:before-navigate", onNavigate);
+      window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, [busy, classResolutionBusy, hasUploadTargets, uploadPlan]);
+
+  const finishUpload = async () => {
+    if (finishingRef.current || discardedRef.current) return;
+    finishingRef.current = true;
+    setFinishing(true);
+    setError(null);
+    const workspaceId = uploadWorkspaceRef.current;
+    try {
+      const completed = committedRef.current ?? await commitUploadDatasets(Object.values(targetsRef.current), workspaceId);
+      committedRef.current = completed;
+      if (selectedMergedDataset !== null && canManage) {
+        setProgress((current) => ({ ...current, current: `${selectedMergedDataset.name}에 포함 중` }));
+        const merged = await extendMergedDataset(selectedMergedDataset.id, {
+          dataset_ids: completed.map((dataset) => dataset.id),
+          purpose: "merge",
+        }, workspaceId);
+        setStats({ images: merged.image_count, annotations: merged.annotation_count, classes: merged.class_count });
+        setProgress((current) => ({ ...current, current: "기존 병합 데이터셋에 포함 완료" }));
+      } else if (uploadPlan.length > 1 && canManage) {
+        setProgress((current) => ({ ...current, current: `${uploadPlan.length.toLocaleString()}개 데이터셋 병합 중` }));
+        const merged = await mergeDatasets({
+          name: datasetName.trim(),
+          dataset_ids: completed.map((dataset) => dataset.id),
+          purpose: "merge",
+        }, workspaceId);
+        setStats({ images: merged.image_count, annotations: merged.annotation_count, classes: merged.class_count });
+        setProgress((current) => ({ ...current, current: "자동 병합 완료" }));
+      }
+      clearResumeRecords();
+      targetsRef.current = {};
+      finishingRef.current = false;
+      navigateWithinApp(appHref("/projects"));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "업로드에 실패했습니다.");
+    } finally {
+      finishingRef.current = false;
+      setFinishing(false);
+    }
+  };
+
   const startUpload = async () => {
     if (!canUpload) return;
     if (project === null) {
@@ -406,7 +504,7 @@ export function UploadPage() {
     progressEstimateRef.current = null;
     if (!isResumingPreparedBatch) setLiveProgress(EMPTY_LIVE_PROGRESS);
 
-    const targetIds = { ...uploadTargets };
+    const targetIds = targetsRef.current;
     const datasetResultsByUnit = { ...uploadDatasetResults };
     const batchCounts = { ...completedBatchCounts };
     const reservedNames = new Set([
@@ -763,19 +861,9 @@ export function UploadPage() {
           }));
         }
 
-        const datasetResults = unitDatasetResults ?? [{
-          id: targetId,
-          name: unit.name,
-          status: "pending" as const,
-          image_count: 0,
-          annotation_count: 0,
-          class_count: 0,
-        }];
-        const [details, issueRows] = await Promise.all([
-          Promise.all(datasetResults.map((result) => getDataset(result.id, workspaceId))),
-          getAllIssues(targetId, workspaceId),
-        ]);
-        if (details.some((detail) => detail.status !== "ready")) {
+        const details = unitDatasetResults ?? [];
+        const issueRows = await getAllIssues(targetId, workspaceId);
+        if (details.length === 0 || details.some((detail) => detail.status !== "ready")) {
           throw new Error(`${unit.name}: 사용할 수 있는 데이터셋으로 처리되지 않았습니다.`);
         }
         collectedStats.images += details.reduce(
@@ -803,73 +891,7 @@ export function UploadPage() {
         setCompletedDatasets([...completed]);
       }
 
-      if (selectedMergedDataset !== null && canManage) {
-        progressEstimateRef.current = null;
-        setLiveProgress((current) => ({
-          ...current,
-          stage: "finishing",
-          etaSeconds: null,
-        }));
-        setProgress({
-          processed: totalWork,
-          total: totalWork,
-          current: `${selectedMergedDataset.name}에 포함 중`,
-        });
-        const merged = await extendMergedDataset(selectedMergedDataset.id, {
-          dataset_ids: completed.map((dataset) => dataset.id),
-          purpose: "merge",
-        }, workspaceId);
-        setStats({
-          images: merged.image_count,
-          annotations: merged.annotation_count,
-          classes: merged.class_count,
-        });
-        setProgress({
-          processed: totalWork,
-          total: totalWork,
-          current: "기존 병합 데이터셋에 포함 완료",
-        });
-      } else if (uploadPlan.length > 1 && canManage) {
-        progressEstimateRef.current = null;
-        setLiveProgress((current) => ({
-          ...current,
-          stage: "finishing",
-          etaSeconds: null,
-        }));
-        setProgress({
-          processed: totalWork,
-          total: totalWork,
-          current: `${uploadPlan.length.toLocaleString()}개 데이터셋 병합 중`,
-        });
-        const merged = await mergeDatasets({
-          name: datasetName.trim(),
-          dataset_ids: completed.map((dataset) => dataset.id),
-          purpose: "merge",
-        }, workspaceId);
-        setStats({
-          images: merged.image_count,
-          annotations: merged.annotation_count,
-          classes: merged.class_count,
-        });
-        setProgress({ processed: totalWork, total: totalWork, current: "자동 병합 완료" });
-      } else {
-        setProgress({ processed: totalWork, total: totalWork, current: "처리 완료" });
-      }
-      uploadPlan.forEach((unit) => {
-        const transferState = unitTransfersRef.current[unit.key];
-        if (transferState) clearUploadBatchResume(transferState.operation);
-        const targetId = targetIds[unit.key];
-        if (targetId !== undefined) {
-          clearUploadDatasetTarget(
-            project.id,
-            uploadPlan.length > 1 ? null : unit.name,
-            targetId,
-            unit.batches.flat(),
-            workspaceId,
-          );
-        }
-        delete unitTransfersRef.current[unit.key];
-      });
+      setProgress({ processed: totalWork, total: totalWork, current: "처리 완료" });
       setLiveProgress((current) => ({
         ...current,
         stage: "done",
@@ -1034,7 +1056,7 @@ export function UploadPage() {
                 aria-describedby="dataset-name-hint"
                 disabled={
                   project === null
-                  || busy
+                  || busy || finishing
                   || pendingClassResolution !== null
                   || (hasUploadTargets && uploadableSourceCount <= 1)
                 }
@@ -1235,7 +1257,7 @@ export function UploadPage() {
             {/* 다 올린 뒤에는 "업로드 완료" 가 된다 — 누르면 프로젝트로 돌아간다 (2026-12-04 사용자) */}
             <div className="drop-actions">
               {done ? (
-                <a className="btn btn-primary" onClick={followAppLink} href={appHref("/projects")}>업로드 완료</a>
+                <button className="btn btn-primary" type="button" disabled={finishing} aria-busy={finishing} onClick={() => void finishUpload()}>업로드 완료</button>
               ) : (
                 <div className="project-row-menu" ref={pickRef}>
                   <button

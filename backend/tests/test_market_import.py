@@ -375,8 +375,9 @@ async def test_market_migration_roundtrip_preserves_existing_rows(client, app, t
             return {table: list(await session.scalars(text(f'SELECT row_to_json(t)::text FROM "{table}" t ORDER BY row_to_json(t)::text')))
                     for table in tables}
 
-    before = await snapshot()
     try:
+        await asyncio.to_thread(command.downgrade, config, "0025_market_listings")
+        before = await snapshot()
         await asyncio.to_thread(command.downgrade, config, "0024_project_label_type_polygon")
         assert await snapshot() == before
         await asyncio.to_thread(command.upgrade, config, "0025_market_listings")

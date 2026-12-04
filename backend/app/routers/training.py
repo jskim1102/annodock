@@ -213,6 +213,7 @@ async def training_recommendation(
         select(Dataset).where(
             Dataset.id == dataset_id,
             Dataset.workspace_id == current_workspace.id,
+            Dataset.is_placeholder.is_(False),
         )
     )
     if dataset is None:

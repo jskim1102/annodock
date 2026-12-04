@@ -160,6 +160,8 @@ async def _check_path_resource_scope(
             ).where(model.id == resource_id)
         else:
             query = select(model.workspace_id).where(model.id == resource_id)
+        if model in (Dataset, Image):
+            query = query.where(Dataset.is_placeholder.is_(False) | Dataset.created_by.is_(None))
         if await session.scalar(query) != workspace_id:
             raise HTTPException(status_code=404, detail="Not Found")
 

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +15,7 @@ from app.class_colors import class_color
 from app.db import get_session, is_lock_not_available, set_local_lock_timeout
 from app.deps import (
     AdminWorkspaceDep,
+    CurrentUserDep,
     CurrentWorkspaceDep,
     EditorWorkspaceDep,
     check_workspace_role,
@@ -27,9 +27,7 @@ from app.models import (
     Image,
     Project,
     ProjectClass,
-    TrainingRun,
     UploadJob,
-    UploadSession,
 )
 from app.services.dataset_extract import (
     DatasetExtractConflict,
@@ -44,19 +42,9 @@ from app.services.dataset_merge import (
     merge_datasets,
 )
 from app.services.jobs import enqueue_dataset_merge_job
-from app.services.quota import (
-    apply_dataset_storage_release,
-    decrease_bytes_used,
-    plan_dataset_storage_release,
-)
-from app.services.storage import (
-    create_dataset_storage,
-    finalize_staged_deletions,
-    restore_staged_deletions,
-    stage_deletions_async,
-    storage_relative_path,
-)
-from app.services.uploads import upload_directory
+from app.services.dataset_deletion import delete_locked_datasets
+from app.services.storage import create_dataset_storage, storage_relative_path
+from app.services.upload_drafts import commit_uploads, discard_uploads
 
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
@@ -82,6 +70,7 @@ class DatasetName(BaseModel):
 class DatasetCreate(DatasetName):
     project_id: int | None = Field(default=None, gt=0)
     upload_draft: bool = False
+    await_commit: bool = False
 
 
 class ClassName(BaseModel):
@@ -182,8 +171,11 @@ class DatasetMergeRequest(DatasetName):
         return value
 
 
-class DatasetMergeSourcesRequest(BaseModel):
+class UploadDatasetIds(BaseModel):
     dataset_ids: list[int] = Field(min_length=1, max_length=200)
+
+
+class DatasetMergeSourcesRequest(UploadDatasetIds):
     purpose: MergePurpose = "merge"
 
     @field_validator("dataset_ids")
@@ -194,7 +186,6 @@ class DatasetMergeSourcesRequest(BaseModel):
         if len(set(value)) != len(value):
             raise ValueError("dataset ids must be unique")
         return value
-
 
 class DatasetExtractRequest(DatasetName):
     model_config = ConfigDict(extra="forbid")
@@ -268,6 +259,7 @@ def _source_row(dataset: Dataset, job: UploadJob | None) -> DatasetSourceRow:
 @router.post("", status_code=201, response_model=DatasetRow)
 async def create_dataset(
     body: DatasetCreate,
+    current_user: CurrentUserDep,
     request: Request,
     session: Session,
     current_workspace: EditorWorkspaceDep,
@@ -302,27 +294,29 @@ async def create_dataset(
     project_classes = (
         await session.scalars(
             select(ProjectClass)
-            .where(ProjectClass.project_id == project.id)
+            .where(ProjectClass.project_id == project.id, ProjectClass.upload_dataset_id.is_(None))
             .order_by(ProjectClass.class_id)
         )
     ).all()
-    placeholder = await session.scalar(
-        select(Dataset)
-        .where(
-            Dataset.project_id == project.id,
-            Dataset.workspace_id == current_workspace.id,
-            Dataset.is_placeholder.is_(True),
-            # Only migration-era untouched placeholders are reusable. Upload
-            # drafts can own a paused job and must never be repurposed.
-            ~Dataset.classes.any(),
-            ~Dataset.images.any(),
-            ~Dataset.upload_sessions.any(),
-            ~Dataset.upload_jobs.any(),
+    placeholder = None
+    # A legacy tab can still be preparing the first batch of an empty placeholder.
+    if not body.await_commit:
+        placeholder = await session.scalar(
+            select(Dataset)
+            .where(
+                Dataset.project_id == project.id,
+                Dataset.workspace_id == current_workspace.id,
+                Dataset.is_placeholder.is_(True),
+                Dataset.created_by.is_(None),
+                ~Dataset.classes.any(),
+                ~Dataset.images.any(),
+                ~Dataset.upload_sessions.any(),
+                ~Dataset.upload_jobs.any(),
+            )
+            .order_by(Dataset.id)
+            .limit(1)
+            .with_for_update()
         )
-        .order_by(Dataset.id)
-        .limit(1)
-        .with_for_update()
-    )
     if placeholder is None:
         dataset = Dataset(
             workspace_id=current_workspace.id,
@@ -332,11 +326,14 @@ async def create_dataset(
             storage_path="",
             class_count=len(project_classes),
             is_placeholder=body.upload_draft,
+            created_by=current_user.id if body.upload_draft and body.await_commit else None,
         )
         session.add(dataset)
     else:
         dataset = placeholder
         dataset.name = body.name
+        if body.upload_draft:
+            dataset.created_at = func.now()
         dataset.status = "pending"
         dataset.is_placeholder = body.upload_draft
         dataset.class_count = len(project_classes)
@@ -465,6 +462,25 @@ async def list_datasets(
         ],
         total=total or 0,
     )
+
+
+@router.post("/upload-commit", response_model=list[DatasetRow])
+async def commit_dataset_uploads(
+    body: UploadDatasetIds, session: Session, current_workspace: EditorWorkspaceDep, current_user: CurrentUserDep,
+):
+    return await commit_uploads(session, current_workspace.id, current_user.id, body.dataset_ids)
+
+
+@router.post("/upload-discard", status_code=204)
+async def discard_dataset_uploads(
+    body: UploadDatasetIds, request: Request, session: Session, current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
+) -> Response:
+    await discard_uploads(
+        session, request.app.state.settings.storage_dir, current_workspace.id, current_user.id,
+        body.dataset_ids, request.app.state.job_tasks,
+    )
+    return Response(status_code=204)
 
 
 @router.post("/merge", status_code=201, response_model=DatasetListRow)
@@ -763,77 +779,5 @@ async def delete_dataset(
         current_workspace.id,
         for_update=True,
     )
-    # Delete only the selected dataset reference; independent snapshots survive.
-    targets = [dataset]
-    target_ids = [item.id for item in targets]
-    active_run_id = await session.scalar(
-        select(TrainingRun.id)
-        .where(
-            TrainingRun.dataset_id.in_(target_ids),
-            TrainingRun.workspace_id == current_workspace.id,
-            TrainingRun.state.in_(("running", "canceling")),
-        )
-        .limit(1)
-    )
-    if active_run_id is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "진행 중인 학습이 참조하는 데이터셋은 삭제할 수 없습니다. "
-                "학습이 끝나거나 취소된 뒤 다시 시도하세요."
-            ),
-        )
-    workspace_id = dataset.workspace_id
-    storage_dir = request.app.state.settings.storage_dir
-    await set_local_lock_timeout(session)
-    release_plan = await plan_dataset_storage_release(session, target_ids)
-    upload_ids = list(
-        (
-            await session.scalars(
-                select(UploadSession.id)
-                .where(UploadSession.dataset_id.in_(target_ids))
-                .order_by(UploadSession.id)
-                .with_for_update()
-            )
-        ).all()
-    )
-    deletion_paths = [item.storage_path for item in targets]
-    deletion_paths.extend(
-        upload_directory(request.app.state.settings, upload_id)
-        for upload_id in upload_ids
-    )
-    staged_list = await stage_deletions_async(storage_dir, deletion_paths)
-    try:
-        # A snapshot with a deleted source no longer represents its remaining
-        # membership. Detach all its sources atomically with the deletion so
-        # it cannot be reused as a snapshot of that smaller source set.
-        affected_merges = select(DatasetMergeSource.merged_dataset_id).where(
-            DatasetMergeSource.source_dataset_id.in_(target_ids)
-        )
-        await session.execute(
-            delete(DatasetMergeSource).where(
-                DatasetMergeSource.merged_dataset_id.in_(affected_merges)
-            )
-        )
-        for item in targets:
-            await session.delete(item)
-        await session.flush()
-        await apply_dataset_storage_release(session, release_plan)
-        await decrease_bytes_used(
-            session,
-            workspace_id,
-            release_plan.released_bytes,
-        )
-        await session.commit()
-    except BaseException as error:
-        restore_staged_deletions(reversed(staged_list))
-        try:
-            await session.rollback()
-        except BaseException as rollback_error:
-            error.add_note(
-                "dataset delete rollback also failed: "
-                f"{type(rollback_error).__name__}"
-            )
-        raise
-    await asyncio.to_thread(finalize_staged_deletions, staged_list)
+    await delete_locked_datasets(session, request.app.state.settings.storage_dir, [dataset])
     return Response(status_code=204)

@@ -72,7 +72,7 @@ test("a finished upload shows only the 업로드 완료 button, which returns to
     withUploadBatchRestart: (_target, run) => run(),
     beginUploadBatch: () => ({ knownJobId: 7 }),
     pollUploadJob: () => ({ state: "done", datasets: [uploaded] }),
-    getDataset: () => uploaded,
+    commitUploadDatasets: () => [uploaded],
     getAllIssues: () => [],
     rememberUploadDatasetTarget: () => {},
     clearUploadDatasetTarget: () => {},
@@ -84,8 +84,9 @@ test("a finished upload shows only the 업로드 완료 button, which returns to
   const zone = view.find(node => node.type === "div" && String(node.props.className).startsWith("drop-zone"));
   // 제목 없이 진행 막대와 "업로드 완료" 버튼만 있다 — 누르면 프로젝트로 돌아간다
   assert.match(textOf(zone), /^처리 완료100%업로드 완료$/);
-  const finish = view.find(node => node.type === "a" && textOf(node) === "업로드 완료");
-  assert.equal(finish.props.href, "/projects");
+  view.button("업로드 완료").props.onClick();
+  await view.flush();
+  assert.deepEqual(view.context.navigated, ["/projects"]);
   for (const name of ["다시 시도", "이어 올리기", "업로드", "업로드 시작", "처리 중…", "프로젝트", "라벨링"]) {
     assert.equal(Boolean(view.button(name)), false, name);
   }

@@ -287,6 +287,7 @@ async def start_training(
         .where(
             Dataset.id == dataset_id,
             Dataset.workspace_id == workspace_id,
+            Dataset.is_placeholder.is_(False),
         )
         .with_for_update()
     )

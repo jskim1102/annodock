@@ -7,11 +7,11 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
-from app.deps import CurrentWorkspaceDep, EditorWorkspaceDep
+from app.deps import CurrentUserDep, CurrentWorkspaceDep, EditorWorkspaceDep
 from app.models import Dataset, ImportIssue, Project, ProjectClass, UploadJob
 from app.services.class_resolution import (
     ClassResolutionNameConflict,
@@ -124,6 +124,10 @@ class IssuePage(BaseModel):
     total: int
 
 
+def _upload_readable_by(user_id: int):
+    return or_(Dataset.is_placeholder.is_(False), Dataset.created_by.is_(None), Dataset.created_by == user_id)
+
+
 @router.get(
     "/api/jobs/{job_id}",
     response_model=JobResponse,
@@ -133,6 +137,7 @@ async def get_job(
     job_id: int,
     session: Session,
     current_workspace: CurrentWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> JobResponse:
     result = await session.execute(
         select(UploadJob, Dataset)
@@ -140,6 +145,7 @@ async def get_job(
         .where(
             UploadJob.id == job_id,
             Dataset.workspace_id == current_workspace.id,
+            _upload_readable_by(current_user.id),
         )
     )
     row = result.one_or_none()
@@ -156,6 +162,7 @@ async def get_job(
                     .where(
                         Dataset.workspace_id == current_workspace.id,
                         Dataset.upload_group_id == dataset.upload_group_id,
+                        _upload_readable_by(current_user.id),
                     )
                     .order_by(Dataset.upload_part_index)
                 )
@@ -306,6 +313,7 @@ async def get_issues(
     dataset_id: int,
     session: Session,
     current_workspace: CurrentWorkspaceDep,
+    current_user: CurrentUserDep,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
 ) -> IssuePage:
@@ -313,6 +321,7 @@ async def get_issues(
         select(Dataset.id).where(
             Dataset.id == dataset_id,
             Dataset.workspace_id == current_workspace.id,
+            _upload_readable_by(current_user.id),
         )
     )
     if dataset_exists is None:

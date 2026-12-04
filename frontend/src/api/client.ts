@@ -626,6 +626,14 @@ async function waitForMergedDataset(
   }
 }
 
+export function commitUploadDatasets(ids: number[], workspaceId?: number | null): Promise<DatasetRow[]> {
+  return requestJson("/api/datasets/upload-commit", { ...jsonInit("POST", { dataset_ids: ids }), workspaceId });
+}
+
+export function discardUploadDatasets(ids: number[], workspaceId?: number | null, keepalive = false): Promise<void> {
+  return requestJson("/api/datasets/upload-discard", { ...jsonInit("POST", { dataset_ids: ids }), workspaceId, keepalive });
+}
+
 export async function mergeDatasets(
   input: DatasetMergeInput,
   workspaceId: number | null = captureWorkspaceId(),

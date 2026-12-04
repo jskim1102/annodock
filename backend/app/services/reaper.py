@@ -19,6 +19,7 @@ from app.services.cleanup import (
     sweep_upload_storage,
 )
 from app.services.proc_identity import ProcessIdentity, read_process_identity
+from app.services.upload_drafts import sweep_upload_drafts
 from app.services.training import mark_training_failed
 from app.services.storage import contained_storage_path
 from app.worker.failure import FailureReport, classify_failure
@@ -189,6 +190,10 @@ async def run_reaper_loop(
                 session_factory,
                 storage_dir=storage_dir,
                 ttl_hours=upload_ttl_hours,
+                resolution_ttl_days=resolution_ttl_days,
+            )
+            await sweep_upload_drafts(
+                session_factory, storage_dir=storage_dir, ttl_hours=upload_ttl_hours,
                 resolution_ttl_days=resolution_ttl_days,
             )
             await asyncio.to_thread(

@@ -530,7 +530,7 @@ async function loadUploadHandler(api, unit) {
     datasetName: unit.name,
     mergeIntoDatasetId: null,
     selectedMergedDataset: null,
-    uploadTargets: { [unit.key]: 51 },
+    targetsRef: { current: { [unit.key]: 51 } },
     uploadDatasetResults: {},
     completedBatchCounts: {},
     selectionLockedRef: { current: false },
@@ -544,7 +544,6 @@ async function loadUploadHandler(api, unit) {
     updateProgressEstimate: () => ({ state: {}, remainingSeconds: null }),
     uploadJobProcessingRatio: () => 1,
     ApiError: class extends Error {},
-    getDataset: async (id) => ({ id, name: unit.name, status: "ready", image_count: 1, annotation_count: 0, class_count: 0 }),
     getAllIssues: async () => [],
     invalidateStorageQuotaCache: () => {},
   };
@@ -617,7 +616,7 @@ test("the page restarts all unit files after a later transfer batch expires", as
         job_id: 71,
         state: "done",
         phase: "done",
-        datasets: [{ id: 51, name: "dataset", status: "ready" }],
+        datasets: [{ id: 51, name: "dataset", status: "ready", image_count: 1, annotation_count: 0, class_count: 0 }],
       };
       throw new Error(`unexpected request: ${path}`);
     },
@@ -711,7 +710,7 @@ async function interruptedUpload(stage, { repeatExpired = false } = {}) {
           job_id: 71,
           state: "done",
           phase: "done",
-          datasets: [{ id: 51, name: "dataset", status: "ready" }],
+          datasets: [{ id: 51, name: "dataset", status: "ready", image_count: 1, annotation_count: 0, class_count: 0 }],
         };
       }
       throw new Error(`unexpected request: ${path}`);

@@ -181,6 +181,8 @@ async def _create_import_target(
             .with_for_update()
         )
         if existing is not None:
+            if existing.created_by is not None:
+                raise ValueError(f"dataset '{name}' already exists as id {existing.id}")
             active_job = await session.scalar(
                 select(UploadJob)
                 .where(

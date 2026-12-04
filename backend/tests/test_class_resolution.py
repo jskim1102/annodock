@@ -69,6 +69,7 @@ async def _project_dataset_job(
             "name": _name("dataset"),
             "project_id": project_id,
             "upload_draft": upload_draft,
+            "await_commit": upload_draft,
         },
     )
     assert dataset.status_code == 201
@@ -502,7 +503,7 @@ async def test_zip_pause_preserves_input_and_resume_reextracts(
     assert not upload_root.exists()
 
 
-async def test_upload_draft_stays_hidden_until_class_resolution_finishes(
+async def test_resolved_upload_draft_stays_hidden_until_commit(
     client,
     app,
     tmp_path: Path,
@@ -549,12 +550,14 @@ async def test_upload_draft_stays_hidden_until_class_resolution_finishes(
     async with app.state.session_factory() as session:
         dataset = await session.get(Dataset, dataset_id)
         assert dataset is not None
-        assert dataset.is_placeholder is False
+        assert dataset.is_placeholder is True
         assert dataset.status == "ready"
         assert dataset.image_count == 1
         dataset_class = await session.get(DatasetClass, (dataset_id, 1))
         assert dataset_class is not None
         assert dataset_class.name == "orklift"
+    assert (await client.get(f"/api/datasets/{dataset_id}")).status_code == 404
+    assert (await client.post("/api/datasets/upload-commit", json={"dataset_ids": [dataset_id]})).status_code == 200
     project_after = await client.get(f"/api/projects/{project_id}")
     assert project_after.status_code == 200
     assert any(

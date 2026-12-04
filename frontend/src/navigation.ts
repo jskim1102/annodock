@@ -24,7 +24,7 @@ export function getLocationSnapshot(): string {
   return committedHref ?? currentHref();
 }
 
-function canLeave(): boolean {
+export function canLeave(): boolean {
   return window.dispatchEvent(new Event("annodock:before-navigate", { cancelable: true }));
 }
 

@@ -267,6 +267,13 @@ export function clearUploadDatasetTarget(
     record?.datasetId === datasetId
     && (datasetName === null || record.datasetName === datasetName.trim())
   ) removeStoredValue(storageKey);
+  clearManifestResume(datasetId);
+}
+
+function clearManifestResume(datasetId: number): void {
+  manifestMemory.delete(datasetId);
+  activeOperations.delete(datasetId);
+  removeStoredValue(datasetResumeKey(datasetId));
 }
 
 function parseManifestResume(value: unknown): UploadManifestResumeRecord | null {
@@ -455,9 +462,7 @@ export async function withUploadBatchRestart<T>(
     // Resolve the target after the attempt: a missing saved draft may have
     // been replaced. Its dataset-target checkpoint must survive expiration.
     const targetId = datasetId();
-    manifestMemory.delete(targetId);
-    activeOperations.delete(targetId);
-    removeStoredValue(datasetResumeKey(targetId));
+    clearManifestResume(targetId);
     onRestart();
   }
   // One retry covers preparation, transfer and completion. Keep this outside
@@ -729,7 +734,7 @@ export function createDatasetForUpload(
     workspaceId,
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, project_id: projectId, upload_draft: true }),
+    body: JSON.stringify({ name, project_id: projectId, upload_draft: true, await_commit: true }),
   });
 }
 
@@ -1113,9 +1118,7 @@ export function clearUploadBatchResume(
   batch: PreparedUploadBatch | PreparedUploadOperation,
 ) {
   if ("batchId" in batch) {
-    removeStoredValue(batch.resumeKey);
-    manifestMemory.delete(batch.datasetId);
-    activeOperations.delete(batch.datasetId);
+    clearManifestResume(batch.datasetId);
     return;
   }
   const upload = batch.uploads[0];

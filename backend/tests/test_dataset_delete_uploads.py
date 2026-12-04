@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.db as db_service
-import app.routers.datasets as datasets_router
+import app.services.dataset_deletion as dataset_deletion
 from app.models import (
     Dataset,
     Image,
@@ -499,7 +499,7 @@ async def test_dataset_delete_reaper_tick_cannot_remove_inflight_quarantine(
         return staged
 
     monkeypatch.setattr(
-        datasets_router,
+        dataset_deletion,
         "stage_deletions_async",
         stage_then_force_reaper,
     )
@@ -528,7 +528,7 @@ async def test_dataset_delete_reaper_tick_cannot_remove_inflight_quarantine(
         assert await get_bytes_used(session, 1) == accounted_bytes
 
     monkeypatch.setattr(
-        datasets_router,
+        dataset_deletion,
         "stage_deletions_async",
         real_stage_deletions_async,
     )

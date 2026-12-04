@@ -71,7 +71,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
     export const AppShell = () => {}, Icon = () => {}, ThemeToggle = () => {}, WorkspaceSwitcher = () => {};
     export const useAuthSession = () => h.session, useWorkspace = () => h.workspace, getActiveWorkspaceId = () => h.workspace.active?.id ?? null;
     export const appHref = path => path + "?ws=" + h.workspace.active.id;
-    export const followAppLink = () => {}, getCachedStorageQuota = () => null, cachedAdminAccess = () => ${admin};
+    export const canLeave = () => true, followAppLink = () => {}, getCachedStorageQuota = () => null, cachedAdminAccess = () => ${admin};
     export const probeAdminAccess = async () => ${admin}, resetAdminProbe = () => {};
     export const getStorageQuota = async () => ({ used_bytes: 0, limit_bytes: 1024 }), resetStorageQuotaCache = () => {};
     export const STORAGE_QUOTA_INVALIDATED_EVENT = "quota", logoutCurrentSession = async () => {};

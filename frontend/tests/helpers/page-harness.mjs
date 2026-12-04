@@ -38,7 +38,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
   const key = `__roleControls${Math.random().toString(16).slice(2)}`;
   const active = { id: 71, kind: "team", role };
   const context = {
-    ApiError,
+    ApiError, resumeUploadDatasetTarget: apiValues.resumeUploadDatasetTarget ?? (() => null),
     workspace: { active, items: [active] }, calls: [], navigated: [],
   };
   const originalWindow = globalThis.window, originalDocument = globalThis.document;
@@ -112,7 +112,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
         const names = bindings.replace(/[{}]/g, "").split(",").map((name) => name.trim()).filter(Boolean);
         url = moduleUrl(`const c = globalThis[${JSON.stringify(key)}];\n${names.map((name) => {
           if (name === "ApiError") return "export const ApiError = c.ApiError;";
-          if (name === "resumeUploadDatasetTarget") return "export const resumeUploadDatasetTarget = () => null;";
+          if (name === "resumeUploadDatasetTarget") return "export const resumeUploadDatasetTarget = c.resumeUploadDatasetTarget;";
           if (name === "isResumableUploadError") return "export const isResumableUploadError = error => error instanceof TypeError;";
           if (name === "captureWorkspaceId") return "export const captureWorkspaceId = () => c.workspace.active.id;";
           return `export const ${name} = (...args) => c.call(${JSON.stringify(name)}, args);`;

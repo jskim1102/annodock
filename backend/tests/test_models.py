@@ -68,6 +68,7 @@ EXPECTED_COLUMNS = {
         "merge_purpose",
         "is_extracted",
         "is_placeholder",
+        "created_by",
         "upload_group_id",
         "upload_part_index",
         "upload_part_count",
@@ -82,7 +83,7 @@ EXPECTED_COLUMNS = {
         "created_at",
         "updated_at",
     },
-    ProjectClass: {"project_id", "class_id", "name", "color"},
+    ProjectClass: {"project_id", "class_id", "name", "color", "upload_dataset_id"},
     DatasetClass: {"dataset_id", "class_id", "name"},
     DatasetMergeSource: {
         "merged_dataset_id",

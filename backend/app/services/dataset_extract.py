@@ -117,7 +117,7 @@ async def extract_dataset_snapshot(
         (
             await session.scalars(
                 select(ProjectClass)
-                .where(ProjectClass.project_id == project_id)
+                .where(ProjectClass.project_id == project_id, ProjectClass.upload_dataset_id.is_(None))
                 .order_by(ProjectClass.class_id)
                 .with_for_update()
             )

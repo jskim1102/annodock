@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
 from app.deps import CurrentUserDep
-from app.models import DatasetClass, Image, MarketListing
+from app.models import Dataset, DatasetClass, Image, MarketListing
 from app.services.storage import StorageBoundaryError, contained_storage_path
 
 router = APIRouter(prefix="/api/market", tags=["market"])
@@ -32,7 +32,7 @@ class ListingUpdate(BaseModel):
 
 
 async def listing_rows(session: AsyncSession, *, admin=False, listing_id=None):
-    query = select(MarketListing).order_by(MarketListing.id.desc())
+    query = select(MarketListing).join(Dataset).where(Dataset.is_placeholder.is_(False)).order_by(MarketListing.id.desc())
     if not admin:
         query = query.where(MarketListing.status == "published")
     if listing_id is not None:
@@ -70,7 +70,8 @@ async def market_preview(listing_id: int, n: int, request: Request, _user: Curre
     if not 0 <= n < 6 or not 0 < listing_id <= 2**31 - 1:
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     path = await session.scalar(select(Image.thumb_path).join(MarketListing, MarketListing.dataset_id == Image.dataset_id)
-        .where(MarketListing.id == listing_id, MarketListing.status == "published").order_by(Image.id).offset(n).limit(1))
+        .join(Dataset, Dataset.id == Image.dataset_id)
+        .where(MarketListing.id == listing_id, MarketListing.status == "published", Dataset.is_placeholder.is_(False)).order_by(Image.id).offset(n).limit(1))
     if path is None:
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     try:

@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
 from app.deps import CurrentUserDep
-from app.models import Image, LabelingListing
+from app.models import Dataset, Image, LabelingListing
 from app.services.storage import StorageBoundaryError, contained_storage_path
 
 router = APIRouter(prefix="/api/labeling-market", tags=["labeling-market"])
@@ -29,7 +29,7 @@ class LabelingListingUpdate(BaseModel):
 
 
 async def labeling_listing_rows(session: AsyncSession, *, admin=False, listing_id=None):
-    query = select(LabelingListing).order_by(LabelingListing.id.desc())
+    query = select(LabelingListing).join(Dataset).where(Dataset.is_placeholder.is_(False)).order_by(LabelingListing.id.desc())
     if not admin:
         query = query.where(LabelingListing.status == "published")
     if listing_id is not None:
@@ -61,7 +61,8 @@ async def labeling_preview(listing_id: int, n: int, request: Request, _user: Cur
     if not 0 <= n < 6 or not 0 < listing_id <= 2**31 - 1:
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     path = await session.scalar(select(Image.thumb_path).join(LabelingListing, LabelingListing.dataset_id == Image.dataset_id)
-        .where(LabelingListing.id == listing_id, LabelingListing.status == "published").order_by(Image.id).offset(n).limit(1))
+        .join(Dataset, Dataset.id == Image.dataset_id)
+        .where(LabelingListing.id == listing_id, LabelingListing.status == "published", Dataset.is_placeholder.is_(False)).order_by(Image.id).offset(n).limit(1))
     if path is None:
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     try:

@@ -125,6 +125,7 @@ async def _image_or_404(
         .where(
             Image.id == image_id,
             Dataset.workspace_id == workspace_id,
+            Dataset.is_placeholder.is_(False),
         )
         .with_for_update(read=True, of=Image)
     )
@@ -179,6 +180,7 @@ async def replace_annotations(
             .where(
                 Image.id == image_id,
                 Dataset.workspace_id == current_workspace.id,
+                Dataset.is_placeholder.is_(False),
             )
             .with_for_update()
         )

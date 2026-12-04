@@ -17,7 +17,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import db as db_service
-from app.routers import datasets as datasets_router
+from app.services import dataset_deletion
 from app.routers import uploads as uploads_router
 from app.services import ingest as ingest_service
 from app.services import cleanup as cleanup_service
@@ -347,7 +347,7 @@ async def test_gc_and_dataset_delete_do_not_deadlock(
     allow_delete_to_continue = asyncio.Event()
     sweeper_has_upload_lock = asyncio.Event()
     allow_sweeper_to_continue = asyncio.Event()
-    original_release_plan = datasets_router.plan_dataset_storage_release
+    original_release_plan = dataset_deletion.plan_dataset_storage_release
     original_stage_upload_paths = cleanup_service._stage_upload_paths
 
     async def pause_delete_after_dataset_lock(
@@ -367,7 +367,7 @@ async def test_gc_and_dataset_delete_do_not_deadlock(
         return await original_stage_upload_paths(storage_dir, paths)
 
     monkeypatch.setattr(
-        datasets_router,
+        dataset_deletion,
         "plan_dataset_storage_release",
         pause_delete_after_dataset_lock,
     )
@@ -433,7 +433,7 @@ async def test_gc_high_id_first_and_dataset_delete_do_not_deadlock(
     allow_delete_to_continue = asyncio.Event()
     original_iterdir = Path.iterdir
     original_scalar = AsyncSession.scalar
-    original_release_plan = datasets_router.plan_dataset_storage_release
+    original_release_plan = dataset_deletion.plan_dataset_storage_release
     sweeper_task: asyncio.Task | None = None
 
     def high_id_first(path: Path):
@@ -475,7 +475,7 @@ async def test_gc_high_id_first_and_dataset_delete_do_not_deadlock(
     monkeypatch.setattr(Path, "iterdir", high_id_first)
     monkeypatch.setattr(AsyncSession, "scalar", pause_after_high_lookup)
     monkeypatch.setattr(
-        datasets_router,
+        dataset_deletion,
         "plan_dataset_storage_release",
         pause_delete_after_dataset_lock,
     )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,17 +20,17 @@ def _conflict(code: str, names: list[str] | None = None, **detail: object) -> No
 
 
 async def _reject_active_uploads(session: AsyncSession, project_id: int) -> None:
-    names = set()
-    for model, active in (
-        (UploadBatch, UploadBatch.state == "open"),
-        (UploadSession, UploadSession.state.not_in(("complete", "aborted"))),
-        (UploadJob, UploadJob.state.in_(("queued", "running", "awaiting_class_resolution"))),
-    ):
-        names.update((await session.scalars(select(Dataset.name).join(
-            model, model.dataset_id == Dataset.id,
-        ).where(Dataset.project_id == project_id, active))).all())
-    if names:
-        _conflict("transfer_upload_active", sorted(names))
+    active = (await session.execute(select(Dataset.name, Dataset.is_placeholder).where(
+        Dataset.project_id == project_id,
+        or_(
+            and_(Dataset.is_placeholder.is_(True), Dataset.created_by.is_not(None)),
+            Dataset.upload_batches.any(UploadBatch.state == "open"),
+            Dataset.upload_sessions.any(UploadSession.state.not_in(("complete", "aborted"))),
+            Dataset.upload_jobs.any(UploadJob.state.in_(("queued", "running", "awaiting_class_resolution"))),
+        ),
+    ))).all()
+    if active:
+        _conflict("transfer_upload_active", sorted(row.name for row in active if not row.is_placeholder))
 
 
 async def _name_conflicts(
@@ -113,7 +113,9 @@ async def transfer_project(
         | {row.dataset_id for row in jobs if row.state in {"queued", "running", "awaiting_class_resolution"}}
     )
     if busy_dataset_ids:
-        _conflict("transfer_upload_active", [names_by_id[key] for key in sorted(busy_dataset_ids)])
+        _conflict("transfer_upload_active", [
+            row.name for row in datasets if row.id in busy_dataset_ids and not row.is_placeholder
+        ])
 
     referenced_media = select(Image.media_object_id).where(Image.dataset_id.in_(dataset_ids))
     media = (await session.scalars(select(MediaObject).where(

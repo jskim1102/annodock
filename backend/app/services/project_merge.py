@@ -64,6 +64,10 @@ async def _has_active_upload(
         Dataset.project_id.in_(project_ids),
         Dataset.workspace_id == workspace_id,
     )
+    if await session.scalar(dataset_ids.where(
+        Dataset.is_placeholder.is_(True), Dataset.created_by.is_not(None),
+    ).limit(1)) is not None:
+        return True
     active_job = await session.scalar(
         select(UploadJob.id)
         .where(

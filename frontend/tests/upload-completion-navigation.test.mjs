@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { harness } from "./helpers/page-harness.mjs";
+import { ApiError, harness } from "./helpers/page-harness.mjs";
 
 const uploadPage = await readFile(
   new URL("../src/pages/UploadPage.tsx", import.meta.url),
@@ -16,10 +16,7 @@ const appCss = await readFile(
 
 test("a finished upload leaves one 업로드 완료 button that returns to the projects", () => {
   assert.match(uploadPage, /setDone\(true\);/);
-  assert.match(
-    uploadPage,
-    /<div className="drop-actions">\s*\{done \? \(\s*<a className="btn btn-primary" onClick=\{followAppLink\} href=\{appHref\("\/projects"\)\}>업로드 완료<\/a>/,
-  );
+  assert.match(uploadPage, /<button className="btn btn-primary"[^>]*?onClick=\{\(\) => void finishUpload\(\)\}>업로드 완료<\/button>/);
   // 아래 결과 칸의 프로젝트 · 라벨링 버튼은 없다
   assert.doesNotMatch(uploadPage, /upload-result-actions|>라벨링<|>프로젝트<\/a>|\/viewer/);
   assert.doesNotMatch(appCss, /upload-result-actions/);
@@ -59,7 +56,7 @@ test("the drop zone shows live collection and upload progress", () => {
   assert.doesNotMatch(uploadPage, />확인 중<\/strong>/);
 });
 
-test("an active upload blocks internal navigation and a paused upload asks before leaving", async t => {
+test("an active upload blocks internal navigation and a failed target creation leaves freely", async t => {
   let rejectCreate;
   const view = await harness(t, "UploadPage", "editor", {}, {
     createDatasetForUpload: () => new Promise((_, reject) => { rejectCreate = reject; }),
@@ -79,8 +76,138 @@ test("an active upload blocks internal navigation and a paused upload asks befor
   assert.match(alerts[0], /업로드가 진행 중/);
   rejectCreate(new TypeError("network unavailable"));
   await view.flush();
-  window.confirm = () => false;
-  assert.equal(canLeave(), false);
-  window.confirm = () => true;
+  window.confirm = () => assert.fail("no draft exists");
   assert.equal(canLeave(), true);
 });
+
+const eventAllowed = (type) => {
+  const event = new Event(type, { cancelable: true });
+  if (type === "beforeunload") Object.defineProperty(event, "returnValue", { writable: true });
+  return window.dispatchEvent(event);
+};
+
+async function finishedPage(t, { extend = false, overrides = {} } = {}) {
+  let nextId = 10;
+  const result = id => ({ id, name: String(id), status: "ready", image_count: 1, annotation_count: 2, class_count: 1 });
+  const view = await harness(t, "UploadPage", "owner", {}, {
+    createDatasetForUpload: () => result(++nextId),
+    withUploadBatchRestart: (_id, run) => run(),
+    beginUploadBatch: id => ({ knownJobId: id }),
+    pollUploadJob: id => ({ state: "done", datasets: [result(id)] }),
+    getAllIssues: () => [],
+    clearUploadDatasetTarget: () => {}, clearUploadBatchResume: () => {},
+    invalidateStorageQuotaCache: () => {}, rememberUploadDatasetTarget: () => {},
+    commitUploadDatasets: () => [result(11), result(12), result(13)],
+    mergeDatasets: () => result(20), extendMergedDataset: () => result(21),
+    discardUploadDatasets: () => {},
+    ...overrides,
+  });
+  if (extend) view.find(n => n.type === "input" && n.props.type === "radio" && n.props.value).props.onChange();
+  view.find(n => n.type === "input" && n.props.type === "file").props.onChange({
+    target: { files: [new File(["a"], "a.zip"), new File(["b"], "b.zip")] },
+  });
+  await view.flush();
+  view.find(n => n.props.id === "dataset-name").props.onChange({ target: { value: "합본" } });
+  view.button("업로드 시작").props.onClick();
+  await view.flush();
+  assert.ok(view.button("업로드 완료"));
+  return view;
+}
+
+const finishingCalls = view => view.context.calls.filter(([name]) =>
+  ["commitUploadDatasets", "mergeDatasets", "extendMergedDataset", "discardUploadDatasets"].includes(name));
+
+test("reselecting files replaces a discarded saved target and resumes a surviving target", async t => {
+  const saved = [41, 42];
+  const view = await finishedPage(t, { overrides: {
+    resumeUploadDatasetTarget: () => saved.shift(),
+    beginUploadBatch: id => {
+      if (id === 41) throw new ApiError(404, "missing dataset");
+      return { knownJobId: id };
+    },
+  } });
+  assert.deepEqual(view.context.calls.filter(([name]) => name === "beginUploadBatch").map(([, id]) => id), [41, 11, 42]);
+  assert.equal(view.context.calls.filter(([name]) => name === "createDatasetForUpload").length, 1);
+  view.button("업로드 완료").props.onClick();
+  await view.flush();
+  assert.deepEqual(finishingCalls(view)[0], ["commitUploadDatasets", [11, 42], 71]);
+});
+
+for (const extend of [false, true]) {
+  test(`completion publishes every target before ${extend ? "extending" : "merging"}`, async t => {
+    const view = await finishedPage(t, { extend });
+    assert.deepEqual(finishingCalls(view), []);
+    assert.equal(view.context.calls.some(([n]) => n === "getDataset" || n === "clearUploadDatasetTarget"), false);
+    view.button("업로드 완료").props.onClick();
+    await view.flush();
+    const [commit, merge] = finishingCalls(view);
+    assert.deepEqual(commit, ["commitUploadDatasets", [11, 12], 71]);
+    assert.equal(merge[0], extend ? "extendMergedDataset" : "mergeDatasets");
+    assert.deepEqual(merge.at(-2).dataset_ids, [11, 12, 13]);
+    assert.deepEqual(view.context.navigated, ["/projects"]);
+    assert.equal(eventAllowed("beforeunload"), true);
+    eventAllowed("pagehide");
+    assert.equal(finishingCalls(view).length, 2);
+  });
+}
+
+test("pagehide preserves drafts during commit and discards them after a failed commit", async t => {
+  let rejectCommit;
+  const view = await finishedPage(t, { overrides: {
+    commitUploadDatasets: () => new Promise((_, reject) => { rejectCommit = reject; }),
+  } });
+  view.button("업로드 완료").props.onClick();
+  eventAllowed("pagehide");
+  assert.deepEqual(finishingCalls(view), [["commitUploadDatasets", [11, 12], 71]]);
+  assert.equal(view.context.calls.some(([name]) => name === "clearUploadDatasetTarget"), false);
+  rejectCommit(Error("commit failed"));
+  await view.flush();
+  eventAllowed("pagehide");
+  assert.deepEqual(finishingCalls(view), [
+    ["commitUploadDatasets", [11, 12], 71], ["discardUploadDatasets", [11, 12], 71, true],
+  ]);
+});
+
+test("a failed commit retries, and after publication only the failed merge retries", async t => {
+  let rejectCommit, commits = 0, merges = 0;
+  const view = await finishedPage(t, { overrides: {
+    commitUploadDatasets: () => ++commits === 1 ? new Promise((_, reject) => { rejectCommit = reject; }) : [{ id: 11 }, { id: 12 }],
+    mergeDatasets: () => { if (++merges === 1) throw Error("merge failed"); return { image_count: 2, annotation_count: 4, class_count: 1 }; },
+  } });
+  const click = () => view.button("업로드 완료").props.onClick();
+  click();
+  assert.equal(view.button("업로드 완료").props.disabled, true);
+  assert.equal(view.button("업로드 완료").props["aria-busy"], true);
+  window.alert = () => {};
+  assert.equal(eventAllowed("annodock:before-navigate"), false);
+  rejectCommit(Error("commit failed"));
+  await view.flush();
+  assert.match(view.text(), /commit failed/);
+  assert.deepEqual(view.context.navigated, []);
+  click();
+  await view.flush();
+  assert.match(view.text(), /merge failed/);
+  assert.equal(eventAllowed("beforeunload"), true);
+  assert.equal(eventAllowed("annodock:before-navigate"), true);
+  assert.deepEqual(view.context.navigated, []);
+  click();
+  await view.flush();
+  assert.equal(commits, 2);
+  assert.equal(merges, 2);
+  assert.deepEqual(view.context.navigated, ["/projects"]);
+});
+
+for (const closeTab of [false, true]) {
+  test(`abandon both drafts once on ${closeTab ? "pagehide with keepalive" : "confirmed app navigation"}`, async t => {
+    const view = await finishedPage(t);
+    assert.equal(eventAllowed("beforeunload"), false);
+    window.confirm = msg => { assert.match(msg, /데이터가 지워/); return false; };
+    assert.equal(eventAllowed("annodock:before-navigate"), false);
+    assert.deepEqual(finishingCalls(view), []);
+    window.confirm = () => true;
+    if (!closeTab) assert.equal(eventAllowed("annodock:before-navigate"), true);
+    eventAllowed("pagehide");
+    eventAllowed("pagehide");
+    assert.deepEqual(finishingCalls(view), [["discardUploadDatasets", [11, 12], 71, closeTab]]);
+  });
+}

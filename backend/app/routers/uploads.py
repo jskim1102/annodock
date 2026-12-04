@@ -582,6 +582,8 @@ async def create_upload(
     # never observe a real upload directory whose owning row is still hidden
     # inside this transaction and mistake it for an orphan.
     await session.commit()
+    # A concurrent discard must finish after directory publication or prevent it.
+    await locked_upload(session, upload_id)
     try:
         await asyncio.to_thread(
             upload_directory(request.app.state.settings, upload_id).mkdir,
@@ -756,6 +758,7 @@ async def create_upload_batch(
         # response is interrupted, replaying this page reuses the same rows
         # and repairs any missing directories instead of duplicating files.
         await session.commit()
+        await locked_uploads(session, upload_ids)
         await asyncio.to_thread(
             _create_upload_directories,
             request.app.state.settings,
@@ -802,6 +805,7 @@ async def create_upload_batch(
     # Keep the same row-before-directory publication order as single-session
     # creation so cleanup never mistakes an uncommitted upload for an orphan.
     await session.commit()
+    await locked_uploads(session, upload_ids)
     try:
         await asyncio.to_thread(
             _create_upload_directories,

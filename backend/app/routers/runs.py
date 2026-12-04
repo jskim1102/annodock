@@ -219,6 +219,7 @@ async def _owned_dataset_or_404(
         select(Dataset.id).where(
             Dataset.id == dataset_id,
             Dataset.workspace_id == workspace_id,
+            Dataset.is_placeholder.is_(False),
         )
     )
     if exists is None:

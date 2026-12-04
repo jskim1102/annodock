@@ -56,6 +56,7 @@ async def _draft_dataset_and_job(
             "name": name,
             "project_id": project.json()["id"],
             "upload_draft": True,
+            "await_commit": True,
         },
     )
     assert dataset.status_code == 201
@@ -160,7 +161,7 @@ async def test_ingest_distributes_images_and_labels_into_balanced_parts(
         assert [part.upload_part_index for part in parts] == [1, 2]
         assert [part.upload_part_count for part in parts] == [2, 2]
         assert all(part.status == "ready" for part in parts)
-        assert all(not part.is_placeholder for part in parts)
+        assert all(part.is_placeholder and part.created_by == 1 for part in parts)
 
         for part in parts:
             storage = contained_storage_path(settings.storage_dir, part.storage_path)
@@ -185,6 +186,13 @@ async def test_ingest_distributes_images_and_labels_into_balanced_parts(
         f"{base_name}_(2)",
     ]
     assert [row["image_count"] for row in job_response.json()["datasets"]] == [2, 2]
+
+    for _ in range(2):
+        response = await client.post("/api/datasets/upload-commit", json={"dataset_ids": [parts[-1].id]})
+        assert response.status_code == 200, response.text
+        assert [row["id"] for row in response.json()] == [part.id for part in parts]
+    for part in parts:
+        assert (await client.get(f"/api/datasets/{part.id}")).json()["status"] == "ready"
 
 
 @pytest.mark.asyncio

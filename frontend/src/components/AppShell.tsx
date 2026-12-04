@@ -15,7 +15,7 @@ import {
   STORAGE_QUOTA_INVALIDATED_EVENT,
   type StorageQuota,
 } from "../api/client";
-import { appHref, followAppLink } from "../navigation";
+import { appHref, canLeave, followAppLink } from "../navigation";
 import { useAuthSession } from "../store/auth";
 import { getActiveWorkspaceId, useWorkspace } from "../store/workspace";
 import { getAccountPresentation } from "../utils/accountPresentation";
@@ -186,9 +186,9 @@ export function AppShell({
   }, [accountMenuOpen]);
 
   const handleLogout = async () => {
+    if (loggingOut || !canLeave()) return;
     resetAdminProbe();
     resetStorageQuotaCache();
-    if (loggingOut) return;
     setAccountMenuOpen(false);
     setLoggingOut(true);
     try {
