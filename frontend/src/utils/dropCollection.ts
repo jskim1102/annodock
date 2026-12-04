@@ -453,7 +453,7 @@ export async function collectDroppedSources(
 
   if (unsupportedDirectory) {
     throw new Error(
-      "이 브라우저에서 드롭한 폴더를 읽을 수 없습니다. 폴더 선택 버튼을 사용해 주세요.",
+      "이 브라우저에서 드롭한 폴더를 읽을 수 없습니다. 업로드 버튼에서 폴더를 골라 주세요.",
     );
   }
 

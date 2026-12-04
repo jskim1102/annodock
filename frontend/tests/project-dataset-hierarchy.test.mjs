@@ -177,28 +177,12 @@ test("projects can be selected and consolidated with an explicit class plan", ()
   assert.match(appCss, /\.project-merge-class-sources/);
 });
 
-test("new project creation sends class names and colors", () => {
+test("new project dialog has no class input — classes come from the first dataset upload", () => {
   assert.match(newProjectDialog, /onCreate:\s*\(project:/);
-  assert.match(newProjectDialog, /classes[\s\S]*color/);
-  assert.match(newProjectDialog, /item\.name\.trim\(\)/);
-});
-
-test("new projects can reuse only the class catalog behind an existing dataset", () => {
-  assert.match(newProjectDialog, /projects:\s*ProjectRow\[\]/);
-  assert.equal((newProjectDialog.match(/type="radio"/g) ?? []).length, 2);
-  assert.match(newProjectDialog, /신규 데이터셋 · 클래스 직접 입력/);
-  assert.match(newProjectDialog, /기존 데이터셋 · 기존 클래스 활용/);
-  assert.match(newProjectDialog, /project\.datasets\.map/);
-  assert.match(newProjectDialog, /sourceProject\.classes\.map/);
-  assert.match(newProjectDialog, /데이터셋은 이동하거나 복제하지 않습니다/);
-  assert.match(projectsPage, /projects=\{projects\}/);
-});
-
-test("a project can be created before any initial class or dataset exists", () => {
   assert.match(newProjectDialog, /const canCreate = Boolean\(name\.trim\(\)\);/);
-  assert.doesNotMatch(newProjectDialog, /canReuseClasses/);
-  assert.match(newProjectDialog, /classInputMode === "existing"[\s\S]*selectedSource[\s\S]*:\s*\[\]/);
-  assert.match(newProjectDialog, /첫 데이터셋 업로드 시 클래스가 설정됩니다/);
+  assert.match(newProjectDialog, /classes: \[\]/);
+  assert.doesNotMatch(newProjectDialog, /type="radio"|class-editor-row|ClassColorPicker|클래스 추가/);
+  assert.match(projectsPage, /projects=\{projects\}/);
 });
 
 test("project classes can be reordered by drag or keyboard and save atomically", () => {

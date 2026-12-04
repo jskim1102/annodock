@@ -323,17 +323,21 @@ test("source changes preserve a dataset name entered by the user", async () => {
   assert.equal(datasetNameAfterSourceChange("", [folder], true), "");
 });
 
-test("upload start validates missing prerequisites on click instead of disabling the action", () => {
+test("the one upload button picks when nothing is selected and otherwise starts, validating on click", () => {
   const actionsStart = uploadPage.indexOf('className="drop-actions"');
-  const buttonStart = uploadPage.indexOf('className="btn btn-primary"', actionsStart);
+  const actionsEnd = uploadPage.indexOf("<input ref={fileRef}", actionsStart);
+  const buttonStart = uploadPage.indexOf("<button", actionsStart);
   const buttonEnd = uploadPage.indexOf("</button>", buttonStart);
   assert.notEqual(actionsStart, -1);
   assert.notEqual(buttonStart, -1);
   assert.notEqual(buttonEnd, -1);
+  // 한 번에 하나만 보인다 — 끝나기 전의 버튼, 끝난 뒤의 "업로드 완료"
+  assert.match(uploadPage.slice(actionsStart, buttonStart), /\{done \? \(\s*<a className="btn btn-primary"[^>]*>업로드 완료<\/a>\s*\) : \(/);
+  assert.equal(uploadPage.slice(actionsStart, actionsEnd).match(/className="btn /g).length, 2);
 
   const uploadStartButton = uploadPage.slice(buttonStart, buttonEnd);
-  assert.match(uploadStartButton, /onClick=\{\(\) => void startUpload\(\)\}/);
-  assert.match(uploadStartButton, /project === null[\s\S]*?\|\| busy[\s\S]*?\|\| pendingClassResolution !== null[\s\S]*?\|\| uploadPlan\.length > 200/);
+  assert.match(uploadStartButton, /if \(startsOnClick\) void startUpload\(\);\s*else setPickOpen\(/);
+  assert.match(uploadStartButton, /project === null[\s\S]*?\|\| busy[\s\S]*?\|\| collecting[\s\S]*?\|\| pendingClassResolution !== null/);
   assert.doesNotMatch(uploadStartButton, /!datasetName\.trim\(\)|uploadPlan\.length === 0/);
 
   const missingFilesGuard = uploadPage.indexOf("if (uploadPlan.length === 0)");
@@ -430,7 +434,6 @@ test("the upload page chooses grouping automatically and uploads each source seq
     uploadPage,
     /const merged = await mergeDatasets\(\{[\s\S]*?purpose:\s*"merge"/,
   );
-  assert.match(uploadPage, /setFinalDataset\(\{ id: merged\.id, name: merged\.name \}\)/);
   assert.match(uploadPage, /setStats\(\{[\s\S]*images: merged\.image_count,[\s\S]*annotations: merged\.annotation_count,[\s\S]*classes: merged\.class_count/);
   assert.doesNotMatch(appCss, /\.upload-mode-options/);
   assert.doesNotMatch(appCss, /\.upload-mode-option:has\(input:checked\)/);
@@ -453,7 +456,6 @@ test("uploads can append to one of the project's ready merged datasets", () => {
     uploadPage,
     /const merged = await extendMergedDataset\(selectedMergedDataset\.id, \{[\s\S]*?purpose:\s*"merge"/,
   );
-  assert.match(uploadPage, /setFinalDataset\(\{ id: merged\.id, name: merged\.name \}\)/);
   assert.match(uploadPage, /기존 병합 데이터셋에 포함 완료/);
   assert.match(uploadPage, /\$\{selectedMergedDataset\.name\}에 포함합니다\./);
   assert.match(appCss, /\.upload-merge-target-fieldset\s*\{/);

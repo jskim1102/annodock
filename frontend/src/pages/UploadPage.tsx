@@ -148,6 +148,10 @@ export function UploadPage() {
   }, []);
   const fileRef = useRef<HTMLInputElement>(null);
   const folderRef = useRef<HTMLInputElement>(null);
+  const pickRef = useRef<HTMLDivElement>(null);
+  const firstPickRef = useRef<HTMLButtonElement>(null);
+  // 방금 고른 것을 바로 올릴 차례인지 — 고르거나 끌어 놓으면 자동으로 올린다 (2026-12-04 사용자)
+  const autoStartRef = useRef(false);
   const sourceSequence = useRef(0);
   const progressEstimateRef = useRef<ProgressEstimateState | null>(null);
   // 유닛(=데이터셋)당 영속 매니페스트를 유지해 재시도도 같은 작업으로 수렴시킨다.
@@ -157,6 +161,7 @@ export function UploadPage() {
   const datasetNameEditedRef = useRef(false);
   const classResolutionPreferencesRef = useRef<ClassResolutionPreferences>({});
   const [dragging, setDragging] = useState(false);
+  const [pickOpen, setPickOpen] = useState(false);
   const [trayOpen, setTrayOpen] = useState(false);
   const [datasetName, setDatasetName] = useState("");
   const [mergeIntoDatasetId, setMergeIntoDatasetId] = useState<number | null>(null);
@@ -165,7 +170,6 @@ export function UploadPage() {
   const [uploadDatasetResults, setUploadDatasetResults] = useState<Record<string, JobDataset[]>>({});
   const [completedBatchCounts, setCompletedBatchCounts] = useState<Record<string, number>>({});
   const [completedDatasets, setCompletedDatasets] = useState<CompletedDataset[]>([]);
-  const [finalDataset, setFinalDataset] = useState<CompletedDataset | null>(null);
   const [issues, setIssues] = useState<ScopedIssueRow[]>([]);
   const [expandedIssueKind, setExpandedIssueKind] = useState<IssueKind | null>(null);
   const [stats, setStats] = useState({ images: 0, annotations: 0, classes: 0 });
@@ -208,6 +212,23 @@ export function UploadPage() {
   useEffect(() => {
     folderRef.current?.setAttribute("webkitdirectory", "");
   }, []);
+
+  useEffect(() => {
+    if (!pickOpen) return;
+    firstPickRef.current?.focus();
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      if (!pickRef.current?.contains(event.target as Node)) setPickOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setPickOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePointer);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsidePointer);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [pickOpen]);
 
   useEffect(() => {
     let active = true;
@@ -277,6 +298,8 @@ export function UploadPage() {
   );
   const datasetNameMissing = uploadableSourceCount > 0 && !datasetName.trim();
   const hasUploadTargets = Object.keys(uploadTargets).length > 0;
+  // 버튼을 누르면 고르는 메뉴 대신 업로드가 시작되는 때 — 이미 고른 것이 있다
+  const startsOnClick = hasUploadTargets || sources.length > 0;
 
   useEffect(() => {
     if (selectionLockedRef.current) return;
@@ -291,6 +314,7 @@ export function UploadPage() {
     if (selectionLockedRef.current) return;
     const nonempty = coalesceDroppedSources(drafts).filter((draft) => draft.files.length > 0);
     if (nonempty.length === 0) return;
+    autoStartRef.current = true;
     const nextSources = nonempty.map((draft) => ({
       ...draft,
       key: `${draft.kind}:${sourceSequence.current += 1}`,
@@ -318,7 +342,6 @@ export function UploadPage() {
     setUploadDatasetResults({});
     setTrayOpen(true);
     setDone(false);
-    setFinalDataset(null);
     progressEstimateRef.current = null;
     setLiveProgress(EMPTY_LIVE_PROGRESS);
     setError(null);
@@ -380,7 +403,6 @@ export function UploadPage() {
     setExpandedIssueKind(null);
     setStats({ images: 0, annotations: 0, classes: 0 });
     setCompletedDatasets([]);
-    setFinalDataset(null);
     progressEstimateRef.current = null;
     if (!isResumingPreparedBatch) setLiveProgress(EMPTY_LIVE_PROGRESS);
 
@@ -797,7 +819,6 @@ export function UploadPage() {
           dataset_ids: completed.map((dataset) => dataset.id),
           purpose: "merge",
         }, workspaceId);
-        setFinalDataset({ id: merged.id, name: merged.name });
         setStats({
           images: merged.image_count,
           annotations: merged.annotation_count,
@@ -825,7 +846,6 @@ export function UploadPage() {
           dataset_ids: completed.map((dataset) => dataset.id),
           purpose: "merge",
         }, workspaceId);
-        setFinalDataset({ id: merged.id, name: merged.name });
         setStats({
           images: merged.image_count,
           annotations: merged.annotation_count,
@@ -833,7 +853,6 @@ export function UploadPage() {
         });
         setProgress({ processed: totalWork, total: totalWork, current: "자동 병합 완료" });
       } else {
-        setFinalDataset(completed[0] ?? null);
         setProgress({ processed: totalWork, total: totalWork, current: "처리 완료" });
       }
       uploadPlan.forEach((unit) => {
@@ -946,8 +965,35 @@ export function UploadPage() {
   )
     ? `예상 남은 시간 ${formatRemainingTime(liveProgress.etaSeconds)}`
     : null;
-  const labelingDataset = finalDataset;
-  const canNavigateAfterUpload = done && percentage === 100 && labelingDataset !== null;
+  // 끌어다 놓으라는 말 · 화살표는 놓은 것을 받을 수 있을 때만 보인다 (2026-12-04 사용자 — 올리는 중 · 끝난 뒤에는 이상하다)
+  const acceptsDrop = !collecting && pendingClassResolution === null && !busy && !done && !hasUploadTargets;
+  const dropTitle = acceptsDrop
+    ? "파일 · 폴더 · zip 을 끌어다 놓으세요"
+    : collecting
+      ? "파일을 읽는 중"
+      : pendingClassResolution
+        ? "클래스 확인 필요"
+        : busy || done
+          // 올리는 중 · 끝난 뒤에는 아래 버튼("처리 중…" · "업로드 완료")이 말해 준다 — 제목을 또 쓰지 않는다 (2026-12-04 사용자)
+          ? null
+          : canResume ? "업로드 일시 중지" : "업로드 중단";
+
+  // 고른 것이 들어오면 바로 올린다. 이름이 비면(항목이 여럿) 사용자가 채운 뒤 버튼으로 시작한다.
+  useEffect(() => {
+    if (!autoStartRef.current || collecting) return;
+    // 이름 자동 채움이 끝난 다음 차례에 시작한다
+    if (datasetNameAfterSourceChange(datasetName, sources, datasetNameEditedRef.current) !== datasetName) return;
+    autoStartRef.current = false;
+    if (uploadPlan.length === 0 || uploadPlan.length > 200) {
+      // 올릴 수 없는 선택은 비워서 다시 고를 수 있게 한다
+      setSources([]);
+      setError(uploadPlan.length === 0
+        ? "업로드할 수 있는 파일이 없습니다."
+        : "한 번에 자동 병합할 수 있는 폴더·ZIP은 최대 200개입니다.");
+      return;
+    }
+    if (datasetName.trim()) void startUpload();
+  }, [sources, datasetName, collecting]);
 
   if (!canUpload) return <AppShell active="projects" breadcrumb="데이터셋 추가"><p className="banner-info">라벨러 이상만 업로드할 수 있어요</p></AppShell>;
 
@@ -1098,7 +1144,6 @@ export function UploadPage() {
               }
               setCollecting(true);
               setDone(false);
-              setFinalDataset(null);
               setCollectionProgress({
                 treePercentage: 0,
                 filePercentage: 0,
@@ -1115,8 +1160,8 @@ export function UploadPage() {
                 .finally(() => setCollecting(false));
             }}
           >
-            <Icon name="upload" size={28} />
-            <strong>파일 · 폴더 · zip 을 끌어다 놓으세요</strong>
+            {acceptsDrop ? <Icon name="upload" size={28} /> : null}
+            {dropTitle ? <strong>{dropTitle}</strong> : null}
             {collecting ? (
               <div className="drop-live-progress">
                 <div className="drop-progress-stage">
@@ -1186,33 +1231,52 @@ export function UploadPage() {
                 {project ? `${project.label_type === "polygon" ? "YOLO / COCO / LabelMe" : "YOLO / COCO / VOC / LabelMe"} 자동 감지 · ` : ""}{uploadableSourceCount.toLocaleString()}개 항목 · {files.length.toLocaleString()}개 파일 선택됨
               </span>
             )}
+            {/* 버튼은 하나다. 고른 것이 없으면 고르는 메뉴를 열고, 있으면(이름 대기 · 이어 올리기) 업로드를 시작한다. */}
+            {/* 다 올린 뒤에는 "업로드 완료" 가 된다 — 누르면 프로젝트로 돌아간다 (2026-12-04 사용자) */}
             <div className="drop-actions">
-              <button className="btn btn-secondary" type="button" disabled={busy || collecting || hasUploadTargets || project === null} onClick={() => fileRef.current?.click()}>
-                <Icon name="upload" size={14} /> 파일 선택
-              </button>
-              <button className="btn btn-secondary" type="button" disabled={busy || collecting || hasUploadTargets || project === null} onClick={() => folderRef.current?.click()}>
-                <Icon name="folder-up" size={14} /> 폴더 선택
-              </button>
-              <button
-                className="btn btn-primary"
-                type="button"
-                disabled={
-                  project === null
-                  || busy
-                  || collecting
-                  || pendingClassResolution !== null
-                  || uploadPlan.length > 200
-                }
-                onClick={() => void startUpload()}
-              >
-                {pendingClassResolution
-                  ? "클래스 확인 필요"
-                  : busy
-                    ? "처리 중…"
-                    : hasUploadTargets
-                      ? canResume ? "이어 올리기" : "다시 시도"
-                      : "업로드 시작"}
-              </button>
+              {done ? (
+                <a className="btn btn-primary" onClick={followAppLink} href={appHref("/projects")}>업로드 완료</a>
+              ) : (
+                <div className="project-row-menu" ref={pickRef}>
+                  <button
+                    className="btn btn-primary"
+                    type="button"
+                    aria-haspopup={startsOnClick ? undefined : "menu"}
+                    aria-expanded={startsOnClick ? undefined : pickOpen}
+                    disabled={
+                      project === null
+                      || busy
+                      || collecting
+                      || pendingClassResolution !== null
+                    }
+                    onClick={() => {
+                      if (startsOnClick) void startUpload();
+                      else setPickOpen((current) => !current);
+                    }}
+                  >
+                    {pendingClassResolution
+                      ? "클래스 확인 필요"
+                      : busy
+                        ? "처리 중…"
+                        : hasUploadTargets
+                          ? canResume ? "이어 올리기" : "다시 시도"
+                          : startsOnClick
+                            ? "업로드 시작"
+                            : <><Icon name="upload" size={14} /> 업로드</>}
+                  </button>
+                  {pickOpen && !startsOnClick ? (
+                    // 브라우저의 파일 창은 파일과 폴더를 한 번에 고르게 하지 못해서 둘로 나눈다
+                    <div className="project-row-menu-popover upload-pick-menu" role="menu" aria-label="올릴 것 고르기">
+                      <button className="project-row-menu-item" type="button" role="menuitem" ref={firstPickRef} onClick={() => { setPickOpen(false); fileRef.current?.click(); }}>
+                        <Icon name="upload" size={14} /> 파일 · zip
+                      </button>
+                      <button className="project-row-menu-item" type="button" role="menuitem" onClick={() => { setPickOpen(false); folderRef.current?.click(); }}>
+                        <Icon name="folder-up" size={14} /> 폴더
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              )}
             </div>
             <input ref={fileRef} className="sr-only" type="file" multiple disabled={busy || collecting || hasUploadTargets} accept="image/*,.zip,.txt,.json,.xml,.yaml,.yml" onChange={(event) => { collectInput(event.target.files, false); event.target.value = ""; }} />
             <input ref={folderRef} className="sr-only" type="file" multiple disabled={busy || collecting || hasUploadTargets} onChange={(event) => { collectInput(event.target.files, true); event.target.value = ""; }} />
@@ -1293,19 +1357,6 @@ export function UploadPage() {
                 </div>
               );
             })}
-          </div>
-          <div className="upload-result-actions" aria-label="업로드 완료 후 이동">
-            {canNavigateAfterUpload ? (
-              <>
-                <a className="btn btn-secondary" onClick={followAppLink} href={appHref("/projects")}>프로젝트</a>
-                <a className="btn btn-primary" onClick={followAppLink} href={appHref(`/datasets/${labelingDataset.id}/viewer`)}>라벨링</a>
-              </>
-            ) : (
-              <>
-                <button className="btn btn-secondary" type="button" disabled>프로젝트</button>
-                <button className="btn btn-primary" type="button" disabled>라벨링</button>
-              </>
-            )}
           </div>
         </section>
 

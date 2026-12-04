@@ -65,6 +65,6 @@ test("the picker exposes a free-color wheel, brightness slider, and presets", as
   assert.match(pickerSource, /class-color-wheel/);
   assert.match(pickerSource, /type="range"/);
   assert.match(pickerSource, /CLASS_COLOR_PRESETS\.map/);
-  assert.match(dialogSource, /<ClassColorPicker/);
+  assert.doesNotMatch(dialogSource, /<ClassColorPicker/);  // 새 프로젝트 창은 클래스를 받지 않는다 (2026-12-04)
   assert.doesNotMatch(dialogSource, /colorIndex:\s*\(candidate\.colorIndex \+ 1\)/);
 });

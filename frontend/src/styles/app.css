@@ -1566,6 +1566,36 @@
   margin-bottom: var(--space-5);
 }
 
+.label-demos {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+  margin-top: var(--space-6);
+}
+
+.label-demo {
+  margin: 0;
+}
+
+.label-demo canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  /* 창 너비 560 에서 칸 높이 160px (사용자 2026-12-04). 그림은 5:4 그대로 가운데에 둔다. */
+  aspect-ratio: 166 / 160;
+  object-fit: contain;
+  background: var(--color-stage);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-lg);
+}
+
+.label-demo figcaption {
+  margin-top: var(--space-3);
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
 .project-action-dialog {
   position: relative;
 }
@@ -2470,6 +2500,18 @@
   margin-top: var(--space-4);
 }
 
+.upload-pick-menu {
+  top: calc(100% + var(--space-2));
+  right: auto;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.upload-pick-menu .project-row-menu-item {
+  gap: var(--space-3);
+  white-space: nowrap;
+}
+
 .upload-stats {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -2914,19 +2956,6 @@
 
 .tray-file-progress .bar {
   width: 56px;
-}
-
-.upload-result-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-4);
-  margin-top: var(--space-6);
-  padding-top: var(--space-6);
-  border-top: 1px solid var(--color-divider);
-}
-
-.upload-result-actions .btn {
-  justify-content: center;
 }
 
 /* Labeling editor */

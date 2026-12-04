@@ -14,42 +14,26 @@ const appCss = await readFile(
   "utf8",
 );
 
-test("project and labeling destinations stay below the issue results", () => {
+test("a finished upload leaves one 업로드 완료 button that returns to the projects", () => {
   assert.match(uploadPage, /setDone\(true\);/);
   assert.match(
     uploadPage,
-    /const labelingDataset = finalDataset;/,
+    /<div className="drop-actions">\s*\{done \? \(\s*<a className="btn btn-primary" onClick=\{followAppLink\} href=\{appHref\("\/projects"\)\}>업로드 완료<\/a>/,
   );
-  assert.match(
-    uploadPage,
-    /<div className="issue-list">[\s\S]*<div className="upload-result-actions"/,
-  );
-  assert.match(uploadPage, /href=\{appHref\("\/projects"\)\}>프로젝트<\/a>/);
-  assert.match(
-    uploadPage,
-    /href=\{appHref\(`\/datasets\/\$\{labelingDataset\.id\}\/viewer`\)\}/,
-  );
-  assert.match(uploadPage, />라벨링<\/a>/);
+  // 아래 결과 칸의 프로젝트 · 라벨링 버튼은 없다
+  assert.doesNotMatch(uploadPage, /upload-result-actions|>라벨링<|>프로젝트<\/a>|\/viewer/);
+  assert.doesNotMatch(appCss, /upload-result-actions/);
   assert.doesNotMatch(uploadPage, /upload-complete-dialog/);
   assert.doesNotMatch(uploadPage, /completeProjectLinkRef/);
   assert.doesNotMatch(uploadPage, /dialog-backdrop/);
   assert.doesNotMatch(uploadPage, /어떤 페이지로 이동하시겠습니까\?/);
 });
 
-test("destination buttons enable only after the whole upload completes", () => {
+test("the progress bar reaches 100% only after the whole upload completes", () => {
   assert.match(
     uploadPage,
     /const percentage = done[\s\S]*?\? 100[\s\S]*?: Math\.min\(99\.9, measuredPercentage\)/,
   );
-  assert.match(
-    uploadPage,
-    /const canNavigateAfterUpload = done && percentage === 100 && labelingDataset !== null;/,
-  );
-  assert.match(
-    uploadPage,
-    /canNavigateAfterUpload \? \([\s\S]*href=\{appHref\("\/projects"\)\}[\s\S]*labelingDataset\.id[\s\S]*\) : \([\s\S]*<button className="btn btn-secondary" type="button" disabled>프로젝트<\/button>[\s\S]*<button className="btn btn-primary" type="button" disabled>라벨링<\/button>/,
-  );
-  assert.match(appCss, /\.upload-result-actions\s*\{[\s\S]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)/);
 });
 
 test("the drop zone shows live collection and upload progress", () => {
@@ -88,8 +72,9 @@ test("an active upload blocks internal navigation and a paused upload asks befor
   const input = view.find(node => node.type === "input" && node.props.type === "file");
   input.props.onChange({target: {files: [new File(["x"], "sample.jpg")]}});
   await view.flush();
-  view.button("업로드 시작").props.onClick();
-  view.render();
+  // 고르면 버튼을 더 누르지 않아도 올라가기 시작한다
+  assert.equal(view.context.calls.filter(([name]) => name === "createDatasetForUpload").length, 1);
+  assert.ok(view.button("처리 중…"));
   assert.equal(canLeave(), false);
   assert.match(alerts[0], /업로드가 진행 중/);
   rejectCreate(new TypeError("network unavailable"));

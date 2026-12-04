@@ -29,7 +29,7 @@ test("new-project dialog defaults to bbox and submits the selected polygon type"
   t.after(() => delete globalThis[key]);
   const dependency = moduleUrl(`export const {useState,useRef,useEffect}=globalThis[${JSON.stringify(key)}];
     export const jsx=(type,props)=>({type,props}),jsxs=jsx,Fragment="fragment";
-    export const Icon=()=>null,ClassColorPicker=()=>null,SelectMenu=()=>null;
+    export const Icon=()=>null,ClassColorPicker=()=>null,SelectMenu=()=>null,LabelTypeDemos=()=>null;
     export const CLASS_COLOR_PRESETS=[{value:"#EF4444"}];`);
   const source = await readFile(new URL("../src/components/NewProjectDialog.tsx", import.meta.url), "utf8");
   const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX } }).outputText

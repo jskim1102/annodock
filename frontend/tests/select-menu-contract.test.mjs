@@ -24,7 +24,7 @@ test("all dropdown selections use the shared custom menu instead of native selec
   }
   assert.equal(
     componentSources.reduce((count, source) => count + (source.match(/<SelectMenu\b/g)?.length ?? 0), 0),
-    7,
+    6,  // 새 프로젝트 창의 '가져올 데이터셋' 선택을 뺌 (2026-12-04)
   );
 });
 

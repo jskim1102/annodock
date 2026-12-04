@@ -62,13 +62,14 @@ for (const role of roles) {
   test(`UploadPage direct access by ${role} separates upload from merge management`, async (t) => {
     const view = await harness(t, "UploadPage", role);
     assert.equal(Boolean(view.find((node) => node.type === "input" && node.props.type === "file")), upload);
-    assert.equal(Boolean(view.button("업로드 시작")), upload);
+    assert.equal(Boolean(view.button("업로드")), upload);
     const mergeOption = view.find((node) => node.type === "input" && node.props.name === "upload-merge-target");
     assert.equal(Boolean(mergeOption), manage);
     if (upload) {
       assert.ok(view.find((node) => node.type === "input" && node.props.readOnly && node.props.value === "도로 프로젝트"));
-      view.button("업로드 시작").props.onClick();
-      assert.match(view.text(), /업로드할 파일이나 폴더를 먼저 선택하세요/);
+      assert.equal(Boolean(view.button("파일 · zip") || view.button("폴더")), false);
+      view.button("업로드").props.onClick();
+      assert.ok(view.button("파일 · zip") && view.button("폴더"));
       if (manage) {
         const target = view.find((node) => node.type === "input" && node.props.name === "upload-merge-target" && node.props.value === 91);
         target.props.onChange();
