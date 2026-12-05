@@ -15,9 +15,12 @@ services:
       KAKAO_CLIENT_SECRET: ${KAKAO_CLIENT_SECRET:-}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
       NAVER_SCOPE: "${NAVER_SCOPE:-name email}"
       KAKAO_SCOPE: "${KAKAO_SCOPE-}"
       GOOGLE_SCOPE: "${GOOGLE_SCOPE:-openid email profile}"
+      GITHUB_SCOPE: "${GITHUB_SCOPE:-read:user user:email}"
 
       # The browser reaches auth through the canonical same-origin proxy. The
       # callback path is explicit because auth-service compares full URIs.

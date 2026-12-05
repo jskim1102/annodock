@@ -8,7 +8,7 @@ import {
   type AuthUser,
 } from "../store/auth";
 
-export type OAuthProvider = "naver" | "kakao" | "google";
+export type OAuthProvider = "naver" | "kakao" | "google" | "github";
 
 export interface SignupResponse {
   id: number;

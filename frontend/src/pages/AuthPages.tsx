@@ -24,7 +24,7 @@ const providers = [
   { id: "naver", label: "Naver", supported: true },
   { id: "kakao", label: "Kakao", supported: true },
   { id: "google", label: "Google", supported: true },
-  { id: "github", label: "GitHub", supported: false },
+  { id: "github", label: "GitHub", supported: true },
 ] as const;
 
 function ProviderIcon({ provider }: { provider: typeof providers[number]["id"] }) {
