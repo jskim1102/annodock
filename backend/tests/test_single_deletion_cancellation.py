@@ -76,8 +76,8 @@ def _block_stage_after_move(
     release = threading.Event()
     original_stage = storage_service.stage_deletions
 
-    def blocking_stage(root, stored_paths):
-        staged = original_stage(root, stored_paths)
+    def blocking_stage(root, stored_paths, xid=None):
+        staged = original_stage(root, stored_paths, xid)
         moved.set()
         release.wait()
         return staged

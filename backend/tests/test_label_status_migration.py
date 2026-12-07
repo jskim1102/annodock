@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
-from dotenv import dotenv_values
+from tests.conftest import TEST_DATABASE_URL, require_test_database
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import NullPool
@@ -50,11 +50,7 @@ def migration() -> ModuleType:
 def predecessor_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
     # Match test_workspace_migration's rollback-only schema isolation. In
     # particular, no missing relation can fall through to public via search_path.
-    assert ROOT.name in ("annodock", "annodock-ws"), "migration tests run only in an annodock tree"
-    raw_url = dotenv_values(ROOT / ".env").get("TEST_DATABASE_URL")
-    assert raw_url, "isolated TEST_DATABASE_URL is required"
-    url = make_url(raw_url)
-    assert url.database.endswith("_test"), "refusing any non-test database"
+    url = make_url(TEST_DATABASE_URL)
     assert url.get_backend_name() == "postgresql"
     engine = sa.create_engine(url.set(drivername="postgresql+psycopg"), poolclass=NullPool)
     monkeypatch.setenv("STORAGE_DIR", str(tmp_path / "migration-storage"))
@@ -62,7 +58,7 @@ def predecessor_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
         with engine.connect() as connection:
             transaction = connection.begin()
             try:
-                assert connection.scalar(sa.text("SELECT current_database()")).endswith("_test")
+                require_test_database(connection.scalar(sa.text("SELECT current_database()")))
                 schema = f"label_status_migration_{uuid4().hex}"
                 connection.execute(sa.schema.CreateSchema(schema))
                 connection.exec_driver_sql(f'SET LOCAL search_path TO "{schema}"')

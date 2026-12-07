@@ -64,6 +64,12 @@ def is_retryable_lock_error(error: BaseException) -> bool:
     return _has_sqlstate(error, {"55P03", "40P01"})
 
 
+def is_invalid_parameter(error: BaseException) -> bool:
+    """Return whether an exception chain contains PostgreSQL SQLSTATE 22023."""
+
+    return _has_sqlstate(error, {"22023"})
+
+
 def _has_sqlstate(error: BaseException, codes: set[str]) -> bool:
     pending: list[object] = [error]
     seen: set[int] = set()

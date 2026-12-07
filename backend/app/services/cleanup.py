@@ -476,6 +476,10 @@ def finalize_pending_deletions(root: Path) -> RetentionResult:
     finalized = 0
     observed_at = time.time()
     for candidate in tuple(pending_root.iterdir()):
+        # Older UUID scopes have no transaction or original paths to recover safely.
+        legacy_scope = len(candidate.name) == 32 and all(c in "0123456789abcdef" for c in candidate.name)
+        if candidate.name.startswith(("tx-", "held-")) or legacy_scope:
+            continue
         if candidate.parent != pending_root:
             continue
         try:

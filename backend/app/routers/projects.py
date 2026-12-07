@@ -1387,7 +1387,7 @@ async def delete_project(
 
     staged_deletions = await stage_deletions_async(
         storage_dir,
-        deletion_paths,
+        deletion_paths, session,
     )
     try:
         for run in runs:

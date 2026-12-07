@@ -20,6 +20,7 @@ from dotenv import dotenv_values
 from jwt.algorithms import RSAAlgorithm
 from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import make_url
 
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -29,6 +30,14 @@ TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL") or ENV_VALUES.get(
 )
 if not TEST_DATABASE_URL:
     raise RuntimeError("TEST_DATABASE_URL is required for backend tests")
+
+
+def require_test_database(name: str | None) -> None:
+    if name != "annodock_test":
+        raise RuntimeError("Backend tests require the dedicated annodock_test database")
+
+
+require_test_database(make_url(TEST_DATABASE_URL).database)
 
 # Every test process is forced onto the dedicated test database before app imports.
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
@@ -71,6 +80,7 @@ def migrate_test_database() -> None:
 
     os.environ["DATABASE_URL"] = TEST_DATABASE_URL
     alembic_config = Config(str(ROOT_DIR / "backend" / "alembic.ini"))
+    alembic_config.attributes["expected_database"] = "annodock_test"
     command.upgrade(alembic_config, "head")
 
 
@@ -154,6 +164,7 @@ async def cleanup_test_datasets() -> AsyncIterator[None]:
 
     async def cleanup() -> None:
         async with session_factory() as session:
+            require_test_database(await session.scalar(text("SELECT current_database()")))
             await session.execute(
                 delete(TrainingRun).where(
                     TrainingRun.dataset_name.like("test-%")

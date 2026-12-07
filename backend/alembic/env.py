@@ -72,6 +72,9 @@ def do_run_migrations(connection) -> None:
     )
 
     with context.begin_transaction():
+        expected = config.attributes.get("expected_database")
+        if expected and connection.exec_driver_sql("SELECT current_database()").scalar_one() != expected:
+            raise RuntimeError("Refusing to migrate a different database")
         context.run_migrations()
 
 

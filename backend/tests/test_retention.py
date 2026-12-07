@@ -283,6 +283,8 @@ async def test_pending_deletion_finalizer_reclaims_only_quarantined_entries(
     protected_file = protected / "original.bin"
     protected_file.write_bytes(b"must-survive")
     pending_root = storage_dir / ".delete-pending"
+    legacy_scope = pending_root / ("a" * 32)
+    legacy_scope.mkdir(parents=True)
     orphan_one = pending_root / "artifacts-deadbeef"
     orphan_two = pending_root / "dataset-cafebabe"
     (orphan_one / "nested").mkdir(parents=True)
@@ -294,6 +296,7 @@ async def test_pending_deletion_finalizer_reclaims_only_quarantined_entries(
         - cleanup.PENDING_DELETION_MIN_AGE_SECONDS
         - 1
     )
+    os.utime(legacy_scope, (expired_at, expired_at))
     os.utime(orphan_one, (expired_at, expired_at))
     os.utime(orphan_two, (expired_at, expired_at))
 
@@ -303,6 +306,7 @@ async def test_pending_deletion_finalizer_reclaims_only_quarantined_entries(
     )
 
     assert result.finalized_pending == 2
+    assert legacy_scope.is_dir()
     assert not orphan_one.exists()
     assert not orphan_two.exists()
     assert protected_file.read_bytes() == b"must-survive"

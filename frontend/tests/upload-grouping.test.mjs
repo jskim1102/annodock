@@ -332,7 +332,7 @@ test("the one upload button picks when nothing is selected and otherwise starts,
   assert.notEqual(buttonStart, -1);
   assert.notEqual(buttonEnd, -1);
   // 한 번에 하나만 보인다 — 끝나기 전의 버튼, 끝난 뒤의 "업로드 완료"
-  assert.match(uploadPage.slice(actionsStart, buttonStart), /\{done \? \(\s*<button className="btn btn-primary".*?>업로드 완료<\/button>\s*\) : \(/);
+  assert.match(uploadPage.slice(actionsStart, buttonStart), /\{done \? \(\s*<button className="btn btn-primary".*?>\{mergeLimitReached \? "병합 없이 업로드 완료" : "업로드 완료"\}<\/button>\s*\) : \(/);
   assert.equal(uploadPage.slice(actionsStart, actionsEnd).match(/className="btn /g).length, 2);
 
   const uploadStartButton = uploadPage.slice(buttonStart, buttonEnd);

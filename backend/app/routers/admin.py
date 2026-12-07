@@ -427,7 +427,7 @@ async def admin_delete_user(
         contained_training_run_path(storage_dir, run.out_dir) for run in runs
     )
 
-    staged_deletions = await stage_deletions_async(storage_dir, deletion_paths)
+    staged_deletions = await stage_deletions_async(storage_dir, deletion_paths, session)
     try:
         await revoke_created_workspace_invites(session, user_id)
         for team_workspace_id in team_workspace_ids:

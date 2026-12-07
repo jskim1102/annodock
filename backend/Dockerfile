@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.12-slim-trixie
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -10,7 +10,7 @@ RUN apt-get update \
         libgomp1 \
         libheif1 \
         libopenjp2-7 \
-        libraw23 \
+        libraw23t64 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY backend/requirements.txt ./requirements.txt

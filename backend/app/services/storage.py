@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -10,6 +11,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.db import is_invalid_parameter
 
 
 logger = logging.getLogger(__name__)
@@ -69,6 +75,9 @@ class StagedDeletion:
 
 def _remove_empty_quarantine(quarantine: Path) -> None:
     try:
+        if quarantine.name.startswith("tx-"):
+            (quarantine / "files").rmdir()
+            (quarantine / "paths.json").unlink()
         quarantine.rmdir()
     except FileNotFoundError:
         return
@@ -77,9 +86,24 @@ def _remove_empty_quarantine(quarantine: Path) -> None:
         return
 
 
+# Scopes the periodic pass leaves alone: this process staged them (its request
+# settles them) or already reported them as unrecoverable.
+# shortcut: per-process, so a second uvicorn worker would race these requests; record the owner in the journal before adding workers.
+_SETTLED_HERE: set[str] = set()
+
+
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def stage_deletions(
     root: Path,
     stored_paths: Iterable[str | Path],
+    xid: str | None = None,  # "<xid>-<cluster id>" of the deleting transaction
 ) -> list[StagedDeletion | None]:
     """Move all existing paths into one fresh request-scoped quarantine."""
 
@@ -92,15 +116,29 @@ def stage_deletions(
 
     quarantine_root = storage_root(root) / ".delete-pending"
     quarantine_root.mkdir(parents=True, exist_ok=True)
-    quarantine = quarantine_root / uuid4().hex
+    prefix = f"tx-{xid}" if xid is not None else "temp"
+    quarantine = quarantine_root / f"{prefix}-{uuid4().hex}"
+    if xid is not None:
+        # Before mkdir: the periodic pass must never see this live scope unregistered.
+        _SETTLED_HERE.add(quarantine.name)
     quarantine.mkdir()
     result: list[StagedDeletion | None] = [None] * len(targets)
     staged: list[StagedDeletion | None] = []
+    if xid is not None:
+        (quarantine / "files").mkdir()
+        with (quarantine / "paths.json").open("x") as journal:
+            json.dump([str(target.relative_to(quarantine_root.parent)) for target in targets], journal)
+            journal.flush()
+            os.fsync(journal.fileno())
+        for directory in (quarantine, quarantine_root, quarantine_root.parent):
+            _sync_directory(directory)
     try:
         for index, target in existing:
-            payload = quarantine / f"{index:06d}-{target.name}-{uuid4().hex}"
+            if xid is None:
+                payload = quarantine / f"{index:06d}-{target.name}-{uuid4().hex}"
+            else:
+                payload = quarantine / "files" / str(index)
             os.replace(target, payload)
-            os.utime(quarantine, None)
             item = StagedDeletion(
                 original=target,
                 quarantine=quarantine,
@@ -108,6 +146,11 @@ def stage_deletions(
             )
             result[index] = item
             staged.append(item)
+        if xid is not None:
+            # Persist both sides of each rename before the caller can commit.
+            _sync_directory(quarantine / "files")
+            for parent in {target.parent for _, target in existing}:
+                _sync_directory(parent)
     except BaseException:
         restore_staged_deletions(reversed(staged))
         _remove_empty_quarantine(quarantine)
@@ -125,11 +168,16 @@ def stage_dataset_deletion(
 async def stage_deletions_async(
     root: Path,
     stored_paths: Iterable[str | Path],
+    session: AsyncSession | None = None,
 ) -> list[StagedDeletion | None]:
     """Stage a request scope without losing moved paths to task cancellation."""
 
     paths = tuple(stored_paths)
-    task = asyncio.create_task(asyncio.to_thread(stage_deletions, root, paths))
+    # An xid only identifies a transaction inside the cluster that issued it.
+    xid = None if session is None else await session.scalar(text(
+        "SELECT pg_current_xact_id()::text || '-' || system_identifier FROM pg_control_system()"
+    ))
+    task = asyncio.create_task(asyncio.to_thread(stage_deletions, root, paths, xid))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -178,6 +226,8 @@ def restore_staged_deletion(staged: StagedDeletion | None) -> bool:
         return False
     staged.original.parent.mkdir(parents=True, exist_ok=True)
     os.replace(staged.payload, staged.original)
+    if staged.quarantine.name.startswith("tx-"):
+        _sync_directory(staged.original.parent)
     _remove_empty_quarantine(staged.quarantine)
     return True
 
@@ -206,3 +256,65 @@ def finalize_staged_deletions(
 ) -> None:
     for staged in staged_deletions:
         finalize_staged_deletion(staged)
+
+
+def _reconcile_scope(root: Path, scope: Path, status: str) -> None:
+    if status == "committed":
+        shutil.rmtree(scope)
+        return
+    files = scope / "files"
+    if files.is_dir() and any(files.iterdir()):
+        paths = json.loads((scope / "paths.json").read_text())
+        for payload in files.iterdir():
+            original = contained_storage_path(root, paths[int(payload.name)])
+            if original.exists() or original.is_symlink():
+                raise FileExistsError(f"Cannot restore over existing path {original}")
+            original.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(payload, original)
+            _sync_directory(original.parent)
+    shutil.rmtree(scope)
+
+
+async def recover_dataset_deletions(
+    root: Path, session_factory: async_sessionmaker[AsyncSession], *, periodic: bool = False,
+) -> None:
+    """Only the transaction that moved these paths can authorize their removal."""
+    pending = root / ".delete-pending"
+    if not pending.is_dir() or pending.is_symlink():
+        return
+    for scope in pending.glob("tx-*-*-*"):
+        if scope.is_symlink() or not scope.is_dir() or (periodic and scope.name in _SETTLED_HERE):
+            continue
+        _, xid, cluster, _ = scope.name.split("-", 3)
+        if not (xid.isdecimal() and cluster.isdecimal()):
+            continue
+        try:
+            async with session_factory() as session:
+                # No row when another cluster wrote the journal: its xid means nothing here.
+                status = await session.scalar(text(
+                    "SELECT pg_xact_status(CAST(:xid AS xid8)) FROM pg_control_system()"
+                    " WHERE system_identifier = :cluster"
+                ), {"xid": int(xid), "cluster": int(cluster)})
+        except Exception as error:
+            # PostgreSQL rejects an xid from its own future: the database was rewound
+            # (restored) past this delete. Never block startup on it; an outage is retried.
+            if not is_invalid_parameter(error):
+                raise
+            # Rename it out of reach: once the counter passes this xid again, the status
+            # would be that of an unrelated transaction.
+            logger.error("Transaction %s is in this cluster's future; holding %s", xid, scope)
+            os.rename(scope, scope.with_name(f"held-{scope.name}"))
+            continue
+        if status is None:
+            logger.error("PostgreSQL does not know transaction %s; preserving %s", xid, scope)
+            _SETTLED_HERE.add(scope.name)
+        if status in ("aborted", "committed"):
+            try:
+                await asyncio.to_thread(_reconcile_scope, root, scope, status)
+            except FileNotFoundError:
+                if scope.exists():
+                    logger.exception("Incomplete deletion journal %s", scope)
+                    _SETTLED_HERE.add(scope.name)
+            except (OSError, ValueError, IndexError):
+                logger.exception("Cannot reconcile deletion journal %s", scope)
+                _SETTLED_HERE.add(scope.name)

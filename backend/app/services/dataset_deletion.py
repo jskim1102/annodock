@@ -61,7 +61,7 @@ async def delete_locked_datasets(
         storage_dir / "uploads" / str(upload_id)
         for upload_id in upload_ids
     )
-    staged_list = await stage_deletions_async(storage_dir, deletion_paths)
+    staged_list = await stage_deletions_async(storage_dir, deletion_paths, session)
     try:
         # A snapshot with a deleted source no longer represents its remaining
         # membership. Detach all its sources atomically with the deletion so

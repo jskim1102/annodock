@@ -16,7 +16,7 @@ from sqlalchemy.pool import NullPool
 from app.db import is_lock_not_available
 from app.models import Annotation, Dataset, DatasetClass, Image, Project, UploadJob
 from app.services.ingest import ingest_collected
-from tests.conftest import TEST_DATABASE_URL
+from tests.conftest import TEST_DATABASE_URL, require_test_database
 from tests.factories import image_with_media
 from tests.test_annotation_version import (
     ADMIN, BOX_ZERO, _current, _finish_tasks, _headers, _snapshot, _url,
@@ -600,16 +600,15 @@ async def test_project_and_dataset_renames_serialize_without_deadlock(client, au
 @pytest.fixture
 def catalog_predecessor_db(tmp_path, monkeypatch):
     """Exercise 0023 in a private rollback-only schema, never shared public."""
-    assert ROOT.name in ("annodock", "annodock-ws")
     url = make_url(TEST_DATABASE_URL)
-    assert url.database.endswith("_test") and url.get_backend_name() == "postgresql"
+    assert url.get_backend_name() == "postgresql"
     engine = sa.create_engine(url.set(drivername="postgresql+psycopg"), poolclass=NullPool)
     monkeypatch.setenv("STORAGE_DIR", str(tmp_path / "migration-storage"))
     try:
         with engine.connect() as connection:
             transaction = connection.begin()
             try:
-                assert connection.scalar(sa.text("SELECT current_database()")).endswith("_test")
+                require_test_database(connection.scalar(sa.text("SELECT current_database()")))
                 schema = f"catalog_migration_{uuid4().hex}"
                 connection.execute(sa.schema.CreateSchema(schema))
                 connection.exec_driver_sql(f'SET LOCAL search_path TO "{schema}"')

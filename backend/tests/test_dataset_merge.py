@@ -1532,9 +1532,9 @@ async def test_extend_merged_dataset_stages_all_losing_merges_in_one_request_sco
 
     observations: list[tuple[set[Path], set[Path]]] = []
 
-    async def observe_request_scope(root: Path, stored_paths) -> list:
+    async def observe_request_scope(root: Path, stored_paths, session) -> list:
         paths = tuple(stored_paths)
-        staged = await real_stage_deletions_async(root, paths)
+        staged = await real_stage_deletions_async(root, paths, session)
         observations.append(
             (
                 {contained_storage_path(root, path) for path in paths},

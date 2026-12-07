@@ -1239,7 +1239,7 @@ async def extend_merged_dataset(
 
         staged_deletions = await stage_deletions_async(
             settings.storage_dir,
-            [losing_merge.storage_path for losing_merge in losing_merges],
+            [losing_merge.storage_path for losing_merge in losing_merges], session,
         )
         for losing_merge in losing_merges:
             await session.delete(losing_merge)
@@ -1257,7 +1257,6 @@ async def extend_merged_dataset(
         elif quota_delta < 0:
             await decrease_bytes_used(session, workspace_id, -quota_delta)
         await session.commit()
-        await session.refresh(target)
     except BaseException as error:
         try:
             restored = restore_staged_deletions(reversed(staged_deletions))
@@ -1285,4 +1284,5 @@ async def extend_merged_dataset(
         raise
 
     await asyncio.to_thread(finalize_staged_deletions, staged_deletions)
+    await session.refresh(target)
     return DatasetMergeResult(dataset=target, sources=result_sources)

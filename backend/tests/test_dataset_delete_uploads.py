@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.db as db_service
@@ -21,7 +22,9 @@ from app.models import (
 from app.services import cleanup
 from app.services.quota import get_bytes_used
 from app.services.storage import (
+    _SETTLED_HERE,
     contained_storage_path,
+    recover_dataset_deletions,
     finalize_staged_deletion,
     restore_staged_deletion,
     stage_deletions,
@@ -489,8 +492,8 @@ async def test_dataset_delete_reaper_tick_cannot_remove_inflight_quarantine(
 
     reaper_observations: list[tuple[int, bool]] = []
 
-    async def stage_then_force_reaper(root, stored_paths):
-        staged = await real_stage_deletions_async(root, stored_paths)
+    async def stage_then_force_reaper(root, stored_paths, session):
+        staged = await real_stage_deletions_async(root, stored_paths, session)
         scope = next(item.quarantine for item in staged if item is not None)
         result = cleanup.finalize_pending_deletions(root)
         reaper_observations.append(
@@ -538,3 +541,94 @@ async def test_dataset_delete_reaper_tick_cannot_remove_inflight_quarantine(
     async with app.state.session_factory() as session:
         assert await session.get(Dataset, dataset_id) is None
         assert await get_bytes_used(session, 1) == 0
+
+
+@pytest.mark.parametrize("commit", [False, True])
+async def test_restart_recovers_interrupted_dataset_delete(client, app, commit):
+    dataset_id = await _dataset(client, await _project(client))
+    root = app.state.settings.storage_dir
+    async with app.state.session_factory() as session:
+        dataset = await session.get(Dataset, dataset_id)
+        path = contained_storage_path(root, dataset.storage_path)
+        marker = path / "original.bin"
+        marker.write_bytes(b"sample")
+        staged, = await real_stage_deletions_async(root, [path], session)
+        await session.delete(dataset)
+        await session.flush()
+        await recover_dataset_deletions(root, app.state.session_factory)
+        assert staged.payload.exists() and not path.exists()
+        if commit:
+            await session.commit()
+        # Closing without committing rolls back, as a disconnected worker would.
+    await recover_dataset_deletions(root, app.state.session_factory)
+    await recover_dataset_deletions(root, app.state.session_factory)
+    assert not staged.quarantine.exists()
+    async with app.state.session_factory() as session:
+        assert (await session.get(Dataset, dataset_id) is None) == commit
+    if commit:
+        assert not path.exists()
+    else:
+        assert marker.read_bytes() == b"sample"
+
+
+async def test_periodic_recovery_settles_only_scopes_of_a_dead_process(app, tmp_path):
+    """A delete still in progress at startup is settled later without a restart."""
+    root = tmp_path / "storage"
+    live_path, dead_path = root / "datasets" / "live", root / "datasets" / "dead"
+    live_path.mkdir(parents=True)
+    dead_path.mkdir()
+    async with app.state.session_factory() as session:
+        live, = await real_stage_deletions_async(root, [live_path], session)
+    async with app.state.session_factory() as session:
+        dead, = await real_stage_deletions_async(root, [dead_path], session)
+    _SETTLED_HERE.discard(dead.quarantine.name)  # as if a previous process had staged it
+
+    await recover_dataset_deletions(root, app.state.session_factory, periodic=True)
+
+    # The live request still owns its scope; only the orphaned rollback is restored.
+    assert live.payload.exists() and not live_path.exists()
+    assert dead_path.is_dir() and not dead.quarantine.exists()
+
+
+async def test_periodic_recovery_retries_after_a_database_outage(app, tmp_path):
+    root = tmp_path / "storage"
+    path = root / "datasets" / "dead"
+    path.mkdir(parents=True)
+    async with app.state.session_factory() as session:
+        dead, = await real_stage_deletions_async(root, [path], session)
+    _SETTLED_HERE.discard(dead.quarantine.name)  # as if a previous process had staged it
+
+    def outage():
+        raise ConnectionError("database is down")
+
+    with pytest.raises(ConnectionError):
+        await recover_dataset_deletions(root, outage, periodic=True)
+    await recover_dataset_deletions(root, app.state.session_factory, periodic=True)
+
+    assert path.is_dir() and not dead.quarantine.exists()
+
+
+@pytest.mark.parametrize("origin", ["future", "foreign"])
+async def test_recovery_preserves_scopes_it_cannot_attribute(app, tmp_path, origin):
+    """A restored or replaced database must neither block startup nor authorize removal."""
+    root = tmp_path / "storage"
+    async with app.state.session_factory() as session:
+        xid, cluster = (await session.execute(text(
+            "SELECT pg_current_xact_id()::text::bigint, system_identifier FROM pg_control_system()"
+        ))).one()
+        await session.commit()
+    # "foreign" reuses an xid this cluster committed, so only the cluster id protects it.
+    name = f"tx-{xid + 10**12}-{cluster}-x" if origin == "future" else f"tx-{xid}-{cluster + 1}-x"
+    pending = root / ".delete-pending"
+    (pending / name / "files" / "0").mkdir(parents=True)
+    (pending / name / "paths.json").write_text('["datasets/kept"]')
+
+    await recover_dataset_deletions(root, app.state.session_factory)
+
+    # A future xid will be reissued to an unrelated transaction, so that scope leaves the tx- namespace.
+    kept = pending / (f"held-{name}" if origin == "future" else name)
+    os.utime(kept, (1, 1))
+    cleanup.finalize_pending_deletions(root)
+    await recover_dataset_deletions(root, app.state.session_factory)
+    assert (kept / "files" / "0").is_dir() and [scope.name for scope in pending.iterdir()] == [kept.name]
+    assert not (root / "datasets" / "kept").exists()

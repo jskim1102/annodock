@@ -14,6 +14,9 @@ from app.services.cleanup import _latest_tree_mtime
 from app.services.dataset_deletion import delete_locked_datasets
 
 
+MAX_MERGE_SOURCES = 200
+
+
 def _upload_parts(workspace_id: int, user_id: int, ids: list[int], *, include_visible: bool = False):
     ids = [dataset_id for dataset_id in ids if 0 < dataset_id <= 2**31 - 1]
     allowed = Dataset.created_by == user_id
@@ -58,10 +61,15 @@ async def _sync_published_classes(session: AsyncSession, drafts: list[Dataset]) 
             existing.name = name
 
 
-async def commit_uploads(session: AsyncSession, workspace_id: int, user_id: int, ids: list[int]):
+async def commit_uploads(session: AsyncSession, workspace_id: int, user_id: int, ids: list[int], *, for_merge: bool = False):
     parts = await _lock_parts(session, _upload_parts(workspace_id, user_id, ids, include_visible=True))
     if not set(ids).issubset(part.id for part in parts):
         raise HTTPException(404, "데이터셋을 찾을 수 없습니다.")
+    if for_merge and len(parts) > MAX_MERGE_SOURCES:
+        raise HTTPException(409, detail={
+            "code": "too_many_merge_sources",
+            "message": f"분할 후 데이터셋이 {len(parts)}개입니다. 한 번에 {MAX_MERGE_SOURCES}개까지 병합할 수 있습니다.",
+        })
     drafts = [part for part in parts if part.is_placeholder]
     if drafts:
         draft_ids = [part.id for part in drafts]

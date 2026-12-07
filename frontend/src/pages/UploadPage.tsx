@@ -421,6 +421,7 @@ export function UploadPage() {
     };
   }, [busy, classResolutionBusy, hasUploadTargets, uploadPlan]);
 
+  const [mergeLimitReached, setMergeLimitReached] = useState(false);
   const finishUpload = async () => {
     if (finishingRef.current || discardedRef.current) return;
     finishingRef.current = true;
@@ -428,9 +429,10 @@ export function UploadPage() {
     setError(null);
     const workspaceId = uploadWorkspaceRef.current;
     try {
-      const completed = committedRef.current ?? await commitUploadDatasets(Object.values(targetsRef.current), workspaceId);
+      const forMerge = canManage && !mergeLimitReached && (selectedMergedDataset !== null || uploadPlan.length > 1);
+      const completed = committedRef.current ?? await commitUploadDatasets(Object.values(targetsRef.current), workspaceId, forMerge);
       committedRef.current = completed;
-      if (selectedMergedDataset !== null && canManage) {
+      if (forMerge && selectedMergedDataset !== null) {
         setProgress((current) => ({ ...current, current: `${selectedMergedDataset.name}에 포함 중` }));
         const merged = await extendMergedDataset(selectedMergedDataset.id, {
           dataset_ids: completed.map((dataset) => dataset.id),
@@ -438,7 +440,7 @@ export function UploadPage() {
         }, workspaceId);
         setStats({ images: merged.image_count, annotations: merged.annotation_count, classes: merged.class_count });
         setProgress((current) => ({ ...current, current: "기존 병합 데이터셋에 포함 완료" }));
-      } else if (uploadPlan.length > 1 && canManage) {
+      } else if (forMerge) {
         setProgress((current) => ({ ...current, current: `${uploadPlan.length.toLocaleString()}개 데이터셋 병합 중` }));
         const merged = await mergeDatasets({
           name: datasetName.trim(),
@@ -453,6 +455,10 @@ export function UploadPage() {
       finishingRef.current = false;
       navigateWithinApp(appHref("/projects"));
     } catch (reason) {
+      if (reason instanceof ApiError && reason.detail && typeof reason.detail === "object"
+        && "code" in reason.detail && reason.detail.code === "too_many_merge_sources") {
+        setMergeLimitReached(true);
+      }
       setError(reason instanceof Error ? reason.message : "업로드에 실패했습니다.");
     } finally {
       finishingRef.current = false;
@@ -1257,7 +1263,7 @@ export function UploadPage() {
             {/* 다 올린 뒤에는 "업로드 완료" 가 된다 — 누르면 프로젝트로 돌아간다 (2026-12-04 사용자) */}
             <div className="drop-actions">
               {done ? (
-                <button className="btn btn-primary" type="button" disabled={finishing} aria-busy={finishing} onClick={() => void finishUpload()}>업로드 완료</button>
+                <button className="btn btn-primary" type="button" disabled={finishing} aria-busy={finishing} onClick={() => void finishUpload()}>{mergeLimitReached ? "병합 없이 업로드 완료" : "업로드 완료"}</button>
               ) : (
                 <div className="project-row-menu" ref={pickRef}>
                   <button

@@ -328,3 +328,22 @@ async def test_merge_extend_extract_train_and_project_moves(client, app, tmp_pat
     assert (await client.post(url, json=body)).status_code == 404
     assert (await client.post(COMMIT, json=body)).status_code == 200
     assert (await client.post(url, json=body)).status_code == 200
+
+
+async def test_merge_limit_counts_all_parts_before_publication(client, app):
+    pid = (await project(client))["id"]
+    group = uuid4()
+    async with app.state.session_factory() as session:
+        parts = [Dataset(project_id=pid, workspace_id=1, created_by=1,
+                         is_placeholder=True, status="ready", name=f"test-{group}-{i}",
+                         storage_path=f"datasets/{group}-{i}", upload_group_id=group,
+                         upload_part_index=i, upload_part_count=201) for i in range(1, 202)]
+        session.add_all(parts)
+        await session.commit()
+        body = {"dataset_ids": [parts[0].id]}
+    rejected = await client.post(COMMIT, json={**body, "for_merge": True})
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"]["code"] == "too_many_merge_sources"
+    assert (await client.get(f"/api/projects/{pid}")).json()["dataset_count"] == 0
+    published = await client.post(COMMIT, json=body)
+    assert published.status_code == 200 and len(published.json()) == 201

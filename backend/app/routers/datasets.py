@@ -44,7 +44,7 @@ from app.services.dataset_merge import (
 from app.services.jobs import enqueue_dataset_merge_job
 from app.services.dataset_deletion import delete_locked_datasets
 from app.services.storage import create_dataset_storage, storage_relative_path
-from app.services.upload_drafts import commit_uploads, discard_uploads
+from app.services.upload_drafts import MAX_MERGE_SOURCES, commit_uploads, discard_uploads
 
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
@@ -158,7 +158,7 @@ class DatasetRenamed(BaseModel):
 
 
 class DatasetMergeRequest(DatasetName):
-    dataset_ids: list[int] = Field(min_length=2, max_length=200)
+    dataset_ids: list[int] = Field(min_length=2, max_length=MAX_MERGE_SOURCES)
     purpose: MergePurpose = "merge"
 
     @field_validator("dataset_ids")
@@ -172,7 +172,11 @@ class DatasetMergeRequest(DatasetName):
 
 
 class UploadDatasetIds(BaseModel):
-    dataset_ids: list[int] = Field(min_length=1, max_length=200)
+    dataset_ids: list[int] = Field(min_length=1, max_length=MAX_MERGE_SOURCES)
+
+
+class UploadCommitRequest(UploadDatasetIds):
+    for_merge: bool = False
 
 
 class DatasetMergeSourcesRequest(UploadDatasetIds):
@@ -466,9 +470,9 @@ async def list_datasets(
 
 @router.post("/upload-commit", response_model=list[DatasetRow])
 async def commit_dataset_uploads(
-    body: UploadDatasetIds, session: Session, current_workspace: EditorWorkspaceDep, current_user: CurrentUserDep,
+    body: UploadCommitRequest, session: Session, current_workspace: EditorWorkspaceDep, current_user: CurrentUserDep,
 ):
-    return await commit_uploads(session, current_workspace.id, current_user.id, body.dataset_ids)
+    return await commit_uploads(session, current_workspace.id, current_user.id, body.dataset_ids, for_merge=body.for_merge)
 
 
 @router.post("/upload-discard", status_code=204)

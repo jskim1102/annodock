@@ -16,7 +16,7 @@ const appCss = await readFile(
 
 test("a finished upload leaves one 업로드 완료 button that returns to the projects", () => {
   assert.match(uploadPage, /setDone\(true\);/);
-  assert.match(uploadPage, /<button className="btn btn-primary"[^>]*?onClick=\{\(\) => void finishUpload\(\)\}>업로드 완료<\/button>/);
+  assert.match(uploadPage, /<button className="btn btn-primary"[^>]*?onClick=\{\(\) => void finishUpload\(\)\}>.*업로드 완료.*<\/button>/);
   // 아래 결과 칸의 프로젝트 · 라벨링 버튼은 없다
   assert.doesNotMatch(uploadPage, /upload-result-actions|>라벨링<|>프로젝트<\/a>|\/viewer/);
   assert.doesNotMatch(appCss, /upload-result-actions/);
@@ -130,7 +130,7 @@ test("reselecting files replaces a discarded saved target and resumes a survivin
   assert.equal(view.context.calls.filter(([name]) => name === "createDatasetForUpload").length, 1);
   view.button("업로드 완료").props.onClick();
   await view.flush();
-  assert.deepEqual(finishingCalls(view)[0], ["commitUploadDatasets", [11, 42], 71]);
+  assert.deepEqual(finishingCalls(view)[0], ["commitUploadDatasets", [11, 42], 71, true]);
 });
 
 for (const extend of [false, true]) {
@@ -141,7 +141,7 @@ for (const extend of [false, true]) {
     view.button("업로드 완료").props.onClick();
     await view.flush();
     const [commit, merge] = finishingCalls(view);
-    assert.deepEqual(commit, ["commitUploadDatasets", [11, 12], 71]);
+    assert.deepEqual(commit, ["commitUploadDatasets", [11, 12], 71, true]);
     assert.equal(merge[0], extend ? "extendMergedDataset" : "mergeDatasets");
     assert.deepEqual(merge.at(-2).dataset_ids, [11, 12, 13]);
     assert.deepEqual(view.context.navigated, ["/projects"]);
@@ -158,13 +158,13 @@ test("pagehide preserves drafts during commit and discards them after a failed c
   } });
   view.button("업로드 완료").props.onClick();
   eventAllowed("pagehide");
-  assert.deepEqual(finishingCalls(view), [["commitUploadDatasets", [11, 12], 71]]);
+  assert.deepEqual(finishingCalls(view), [["commitUploadDatasets", [11, 12], 71, true]]);
   assert.equal(view.context.calls.some(([name]) => name === "clearUploadDatasetTarget"), false);
   rejectCommit(Error("commit failed"));
   await view.flush();
   eventAllowed("pagehide");
   assert.deepEqual(finishingCalls(view), [
-    ["commitUploadDatasets", [11, 12], 71], ["discardUploadDatasets", [11, 12], 71, true],
+    ["commitUploadDatasets", [11, 12], 71, true], ["discardUploadDatasets", [11, 12], 71, true],
   ]);
 });
 
@@ -211,3 +211,20 @@ for (const closeTab of [false, true]) {
     assert.deepEqual(finishingCalls(view), [["discardUploadDatasets", [11, 12], 71, closeTab]]);
   });
 }
+
+test("a split over the merge limit only publishes after choosing to skip the merge", async t => {
+  const view = await finishedPage(t, { overrides: {
+    commitUploadDatasets: (_ids, _workspace, forMerge) => {
+      if (forMerge) throw new ApiError(409, "분할 후 데이터셋이 201개입니다.", {code: "too_many_merge_sources"});
+      return [{ id: 11 }, { id: 12 }];
+    },
+  } });
+  view.button("업로드 완료").props.onClick();
+  await view.flush();
+  assert.deepEqual(view.context.navigated, []);
+  view.button("병합 없이 업로드 완료").props.onClick();
+  await view.flush();
+  assert.deepEqual(finishingCalls(view).map(call => [call[0], call[3]]),
+    [["commitUploadDatasets", true], ["commitUploadDatasets", false]]);
+  assert.deepEqual(view.context.navigated, ["/projects"]);
+});

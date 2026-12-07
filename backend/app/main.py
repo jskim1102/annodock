@@ -32,6 +32,7 @@ from app.routers.training import router as training_router
 from app.routers.training import runs_router as training_runs_router
 from app.routers.uploads import router as uploads_router
 from app.routers.workspaces import router as workspaces_router
+from app.services.storage import recover_dataset_deletions
 from app.services.reaper import run_reaper_loop
 from app.services.jobs import recover_upload_jobs
 from app.services.market_import import recover_market_imports
@@ -51,6 +52,7 @@ def create_app(
     async def lifespan(application: FastAPI):
         reaper_task = None
         if application.state.auto_start_jobs:
+            await recover_dataset_deletions(runtime.storage_dir, application.state.session_factory)
             await recover_upload_jobs(application)
             await recover_market_imports(application)
             reaper_task = asyncio.create_task(

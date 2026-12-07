@@ -21,7 +21,7 @@ from app.services.cleanup import (
 from app.services.proc_identity import ProcessIdentity, read_process_identity
 from app.services.upload_drafts import sweep_upload_drafts
 from app.services.training import mark_training_failed
-from app.services.storage import contained_storage_path
+from app.services.storage import contained_storage_path, recover_dataset_deletions
 from app.worker.failure import FailureReport, classify_failure
 
 
@@ -196,6 +196,8 @@ async def run_reaper_loop(
                 session_factory, storage_dir=storage_dir, ttl_hours=upload_ttl_hours,
                 resolution_ttl_days=resolution_ttl_days,
             )
+            # A delete still in progress at startup can end later; settle it without a restart.
+            await recover_dataset_deletions(storage_dir, session_factory, periodic=True)
             await asyncio.to_thread(
                 finalize_pending_deletions,
                 storage_dir,
