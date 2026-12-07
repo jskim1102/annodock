@@ -18,6 +18,21 @@ function marketHost(): string {
   return typeof __MARKET_HOST__ === "string" ? __MARKET_HOST__ : "";
 }
 
+export function marketOrigin(): string {
+  const host = marketHost();
+  return host ? `${window.location.protocol}//${host}` : "";
+}
+
+export function marketReturnUrl(candidate: string | null): string | null {
+  if (!candidate) return null;
+  try {
+    const url = new URL(candidate);
+    return url.origin === marketOrigin() ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 declare const __APP_URL__: string | undefined;
 
 /** 제품(app) 주소 — market 주소에서 돌아가는 링크용. 빈 값이면 링크를 그리지 않는다. */

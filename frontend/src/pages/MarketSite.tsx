@@ -3,15 +3,18 @@ import { useEffect, useSyncExternalStore, type ComponentProps } from "react";
 import { AppShell, Brand } from "../components/AppShell";
 import { Icon } from "../components/Icon";
 import { ThemeToggle } from "../components/ThemeToggle";
+import { getMarketUser, logoutMarketUser, subscribeMarketUser } from "../marketSession";
 import { appSiteUrl, followAppLink, getLocationSnapshot, navigateWithinApp, subscribeNavigation } from "../navigation";
 import { ThemeProvider } from "../theme";
+import { getAccountPresentation } from "../utils/accountPresentation";
 import { LabelingMarketPage } from "./LabelingMarketPage";
 import { MarketPage } from "./MarketPage";
 import { OpenDatasetsPage } from "./OpenDatasetsPage";
 
-/** market 주소의 틀 — 로그인 · 워크스페이스 · 용량 표시가 없다. */
+/** market 헤더에 app 세션의 계정 상태를 표시한다. */
 function MarketShell({ active, breadcrumb, mainClassName, children }: ComponentProps<typeof AppShell>) {
   const appUrl = appSiteUrl();
+  const user = useSyncExternalStore(subscribeMarketUser, getMarketUser, getMarketUser);
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -38,6 +41,11 @@ function MarketShell({ active, breadcrumb, mainClassName, children }: ComponentP
           <div className="breadcrumbs">{breadcrumb}</div>
           <div className="header-actions">
             {appUrl ? <a className="btn btn-ghost btn-sm" href={appUrl}>Annodock 열기</a> : null}
+            {user && <>
+              <span>{getAccountPresentation(user).label}</span>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={logoutMarketUser}>로그아웃</button>
+            </>}
+            {user === null && appUrl && <a className="btn btn-ghost btn-sm" href={`${new URL("/login", appUrl).href}?next=${encodeURIComponent(window.location.href)}`}>로그인</a>}
             <ThemeToggle />
           </div>
         </header>
@@ -47,7 +55,7 @@ function MarketShell({ active, breadcrumb, mainClassName, children }: ComponentP
   );
 }
 
-/** market 주소 전체: 마켓 세 화면뿐이고 로그인 가드가 없다. 그 밖의 경로는 /market 으로 바꾼다. */
+/** 마켓 세 화면은 로그인 전에도 볼 수 있다. 그 밖의 경로는 /market 으로 바꾼다. */
 export function MarketSite() {
   const href = useSyncExternalStore(subscribeNavigation, getLocationSnapshot, getLocationSnapshot);
   const path = new URL(href, window.location.origin).pathname.replace(/\/+$/, "") || "/";
