@@ -253,12 +253,32 @@ async def adapt_coco(
                 boxes_by_image[image_item.rel_path].extend(converted)
                 continue
             if "bbox" not in annotation:
-                detail = (
-                    "bbox 없이 segmentation만 있는 라벨을 제외했습니다."
-                    if annotation.get("segmentation")
-                    else "bbox가 없는 라벨을 제외했습니다."
-                )
-                issues.append(_issue("broken_label", source_path, detail))
+                # 박스 프로젝트는 다각형을 감싸는 박스로 받는다 (2026-12-07 사용자). 조각이 여럿이면 전부를 감싼다.
+                segmentation = annotation.get("segmentation")
+                parts = [
+                    part for part in segmentation
+                    if isinstance(part, list) and len(part) >= 6 and len(part) % 2 == 0
+                ] if isinstance(segmentation, list) else []
+                if not parts:
+                    detail = (
+                        "bbox 없이 다각형이 아닌 segmentation만 있는 라벨을 제외했습니다."
+                        if segmentation
+                        else "bbox가 없는 라벨을 제외했습니다."
+                    )
+                    issues.append(_issue("broken_label", source_path, detail))
+                    continue
+                try:
+                    class_id = class_id_by_source[int(annotation["category_id"])]
+                    # 조각마다 다각형 프로젝트와 같은 검사(면적 0 · 경계 밖)를 거친다.
+                    bounds = [polygon_bounds(normalize_pixel_points(part, *actual)) for part in parts]
+                    left, right = min(cx - w / 2 for cx, _, w, _ in bounds), max(cx + w / 2 for cx, _, w, _ in bounds)
+                    top, bottom = min(cy - h / 2 for _, cy, _, h in bounds), max(cy + h / 2 for _, cy, _, h in bounds)
+                    box = IRBox(class_id, (left + right) / 2, (top + bottom) / 2, right - left, bottom - top)
+                except (KeyError, TypeError, ValueError, OverflowError) as error:
+                    issues.append(_issue("broken_label", source_path,
+                                         f"라벨 ID {annotation.get('id')!r} 항목을 제외했습니다: {error}"))
+                    continue
+                boxes_by_image[image_item.rel_path].append(box)
                 continue
             try:
                 source_class_id = int(annotation["category_id"])

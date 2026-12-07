@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models import Annotation, Image, ImportIssue, Project, UploadJob
+from app.services.annotations_ir import polygon_bounds
 from app.services.classify import looks_like_yolo_label
 from app.services.ingest import ingest_collected
 from app.services.labels import parse_yolo_label
@@ -118,20 +119,29 @@ async def test_polygon_classifier_parser_and_file_level_mismatch(tmp_path):
     assert not parsed.issues
     assert list(parsed.boxes[0].points) == POINTS
     path.write_text(POLYGON_LINE + BOX_LINE)
-    for label_type in ("bbox", "polygon"):
-        parsed = parse_yolo_label(path, {0: "object"}, "labels/shapes.txt", label_type=label_type)
-        assert parsed.boxes == []
-        issue = next(i for i in parsed.issues if i.kind == "label_type_mismatch")
-        assert issue.path == "labels/shapes.txt"
-        assert label_type in issue.detail
+    parsed = parse_yolo_label(path, {0: "object"}, "labels/shapes.txt", label_type="polygon")
+    assert parsed.boxes == []
+    issue = next(i for i in parsed.issues if i.kind == "label_type_mismatch")
+    assert issue.path == "labels/shapes.txt"
+    assert "polygon" in issue.detail
 
 
-@pytest.mark.parametrize("label_type", ["bbox", "polygon"])
-async def test_mismatch_stops_at_first_wrong_line_and_discards_earlier_shapes(tmp_path, label_type):
-    good, wrong = (BOX_LINE, POLYGON_LINE) if label_type == "bbox" else (POLYGON_LINE, BOX_LINE)
+async def test_bbox_project_reads_polygon_lines_as_their_enclosing_boxes(tmp_path):
+    """박스 프로젝트는 다각형을 거부하지 않고 감싸는 박스로 받는다 (2026-12-07 사용자)."""
+    path = tmp_path / "shapes.txt"
+    path.write_text(BOX_LINE + POLYGON_LINE * 2)
+    parsed = parse_yolo_label(path, {0: "object"}, "labels/shapes.txt", label_type="bbox")
+    assert not parsed.issues
+    assert [box.points for box in parsed.boxes] == [None, None, None]
+    assert [(box.cx, box.cy, box.w, box.h) for box in parsed.boxes[1:]] == [pytest.approx(polygon_bounds(POINTS))] * 2
+    assert (parsed.boxes[0].cx, parsed.boxes[0].w) == (0.5, 0.2)
+
+
+async def test_mismatch_stops_at_first_wrong_line_and_discards_earlier_shapes(tmp_path):
+    good, wrong = POLYGON_LINE, BOX_LINE
     path = tmp_path / "mixed.txt"
     path.write_text(good + wrong * 3 + "invalid line\n" + good)
-    parsed = parse_yolo_label(path, {0: "object"}, "labels/mixed.txt", label_type=label_type)
+    parsed = parse_yolo_label(path, {0: "object"}, "labels/mixed.txt", label_type="polygon")
     assert parsed.boxes == []
     assert len(parsed.issues) == 1
     assert parsed.issues[0].kind == "label_type_mismatch"
@@ -188,12 +198,20 @@ async def test_upload_rejects_mismatched_file_and_continues_others(client, app, 
     await ingest_collected(app.state.settings, app.state.session_factory, job_id, items)
     async with app.state.session_factory() as session:
         images = (await session.scalars(select(Image).where(Image.dataset_id == data["id"]).order_by(Image.stem))).all()
+        issues = (await session.scalars(select(ImportIssue).where(ImportIssue.job_id == job_id))).all()
+        if label_type == "bbox":
+            # 박스 프로젝트는 다각형 줄을 감싸는 박스로 받는다 — 섞인 파일도 거부하지 않는다.
+            assert [i.box_count for i in images] == [1, 2]
+            assert not [i for i in issues if i.kind == "label_type_mismatch"]
+            stored = (await session.scalars(select(Annotation).where(Annotation.image_id == images[1].id).order_by(Annotation.id))).all()
+            assert [row.points for row in stored] == [None, None]
+            assert (stored[0].cx, stored[0].cy, stored[0].w, stored[0].h) == pytest.approx(polygon_bounds(POINTS))
+            return
         assert [i.box_count for i in images] == [1, 0]
         assert images[1].label_status == "unlabeled"
-        issues = (await session.scalars(select(ImportIssue).where(ImportIssue.job_id == job_id))).all()
         assert any(i.kind == "label_type_mismatch" and i.path.endswith("mixed.txt") for i in issues)
         annotation = await session.scalar(select(Annotation).where(Annotation.image_id == images[0].id))
-        assert annotation.points == (POINTS if label_type == "polygon" else None)
+        assert annotation.points == POINTS
     response = await client.get(f"/api/datasets/{data['id']}/issues")
     assert response.status_code == 200, response.text
     mismatches = [issue for issue in response.json()["items"] if issue["kind"] == "label_type_mismatch"]

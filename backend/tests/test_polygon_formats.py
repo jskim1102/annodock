@@ -31,6 +31,12 @@ def coco(polygon=True):
                        "categories": [{"id": 7, "name": "object"}], "annotations": [row]}).encode()
 
 
+def coco_polygon_only():
+    document = json.loads(coco())
+    del document["annotations"][0]["bbox"]
+    return json.dumps(document).encode()
+
+
 async def upload(client, app, label_type, labels):
     _, data = await dataset(client, label_type)
     source = io.BytesIO()
@@ -66,6 +72,10 @@ async def upload(client, app, label_type, labels):
     ("polygon", {"coco.json": coco()}),
     ("bbox", {"frame.json": labelme("rectangle")}),
     ("bbox", {"coco.json": coco()}),
+    # 박스 프로젝트는 다각형을 감싸는 박스로 받는다 (2026-12-07 사용자)
+    ("bbox", {"frame.json": labelme("polygon")}),
+    ("bbox", {"coco.json": coco_polygon_only()}),
+    ("bbox", {"frame.txt": b"0 0.1 0.1 0.9 0.2 0.4 0.8\n", "classes.txt": b"object\n"}),
 ])
 async def test_actual_upload_api_stores_normalized_geometry(client, app, label_type, labels):
     images, boxes, issues = await upload(client, app, label_type, labels)
@@ -79,7 +89,6 @@ async def test_actual_upload_api_stores_normalized_geometry(client, app, label_t
 
 @pytest.mark.parametrize(("label_type", "labels"), [
     ("polygon", {"frame.json": labelme("rectangle")}),
-    ("bbox", {"frame.json": labelme("polygon")}),
     ("polygon", {"coco.json": coco(False)}),
     ("polygon", {"frame.xml": b'<annotation><filename>frame.jpg</filename><size><width>100</width><height>50</height></size><object><name>object</name><bndbox><xmin>10</xmin><ymin>5</ymin><xmax>90</xmax><ymax>40</ymax></bndbox></object></annotation>'}),
 ])
@@ -135,5 +144,6 @@ async def test_actual_upload_defaults_missing_or_null_shape_type(client, app, mi
         assert boxes[0].points == pytest.approx(NORMALIZED, abs=1e-6)
         assert not issues
     else:
-        assert not boxes and not images[0].has_label_source
-        assert len([row for row in issues if row["kind"] == "label_type_mismatch"]) == 1
+        assert len(boxes) == 1 and boxes[0].points is None
+        assert [boxes[0].cx, boxes[0].cy, boxes[0].w, boxes[0].h] == pytest.approx([.5, .45, .8, .7], abs=1e-6)
+        assert not issues

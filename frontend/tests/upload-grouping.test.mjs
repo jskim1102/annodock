@@ -265,6 +265,44 @@ test("ambiguous or unrelated folder selections remain separate upload sources", 
   assert.deepEqual(coalesceDroppedSources(unrelated), unrelated);
 });
 
+test("label-only sources belong to the one image source instead of failing as their own dataset", async () => {
+  const { coalesceDroppedSources, createUploadPlan, suggestedDatasetName } = await loadUploadGrouping();
+  const keyed = (sources) => sources.map((source, index) => ({ ...source, key: `source:${index}` }));
+  const paths = (source) => source.files.map((file) => file.relPath);
+
+  // COCO: images/ + annotations/, VOC: JPEGImages/ + Annotations/, 낱개 annotations.json 도 같다
+  const coco = keyed(coalesceDroppedSources([
+    { name: "images", kind: "folder", files: [item("images/a.jpg")] },
+    { name: "annotations", kind: "folder", files: [item("annotations/instances.json", "label")] },
+    { name: "annotations", kind: "files", files: [item("annotations.xml", "label")] },
+  ]));
+  assert.deepEqual(coco.map((source) => source.name), ["images"]);
+  assert.deepEqual(paths(coco[0]), ["images/a.jpg", "annotations/instances.json", "annotations.xml"]);
+  assert.equal(suggestedDatasetName(coco), "images");
+  assert.equal(createUploadPlan(coco, "fire", []).length, 1);
+
+  // Label Studio 의 YOLO 내보내기: 낱개 notes.json 이 섞여도 classes.txt 는 데이터셋에 남는다
+  const labelStudio = coalesceDroppedSources([
+    { name: "images", kind: "folder", files: [item("images/a.jpg")] },
+    { name: "labels", kind: "folder", files: [item("labels/a.txt", "label")] },
+    { name: "classes", kind: "files", files: [item("classes.txt", "classfile"), item("notes.json", "label")] },
+  ]);
+  assert.deepEqual(labelStudio.map((source) => source.name), ["dataset"]);
+  assert.deepEqual(paths(labelStudio[0]), ["images/a.jpg", "labels/a.txt", "classes.txt", "notes.json"]);
+});
+
+test("a label-only source next to several image sources is never an upload unit of its own", async () => {
+  const { coalesceDroppedSources, createUploadPlan } = await loadUploadGrouping();
+  const sources = coalesceDroppedSources([
+    { name: "train2017", kind: "folder", files: [item("train2017/a.jpg")] },
+    { name: "val2017", kind: "folder", files: [item("val2017/b.jpg")] },
+    { name: "annotations", kind: "folder", files: [item("annotations/instances.json", "label")] },
+  ]).map((source, index) => ({ ...source, key: `source:${index}` }));
+
+  // 어느 이미지 묶음의 라벨인지 알 수 없다 — 이미지 0장짜리 데이터셋을 만들어 업로드를 멈추게 하지는 않는다
+  assert.deepEqual(createUploadPlan(sources, "coco", []).map((unit) => unit.baseName), ["train2017", "val2017"]);
+});
+
 test("dataset name is suggested only when exactly one upload source is selected", async () => {
   const { suggestedDatasetName } = await loadUploadGrouping();
   const folder = {
@@ -326,14 +364,14 @@ test("source changes preserve a dataset name entered by the user", async () => {
 test("the one upload button picks when nothing is selected and otherwise starts, validating on click", () => {
   const actionsStart = uploadPage.indexOf('className="drop-actions"');
   const actionsEnd = uploadPage.indexOf("<input ref={fileRef}", actionsStart);
-  const buttonStart = uploadPage.indexOf("<button", uploadPage.indexOf("</button>", actionsStart));
+  const buttonStart = uploadPage.indexOf("<button", uploadPage.indexOf(") : (", actionsStart));
   const buttonEnd = uploadPage.indexOf("</button>", buttonStart);
   assert.notEqual(actionsStart, -1);
   assert.notEqual(buttonStart, -1);
   assert.notEqual(buttonEnd, -1);
-  // 한 번에 하나만 보인다 — 끝나기 전의 버튼, 끝난 뒤의 "업로드 완료"
-  assert.match(uploadPage.slice(actionsStart, buttonStart), /\{done \? \(\s*<button className="btn btn-primary".*?>\{mergeLimitReached \? "병합 없이 업로드 완료" : "업로드 완료"\}<\/button>\s*\) : \(/);
-  assert.equal(uploadPage.slice(actionsStart, actionsEnd).match(/className="btn /g).length, 2);
+  // 끝나기 전에는 버튼 하나. 끝난 뒤에는 "업로드 완료" 와, 이미지만 올린 관리자에게 그 왼쪽의 "클래스 설정"
+  assert.match(uploadPage.slice(actionsStart, buttonStart), /\{done \? \(\s*<>[\s\S]*?\{canManage && stats\.annotations === 0 \? \(\s*<button className="btn btn-secondary"[^\n]*>클래스 설정<\/button>\s*\) : null\}\s*[\s\S]*?<button className="btn btn-primary".*?>\{mergeLimitReached \? "병합 없이 업로드 완료" : "업로드 완료"\}<\/button>\s*<\/>\s*\) : \(/);
+  assert.equal(uploadPage.slice(actionsStart, actionsEnd).match(/className="btn /g).length, 3);
 
   const uploadStartButton = uploadPage.slice(buttonStart, buttonEnd);
   assert.match(uploadStartButton, /if \(startsOnClick\) void startUpload\(\);\s*else setPickOpen\(/);

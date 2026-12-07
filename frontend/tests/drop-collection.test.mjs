@@ -182,6 +182,23 @@ test("plain files fall back to dataTransfer.files when items are unavailable", a
   );
 });
 
+test("JSON and XML label files are uploaded with their images, other documents are not", async () => {
+  const { collectDroppedSources } = await loadDropCollection();
+
+  const sources = await collectDroppedSources({
+    items: [],
+    files: [
+      fakeFile("a.jpg", "image/jpeg"), fakeFile("a.json", "application/json"),
+      fakeFile("b.jpg", "image/jpeg"), fakeFile("B.XML", "text/xml"), fakeFile("README.md", "text/markdown"),
+    ],
+  });
+
+  assert.deepEqual(
+    sources[0].files.map((file) => [file.relPath, file.kind]),
+    [["a.jpg", "image"], ["a.json", "label"], ["b.jpg", "image"], ["B.XML", "label"], ["README.md", "other"]],
+  );
+});
+
 test("unsupported directory drops report an error instead of silently returning zero", async () => {
   const { collectDroppedSources } = await loadDropCollection();
 

@@ -24,8 +24,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-// Export the existing local dialog only in the compiled test module. Its
-// handlers and the real color picker run unchanged; API calls form the seam.
+// The dialog's handlers and the real color picker run unchanged; API calls form the seam.
 async function harness(t, { classes = originalClasses, save } = {}) {
   const key = `__projectClassEdit${Math.random().toString(16).slice(2)}`;
   const context = { calls: [], closed: 0, saved: 0 };
@@ -87,8 +86,7 @@ async function harness(t, { classes = originalClasses, save } = {}) {
   const cache = new Map();
   async function compile(file) {
     if (cache.has(file.href)) return cache.get(file.href);
-    let source = await readFile(file, "utf8");
-    if (file.pathname.endsWith("/ProjectsPage.tsx")) source += "\nexport { EditProjectClassesDialog };\n";
+    const source = await readFile(file, "utf8");
     let javascript = ts.transpileModule(source, { compilerOptions: {
       module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
     } }).outputText;
@@ -103,7 +101,7 @@ async function harness(t, { classes = originalClasses, save } = {}) {
           : `export const ${name}=(...args)=>c.call(${JSON.stringify(name)},args);`).join("\n")}
       `);
       else if (dependency.endsWith("/ClassColorPicker")) url = await compile(new URL(`${dependency}.tsx`, file));
-      else if (dependency.includes("/components/")) url = moduleUrl(names.map(name =>
+      else if (dependency.includes("/components/") || dependency === "./Icon") url = moduleUrl(names.map(name =>
         `export const ${name}=()=>null;`).join("\n"));
       else if (dependency === "../navigation") url = moduleUrl("export const appHref=path=>path,followAppLink=()=>{},navigateWithinApp=()=>{};");
       else {
@@ -114,7 +112,7 @@ async function harness(t, { classes = originalClasses, save } = {}) {
     }
     const url = moduleUrl(javascript); cache.set(file.href, url); return url;
   }
-  const { EditProjectClassesDialog } = await import(await compile(new URL("../src/pages/ProjectsPage.tsx", import.meta.url)));
+  const { EditProjectClassesDialog } = await import(await compile(new URL("../src/components/EditProjectClassesDialog.tsx", import.meta.url)));
   let seen;
   const expand = (node, path) => {
     if (Array.isArray(node)) return node.map((child, index) => expand(child, `${path}/${child?.key ?? index}`));

@@ -6,6 +6,10 @@ const projectsPage = await readFile(
   new URL("../src/pages/ProjectsPage.tsx", import.meta.url),
   "utf8",
 );
+const classesDialog = await readFile(
+  new URL("../src/components/EditProjectClassesDialog.tsx", import.meta.url),
+  "utf8",
+);
 const newProjectDialog = await readFile(
   new URL("../src/components/NewProjectDialog.tsx", import.meta.url),
   "utf8",
@@ -188,19 +192,19 @@ test("new project dialog has no class input — classes come from the first data
 test("project classes can be reordered by drag or keyboard and save atomically", () => {
   assert.match(client, /export function updateProjectClasses/);
   assert.match(client, /expected_updated_at: expectedUpdatedAt/);
-  assert.match(projectsPage, /const orderChanged = rows\.some/);
-  assert.match(projectsPage, /draggable=\{!busy\}/);
-  assert.match(projectsPage, /onDragStart=/);
-  assert.match(projectsPage, /onDragOver=/);
-  assert.match(projectsPage, /onDrop=/);
-  assert.match(projectsPage, /event\.key === "ArrowUp"/);
-  assert.match(projectsPage, /event\.key === "ArrowDown"/);
-  assert.match(projectsPage, /className="class-order-index mono"/);
+  assert.match(classesDialog, /const orderChanged = rows\.some/);
+  assert.match(classesDialog, /draggable=\{!busy\}/);
+  assert.match(classesDialog, /onDragStart=/);
+  assert.match(classesDialog, /onDragOver=/);
+  assert.match(classesDialog, /onDrop=/);
+  assert.match(classesDialog, /event\.key === "ArrowUp"/);
+  assert.match(classesDialog, /event\.key === "ArrowDown"/);
+  assert.match(classesDialog, /className="class-order-index mono"/);
   assert.match(
-    projectsPage,
+    classesDialog,
     /await updateProjectClasses\(project\.id, project\.updated_at, rows\.map/,
   );
-  assert.doesNotMatch(projectsPage, /for \(const row of changedRows\)/);
+  assert.doesNotMatch(classesDialog, /for \(const row of changedRows\)/);
   assert.match(appCss, /\.class-reorder-handle\s*\{[^}]*cursor:\s*grab/);
   assert.match(appCss, /\.class-editor-row\.is-drag-over/);
 });

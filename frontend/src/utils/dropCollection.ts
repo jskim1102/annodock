@@ -193,7 +193,8 @@ function classify(file: File): CollectedFile["kind"] {
   const extension = lower.includes(".") ? lower.slice(lower.lastIndexOf(".") + 1) : "";
   if (IMAGE_EXTENSIONS.has(extension) || file.type.startsWith("image/")) return "image";
   if (lower === "classes.txt" || extension === "yaml" || extension === "yml") return "classfile";
-  if (extension === "txt") return "label";
+  // JSON(COCO · LabelMe) · XML(VOC) 도 라벨이다 — 형식은 서버가 내용으로 가려 YOLO 로 바꾼다 (2026-12-07 사용자)
+  if (extension === "txt" || extension === "json" || extension === "xml") return "label";
   if (extension === "zip") return "zip";
   return "other";
 }

@@ -75,14 +75,25 @@ async def test_repeated_basenames_match_only_the_same_folder(tmp_path):
     assert not result.issues
 
 
-@pytest.mark.parametrize("label_type", ["bbox", "polygon"])
-async def test_mixed_shape_types_reject_entire_file_once(tmp_path, label_type):
+async def test_mixed_shape_types_reject_entire_file_once(tmp_path):
     image(tmp_path)
     document(tmp_path, [shape(), shape("rectangle", [[10, 5], [20, 15]]), shape()])
-    result = await adapt(tmp_path, label_type=label_type)
+    result = await adapt(tmp_path, label_type="polygon")
     assert not result.ir.images and not result.ir.classes
     assert [issue.kind for issue in result.issues] == ["label_type_mismatch"]
     assert "라벨 파일 전체를 제외했습니다." in result.issues[0].detail
+
+
+async def test_bbox_project_reads_polygons_as_their_enclosing_boxes(tmp_path):
+    """박스 프로젝트는 다각형을 거부하지 않고 감싸는 박스로 받는다 (2026-12-07 사용자)."""
+    image(tmp_path)
+    document(tmp_path, [shape(), shape("rectangle", [[10, 5], [20, 15]])])
+    result = await adapt(tmp_path, label_type="bbox")
+    assert not result.issues
+    polygon, rectangle = result.ir.images[0].boxes
+    assert polygon.points is None and rectangle.points is None
+    assert (polygon.cx, polygon.cy, polygon.w, polygon.h) == pytest.approx((.5, .45, .8, .7))
+    assert (rectangle.cx, rectangle.cy, rectangle.w, rectangle.h) == pytest.approx((.15, .2, .1, .2))
 
 
 async def test_rectangle_extrema_and_boundary_clamping(tmp_path):
@@ -140,8 +151,9 @@ async def test_missing_or_null_shape_type_defaults_to_polygon(tmp_path, missing,
         assert result.ir.images[0].boxes[0].points == pytest.approx([.1, .1, .9, .2, .4, .8])
         assert not result.issues
     else:
-        assert not result.ir.images
-        assert [issue.kind for issue in result.issues] == ["label_type_mismatch"]
+        box = result.ir.images[0].boxes[0]
+        assert box.points is None and (box.cx, box.cy, box.w, box.h) == pytest.approx((.5, .45, .8, .7))
+        assert not result.issues
 
 
 @pytest.mark.parametrize("kind", ["", False, 0])

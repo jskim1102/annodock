@@ -75,7 +75,6 @@ async def adapt_labelme(
     matched: dict[str, CollectedFile] = {}
     payloads: dict[str, dict] = {}
     source_by_image: dict[str, str] = {}
-    wrong_type = "rectangle" if label_type == "polygon" else "polygon"
     for path in documents:
         payload = await load_json_document(item_by_path[path].abs_path)
         if isinstance(payload, dict):
@@ -85,9 +84,10 @@ async def adapt_labelme(
                 or not isinstance(payload.get("imagePath"), str)):
             issues.append(IssueData("broken_label", path, "LabelMe 문서 형식이 올바르지 않습니다."))
             continue
-        if label_type is not None and any(isinstance(shape, dict) and _shape_type(shape) == wrong_type for shape in payload["shapes"]):
+        # 박스 프로젝트는 다각형을 감싸는 박스로 받는다 (2026-12-07 사용자). 사각형에서 다각형은 만들지 않는다.
+        if label_type == "polygon" and any(isinstance(shape, dict) and _shape_type(shape) == "rectangle" for shape in payload["shapes"]):
             issues.append(IssueData("label_type_mismatch", path,
-                                   f"{label_type} 프로젝트에 {wrong_type} 라벨이 있어 라벨 파일 전체를 제외했습니다."))
+                                   "polygon 프로젝트에 rectangle 라벨이 있어 라벨 파일 전체를 제외했습니다."))
             continue
         image = same_stem_matches[path]
         if image is None:
@@ -136,7 +136,7 @@ async def adapt_labelme(
                 points = normalize_pixel_points([v for pair in pairs for v in pair], width, height)
                 if kind == "polygon":
                     bounds = polygon_bounds(points)
-                    accepted.append((name.strip(), bounds, points))
+                    accepted.append((name.strip(), bounds, None if label_type == "bbox" else points))
                 else:
                     left, right = min(points[::2]), max(points[::2])
                     top, bottom = min(points[1::2]), max(points[1::2])

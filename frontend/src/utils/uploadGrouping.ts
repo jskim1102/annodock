@@ -34,8 +34,9 @@ const SPLIT_NAMES = new Map([
   ["test", "test"],
 ]);
 
+// 이미지가 없는 묶음(라벨 · 클래스 파일만)은 혼자서는 데이터셋이 되지 못한다 — 서버가 이미지 0장으로 실패시킨다.
 function isUploadableSource(source: Pick<UploadSource, "files">) {
-  return source.files.some((file) => file.kind !== "other");
+  return source.files.some((file) => file.kind === "image" || file.kind === "zip");
 }
 
 function normalizedName(value: string) {
@@ -209,7 +210,7 @@ export function coalesceDroppedSources(
 ): UploadSourceDraft[] {
   const imageIndexes = complementaryFolderIndexes(sources, "images", "image");
   const labelIndexes = complementaryFolderIndexes(sources, "labels", "label");
-  if (imageIndexes.length !== 1 || labelIndexes.length !== 1) return [...sources];
+  if (imageIndexes.length !== 1 || labelIndexes.length !== 1) return joinImagelessSources(sources);
 
   const joinedIndexes = new Set([
     imageIndexes[0],
@@ -230,7 +231,23 @@ export function coalesceDroppedSources(
     }
     if (!joinedIndexes.has(index)) result.push(source);
   });
-  return result;
+  return joinImagelessSources(result);
+}
+
+// images/ 옆의 annotations/ · Annotations/ · 낱개 annotations.json · classes.txt 처럼 이미지 없이
+// 라벨만 든 묶음은, 이미지 묶음이 하나뿐이면 그 데이터셋의 라벨이다.
+function joinImagelessSources(sources: readonly UploadSourceDraft[]): UploadSourceDraft[] {
+  const hasImages = (source: UploadSourceDraft) => source.files.some((file) => file.kind === "image");
+  const isCompanion = (source: UploadSourceDraft) => source.kind !== "zip" && !hasImages(source)
+    && source.files.some((file) => file.kind === "label" || file.kind === "classfile");
+  const imageSources = sources.filter((source) => source.kind !== "zip" && hasImages(source));
+  if (imageSources.length !== 1 || !sources.some(isCompanion)) return [...sources];
+  return sources.flatMap((source) => {
+    if (isCompanion(source)) return [];
+    return source === imageSources[0]
+      ? [{ ...source, files: [...source.files, ...sources.filter(isCompanion).flatMap((companion) => companion.files)] }]
+      : [source];
+  });
 }
 
 export function groupInputFiles(

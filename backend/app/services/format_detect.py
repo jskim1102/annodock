@@ -32,10 +32,17 @@ class FormatDetection:
     by_path: dict[str, AnnotationFormat]
 
 
+def _coco_list_form(payload: Any) -> Any:
+    """Per-image COCO exports (CVAT) carry one `image` object instead of the `images` list."""
+    if isinstance(payload, dict) and "images" not in payload and isinstance(payload.get("image"), dict):
+        return {**payload, "images": [payload["image"]]}
+    return payload
+
+
 def _parse_json_document(path: Path) -> Any | None:
     try:
         with path.open("r", encoding="utf-8-sig") as source:
-            return json.load(source)
+            return _coco_list_form(json.load(source))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
 

@@ -38,6 +38,7 @@ import {
 } from "../api/upload";
 import { AppShell, BreadcrumbLink } from "../components/AppShell";
 import { ClassConflictResolutionPanel } from "../components/ClassConflictResolutionPanel";
+import { EditProjectClassesDialog } from "../components/EditProjectClassesDialog";
 import { Icon } from "../components/Icon";
 import { appHref, navigateWithinApp } from "../navigation";
 import {
@@ -265,9 +266,10 @@ export function UploadPage() {
     ),
     [datasetName, project, sources],
   );
+  // uploadGrouping 의 isUploadableSource 와 같은 기준 — 이미지 없는 묶음은 데이터셋이 되지 못한다
   const uploadableSourceCount = useMemo(
     () => sources.filter((source) =>
-      source.files.some((file) => file.kind !== "other"),
+      source.files.some((file) => file.kind === "image" || file.kind === "zip"),
     ).length,
     [sources],
   );
@@ -420,6 +422,24 @@ export function UploadPage() {
       window.removeEventListener("pageshow", onPageShow);
     };
   }, [busy, classResolutionBusy, hasUploadTargets, uploadPlan]);
+
+  // 이미지만 올린 뒤 클래스를 정한다 — 프로젝트 목록의 "클래스 수정" 창을 그대로 쓴다 (2026-12-07 사용자)
+  const [classSettingsProject, setClassSettingsProject] = useState<ProjectRow | null>(null);
+  const [classSettingsLoading, setClassSettingsLoading] = useState(false);
+  const openClassSettings = async () => {
+    if (project === null || classSettingsLoading) return;
+    setClassSettingsLoading(true);
+    setError(null);
+    try {
+      // 올리는 동안 프로젝트가 바뀌었다. 저장은 지금의 updated_at 과 클래스 목록으로 해야 받아들여진다.
+      // 화면의 project 는 바꾸지 않는다 — 바꾸면 고른 병합 대상까지 다시 정해진다.
+      setClassSettingsProject(await getProject(project.id));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "프로젝트를 불러오지 못했습니다.");
+    } finally {
+      setClassSettingsLoading(false);
+    }
+  };
 
   const [mergeLimitReached, setMergeLimitReached] = useState(false);
   const finishUpload = async () => {
@@ -1263,7 +1283,14 @@ export function UploadPage() {
             {/* 다 올린 뒤에는 "업로드 완료" 가 된다 — 누르면 프로젝트로 돌아간다 (2026-12-04 사용자) */}
             <div className="drop-actions">
               {done ? (
-                <button className="btn btn-primary" type="button" disabled={finishing} aria-busy={finishing} onClick={() => void finishUpload()}>{mergeLimitReached ? "병합 없이 업로드 완료" : "업로드 완료"}</button>
+                <>
+                  {/* 클래스 수정은 관리자만 된다. 라벨이 함께 올라온 업로드는 클래스가 이미 정해져 있다. */}
+                  {canManage && stats.annotations === 0 ? (
+                    <button className="btn btn-secondary" type="button" disabled={finishing || classSettingsLoading} aria-busy={classSettingsLoading} onClick={() => void openClassSettings()}>클래스 설정</button>
+                  ) : null}
+                  {/* 클래스를 정하는 동안에는 공개하지 않는다 — 창 뒤의 버튼도 키보드로는 눌린다 */}
+                  <button className="btn btn-primary" type="button" disabled={finishing || classSettingsLoading || classSettingsProject !== null} aria-busy={finishing} onClick={() => void finishUpload()}>{mergeLimitReached ? "병합 없이 업로드 완료" : "업로드 완료"}</button>
+                </>
               ) : (
                 <div className="project-row-menu" ref={pickRef}>
                   <button
@@ -1414,6 +1441,13 @@ export function UploadPage() {
           ) : null}
         </aside>
       </AppShell>
+      {classSettingsProject ? (
+        <EditProjectClassesDialog
+          project={classSettingsProject}
+          onClose={() => setClassSettingsProject(null)}
+          onSaved={() => setClassSettingsProject(null)}
+        />
+      ) : null}
     </>
   );
 }

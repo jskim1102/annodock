@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -12,7 +13,7 @@ from app.models import (
     WorkspaceStorage,
 )
 from app.services.collect import CollectedFile
-from app.services.ingest import _finish_file_write, ingest_collected
+from app.services.ingest import ClassResolutionRequired, _finish_file_write, ingest_collected
 from app.services.quota import get_bytes_used
 from app.services.upload_drafts import sweep_upload_drafts
 from tests.test_dataset_merge import training_body
@@ -277,6 +278,67 @@ async def test_legacy_ingest_and_catalog_changes_while_waiting(client, app, tmp_
     assert (await client.get(f"/api/datasets/{waiting}/classes")).json()["classes"] == [
         {"class_id": 0, "name": "cat"}, {"class_id": 1, "name": "hound"},
     ]
+
+
+async def test_classes_set_after_an_image_only_upload_reach_the_dataset_on_commit(client, app, tmp_path):
+    """The upload page's 클래스 설정 saves project classes while the upload is still unpublished."""
+    pid = (await project(client))["id"]
+    waiting = await draft(client, pid)
+    async with app.state.session_factory() as session:
+        job = UploadJob(dataset_id=waiting, kind="folder")
+        session.add(job)
+        await session.commit()
+    path = tmp_path / "only.jpg"
+    PillowImage.new("RGB", (20, 20)).save(path)
+    await ingest_collected(app.state.settings, app.state.session_factory, job.id,
+                           [CollectedFile(path.name, path, "image", None)])
+    current = (await client.get(f"/api/projects/{pid}")).json()
+    assert current["class_count"] == 0
+    saved = await client.put(f"/api/projects/{pid}/classes", json={"expected_updated_at": current["updated_at"], "classes": [
+        {"class_id": None, "name": "fire", "color": "#ff0000"}, {"class_id": None, "name": "smoke", "color": "#888888"},
+    ]})
+    assert saved.status_code == 200, saved.text
+    # Saving classes must not publish the upload: 업로드 완료 still decides that.
+    assert (await client.get(f"/api/datasets/{waiting}")).status_code == 404
+    committed = await client.post(COMMIT, json={"dataset_ids": [waiting]})
+    assert committed.status_code == 200, committed.text
+    assert committed.json()[0]["class_count"] == 2
+    assert (await client.get(f"/api/datasets/{waiting}/classes")).json()["classes"] == [
+        {"class_id": 0, "name": "fire"}, {"class_id": 1, "name": "smoke"},
+    ]
+
+
+async def test_a_per_image_json_label_asks_when_only_the_case_of_the_class_name_differs(client, app, tmp_path):
+    """A loose JSON label reaches ingest, and `Fire` against the project's `fire` stays the user's call."""
+    pid = (await project(client))["id"]
+    current = (await client.get(f"/api/projects/{pid}")).json()
+    saved = await client.put(f"/api/projects/{pid}/classes", json={"expected_updated_at": current["updated_at"], "classes": [
+        {"class_id": None, "name": "fire", "color": "#ff0000"},
+    ]})
+    assert saved.status_code == 200, saved.text
+    waiting = await draft(client, pid)
+    async with app.state.session_factory() as session:
+        job = UploadJob(dataset_id=waiting, kind="folder")
+        session.add(job)
+        await session.commit()
+    image = tmp_path / "frame.jpg"
+    PillowImage.new("RGB", (100, 50)).save(image)
+    label = tmp_path / "frame.json"
+    label.write_text(json.dumps({
+        "image": {"id": 130, "file_name": "frame.jpg", "width": 100, "height": 50},
+        "categories": [{"id": 1, "name": "Fire"}],
+        "annotations": [{"id": 1, "image_id": 130, "category_id": 1, "bbox": [10, 5, 20, 10], "segmentation": []}],
+    }))
+    with pytest.raises(ClassResolutionRequired):  # the upload page's worker asks the same way
+        await ingest_collected(app.state.settings, app.state.session_factory, job.id, [
+            CollectedFile(image.name, image, "image", None), CollectedFile(label.name, label, "other", None),
+        ], require_class_resolution=True)
+    async with app.state.session_factory() as session:
+        stored = await session.get(UploadJob, job.id)
+        assert stored.state == "awaiting_class_resolution"
+        assert [(conflict["project_name"], conflict["uploaded_name"]) for conflict in stored.class_resolution_plan["conflicts"]] == [
+            ("fire", "Fire"),
+        ]
 
 
 async def test_legacy_parts_survive_discard_and_expiry_and_commit_with_new_draft(client, app, tmp_path):

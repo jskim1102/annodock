@@ -8,6 +8,7 @@ from PIL import Image as PillowImage
 
 from app.services.adapter_coco import adapt_coco
 from app.services.collect import CollectedFile, collect_directory
+from app.services.format_detect import detect_file_format
 
 
 pytestmark = pytest.mark.asyncio
@@ -115,8 +116,32 @@ async def test_coco_adapter_uses_decoded_dimensions_and_reports_skips(
         "broken_label",
     ]
     assert any("메타데이터의 크기" in issue.detail for issue in result.issues)
-    assert any("segmentation만 있는" in issue.detail for issue in result.issues)
+    # bbox 없이 다각형만 있는 객체는 감싸는 박스로 받지만, 이 다각형은 한 줄 위의 점이라 면적이 0이다
+    assert any("라벨 ID 2" in issue.detail and "면적" in issue.detail for issue in result.issues)
     assert any("0~1 범위를 벗어났습니다." in issue.detail for issue in result.issues)
+
+
+async def test_per_image_coco_documents_with_a_single_image_object_are_read(tmp_path: Path) -> None:
+    """One JSON per image, as CVAT exports them: `image` instead of the `images` list."""
+    items = []
+    for name in ("a", "b"):
+        image = tmp_path / f"{name}.jpg"
+        PillowImage.new("RGB", (100, 50)).save(image, "JPEG")
+        document = tmp_path / f"{name}.json"
+        document.write_text(json.dumps({
+            "image": {"id": 130, "file_name": f"{name}.jpg", "width": 100, "height": 50},
+            "categories": [{"id": 1, "name": "Fire"}],
+            "annotations": [{"id": 1, "image_id": 130, "category_id": 1, "bbox": [10, 5, 20, 10], "segmentation": []}],
+        }))
+        items += [collected(image, image.name, "image"), collected(document, document.name, "other")]
+    documents = {item.rel_path for item in items if item.kind == "other"}
+    assert [await detect_file_format(item) for item in items if item.kind == "other"] == ["coco", "coco"]
+
+    result = await adapt_coco(items, coco_paths=documents)
+
+    assert [(item.source_name, item.class_id) for item in result.ir.class_mappings] == [("Fire", 0)]
+    assert sorted((image.rel_path, len(image.boxes)) for image in result.ir.images) == [("a.jpg", 1), ("b.jpg", 1)]
+    assert result.issues == ()
 
 
 async def test_coco_adapter_reports_missing_image_reference(

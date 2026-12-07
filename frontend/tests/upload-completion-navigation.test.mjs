@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { ApiError, harness } from "./helpers/page-harness.mjs";
+import { ApiError, harness, project, textOf } from "./helpers/page-harness.mjs";
 
 const uploadPage = await readFile(
   new URL("../src/pages/UploadPage.tsx", import.meta.url),
@@ -227,4 +227,72 @@ test("a split over the merge limit only publishes after choosing to skip the mer
   assert.deepEqual(finishingCalls(view).map(call => [call[0], call[3]]),
     [["commitUploadDatasets", true], ["commitUploadDatasets", false]]);
   assert.deepEqual(view.context.navigated, ["/projects"]);
+});
+
+// 라벨 없이 이미지만 올린 결과
+const imageOnly = {
+  pollUploadJob: id => ({ state: "done", datasets: [{ id, name: String(id), status: "ready", image_count: 1, annotation_count: 0, class_count: 0 }] }),
+};
+const classDialog = view => view.find(node => node.type === "EditProjectClassesDialog");
+
+test("an image-only upload puts 클래스 설정 left of 업로드 완료", async t => {
+  const view = await finishedPage(t, { overrides: imageOnly });
+  assert.equal(textOf(view.find(node => node.props?.className === "drop-actions")), "클래스 설정업로드 완료");
+  assert.equal(classDialog(view), undefined);
+});
+
+test("an upload that brought labels has no 클래스 설정", async t => {
+  const view = await finishedPage(t);
+  assert.equal(view.button("클래스 설정"), undefined);
+});
+
+test("클래스 설정 edits the project as it is after the upload, without publishing the upload", async t => {
+  let revision = 0;
+  const view = await finishedPage(t, { overrides: {
+    ...imageOnly, getProject: () => ({
+      ...structuredClone(project), updated_at: `rev-${++revision}`,
+      classes: [{ class_id: 0, name: `class-${revision}`, color: "#abcdef" }],
+    }),
+  } });
+  const loaded = revision;
+  view.button("클래스 설정").props.onClick();
+  await view.flush();
+  // 올리는 동안 프로젝트가 바뀐다 — 열 때 다시 받은 updated_at 과 클래스 목록으로 저장해야 서버가 받는다
+  assert.equal(classDialog(view).props.project.updated_at, `rev-${loaded + 1}`);
+  assert.equal(classDialog(view).props.project.classes[0].name, `class-${loaded + 1}`);
+  // 클래스를 정하는 동안에는 공개되지 않는다
+  assert.equal(view.button("업로드 완료").props.disabled, true);
+  assert.deepEqual(finishingCalls(view), []);
+  classDialog(view).props.onSaved();
+  await view.flush();
+  assert.equal(classDialog(view), undefined);
+  assert.equal(view.button("업로드 완료").props.disabled, false);
+});
+
+test("업로드 완료 waits while 클래스 설정 is still loading the project", async t => {
+  let release;
+  const view = await finishedPage(t, { overrides: imageOnly });
+  view.context.calls.length = 0;
+  const loading = new Promise(resolve => { release = resolve; });
+  const original = view.context.call;
+  view.context.call = (name, args) => name === "getProject" ? loading : original(name, args);
+  view.button("클래스 설정").props.onClick();
+  view.render();
+  assert.equal(view.button("업로드 완료").props.disabled, true);
+  release(structuredClone(project));
+  await view.flush();
+  assert.ok(classDialog(view));
+});
+
+test("클래스 설정 reports a project it could not load instead of opening the dialog", async t => {
+  let fail = false;
+  const view = await finishedPage(t, { overrides: {
+    ...imageOnly, getProject: () => { if (fail) throw Error("프로젝트를 찾을 수 없습니다."); return structuredClone(project); },
+  } });
+  fail = true;
+  view.button("클래스 설정").props.onClick();
+  await view.flush();
+  assert.equal(classDialog(view), undefined);
+  assert.match(view.text(), /프로젝트를 찾을 수 없습니다\./);
+  assert.equal(Boolean(view.button("클래스 설정").props.disabled), false);
 });

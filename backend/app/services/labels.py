@@ -100,7 +100,8 @@ def parse_yolo_label(
             issues.append(_broken(issue_path, line_number, "박스는 클래스 ID와 좌표 4개, 다각형은 클래스 ID와 꼭짓점 3개 이상이 필요합니다."))
             continue
         actual_type = "polygon" if is_polygon else "bbox"
-        if label_type is not None and label_type != actual_type:
+        # 박스 프로젝트는 다각형을 감싸는 박스로 받는다 (2026-12-07 사용자). 박스에서 다각형은 만들 수 없어 그대로 거부한다.
+        if label_type == "polygon" and actual_type == "bbox":
             issues.append(IssueData(
                 "label_type_mismatch", issue_path,
                 f"{line_number}행: {label_type} 프로젝트에 {actual_type} 라벨이 있어 라벨 파일 전체를 제외했습니다.",
@@ -132,7 +133,7 @@ def parse_yolo_label(
             except ValueError as error:
                 issues.append(_broken(issue_path, line_number, str(error)))
                 continue
-            boxes.append(ParsedBox(class_id, *bounds, points=values))
+            boxes.append(ParsedBox(class_id, *bounds, points=None if label_type == "bbox" else values))
         else:
             boxes.append(ParsedBox(class_id, *values))
 
