@@ -813,8 +813,8 @@ export function AdminMarketPage() {
   return <MarketAdminPanel />;
 }
 
-type MarketTab = "sources" | "dataset" | "labeling";
-type ListingKind = Exclude<MarketTab, "sources">;
+type MarketTab = "sources" | "dataset" | "labeling" | "open";
+type ListingKind = Exclude<MarketTab, "sources" | "open">;
 type MarketEntry = AdminMarketListing | AdminLabelingListing;
 interface MarketEdit {
   kind: ListingKind;
@@ -825,7 +825,8 @@ interface MarketEdit {
   description: string;
 }
 const MARKET_TABS: { id: MarketTab; title: string }[] = [
-  { id: "sources", title: "원본 폴더" }, { id: "dataset", title: "데이터셋 상품" }, { id: "labeling", title: "라벨링 항목" },
+  { id: "sources", title: "원본 폴더" }, { id: "dataset", title: "데이터셋 마켓" }, { id: "labeling", title: "라벨링 스튜디오" },
+  { id: "open", title: "오픈 데이터셋" },
 ];
 const marketKind = (kind: string) => kind === "bbox" ? "박스" : "다각형";
 const marketNumber = (value: number) => value.toLocaleString("ko-KR");
@@ -926,7 +927,7 @@ function MarketAdminPanel() {
   const [listings, setListings] = useState<AdminMarketListing[]>([]);
   const [labelings, setLabelings] = useState<AdminLabelingListing[]>([]);
   const [loading, setLoading] = useState(true);
-  const [errors, setErrors] = useState<Record<MarketTab, string>>({ sources: "", dataset: "", labeling: "" });
+  const [errors, setErrors] = useState<Record<MarketTab, string>>({ sources: "", dataset: "", labeling: "", open: "" });
   const [actionError, setActionError] = useState("");
   const [reload, setReload] = useState(0);
   const [tab, setTab] = useState<MarketTab>("sources");
@@ -965,7 +966,7 @@ function MarketAdminPanel() {
     if (source.status === "fulfilled") setSources(source.value.sources);
     setErrors({ sources: source.status === "rejected" ? actionErrorMessage(source.reason, "원본 폴더를 불러오지 못했습니다.") : "",
       dataset: dataset.status === "rejected" ? actionErrorMessage(dataset.reason, "데이터셋 상품을 불러오지 못했습니다.") : "",
-      labeling: labeling.status === "rejected" ? actionErrorMessage(labeling.reason, "라벨링 항목을 불러오지 못했습니다.") : "" });
+      labeling: labeling.status === "rejected" ? actionErrorMessage(labeling.reason, "라벨링 항목을 불러오지 못했습니다.") : "", open: "" });
   };
   useEffect(() => {
     let alive = true;
@@ -1071,24 +1072,27 @@ function MarketAdminPanel() {
   const folderItems = folder ? folderEntries(folder.name) : [];
   const rows: MarketEntry[] = tab === "dataset" ? listings : labelings;
   const filtered = rows.filter(item => filter === "all" || item.status === filter);
-  const lengths = { sources: sources.length, dataset: listings.length, labeling: labelings.length };
+  // 오픈 데이터셋은 아직 올리는 기능이 없다 — 탭만 있고 늘 비어 있다.
+  const lengths = { sources: sources.length, dataset: listings.length, labeling: labelings.length, open: 0 };
   const empty = { sources: ["NAS 에 원본 폴더가 없습니다", "마켓 원본 폴더에 그림 폴더를 넣은 뒤 새로고침을 눌러 주세요."],
     dataset: ["아직 데이터셋 상품이 없습니다", "원본 폴더 탭에서 “데이터셋 마켓으로 불러오기”를 누르면 초안 상품이 생깁니다."],
-    labeling: ["아직 라벨링 항목이 없습니다", "원본 폴더 탭에서 “라벨링 스튜디오로 올리기”를 누르면 초안 항목이 생깁니다."] };
+    labeling: ["아직 라벨링 항목이 없습니다", "원본 폴더 탭에서 “라벨링 스튜디오로 올리기”를 누르면 초안 항목이 생깁니다."],
+    open: ["아직 오픈 데이터셋이 없습니다", "오픈 데이터셋으로 올리는 기능은 아직 없습니다."] };
   return <>
     <AppShell active="admin-market" breadcrumb="마켓 관리" mainClassName="admin-market">
       <div className="page-heading-row"><div className="admin-market-title"><h1>마켓 관리</h1><p>NAS 원본 폴더로 마켓 상품을 만들고, 손님에게 보일지 정합니다.</p></div>
         <button className="btn btn-secondary btn-sm" type="button" onClick={() => setReload(value => value + 1)}><Icon name="refresh" size={14} />새로고침</button></div>
       <div className="admin-market-tabs" role="tablist" aria-label="마켓 관리 보기">{MARKET_TABS.map((item, index) => <button className="admin-market-tab" type="button" role="tab" id={`amk-tab-${item.id}`} aria-controls="amk-panel" aria-selected={tab === item.id} tabIndex={tab === item.id ? 0 : -1} key={item.id}
         onClick={() => changeTab(item.id)} onKeyDown={event => {
-          const next = event.key === "ArrowRight" ? (index + 1) % 3 : event.key === "ArrowLeft" ? (index + 2) % 3 : event.key === "Home" ? 0 : event.key === "End" ? 2 : null;
+          const count = MARKET_TABS.length;
+          const next = event.key === "ArrowRight" ? (index + 1) % count : event.key === "ArrowLeft" ? (index + count - 1) % count : event.key === "Home" ? 0 : event.key === "End" ? count - 1 : null;
           if (next !== null) { event.preventDefault(); guard(() => { closeSheet(); setTab(MARKET_TABS[next].id); setFilter("all"); document.getElementById?.(`amk-tab-${MARKET_TABS[next].id}`)?.focus(); }); }
         }}>{item.title} <span className="admin-market-count">{loading || errors[item.id] ? "–" : lengths[item.id]}</span></button>)}</div>
       {actionError ? <div className="banner-danger" role="alert">{actionError}</div> : null}
       <section role="tabpanel" id="amk-panel" aria-labelledby={`amk-tab-${tab}`}>
         {loading ? <><span className="sr-only" role="status">불러오는 중…</span><table className="table admin-market-table" aria-busy="true"><tbody>{[0, 1, 2, 3].map(i => <tr className="admin-market-skeleton" key={i}>{[0, 1, 2, 3, 4].map(j => <td key={j}><i /></td>)}</tr>)}</tbody></table></>
         : errors[tab] ? <div className="banner-danger" role="alert">{errors[tab]} <button className="btn btn-ghost btn-sm" type="button" onClick={() => setReload(value => value + 1)}>다시 시도</button></div>
-        : lengths[tab] === 0 ? <div className="empty admin-market-empty"><b>{empty[tab][0]}</b><span>{empty[tab][1]}</span></div>
+        : tab === "open" || lengths[tab] === 0 ? <div className="empty admin-market-empty"><b>{empty[tab][0]}</b><span>{empty[tab][1]}</span></div>
         : tab === "sources" ? <table className="table admin-market-table" aria-label="원본 폴더 목록">
           <colgroup>{[190, 200, 170, 130].map(width => <col key={width} style={{ width }} />)}<col /></colgroup>
           <thead><tr><th>폴더</th><th>데이터셋 마켓 (지금)</th><th>라벨링 스튜디오 (지금)</th><th>마지막 불러오기</th><th style={{ textAlign: "right" }}>마켓으로 보내기</th></tr></thead>

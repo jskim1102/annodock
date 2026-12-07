@@ -2,8 +2,9 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import { App } from "./App";
-import { marketSiteUrl, onMarketSite } from "./navigation";
+import { marketOrigin, marketSiteUrl, onMarketSite } from "./navigation";
 import { MarketSite } from "./pages/MarketSite";
+import { startSessionBridge } from "./sessionBridge";
 import "./styles/tokens.css";
 import "./styles/base.css";
 import "./styles/app.css";
@@ -17,6 +18,9 @@ if (!root) {
 const away = marketSiteUrl(window.location.pathname);
 if (away) {
   window.location.replace(away);
+} else if (!onMarketSite() && window.location.pathname === "/session-bridge") {
+  const target = marketOrigin();
+  if (window.parent !== window && target) startSessionBridge(target);
 } else {
   createRoot(root).render(
     <StrictMode>

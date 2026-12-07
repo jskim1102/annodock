@@ -210,16 +210,23 @@ const source={name:'[1]_fire',registered:true,labeling_label_type:null,last_impo
 async function market(t,api={}){const h=await harness(t,{api:{getAdminMarketSources:()=>({sources:[source]}),getAdminMarketListings:()=>({listings:[listing]}),getAdminLabelingListings:()=>({listings:[labeling]}),...api}});await h.flush();return h;}
 function tab(h,name){const el=h.find(n=>n.props?.role==='tab'&&textOf(n).startsWith(name));assert.ok(el,name);el.props.onClick();h.render();}
 function row(h,title){return h.find(n=>n.type==='tr'&&n.props?.tabIndex===0&&textOf(n).includes(title));}
-function open(h,kind='dataset'){tab(h,kind==='dataset'?'데이터셋 상품':'라벨링 항목');row(h,kind==='dataset'?listing.title:labeling.title).props.onClick();h.render();}
+function open(h,kind='dataset'){tab(h,kind==='dataset'?'데이터셋 마켓':'라벨링 스튜디오');row(h,kind==='dataset'?listing.title:labeling.title).props.onClick();h.render();}
 function input(h,id,value){const n=h.find(n=>n.props?.id===id);assert.ok(n,id);n.props.onChange({currentTarget:{value}});h.render();}
 function sheet(h){return h.find(n=>n.type==='aside'&&n.props.className==='admin-market-sheet');}
 
-test('three tabs show counts and current folder figures, not the previous added count',async t=>{
- const h=await market(t);assert.deepEqual(elements(h.render()).filter(n=>n.props?.role==='tab').map(textOf),['원본 폴더 1','데이터셋 상품 1','라벨링 항목 1']);
+test('four tabs show counts and current folder figures, not the previous added count',async t=>{
+ const h=await market(t);assert.deepEqual(elements(h.render()).filter(n=>n.props?.role==='tab').map(textOf),['원본 폴더 1','데이터셋 마켓 1','라벨링 스튜디오 1','오픈 데이터셋 0']);
  assert.match(h.text(),/6,602/);assert.doesNotMatch(h.text(),/새로 추가/);assert.equal(sheet(h),undefined);
  row(h,'[1]_fire').props.onClick();h.render();assert.match(textOf(sheet(h)),/그때 새로 추가120장/);assert.match(textOf(sheet(h)),/외 5장/);
  assert.match(textOf(sheet(h)),/277장 · 다각형 742개 · 빈 라벨 2장/);
  assert.equal(h.context.calls.some(([name])=>['getAdminOverview','getAdminUsers','getAdminWorkspaces'].includes(name)),false);
+});
+test('the open datasets tab is an empty shell and the arrow keys reach it',async t=>{
+ const h=await market(t);const tabs=()=>elements(h.render()).filter(n=>n.props?.role==='tab');const selected=()=>tabs().filter(n=>String(n.props['aria-selected'])==='true').map(textOf);
+ tab(h,'오픈 데이터셋');assert.match(h.text(),/아직 오픈 데이터셋이 없습니다/);assert.equal(h.find(n=>n.type==='table'),undefined);
+ const key=(index,name)=>{tabs()[index].props.onKeyDown({key:name,preventDefault(){}});h.render();};
+ key(3,'ArrowRight');assert.deepEqual(selected(),['원본 폴더 1']);key(0,'ArrowLeft');assert.deepEqual(selected(),['오픈 데이터셋 0']);
+ key(3,'Home');assert.deepEqual(selected(),['원본 폴더 1']);key(0,'End');assert.deepEqual(selected(),['오픈 데이터셋 0']);
 });
 test('a false admin verdict hides the market and performs no catalog calls',async t=>{
  const h=await market(t,{probeAdminAccess:()=>false});
@@ -230,7 +237,7 @@ test('access errors retain the market management breadcrumb',async t=>{const h=a
 test('each tab handles loading, failed fetch and an empty list independently',async t=>{
  const d=deferred();const h=await market(t,{getAdminMarketSources:()=>d.promise,getAdminMarketListings:()=>{throw Error('상품 오류');},getAdminLabelingListings:()=>({listings:[]})});
  assert.equal(String(h.find(n=>n.type==='table').props['aria-busy']),'true');d.resolve({sources:[]});await h.flush();assert.match(h.text(),/NAS 에 원본 폴더가 없습니다/);
- tab(h,'데이터셋 상품');assert.match(h.text(),/상품 오류/);assert.ok(h.button('다시 시도'));tab(h,'라벨링 항목');assert.match(h.text(),/아직 라벨링 항목이 없습니다/);
+ tab(h,'데이터셋 마켓');assert.match(h.text(),/상품 오류/);assert.ok(h.button('다시 시도'));tab(h,'라벨링 스튜디오');assert.match(h.text(),/아직 라벨링 항목이 없습니다/);
 });
 test('dataset import starts directly, replaces buttons with progress, and persists after refresh',async t=>{
  const job={id:7,kind:'dataset',state:'running',phase:'classifying',report:null,progress:{processed:4,total:10}};
@@ -266,7 +273,7 @@ test('source failure still permits editing and source job failure is visible in 
  const h=await market(t,{getAdminMarketSources:()=>{throw new Error('원본 설정 없음');}});assert.match(h.text(),/원본 설정 없음/);open(h);assert.ok(sheet(h));
 });
 test('failed import shows its detail in the folder sheet',async t=>{const h=await market(t,{getAdminMarketSources:()=>({sources:[{...source,last_import:{...source.last_import,state:'failed',error:'가져오기 실패'}}]})});row(h,'[1]_fire').props.onClick();assert.match(h.text(),/가져오기 실패/);});
-test('status filters count all rows and can show an empty filtered state',async t=>{const h=await market(t);tab(h,'데이터셋 상품');h.button('공개 0').props.onClick();h.render();assert.match(h.text(),/이 상태의 상품이 없습니다/);h.button('전체 1').props.onClick();assert.ok(row(h,listing.title));});
+test('status filters count all rows and can show an empty filtered state',async t=>{const h=await market(t);tab(h,'데이터셋 마켓');h.button('공개 0').props.onClick();h.render();assert.match(h.text(),/이 상태의 상품이 없습니다/);h.button('전체 1').props.onClick();assert.ok(row(h,listing.title));});
 test('admin draft previews fetch all six positions from the admin API',async t=>{const h=await market(t);open(h);await h.flush();const calls=h.context.calls.filter(c=>c[0]==='getAdminMarketPreview');assert.deepEqual([...new Set(calls.map(c=>c[2]))].sort(),[0,1,2,3,4,5]);assert.equal(h.context.calls.some(c=>c[0]==='getMarketPreview'),false);});
 test('dataset edits update the customer preview, save and publish then unpublish as draft',async t=>{
  const calls=[];const h=await market(t,{updateAdminMarketListing:(id,body)=>{calls.push(body);return {...listing,...body,updated_at:String(calls.length)};}});open(h);
@@ -282,7 +289,7 @@ test('labeling editor excludes price and field, publishes title and description 
 });
 test('dirty close and tab switching require a choice and resume the requested action',async t=>{
  const h=await market(t);open(h);input(h,'amk-title','지키기');h.button('닫기').props.onClick();h.render();assert.match(h.text(),/저장하지 않은 변경이 있습니다/);assert.equal(h.find(n=>n.props?.className==='admin-market-sheet-foot').props.hidden,true);
- h.button('계속 편집').props.onClick();assert.equal(h.find(n=>n.props?.id==='amk-title').props.value,'지키기');tab(h,'라벨링 항목');assert.ok(sheet(h));h.button('버리고 닫기').props.onClick();h.render();assert.equal(sheet(h),undefined);assert.ok(row(h,labeling.title));
+ h.button('계속 편집').props.onClick();assert.equal(h.find(n=>n.props?.id==='amk-title').props.value,'지키기');tab(h,'라벨링 스튜디오');assert.ok(sheet(h));h.button('버리고 닫기').props.onClick();h.render();assert.equal(sheet(h),undefined);assert.ok(row(h,labeling.title));
 });
 test('failed save preserves edits and successful save keeps the sheet open',async t=>{let fail=true;const h=await market(t,{updateAdminMarketListing:(id,body)=>{if(fail)throw Error('저장 실패');return {...listing,...body};}});open(h);input(h,'amk-title','보존');h.button('저장').props.onClick();await h.flush();assert.match(h.text(),/저장 실패/);assert.equal(h.find(n=>n.props?.id==='amk-title').props.value,'보존');fail=false;h.button('저장').props.onClick();await h.flush();assert.match(h.text(),/저장했습니다/);assert.ok(sheet(h));});
 test('polling does not overwrite an unsaved editor',async t=>{const h=await market(t);open(h);input(h,'amk-title','미저장');h.button('새로고침').props.onClick();await h.flush();assert.equal(h.find(n=>n.props?.id==='amk-title').props.value,'미저장');});

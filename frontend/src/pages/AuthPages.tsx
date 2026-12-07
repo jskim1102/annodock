@@ -15,7 +15,7 @@ import {
   type OAuthProvider,
 } from "../api/auth";
 import { Brand } from "../components/AppShell";
-import { appHref, navigate } from "../navigation";
+import { appHref, marketReturnUrl, navigate } from "../navigation";
 import { getAuthSnapshot } from "../store/auth";
 import { useTheme } from "../theme";
 import { adminHomePath, resetAdminProbe } from "../utils/adminAccess";
@@ -88,7 +88,7 @@ function authPathWithNext(
   candidate: string | null = new URLSearchParams(window.location.search).get("next"),
 ): string {
   const target = new URL(path, window.location.origin);
-  if (candidate !== null) target.searchParams.set("next", pathAfterLogin(candidate));
+  if (candidate !== null) target.searchParams.set("next", marketReturnUrl(candidate) ?? pathAfterLogin(candidate));
   return `${target.pathname}${target.search}${target.hash}`;
 }
 
@@ -126,7 +126,9 @@ export function LoginPage() {
     try {
       const tokens = await login(identifier, password);
       await establishAuthSession(tokens);
-      navigate(await destinationAfterLogin());
+      const market = marketReturnUrl(new URLSearchParams(window.location.search).get("next"));
+      if (market) window.location.assign(market);
+      else navigate(await destinationAfterLogin());
     } catch (reason: unknown) {
       setError(reason instanceof AuthApiError && reason.status === 401
         ? "아이디 또는 비밀번호가 올바르지 않습니다."
@@ -167,7 +169,8 @@ export function LoginPage() {
                 onClick={() => {
                   if (provider.supported) {
                     try {
-                      window.sessionStorage.setItem(OAUTH_RETURN_KEY, pathAfterLogin());
+                      const next = new URLSearchParams(window.location.search).get("next");
+                      window.sessionStorage.setItem(OAUTH_RETURN_KEY, marketReturnUrl(next) ?? pathAfterLogin());
                     } catch {
                       // Authentication still works when browser storage is unavailable.
                     }
@@ -579,10 +582,10 @@ export function OAuthCallbackPage() {
   const code = params.get("code");
   const providerError = params.get("error");
   const needsRecovery = providerError === "account_exists_unverified";
-  const [returnPath] = useState(() => pathAfterLogin(
-    new URLSearchParams(window.location.search).get("next") ?? storedOAuthReturnPath(),
-    "",
-  ));
+  const [returnPath] = useState(() => {
+    const stored = storedOAuthReturnPath();
+    return marketReturnUrl(stored) ?? pathAfterLogin(params.get("next") ?? stored, "");
+  });
 
   useEffect(() => {
     // Keep the captured path in state; render-time consumption would lose it
@@ -602,6 +605,10 @@ export function OAuthCallbackPage() {
     void exchangeOAuthCodeOnce(code)
       .then(async () => {
         if (!active) return;
+        if (marketReturnUrl(returnPath)) {
+          window.location.assign(returnPath);
+          return;
+        }
         const destination = await destinationAfterLogin(returnPath);
         if (active) navigate(destination);
       })

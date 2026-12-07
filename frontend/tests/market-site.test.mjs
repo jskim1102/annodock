@@ -51,6 +51,18 @@ test("market address: it is the market site and never redirects to itself", t =>
   assert.deepEqual(calls, [["replaceState", "/market"]]);
 });
 
+for (const host of ["market.example.com", ""]) {
+  test(`login return URL uses the configured market origin (host=${host})`, t => {
+    at(t, "https://app.example.com/login", host);
+    const market = "https://market.example.com/market?x=1";
+    assert.equal(nav.marketReturnUrl(market), host ? market : null);
+    for (const candidate of [
+      "https://market.example.com.evil.com/", "https://evil.com/?https://market.example.com/",
+      "http://market.example.com/", "//market.example.com/", "/projects", null,
+    ]) assert.equal(nav.marketReturnUrl(candidate), null, candidate);
+  });
+}
+
 // --- market address screens: rendered with stubbed dependencies, as in market-page.test.mjs ---
 const moduleUrl = text => `data:text/javascript;base64,${Buffer.from(text).toString("base64")}`;
 const jsxOptions = { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } };
@@ -64,18 +76,20 @@ function elements(tree, predicate) {
   return [...(predicate(tree) ? [tree] : []), ...elements(tree.props?.children, predicate)];
 }
 
-test("market address: only the two market screens, no login redirect, other paths become /market", async t => {
+test("market address: three public screens share the account header, other paths become /market", async t => {
   const key = `__marketSite${Math.random().toString(16).slice(2)}`;
-  const state = globalThis[key] = { href: "/", moves: [] };
+  const state = globalThis[key] = { href: "/", moves: [], user: null };
   const previousWindow = globalThis.window;
-  globalThis.window = { location: { origin: "https://market.example.com" } };
+  globalThis.window = { location: { origin: "https://market.example.com", href: "https://market.example.com/market" } };
   t.after(() => { globalThis.window = previousWindow; delete globalThis[key]; });
   const site = await loadWithStubs("../src/pages/MarketSite.tsx", `
     const s = globalThis[${JSON.stringify(key)}];
-    export const jsx = (type, props) => ({ type, props }), jsxs = jsx;
+    export const jsx = (type, props) => ({ type, props }), jsxs = jsx, Fragment = "fragment";
     export const useEffect = effect => effect(), useSyncExternalStore = (_subscribe, read) => read();
     export const getLocationSnapshot = () => s.href, subscribeNavigation = () => () => {}, followAppLink = () => {}, appSiteUrl = () => "https://app.example.com/";
     export const navigateWithinApp = (href, replace) => { s.moves.push([href, replace]); return true; };
+    export const getMarketUser = () => s.user, subscribeMarketUser = () => () => {}, logoutMarketUser = () => {};
+    export const getAccountPresentation = user => ({ label: user.username });
     export const AppShell = "AppShell", Brand = "Brand", Icon = "Icon", ThemeToggle = "ThemeToggle", ThemeProvider = "ThemeProvider";
     export const MarketPage = "MarketPage", LabelingMarketPage = "LabelingMarketPage", OpenDatasetsPage = "OpenDatasetsPage";
   `);
@@ -89,14 +103,28 @@ test("market address: only the two market screens, no login redirect, other path
     const screen = screenAt(href);
     assert.equal(screen.type, page);
     assert.deepEqual(state.moves, [], href);
-    // The frame it hands the page has the three market links, the way back to the app, and nothing that needs an account.
     const frame = screen.props.Shell({ active: "market", breadcrumb: "데이터셋 마켓", children: "body" });
-    assert.deepEqual(elements(frame, node => node.type === "a").map(node => node.props.href), ["/market", "/market", "/labeling-market", "/open-datasets", "https://app.example.com/"]);
+    assert.deepEqual(elements(frame, node => node.type === "a").map(node => node.props.href), [
+      "/market", "/market", "/labeling-market", "/open-datasets", "https://app.example.com/",
+      `https://app.example.com/login?next=${encodeURIComponent(window.location.href)}`,
+    ]);
     assert.equal(elements(frame, node => node.type === "main")[0].props.children, "body");
   }
 
+  const { Shell } = screenAt("/market").props;
+  const isLoginLink = node => node.type === "a" && node.props.children === "로그인";
+  state.user = undefined;
+  const checking = Shell({});
+  assert.equal(elements(checking, isLoginLink).length, 0);
+  assert.equal(elements(checking, node => node.type === "button").length, 0);
+  state.user = { username: "마켓 사용자" };
+  const signedIn = Shell({});
+  assert.equal(elements(signedIn, isLoginLink).length, 0);
+  assert.equal(elements(signedIn, node => node.type === "span" && node.props.children === state.user.username).length, 1);
+  assert.equal(elements(signedIn, node => node.type === "button" && node.props.children === "로그아웃").length, 1);
+
   const source = await readFile(new URL("../src/pages/MarketSite.tsx", import.meta.url), "utf8");
-  assert.doesNotMatch(source, /login|store\/auth|useAuthSession|useWorkspace|from "\.\.\/App"/);
+  assert.doesNotMatch(source, /store\/auth|useAuthSession|useWorkspace|from "\.\.\/App"/);
 });
 
 test("both market pages draw inside the frame they are given, AppShell by default", async () => {
