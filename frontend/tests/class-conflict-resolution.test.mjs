@@ -178,3 +178,210 @@ test("class resolution UI follows the existing upload option-card tokens", () =>
   assert.match(appCss, /\.class-conflict-comparison\s*\{/);
   assert.match(appCss, /var\(--color-accent-weak\)/);
 });
+
+// ── 박스 프로젝트에 올라온 다각형을 박스로 바꿀지 묻기 (2026-12-07 사용자) ──
+
+async function loadCommonJs(relativePath, requireModule) {
+  const source = await readFile(new URL(relativePath, import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+  });
+  const exports = {};
+  new Function("require", "exports", outputText)(requireModule, exports);
+  return exports;
+}
+
+async function renderResolutionPanel(props) {
+  const { createRequire } = await import("node:module");
+  const nodeRequire = createRequire(import.meta.url);
+  const React = nodeRequire("react");
+  const preferences = await loadCommonJs(
+    "../src/utils/classResolutionPreferences.ts",
+    nodeRequire,
+  );
+  const boundaries = {
+    "../api/client": {
+      jobPolygonSamplePath: (jobId, revision) => `/api/jobs/${jobId}/polygon-sample?revision=${revision}`,
+    },
+    "../utils/classResolutionPreferences": preferences,
+    "./AuthenticatedImage": {
+      AuthenticatedImage: ({ resourcePath }) => React.createElement("img", { "data-resource": resourcePath }),
+    },
+    "./Icon": { Icon: ({ name }) => React.createElement("i", { "data-icon": name }) },
+  };
+  const panel = await loadCommonJs(
+    "../src/components/ClassConflictResolutionPanel.tsx",
+    (name) => boundaries[name] ?? nodeRequire(name),
+  );
+  return nodeRequire("react-dom/server").renderToStaticMarkup(
+    React.createElement(panel.ClassConflictResolutionPanel, {
+      jobId: 7,
+      initialChoices: {},
+      initialPolygonChoice: null,
+      affectedDatasetCount: 2,
+      busy: false,
+      error: null,
+      onSubmit() {},
+      ...props,
+    }),
+  );
+}
+
+const classConflict = {
+  key: "class:0",
+  class_id: 0,
+  source_path: "frame.txt",
+  project_name: "fire",
+  uploaded_name: "0",
+};
+const polygonQuestion = {
+  key: "polygon_conversion",
+  objects: 6,
+  files: 3,
+  sample: {
+    image_path: "frame.jpg",
+    // 객체 둘 — 둘째는 조각이 둘이다
+    objects: [
+      [[0.25, 0.25, 0.75, 0.5, 0.5, 0.75]],
+      [[0, 0, 0.125, 0, 0.125, 0.125], [0.5, 0.5, 1, 0.5, 1, 1]],
+    ],
+    has_image: true,
+  },
+};
+
+test("the polygon question shows the same sample as polygons and as enclosing boxes", async () => {
+  const html = await renderResolutionPanel({
+    plan: { revision: "r1", conflicts: [], polygon_conversion: polygonQuestion },
+  });
+
+  assert.match(html, /다각형 라벨 변환 확인이 필요합니다/);
+  assert.match(html, /다각형 라벨을 박스로 변환할까요\?/);
+  assert.match(html, /다각형 라벨 6개\s*\(라벨 파일 3개\)/);
+  assert.match(html, /올린 라벨 \(다각형\)/);
+  assert.match(html, /변환 후 \(박스\)/);
+  // 같은 미리보기 그림 두 장 — 왼쪽은 올린 다각형, 오른쪽은 객체마다 조각 전부를 감싸는 박스
+  assert.equal(html.match(/data-resource="\/api\/jobs\/7\/polygon-sample\?revision=r1"/g)?.length, 2);
+  assert.equal(html.match(/<polygon /g)?.length, 3);
+  assert.match(html, /<polygon points="0\.25,0\.25 0\.75,0\.5 0\.5,0\.75"/);
+  assert.equal(html.match(/<rect /g)?.length, 2);
+  assert.match(html, /<rect x="0\.25" y="0\.25" width="0\.5" height="0\.5"/);
+  assert.match(html, /<rect x="0" y="0" width="1" height="1"/);
+  // 기본값이 없다 — 고르기 전에는 계속할 수 없다
+  assert.match(html, /value="convert"/);
+  assert.match(html, /value="skip"/);
+  assert.doesNotMatch(html, /checked=""/);
+  assert.match(html, /<button class="btn btn-primary" type="submit" disabled="">선택대로 업로드 계속/);
+  assert.doesNotMatch(html, /클래스 ID/);
+});
+
+test("the polygon question joins class questions and a remembered answer is preselected", async () => {
+  const html = await renderResolutionPanel({
+    plan: { revision: "r2", conflicts: [classConflict], polygon_conversion: polygonQuestion },
+    initialPolygonChoice: "skip",
+  });
+
+  assert.match(html, /클래스 명칭과 다각형 라벨 변환 확인이 필요합니다/);
+  assert.match(html, /클래스 ID 0 명칭 선택/);
+  assert.match(html, /name="polygon-conversion" checked="" value="skip"/);
+  assert.doesNotMatch(html, /name="polygon-conversion" checked="" value="convert"/);
+  assert.match(html, /<button class="btn btn-primary" type="submit">선택대로 업로드 계속/);
+});
+
+test("an answered polygon question and a missing preview are not asked or drawn again", async () => {
+  const decided = await renderResolutionPanel({
+    plan: {
+      revision: "r3",
+      conflicts: [classConflict],
+      polygon_conversion: { ...polygonQuestion, decided: "skip" },
+    },
+  });
+  assert.match(decided, /<h3[^>]*>클래스 명칭 확인이 필요합니다/);
+  assert.doesNotMatch(decided, /다각형 라벨을 박스로 변환할까요/);
+  assert.match(decided, /<button class="btn btn-primary" type="submit">선택한 이름으로 업로드 계속/);
+
+  const withoutImage = await renderResolutionPanel({
+    plan: {
+      revision: "r4",
+      conflicts: [],
+      polygon_conversion: {
+        ...polygonQuestion,
+        sample: { ...polygonQuestion.sample, has_image: false },
+      },
+    },
+  });
+  assert.doesNotMatch(withoutImage, /data-resource/);
+  assert.equal(withoutImage.match(/polygon-sample-blank/g)?.length, 2);
+  assert.equal(withoutImage.match(/<polygon /g)?.length, 3);
+
+  const withoutSample = await renderResolutionPanel({
+    plan: {
+      revision: "r5",
+      conflicts: [],
+      polygon_conversion: { key: "polygon_conversion", objects: 1, files: 1 },
+    },
+  });
+  assert.match(withoutSample, /다각형 라벨을 박스로 변환할까요\?/);
+  assert.doesNotMatch(withoutSample, /polygon-conversion-samples/);
+});
+
+test("the polygon answer is remembered for the rest of the upload", async () => {
+  const {
+    rememberClassResolutions,
+    rememberedPolygonConversion,
+    resolutionsFromPreferences,
+  } = await loadClassResolutionPreferences();
+  const plan = { revision: "first", conflicts: [classConflict], polygon_conversion: polygonQuestion };
+
+  assert.equal(resolutionsFromPreferences(plan, {}), null);
+  const preferences = rememberClassResolutions({}, plan, [
+    { key: "class:0", action: "use_project" },
+    { key: "polygon_conversion", action: "skip" },
+  ]);
+  assert.equal(rememberedPolygonConversion(preferences), "skip");
+  assert.deepEqual(resolutionsFromPreferences(plan, preferences), [
+    { key: "class:0", action: "use_project" },
+    { key: "polygon_conversion", action: "skip" },
+  ]);
+  // 다각형만 묻는 다음 묶음에도 그대로 답한다
+  assert.deepEqual(
+    resolutionsFromPreferences(
+      { revision: "next", conflicts: [], polygon_conversion: polygonQuestion },
+      preferences,
+    ),
+    [{ key: "polygon_conversion", action: "skip" }],
+  );
+  // 이미 정한 계획에는 다각형 답을 싣지 않는다
+  assert.deepEqual(
+    resolutionsFromPreferences(
+      {
+        revision: "decided",
+        conflicts: [classConflict],
+        polygon_conversion: { ...polygonQuestion, decided: "convert" },
+      },
+      preferences,
+    ),
+    [{ key: "class:0", action: "use_project" }],
+  );
+  // 클래스 선택만 기억했으면 다각형 질문은 사용자에게 묻는다
+  const classOnly = rememberClassResolutions({}, { revision: "c", conflicts: [classConflict] }, [
+    { key: "class:0", action: "use_project" },
+  ]);
+  assert.equal(rememberedPolygonConversion(classOnly), null);
+  assert.equal(resolutionsFromPreferences(plan, classOnly), null);
+});
+
+test("the upload page wires the polygon question into the paused upload", () => {
+  assert.match(client, /export type PolygonConversionAction = "convert" \| "skip"/);
+  assert.match(client, /polygon_conversion\?: PolygonConversion \| null/);
+  assert.match(client, /`\/api\/jobs\/\$\{jobId\}\/polygon-sample\?revision=/);
+  assert.match(uploadPage, /jobId=\{pendingClassResolutionJobId\}/);
+  assert.match(uploadPage, /initialPolygonChoice=\{rememberedPolygonConversion\(/);
+  assert.match(uploadPage, /"라벨 변환 확인 필요"/);
+  assert.match(appCss, /\.polygon-conversion-samples\s*\{/);
+  assert.match(appCss, /\.polygon-sample-frame svg\s*\{/);
+  assert.match(appCss, /vector-effect: non-scaling-stroke/);
+});

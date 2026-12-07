@@ -253,15 +253,15 @@ test('folder progress explains copying and renders a safe zero-total bar',async 
 test('labeling dialog chooses polygon, explains historical unlabeled count and confirms once',async t=>{
  const job={id:8,kind:'labeling',label_type:'polygon',state:'running',phase:'classifying'};
  const h=await market(t,{getAdminLabelingListings:()=>({listings:[]}),startAdminLabelingImport:(name,type)=>{assert.equal(type,'polygon');return job;},getAdminMarketImport:()=>job});
- h.button('라벨링 마켓으로 올리기').props.onClick({stopPropagation(){}});h.render();assert.match(h.text(),/마지막 확인 때 라벨 없는 그림은 65장/);
- h.button('다각형').props.onClick();h.render();h.button('올리기').props.onClick();await h.flush();assert.match(h.text(),/라벨링 마켓으로 올리는 중/);assert.equal(h.find(n=>n.props?.role==='dialog'),undefined);
+ h.button('라벨링 스튜디오로 올리기').props.onClick({stopPropagation(){}});h.render();assert.match(h.text(),/마지막 확인 때 라벨 없는 그림은 65장/);
+ h.button('다각형').props.onClick();h.render();h.button('올리기').props.onClick();await h.flush();assert.match(h.text(),/라벨링 스튜디오로 올리는 중/);assert.equal(h.find(n=>n.props?.role==='dialog'),undefined);
 });
 test('existing labeling kind is locked and reimport submits its original type',async t=>{
  const h=await market(t,{startAdminLabelingImport:(name,type)=>{assert.equal(type,'polygon');return {id:9,kind:'labeling',state:'queued',label_type:type};},getAdminMarketImport:()=>({id:9,kind:'labeling',state:'running'})});
- h.button('라벨링 마켓으로 올리기').props.onClick({stopPropagation(){}});h.render();assert.match(h.text(),/다각형 · 이미 정해짐/);h.button('새 그림 올리기').props.onClick();await h.flush();
+ h.button('라벨링 스튜디오로 올리기').props.onClick({stopPropagation(){}});h.render();assert.match(h.text(),/다각형 · 이미 정해짐/);h.button('새 그림 올리기').props.onClick();await h.flush();
  assert.equal(h.context.calls.filter(c=>c[0]==='startAdminLabelingImport').length,1);
 });
-test('labeling confirmation can be cancelled without starting a job',async t=>{const h=await market(t);h.button('라벨링 마켓으로 올리기').props.onClick({stopPropagation(){}});h.render();h.button('취소').props.onClick();assert.equal(h.find(n=>n.props?.role==='dialog'),undefined);assert.equal(h.context.calls.some(c=>c[0]==='startAdminLabelingImport'),false);});
+test('labeling confirmation can be cancelled without starting a job',async t=>{const h=await market(t);h.button('라벨링 스튜디오로 올리기').props.onClick({stopPropagation(){}});h.render();h.button('취소').props.onClick();assert.equal(h.find(n=>n.props?.role==='dialog'),undefined);assert.equal(h.context.calls.some(c=>c[0]==='startAdminLabelingImport'),false);});
 test('source failure still permits editing and source job failure is visible in the folder sheet',async t=>{
  const h=await market(t,{getAdminMarketSources:()=>{throw new Error('원본 설정 없음');}});assert.match(h.text(),/원본 설정 없음/);open(h);assert.ok(sheet(h));
 });

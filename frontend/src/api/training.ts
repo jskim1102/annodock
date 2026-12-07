@@ -85,6 +85,7 @@ export interface StartTrainingBody extends TrainingArguments {
   split_mode: "2way" | "3way";
   ratios: Record<string, number>;
   seed?: number;
+  extra_dataset_ids?: number[];
 }
 
 export interface StartTrainingResponse {
@@ -131,7 +132,7 @@ export interface RunMetric {
 
 export interface InferenceImageRow {
   id: number;
-  image_id: number;
+  image_id: number | null;
   filename: string;
 }
 
@@ -166,6 +167,7 @@ export function getTrainingRecommendation(
     trainRatio: number;
     excludeUnlabeledImages: boolean;
     includeUnlabeledImagesInTest: boolean;
+    extraDatasetIds?: number[];
   },
 ) {
   const query = new URLSearchParams({
@@ -176,6 +178,7 @@ export function getTrainingRecommendation(
     exclude_unlabeled_images: String(options.excludeUnlabeledImages),
     include_unlabeled_images_in_test: String(options.includeUnlabeledImagesInTest),
   });
+  for (const id of options.extraDatasetIds ?? []) query.append("extra_dataset_ids", String(id));
   return requestJson<TrainingRecommendation>(
     `/api/datasets/${datasetId}/training-recommendation?${query}`,
   );
@@ -226,6 +229,10 @@ export async function deleteRun(runId: number): Promise<void> {
 
 export function artifactUrl(runId: number, name: ArtifactName) {
   return `/api/runs/${runId}/artifacts/${name}`;
+}
+
+export function runInferenceThumbUrl(runId: number, runImageId: number) {
+  return `/api/runs/${runId}/inference-images/${runImageId}/thumb`;
 }
 
 export function getRunInferenceImages(

@@ -159,6 +159,44 @@ def _prepare_image_sync(
             thumbnail.close()
 
 
+def _write_preview_sync(
+    source: Path,
+    extension: str,
+    target: Path,
+    max_side: int,
+) -> None:
+    decoded = _decoded_rgb(source, extension)
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        decoded.thumbnail((max_side, max_side), PillowImage.Resampling.LANCZOS)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        decoded.save(temporary, "JPEG", quality=85, optimize=True)
+        os.replace(temporary, target)
+    finally:
+        decoded.close()
+        temporary.unlink(missing_ok=True)
+
+
+async def write_preview(
+    source: Path,
+    extension: str,
+    target: Path,
+    *,
+    max_side: int = 1280,
+) -> None:
+    """Publish a browser-safe JPEG of one source image, oriented like stored images."""
+
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(
+        DERIVE_EXECUTOR,
+        _write_preview_sync,
+        source,
+        extension,
+        target,
+        max_side,
+    )
+
+
 async def prepare_image(
     source: Path,
     batch_root: Path,

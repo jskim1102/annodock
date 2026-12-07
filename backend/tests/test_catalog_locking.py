@@ -48,7 +48,7 @@ async def _zip_upload(client, dataset_id, *, rename=False):
 
 
 @pytest.mark.parametrize("scenario", [
-    "planning-merge", "checkpoint-extract", "rename-sibling-merge",
+    "planning-merge", "checkpoint-merge", "rename-sibling-merge",
     "planning-class-resolution", "planning-extend",
 ])
 async def test_upload_catalog_lock_order_preserves_input(client, app, tmp_path, monkeypatch, scenario):
@@ -72,9 +72,6 @@ async def test_upload_catalog_lock_order_preserves_input(client, app, tmp_path, 
         request_url = f"/api/datasets/{merged.json()['id']}/merge-sources"
         request_body = {"dataset_ids": [upload_dataset]}
         expected_success = 200
-    elif scenario == "checkpoint-extract":
-        request_url = "/api/datasets/extract"
-        request_body = {"name": result_name, "dataset_ids": [upload_dataset], "class_ids": [1]}
     else:
         request_url = "/api/datasets/merge"
         request_body = {"name": result_name, "dataset_ids": dataset_ids[1:] if scenario == "rename-sibling-merge" else dataset_ids[:2]}
@@ -111,7 +108,7 @@ async def test_upload_catalog_lock_order_preserves_input(client, app, tmp_path, 
     actor = ContextVar("catalog_lock_actor", default=None)
     locked, attempted, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     project_locks = 0
-    pause_at = 2 if scenario in ("checkpoint-extract", "rename-sibling-merge") else 1
+    pause_at = 2 if scenario in ("checkpoint-merge", "rename-sibling-merge") else 1
     pids = {}
     deadlocks = []
     evidence = {"other_dataset_locked_before_project": False}

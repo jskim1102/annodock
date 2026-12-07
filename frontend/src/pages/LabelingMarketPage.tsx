@@ -6,7 +6,7 @@ import { AppShell } from "../components/AppShell";
 import { Icon } from "../components/Icon";
 
 
-export function LabelingMarketPage() {
+export function LabelingMarketPage({ Shell = AppShell }: { Shell?: typeof AppShell } = {}) {
   const [catalog, setCatalog] = useState<LabelingListing[]>([]);
   const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
   const [error, setError] = useState("");
@@ -53,10 +53,10 @@ export function LabelingMarketPage() {
     : `공개된 라벨링 항목 ${datasets.length}개`;
 
   return (
-    <AppShell active="labeling-market" breadcrumb="라벨링 마켓" mainClassName="market-page">
+    <Shell active="labeling-market" breadcrumb="라벨링 스튜디오" mainClassName="market-page">
       <div className="page-heading-row market-heading">
         <div className="market-title">
-          <h1>라벨링 마켓</h1>
+          <h1>라벨링 스튜디오</h1>
           <p aria-live="polite">{summary}</p>
         </div>
         <label className="search-field market-search">
@@ -98,6 +98,6 @@ export function LabelingMarketPage() {
         )) : null}
       </div>
       <div className="empty market-empty" hidden={phase !== "ready" || datasets.length > 0}>{catalog.length === 0 ? "아직 공개된 라벨링 항목이 없습니다." : "검색 결과가 없어요"}</div>
-    </AppShell>
+    </Shell>
   );
 }

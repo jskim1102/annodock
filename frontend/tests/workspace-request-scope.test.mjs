@@ -204,18 +204,16 @@ test("upload continuation APIs keep the supplied workspace for class resolution,
     if (call.path.endsWith("/class-resolution")) return json({ job_id: 70 });
     if (call.path === "/api/datasets/51") return json({ id: 51, status: "ready" });
     if (call.path.includes("/issues?")) return json({ items: [], total: 0 });
-    if (call.path === "/api/datasets/merge") return json({ id: 53, active_job: { job_id: 73 } });
-    if (call.path === "/api/jobs/73") return json({ state: "done", datasets: [{ id: 53, status: "ready" }] });
-    if (call.path.endsWith("/merge-sources")) return json({ id: 53, status: "ready" });
+    if (call.path === "/api/datasets/upload-commit") return json({ datasets: [{ id: 53 }], job_id: 73 });
+    if (call.path === "/api/jobs/73") return json({ state: "done", datasets: [] });
     throw new Error(`unexpected request ${call.path}`);
   });
   h.workspaceId = 22;
   await h.client.resolveJobClassConflicts(70, { revision: "r", resolutions: [] }, 11);
   await h.client.getDataset(51, 11);
   await h.client.getAllIssues(51, 11);
-  await h.client.mergeDatasets({ name: "merged", dataset_ids: [51, 52] }, 11);
-  await h.client.extendMergedDataset(53, { dataset_ids: [54] }, 11);
-  assert.equal(h.calls.length, 6);
+  await h.client.waitForUploadMerge(await h.client.commitUploadDatasets([51, 52], 11, "merged"), 11);
+  assert.equal(h.calls.length, 5);
   assert.ok(h.calls.every((call) => call.headers.get("X-Workspace-Id") === "11"));
 });
 

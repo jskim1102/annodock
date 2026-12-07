@@ -190,7 +190,8 @@ async def test_ingest_distributes_images_and_labels_into_balanced_parts(
     for _ in range(2):
         response = await client.post("/api/datasets/upload-commit", json={"dataset_ids": [parts[-1].id]})
         assert response.status_code == 200, response.text
-        assert [row["id"] for row in response.json()] == [part.id for part in parts]
+        assert response.json()["job_id"] is None
+        assert [row["id"] for row in response.json()["datasets"]] == [part.id for part in parts]
     for part in parts:
         assert (await client.get(f"/api/datasets/{part.id}")).json()["status"] == "ready"
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -15,7 +16,7 @@ from ultralytics import YOLO
 from app.config import get_settings
 from app.services.cleanup import stage_run_workdir
 from app.services.quota import increase_bytes_used_sync
-from app.services.rundir import collect_run_artifacts
+from app.services.rundir import INFERENCE_ARCHIVE, collect_run_artifacts
 from app.services.storage import (
     contained_storage_path,
     finalize_staged_deletion,
@@ -162,6 +163,11 @@ def complete_run(
         raise FileNotFoundError(
             "training completed without required artifacts: " + ", ".join(missing)
         )
+    # Keep the result viewer's images with the weights: the workdir is removed below.
+    archive = out_dir / "workdir" / INFERENCE_ARCHIVE
+    kept_archive = artifacts / INFERENCE_ARCHIVE
+    if archive.is_dir() and not archive.is_symlink() and not kept_archive.exists():
+        os.replace(archive, kept_archive)
     artifact_bytes = collect_run_artifacts(out_dir, sources=sources)
 
     staged = stage_run_workdir(
@@ -190,9 +196,12 @@ def complete_run(
                     )
     except BaseException:
         restore_staged_deletion(staged)
+        shutil.rmtree(kept_archive, ignore_errors=True)
         raise
     if not updated:
         restore_staged_deletion(staged)
+        # A run that did not finish as done keeps no viewer images.
+        shutil.rmtree(kept_archive, ignore_errors=True)
         return False
     finalize_staged_deletion(staged)
     return True

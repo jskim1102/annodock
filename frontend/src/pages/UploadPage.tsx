@@ -9,15 +9,15 @@ import {
   discardUploadDatasets,
   getProject,
   invalidateStorageQuotaCache,
-  extendMergedDataset,
-  mergeDatasets,
   resolveJobClassConflicts,
+  waitForUploadMerge,
   type ClassResolutionChoice,
   type ClassResolutionPlan,
   type IssueKind,
   type Job,
   type JobDataset,
   type ProjectRow,
+  type UploadCommitResult,
 } from "../api/client";
 import {
   type CollectedFile,
@@ -44,6 +44,7 @@ import { appHref, navigateWithinApp } from "../navigation";
 import {
   choicesWithRememberedPreferences,
   rememberClassResolutions,
+  rememberedPolygonConversion,
   resolutionsFromPreferences,
   type ClassResolutionPreferences,
 } from "../utils/classResolutionPreferences";
@@ -139,6 +140,11 @@ const JOB_PHASE_LABELS: Record<string, string> = {
   done: "처리 완료",
 };
 
+// 클래스 이름 차이 없이 다각형 변환만 묻는 일시 중지는 "클래스 확인" 이라고 부르지 않는다 (2026-12-07)
+function resolutionLabel(plan: ClassResolutionPlan) {
+  return plan.conflicts.length > 0 ? "클래스 확인 필요" : "라벨 변환 확인 필요";
+}
+
 export function UploadPage() {
   const { active } = useWorkspace();
   const canManage = active?.role === "admin" || active?.role === "owner";
@@ -166,10 +172,11 @@ export function UploadPage() {
   const [pickOpen, setPickOpen] = useState(false);
   const [trayOpen, setTrayOpen] = useState(false);
   const [datasetName, setDatasetName] = useState("");
-  const [mergeIntoDatasetId, setMergeIntoDatasetId] = useState<number | null>(null);
   const [sources, setSources] = useState<UploadSource[]>([]);
   const targetsRef = useRef<Record<string, number>>({});
   const committedRef = useRef<CompletedDataset[] | null>(null);
+  // 합치기 예약 결과. 응답을 놓쳐도 같은 작업을 다시 기다린다.
+  const mergeJobRef = useRef<UploadCommitResult | null>(null);
   const discardedRef = useRef(false);
   const finishingRef = useRef(false);
   const [finishing, setFinishing] = useState(false);
@@ -249,15 +256,6 @@ export function UploadPage() {
     () => sources.flatMap((source) => source.files),
     [sources],
   );
-  const mergedUploadTargets = useMemo(
-    () => project?.datasets.filter((dataset) => (
-      dataset.is_merged && dataset.status === "ready"
-    )) ?? [],
-    [project],
-  );
-  const selectedMergedDataset = mergedUploadTargets.find(
-    (dataset) => dataset.id === mergeIntoDatasetId,
-  ) ?? null;
   const uploadPlan = useMemo(
     () => createUploadPlan(
       sources,
@@ -432,7 +430,7 @@ export function UploadPage() {
     setError(null);
     try {
       // 올리는 동안 프로젝트가 바뀌었다. 저장은 지금의 updated_at 과 클래스 목록으로 해야 받아들여진다.
-      // 화면의 project 는 바꾸지 않는다 — 바꾸면 고른 병합 대상까지 다시 정해진다.
+      // 화면의 project 는 바꾸지 않는다 — 바꾸면 올리던 화면의 클래스 기준까지 바뀐다.
       setClassSettingsProject(await getProject(project.id));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "프로젝트를 불러오지 못했습니다.");
@@ -441,7 +439,6 @@ export function UploadPage() {
     }
   };
 
-  const [mergeLimitReached, setMergeLimitReached] = useState(false);
   const finishUpload = async () => {
     if (finishingRef.current || discardedRef.current) return;
     finishingRef.current = true;
@@ -449,36 +446,29 @@ export function UploadPage() {
     setError(null);
     const workspaceId = uploadWorkspaceRef.current;
     try {
-      const forMerge = canManage && !mergeLimitReached && (selectedMergedDataset !== null || uploadPlan.length > 1);
-      const completed = committedRef.current ?? await commitUploadDatasets(Object.values(targetsRef.current), workspaceId, forMerge);
-      committedRef.current = completed;
-      if (forMerge && selectedMergedDataset !== null) {
-        setProgress((current) => ({ ...current, current: `${selectedMergedDataset.name}에 포함 중` }));
-        const merged = await extendMergedDataset(selectedMergedDataset.id, {
-          dataset_ids: completed.map((dataset) => dataset.id),
-          purpose: "merge",
-        }, workspaceId);
-        setStats({ images: merged.image_count, annotations: merged.annotation_count, classes: merged.class_count });
-        setProgress((current) => ({ ...current, current: "기존 병합 데이터셋에 포함 완료" }));
-      } else if (forMerge) {
-        setProgress((current) => ({ ...current, current: `${uploadPlan.length.toLocaleString()}개 데이터셋 병합 중` }));
-        const merged = await mergeDatasets({
-          name: datasetName.trim(),
-          dataset_ids: completed.map((dataset) => dataset.id),
-          purpose: "merge",
-        }, workspaceId);
-        setStats({ images: merged.image_count, annotations: merged.annotation_count, classes: merged.class_count });
-        setProgress((current) => ({ ...current, current: "자동 병합 완료" }));
+      // 묶음이 둘 이상이면 이름을 실어 보낸다 — 서버가 데이터셋 하나로 합친다.
+      const name = uploadPlan.length > 1 ? datasetName.trim() : undefined;
+      const reserved = mergeJobRef.current ?? await commitUploadDatasets(Object.values(targetsRef.current), workspaceId, name);
+      if (reserved.job_id !== null) {
+        mergeJobRef.current = reserved;
+        setProgress((current) => ({ ...current, current: `${uploadPlan.length.toLocaleString()}개 항목을 데이터셋 하나로 합치는 중` }));
+        try {
+          await waitForUploadMerge(reserved, workspaceId);
+        } catch (reason) {
+          if (reason instanceof ApiError && reason.detail && typeof reason.detail === "object"
+            && "code" in reason.detail && reason.detail.code === "upload_merge_failed") {
+            mergeJobRef.current = null;
+          }
+          throw reason;
+        }
       }
+      // 합치기가 끝난 뒤에만 채운다 — 그 전에는 초안이라 떠나면 지워져야 한다.
+      committedRef.current = reserved.datasets;
       clearResumeRecords();
       targetsRef.current = {};
       finishingRef.current = false;
       navigateWithinApp(appHref("/projects"));
     } catch (reason) {
-      if (reason instanceof ApiError && reason.detail && typeof reason.detail === "object"
-        && "code" in reason.detail && reason.detail.code === "too_many_merge_sources") {
-        setMergeLimitReached(true);
-      }
       setError(reason instanceof Error ? reason.message : "업로드에 실패했습니다.");
     } finally {
       finishingRef.current = false;
@@ -503,11 +493,7 @@ export function UploadPage() {
       return;
     }
     if (uploadPlan.length > 200) {
-      setError("한 번에 자동 병합할 수 있는 폴더·ZIP은 최대 200개입니다.");
-      return;
-    }
-    if (mergeIntoDatasetId !== null && selectedMergedDataset === null) {
-      setError("선택한 병합 데이터셋을 사용할 수 없습니다. 페이지를 새로고침해 주세요.");
+      setError("한 번에 올릴 수 있는 폴더·ZIP은 최대 200개입니다.");
       return;
     }
     selectionLockedRef.current = true;
@@ -834,11 +820,14 @@ export function UploadPage() {
                 classResolutionPreferencesRef.current,
               );
               if (remembered === null) {
+                const pauseLabel = terminal.class_resolution.conflicts.length > 0
+                  ? "클래스 명칭 확인 필요"
+                  : "다각형 라벨 변환 확인 필요";
                 setPendingClassResolution(terminal.class_resolution);
                 setPendingClassResolutionJobId(activeJobId);
                 setProgress((current) => ({
                   ...current,
-                  current: `${unit.name} · 클래스 명칭 확인 필요`,
+                  current: `${unit.name} · ${pauseLabel}`,
                 }));
                 progressEstimateRef.current = null;
                 setLiveProgress((current) => ({
@@ -854,7 +843,7 @@ export function UploadPage() {
               autoResolvedRevisions.add(terminal.class_resolution.revision);
               setProgress((current) => ({
                 ...current,
-                current: `${unit.name} · 이전 클래스 선택 자동 적용`,
+                current: `${unit.name} · 이전 선택 자동 적용`,
               }));
               await resolveJobClassConflicts(activeJobId, {
                 revision: terminal.class_resolution.revision,
@@ -942,7 +931,7 @@ export function UploadPage() {
       }));
       const message = reason instanceof Error ? reason.message : "업로드에 실패했습니다.";
       const partial = completed.length > 0
-        ? `${completed.length}개 데이터셋은 완료되었습니다. `
+        ? `${completed.length}개 항목은 완료되었습니다. `
         : resumable && completedBatches > 0
           ? `${completedBatches}개 전송 배치는 서버에 보존되었습니다. 재시도하면 이어서 진행합니다. `
           : "";
@@ -977,7 +966,7 @@ export function UploadPage() {
       setPendingClassResolutionJobId(null);
       setProgress((current) => ({
         ...current,
-        current: "클래스 명칭 적용 완료 · 처리 재개",
+        current: "선택 적용 완료 · 처리 재개",
       }));
       progressEstimateRef.current = null;
       void startUpload();
@@ -985,7 +974,7 @@ export function UploadPage() {
       setClassResolutionError(
         reason instanceof Error
           ? reason.message
-          : "클래스 명칭을 적용하지 못했습니다.",
+          : "선택을 적용하지 못했습니다.",
       );
     } finally {
       setClassResolutionBusy(false);
@@ -1020,7 +1009,7 @@ export function UploadPage() {
     : collecting
       ? "파일을 읽는 중"
       : pendingClassResolution
-        ? "클래스 확인 필요"
+        ? resolutionLabel(pendingClassResolution)
         : busy || done
           // 올리는 중 · 끝난 뒤에는 아래 버튼("처리 중…" · "업로드 완료")이 말해 준다 — 제목을 또 쓰지 않는다 (2026-12-04 사용자)
           ? null
@@ -1037,7 +1026,7 @@ export function UploadPage() {
       setSources([]);
       setError(uploadPlan.length === 0
         ? "업로드할 수 있는 파일이 없습니다."
-        : "한 번에 자동 병합할 수 있는 폴더·ZIP은 최대 200개입니다.");
+        : "한 번에 올릴 수 있는 폴더·ZIP은 최대 200개입니다.");
       return;
     }
     if (datasetName.trim()) void startUpload();
@@ -1086,13 +1075,7 @@ export function UploadPage() {
                   || pendingClassResolution !== null
                   || (hasUploadTargets && uploadableSourceCount <= 1)
                 }
-                placeholder={
-                  selectedMergedDataset !== null && canManage
-                    ? "업로드 데이터셋 이름 입력"
-                    : uploadableSourceCount > 1 && canManage
-                      ? "병합 데이터셋 이름 입력"
-                      : "데이터셋 이름 입력"
-                }
+                placeholder="데이터셋 이름 입력"
                 onChange={(event) => {
                   datasetNameEditedRef.current = true;
                   setDatasetName(event.target.value);
@@ -1105,74 +1088,24 @@ export function UploadPage() {
                 className={datasetNameMissing ? "error-text" : "hint"}
                 id="dataset-name-hint"
               >
-                {!canManage && uploadableSourceCount > 1 ? `${uploadableSourceCount}개 항목을 각각 데이터셋으로 업로드합니다.` : datasetNameMissing
-                  ? uploadableSourceCount > 1
-                    ? "병합 데이터셋 이름을 입력해야 업로드를 시작할 수 있습니다."
-                    : "데이터셋 이름을 입력해야 업로드를 시작할 수 있습니다."
+                {datasetNameMissing
+                  ? "데이터셋 이름을 입력해야 업로드를 시작할 수 있습니다."
                   : uploadableSourceCount > 200
-                  ? "한 번에 자동 병합할 수 있는 항목은 최대 200개입니다."
-                  : selectedMergedDataset !== null && canManage
-                    ? uploadableSourceCount > 1
-                      ? `${uploadableSourceCount.toLocaleString()}개 항목을 각각 업로드한 뒤 ${selectedMergedDataset.name}에 포함합니다.`
-                      : `업로드한 데이터셋을 ${selectedMergedDataset.name}에 포함합니다.`
+                  ? "한 번에 올릴 수 있는 항목은 최대 200개입니다."
                   : uploadableSourceCount > 1
-                    ? `${uploadableSourceCount.toLocaleString()}개 항목을 각각 업로드한 뒤 이 이름으로 자동 병합합니다.`
+                    ? `${uploadableSourceCount.toLocaleString()}개 항목을 데이터셋 하나로 올립니다.`
                     : "선택한 항목을 이 데이터셋으로 업로드합니다."}
               </span>
-              <span className="hint upload-partition-hint">
-                데이터셋당 최대 5,000장 · 5,000장 초과 시 자동 분할
-                {partitionPreview
-                  ? ` · ${partitionPreview.imageCount.toLocaleString()}장을 ${partitionPreview.partCount.toLocaleString()}개 데이터셋으로 자동 분할 (${partitionPreview.sizes.map((size, index) => `${partitionPreview.names[index]} ${size.toLocaleString()}장`).join(" · ")})`
-                  : " · ZIP은 서버에서 이미지 수를 확인한 뒤 분할합니다."}
-              </span>
+              {uploadableSourceCount > 1 ? null : (
+                <span className="hint upload-partition-hint">
+                  데이터셋당 최대 5,000장 · 5,000장 초과 시 자동 분할
+                  {partitionPreview
+                    ? ` · ${partitionPreview.imageCount.toLocaleString()}장을 ${partitionPreview.partCount.toLocaleString()}개 데이터셋으로 자동 분할 (${partitionPreview.sizes.map((size, index) => `${partitionPreview.names[index]} ${size.toLocaleString()}장`).join(" · ")})`
+                    : " · ZIP은 서버에서 이미지 수를 확인한 뒤 분할합니다."}
+                </span>
+              )}
             </div>
           </div>
-          {canManage && mergedUploadTargets.length > 0 ? (
-            <fieldset
-              className="upload-merge-target-fieldset"
-              aria-describedby="upload-merge-target-description"
-            >
-              <legend>기존 병합 데이터셋에 포함</legend>
-              <p className="upload-merge-target-copy" id="upload-merge-target-description">
-                {mergedUploadTargets.length === 1
-                  ? "업로드한 데이터를 기존 병합 데이터셋에 포함할까요?"
-                  : `준비된 병합 데이터셋 ${mergedUploadTargets.length.toLocaleString()}개 중 포함할 대상을 선택하세요.`}
-              </p>
-              <div className="upload-merge-target-options">
-                <label className="upload-merge-target-option">
-                  <input
-                    type="radio"
-                    name="upload-merge-target"
-                    checked={mergeIntoDatasetId === null}
-                    disabled={busy || hasUploadTargets || pendingClassResolution !== null}
-                    onChange={() => setMergeIntoDatasetId(null)}
-                  />
-                  <span>
-                    <strong>새 데이터셋으로 추가</strong>
-                    <small>기존 병합 데이터셋은 변경하지 않습니다.</small>
-                  </span>
-                </label>
-                {mergedUploadTargets.map((dataset) => (
-                  <label className="upload-merge-target-option" key={dataset.id}>
-                    <input
-                      type="radio"
-                      name="upload-merge-target"
-                      value={dataset.id}
-                      checked={mergeIntoDatasetId === dataset.id}
-                      disabled={busy || hasUploadTargets || pendingClassResolution !== null}
-                      onChange={() => setMergeIntoDatasetId(dataset.id)}
-                    />
-                    <span>
-                      <strong>{dataset.name}</strong>
-                      <small>
-                        원본 {dataset.source_datasets.length.toLocaleString()}개 · 이미지 {dataset.image_count.toLocaleString()}개
-                      </small>
-                    </span>
-                  </label>
-                ))}
-              </div>
-            </fieldset>
-          ) : null}
           <div
             className={`drop-zone${dragging ? " is-dragging" : ""}${collecting ? " is-collecting" : ""}${busy || done ? " is-progressing" : ""}`}
             onDragEnter={(event) => { event.preventDefault(); setDragging(true); }}
@@ -1289,7 +1222,7 @@ export function UploadPage() {
                     <button className="btn btn-secondary" type="button" disabled={finishing || classSettingsLoading} aria-busy={classSettingsLoading} onClick={() => void openClassSettings()}>클래스 설정</button>
                   ) : null}
                   {/* 클래스를 정하는 동안에는 공개하지 않는다 — 창 뒤의 버튼도 키보드로는 눌린다 */}
-                  <button className="btn btn-primary" type="button" disabled={finishing || classSettingsLoading || classSettingsProject !== null} aria-busy={finishing} onClick={() => void finishUpload()}>{mergeLimitReached ? "병합 없이 업로드 완료" : "업로드 완료"}</button>
+                  <button className="btn btn-primary" type="button" disabled={finishing || classSettingsLoading || classSettingsProject !== null} aria-busy={finishing} onClick={() => void finishUpload()}>업로드 완료</button>
                 </>
               ) : (
                 <div className="project-row-menu" ref={pickRef}>
@@ -1310,7 +1243,7 @@ export function UploadPage() {
                     }}
                   >
                     {pendingClassResolution
-                      ? "클래스 확인 필요"
+                      ? resolutionLabel(pendingClassResolution)
                       : busy
                         ? "처리 중…"
                         : hasUploadTargets
@@ -1346,11 +1279,15 @@ export function UploadPage() {
             <div><span>라벨</span><strong className="mono">{stats.annotations.toLocaleString()}</strong></div>
             <div><span>확인 필요</span><strong className="mono issue-total">{issueSummary.total.toLocaleString()}</strong></div>
           </div>
-          {pendingClassResolution ? (
+          {pendingClassResolution && pendingClassResolutionJobId !== null ? (
             <ClassConflictResolutionPanel
+              jobId={pendingClassResolutionJobId}
               plan={pendingClassResolution}
               initialChoices={choicesWithRememberedPreferences(
                 pendingClassResolution,
+                classResolutionPreferencesRef.current,
+              )}
+              initialPolygonChoice={rememberedPolygonConversion(
                 classResolutionPreferencesRef.current,
               )}
               affectedDatasetCount={project?.dataset_count ?? 0}
@@ -1395,7 +1332,7 @@ export function UploadPage() {
                         <div className="issue-detail-group" key={group.key}>
                           <div className="issue-detail-heading">
                             {completedDatasets.length > 1 && scopedDatasetName ? (
-                              <span className="tag tag-neutral">데이터셋 {scopedDatasetName}</span>
+                              <span className="tag tag-neutral">항목 {scopedDatasetName}</span>
                             ) : null}
                             <span className="issue-detail-caption">파일 경로</span>
                             <span className="issue-detail-path mono">{group.path}</span>
@@ -1417,7 +1354,7 @@ export function UploadPage() {
 
         <aside className={`card upload-tray${trayOpen ? "" : " is-collapsed"}`} aria-label="업로드 진행률">
           <button className="upload-tray-head" type="button" aria-expanded={trayOpen} onClick={() => setTrayOpen((current) => !current)}>
-            <span><strong>{pendingClassResolution ? "클래스 확인 필요" : done ? "업로드 완료" : busy ? "업로드 중" : "업로드 준비"}</strong> <span className="mono">{completedUploadItemCount}/{uploadPlan.length}개 완료</span></span>
+            <span><strong>{pendingClassResolution ? resolutionLabel(pendingClassResolution) : done ? "업로드 완료" : busy ? "업로드 중" : "업로드 준비"}</strong> <span className="mono">{completedUploadItemCount}/{uploadPlan.length}개 완료</span></span>
             <Icon name={trayOpen ? "chevron-down" : "chevron-up"} size={15} />
           </button>
           {trayOpen ? (

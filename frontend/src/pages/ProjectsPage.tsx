@@ -7,18 +7,14 @@ import {
   createProject,
   deleteDataset,
   deleteProject,
-  extractDatasetClasses,
-  extendMergedDataset,
   getDatasetImages,
   getProjects,
   getProjectClassImageCounts,
   imageResourceUrl,
   invalidateStorageQuotaCache,
-  mergeDatasets,
   mergeProjects,
   renameDataset,
   renameProject,
-  type DatasetMergeOverlap,
   type ProjectDeleteConfirmation,
   type ProjectClassImageCount,
   type ProjectDatasetRow,
@@ -33,7 +29,7 @@ import { EditProjectClassesDialog } from "../components/EditProjectClassesDialog
 import { NewProjectDialog } from "../components/NewProjectDialog";
 import { ProjectTransferDialog } from "../components/ProjectTransferDialog";
 import { SelectMenu } from "../components/SelectMenu";
-import { appHref, followAppLink, navigateWithinApp } from "../navigation";
+import { appHref, followAppLink } from "../navigation";
 import {
   getDatasetSelectionSummary,
   getProjectSelectionRows,
@@ -86,44 +82,6 @@ function deleteConfirmationFrom(error: unknown): ProjectDeleteConfirmation | nul
     return null;
   }
   return candidate as ProjectDeleteConfirmation;
-}
-
-function mergeConflictFrom(error: unknown): DatasetMergeOverlap | null {
-  if (!(error instanceof ApiError) || error.status !== 409) return null;
-  const detail = error.detail;
-  if (!detail || typeof detail !== "object") return null;
-
-  const candidate = detail as Partial<DatasetMergeOverlap>;
-  const mergedDataset = candidate.merged_dataset;
-  if (
-    candidate.code !== "dataset_merge_source_overlap"
-    || !mergedDataset
-    || typeof mergedDataset !== "object"
-    || typeof mergedDataset.id !== "number"
-    || !Number.isSafeInteger(mergedDataset.id)
-    || mergedDataset.id <= 0
-    || typeof mergedDataset.name !== "string"
-    || !Array.isArray(mergedDataset.source_dataset_ids)
-    || !mergedDataset.source_dataset_ids.every((id) => (
-      typeof id === "number" && Number.isSafeInteger(id) && id > 0
-    ))
-  ) {
-    return null;
-  }
-  return candidate as DatasetMergeOverlap;
-}
-
-type MergeActionPurpose = "train" | "merge";
-
-interface MergeDialogTarget {
-  project: ProjectRow;
-  datasets: ProjectDatasetRow[];
-  purpose: MergeActionPurpose;
-}
-
-interface ClassExtractionDialogTarget {
-  project: ProjectRow;
-  datasets: ProjectDatasetRow[];
 }
 
 interface DeleteDialogState extends ProjectDeleteConfirmation {
@@ -238,16 +196,9 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
-  const [mergeTarget, setMergeTarget] = useState<MergeDialogTarget | null>(null);
-  const [mergeBusy, setMergeBusy] = useState(false);
-  const [mergeError, setMergeError] = useState<string | null>(null);
-  const [mergeConflict, setMergeConflict] = useState<DatasetMergeOverlap | null>(null);
   const [projectMergeTarget, setProjectMergeTarget] = useState<ProjectRow[] | null>(null);
   const [projectMergeBusy, setProjectMergeBusy] = useState(false);
   const [projectMergeError, setProjectMergeError] = useState<string | null>(null);
-  const [classExtractionTarget, setClassExtractionTarget] = useState<ClassExtractionDialogTarget | null>(null);
-  const [classExtractionBusy, setClassExtractionBusy] = useState(false);
-  const [classExtractionError, setClassExtractionError] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState<ProjectRow | null>(null);
   const [classEditTarget, setClassEditTarget] = useState<ProjectRow | null>(null);
   const [deleteConfirmation, setDeleteConfirmation] = useState<DeleteDialogState | null>(null);
@@ -365,57 +316,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     });
   };
 
-  const syncProjectsAfterDatasetMutation = async () => {
-    const response = await getProjects();
-    const datasets = response.items.flatMap((project) => project.datasets);
-    const liveDatasetIds = new Set(
-      response.items.flatMap((project) => (
-        getProjectSelectionRows(project.datasets).map((dataset) => dataset.id)
-      )),
-    );
-    const thumbnailEntries = await loadThumbnailEntries(datasets);
-    setProjects(response.items);
-    setSelected((current) => new Set(
-      [...current].filter((datasetId) => liveDatasetIds.has(datasetId)),
-    ));
-    setThumbs(new Map(
-      thumbnailEntries.filter((entry): entry is readonly [number, string] => entry !== null),
-    ));
-  };
-
-  const openMergeDialog = (
-    project: ProjectRow,
-    datasets: ProjectDatasetRow[],
-    purpose: MergeActionPurpose,
-  ) => {
-    if (datasets.length <= 1) return;
-    setMergeError(null);
-    setMergeConflict(null);
-    setMergeTarget({ project, datasets, purpose });
-  };
-
-  const openClassExtractionDialog = (
-    project: ProjectRow,
-    datasets: ProjectDatasetRow[],
-  ) => {
-    if (datasets.length === 0 || project.classes.length === 0) return;
-    setClassExtractionError(null);
-    setClassExtractionTarget({ project, datasets });
-  };
-
-  const continueMergedAction = async (
-    datasetId: number,
-    purpose: MergeActionPurpose,
-  ) => {
-    if (!mounted.current) return;
-    try {
-      await syncProjectsAfterDatasetMutation();
-    } catch {
-      setError("병합은 완료되었지만 프로젝트 목록을 새로고침하지 못했습니다.");
-    }
-    if (mounted.current && purpose === "train") navigateWithinApp(appHref(`/datasets/${datasetId}/train`));
-  };
-
   const openProjectMergeDialog = () => {
     const targets = projects.filter((project) => selectedProjectIds.has(project.id));
     if (targets.length < 2) return;
@@ -446,92 +346,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
       );
     } finally {
       setProjectMergeBusy(false);
-    }
-  };
-
-  const submitMerge = async (name: string, targetDatasetId: number | null) => {
-    const target = mergeTarget;
-    if (!target || mergeBusy) return;
-    setMergeBusy(true);
-    setMergeError(null);
-    setMergeConflict(null);
-    try {
-      const mergedDatasets = target.datasets.filter((dataset) => dataset.is_merged);
-      const targetDataset = targetDatasetId === null
-        ? null
-        : mergedDatasets.find((dataset) => dataset.id === targetDatasetId) ?? null;
-      const merged = targetDataset
-        ? await extendMergedDataset(targetDataset.id, {
-            dataset_ids: target.datasets
-              .filter((dataset) => dataset.id !== targetDataset.id)
-              .map((dataset) => dataset.id),
-            purpose: target.purpose,
-          })
-        : await mergeDatasets({
-            name,
-            dataset_ids: target.datasets.map((dataset) => dataset.id),
-            purpose: target.purpose,
-          });
-      invalidateStorageQuotaCache();
-      await continueMergedAction(merged.id, target.purpose);
-      setMergeTarget(null);
-    } catch (reason: unknown) {
-      const conflict = mergeConflictFrom(reason);
-      if (conflict) {
-        setMergeConflict(conflict);
-      } else {
-        setMergeError(
-          reason instanceof Error ? reason.message : "데이터셋을 병합하지 못했습니다.",
-        );
-      }
-    } finally {
-      setMergeBusy(false);
-    }
-  };
-
-  const useExistingMergedDataset = async () => {
-    const target = mergeTarget;
-    const conflict = mergeConflict;
-    if (!target || !conflict || mergeBusy) return;
-    setMergeBusy(true);
-    setMergeError(null);
-    try {
-      await continueMergedAction(conflict.merged_dataset.id, target.purpose);
-      setMergeTarget(null);
-      setMergeConflict(null);
-    } catch (reason: unknown) {
-      setMergeError(
-        reason instanceof Error ? reason.message : "기존 병합 데이터셋으로 진행하지 못했습니다.",
-      );
-    } finally {
-      setMergeBusy(false);
-    }
-  };
-
-  const submitClassExtraction = async (name: string, classIds: number[]) => {
-    const target = classExtractionTarget;
-    if (!target || classExtractionBusy || classIds.length === 0) return;
-    setClassExtractionBusy(true);
-    setClassExtractionError(null);
-    try {
-      await extractDatasetClasses({
-        name,
-        dataset_ids: [...new Set(target.datasets.map((dataset) => dataset.id))],
-        class_ids: [...new Set(classIds)],
-      });
-      invalidateStorageQuotaCache();
-      try {
-        await syncProjectsAfterDatasetMutation();
-      } catch {
-        setError("분리는 완료되었지만 프로젝트 목록을 새로고침하지 못했습니다.");
-      }
-      setClassExtractionTarget(null);
-    } catch (reason: unknown) {
-      setClassExtractionError(
-        reason instanceof Error ? reason.message : "데이터셋을 분리하지 못했습니다.",
-      );
-    } finally {
-      setClassExtractionBusy(false);
     }
   };
 
@@ -705,9 +519,7 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
 
   const anyDialogOpen = canManage && (dialogOpen
     || transferTarget !== null
-    || mergeTarget !== null
     || projectMergeTarget !== null
-    || classExtractionTarget !== null
     || renameTarget !== null
     || deleteConfirmation !== null
     || deleteDatasetTarget !== null
@@ -810,8 +622,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
                           return next;
                         });
                       }}
-                      onMergeAction={(purpose) => openMergeDialog(project, selectedRows, purpose)}
-                      onExtractAction={() => openClassExtractionDialog(project, selectedRows)}
                       onRename={() => {
                         setProjectMutationError(null);
                         setRenameTarget(project);
@@ -876,35 +686,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
             setProjectMergeError(null);
           }}
           onSubmit={(input) => void submitProjectMerge(input)}
-        />
-      ) : null}
-      {canManage && mergeTarget ? (
-        <MergeDatasetsDialog
-          target={mergeTarget}
-          busy={mergeBusy}
-          error={mergeError}
-          conflict={mergeConflict}
-          onClose={() => {
-            if (mergeBusy) return;
-            setMergeTarget(null);
-            setMergeConflict(null);
-            setMergeError(null);
-          }}
-          onSubmit={(name, targetDatasetId) => void submitMerge(name, targetDatasetId)}
-          onUseExisting={() => void useExistingMergedDataset()}
-        />
-      ) : null}
-      {canManage && classExtractionTarget ? (
-        <ClassExtractionDialog
-          target={classExtractionTarget}
-          busy={classExtractionBusy}
-          error={classExtractionError}
-          onClose={() => {
-            if (classExtractionBusy) return;
-            setClassExtractionTarget(null);
-            setClassExtractionError(null);
-          }}
-          onSubmit={(name, classIds) => void submitClassExtraction(name, classIds)}
         />
       ) : null}
       {canManage && classEditTarget ? (
@@ -991,8 +772,6 @@ interface ProjectRowsProps {
   onSelectProject: () => void;
   onSelect: (datasetId: number, mutuallyExclusiveIds?: readonly number[]) => void;
   onSelectAll: (datasetIds: number[], shouldSelect: boolean) => void;
-  onMergeAction: (purpose: MergeActionPurpose) => void;
-  onExtractAction: () => void;
   onRename: () => void;
   onEditClasses: () => void;
   onDelete: () => void;
@@ -1021,8 +800,6 @@ function ProjectRows({
   onSelectProject,
   onSelect,
   onSelectAll,
-  onMergeAction,
-  onExtractAction,
   onRename,
   onEditClasses,
   onDelete,
@@ -1141,25 +918,11 @@ function ProjectRows({
         </div>
         {isExpanded ? (
           <span className="dataset-actions">
-            {canManage ? <>{selectedRows.length === 0 ? (
+            {canManage ? selectedRows.length === 0 ? (
               <button className="btn btn-primary btn-sm" type="button" disabled><Icon name="cpu" size={13} />AI 학습</button>
-            ) : selectedRows.length === 1 ? (
-              <a className="btn btn-primary btn-sm" onClick={followAppLink} href={appHref(`/datasets/${selectedRows[0].id}/train`)}><Icon name="cpu" size={13} />AI 학습</a>
             ) : (
-              <button className="btn btn-primary btn-sm" type="button" onClick={() => onMergeAction("train")}><Icon name="cpu" size={13} />AI 학습</button>
-            )}
-            <button
-              className="btn btn-secondary btn-sm"
-              type="button"
-              disabled={selectedRows.length < 2}
-              onClick={() => onMergeAction("merge")}
-            ><Icon name="layers" size={13} />병합</button>
-            <button
-              className="btn btn-secondary btn-sm"
-              type="button"
-              disabled={selectedRows.length === 0 || project.classes.length === 0}
-              onClick={onExtractAction}
-            ><Icon name="filter" size={13} />분리</button></> : null}
+              <a className="btn btn-primary btn-sm" onClick={followAppLink} href={appHref(`/datasets/${selectedRows[0].id}/train${selectedRows.length > 1 ? `?with=${selectedRows.slice(1).map((row) => row.id).join(",")}` : ""}`)}><Icon name="cpu" size={13} />AI 학습</a>
+            ) : null}
             {canUpload ? <a className="btn btn-secondary btn-sm" onClick={followAppLink} href={appHref(`/upload?project_id=${project.id}`)}><Icon name="plus" size={13} />데이터셋</a> : null}
           </span>
         ) : null}
@@ -1602,357 +1365,6 @@ function DatasetRowMenu({
           >삭제</button>
         </div>
       ) : null}
-    </div>
-  );
-}
-
-interface MergeDatasetsDialogProps {
-  target: MergeDialogTarget;
-  busy: boolean;
-  error: string | null;
-  conflict: DatasetMergeOverlap | null;
-  onClose: () => void;
-  onSubmit: (name: string, targetDatasetId: number | null) => void;
-  onUseExisting: () => void;
-}
-
-function MergeDatasetsDialog({
-  target,
-  busy,
-  error,
-  conflict,
-  onClose,
-  onSubmit,
-  onUseExisting,
-}: MergeDatasetsDialogProps) {
-  const [name, setName] = useState("");
-  const mergedDatasets = target.datasets.filter((dataset) => dataset.is_merged);
-  const [targetDatasetId, setTargetDatasetId] = useState<number | null>(
-    mergedDatasets[0]?.id ?? null,
-  );
-  const inputRef = useRef<HTMLInputElement>(null);
-  const purposeLabel = target.purpose === "train" ? "학습" : "병합";
-  const isMergeOnly = target.purpose === "merge";
-  const normalizedName = name.trim();
-  const targetDataset = mergedDatasets.find((dataset) => dataset.id === targetDatasetId) ?? null;
-  const extendsExisting = mergedDatasets.length > 0;
-
-  useEffect(() => {
-    if (!extendsExisting) inputRef.current?.focus();
-  }, [extendsExisting]);
-
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [busy, onClose]);
-
-  const datasetNameById = new Map(
-    target.project.datasets.map((dataset) => [dataset.id, dataset.name]),
-  );
-
-  return (
-    <div
-      className="dialog-backdrop"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
-      }}
-    >
-      <section
-        className="dialog project-action-dialog merge-datasets-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="merge-datasets-title"
-        aria-describedby="merge-datasets-description"
-      >
-        <button
-          className="btn btn-ghost btn-sm dialog-close"
-          type="button"
-          aria-label="닫기"
-          disabled={busy}
-          onClick={onClose}
-        ><Icon name="x" size={16} /></button>
-        <h2 className="dialog-title" id="merge-datasets-title">
-          {mergedDatasets.length === 0
-            ? isMergeOnly ? "데이터셋 병합" : `${purposeLabel}용 데이터셋 병합`
-            : mergedDatasets.length === 1
-              ? "병합 데이터셋에 추가"
-              : "병합 데이터셋 통합"}
-        </h2>
-        <p className="merge-dataset-copy" id="merge-datasets-description">
-          {mergedDatasets.length === 0
-            ? <>선택한 데이터셋 {target.datasets.length.toLocaleString()}개를 {isMergeOnly ? "하나로 합칩니다." : `하나로 합친 뒤 ${purposeLabel}합니다.`} 원본 데이터셋은 변경되지 않습니다.</>
-            : <>선택한 데이터셋을 기존 병합본에 추가합니다. 대상 병합본의 현재 이미지와 수정 라벨은 그대로 유지됩니다.</>}
-        </p>
-        <ul className="merge-dataset-list" aria-label="병합할 데이터셋">
-          {target.datasets.map((dataset) => (
-            <li key={dataset.id}>
-              <span>{dataset.name}</span>
-              <span className="mono">이미지 {dataset.image_count.toLocaleString()}개</span>
-            </li>
-          ))}
-        </ul>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!conflict && (extendsExisting ? targetDatasetId !== null : Boolean(normalizedName))) {
-              onSubmit(normalizedName, targetDatasetId);
-            }
-          }}
-        >
-          {mergedDatasets.length === 0 ? (
-            <div className="field merge-name-field">
-              <label htmlFor="merge-dataset-name">병합 데이터셋 이름</label>
-              <input
-                className={`input${error ? " is-error" : ""}`}
-                id="merge-dataset-name"
-                ref={inputRef}
-                value={name}
-                maxLength={255}
-                placeholder="병합 데이터셋 이름 입력"
-                disabled={busy || conflict !== null}
-                onChange={(event) => setName(event.target.value)}
-              />
-            </div>
-          ) : mergedDatasets.length === 1 && targetDataset ? (
-            <p className="merge-target-copy"><strong>{targetDataset.name}</strong>에 추가합니다.</p>
-          ) : (
-            <fieldset className="merge-target-fieldset">
-              <legend>병합 결과를 유지할 대상</legend>
-              <div className="merge-target-options">
-                {mergedDatasets.map((dataset) => (
-                  <label className="merge-target-option" key={dataset.id}>
-                    <input
-                      type="radio"
-                      name="merge-target-dataset"
-                      value={dataset.id}
-                      checked={targetDatasetId === dataset.id}
-                      disabled={busy}
-                      onChange={() => setTargetDatasetId(dataset.id)}
-                    />
-                    <span><strong>{dataset.name}</strong><small>이미지 {dataset.image_count.toLocaleString()}개</small></span>
-                  </label>
-                ))}
-              </div>
-              <p className="merge-target-warning">나머지 병합 데이터셋은 대상에 통합된 뒤 삭제됩니다.</p>
-            </fieldset>
-          )}
-
-          {conflict ? (
-            <div className="merge-conflict-notice" role="alert">
-              <strong>선택한 데이터셋 일부가 이미 다른 병합에 포함되어 있습니다.</strong>
-              <p>
-                기존 병합 <strong>{conflict.merged_dataset.name}</strong>으로 진행하거나 취소해
-                선택을 다시 확인해 주세요.
-              </p>
-              <dl>
-                <div><dt>기존 병합 ID</dt><dd className="mono">#{conflict.merged_dataset.id}</dd></div>
-                <div>
-                  <dt>원본 데이터셋</dt>
-                  <dd>{conflict.merged_dataset.source_dataset_ids.map((id) => (
-                    datasetNameById.get(id) ?? `데이터셋 #${id}`
-                  )).join(", ")}</dd>
-                </div>
-              </dl>
-            </div>
-          ) : null}
-          {error ? <div className="error-text project-dialog-error" role="alert">{error}</div> : null}
-
-          <div className="dialog-actions">
-            <button className="btn btn-secondary" type="button" disabled={busy} onClick={onClose}>취소</button>
-            {conflict ? (
-              <button className="btn btn-primary" type="button" disabled={busy} onClick={onUseExisting}>
-                {busy ? "진행 중…" : "기존 병합으로 진행"}
-              </button>
-            ) : (
-              <button className="btn btn-primary" type="submit" disabled={busy || (extendsExisting ? targetDatasetId === null : !normalizedName)}>
-                {busy
-                  ? "병합 중…"
-                  : extendsExisting
-                    ? target.purpose === "train" ? "통합 후 학습" : "추가 및 통합"
-                    : isMergeOnly ? "병합" : `병합 후 ${purposeLabel}`}
-              </button>
-            )}
-          </div>
-        </form>
-      </section>
-    </div>
-  );
-}
-
-interface ClassExtractionDialogProps {
-  target: ClassExtractionDialogTarget;
-  busy: boolean;
-  error: string | null;
-  onClose: () => void;
-  onSubmit: (name: string, classIds: number[]) => void;
-}
-
-function ClassExtractionDialog({
-  target,
-  busy,
-  error,
-  onClose,
-  onSubmit,
-}: ClassExtractionDialogProps) {
-  const [name, setName] = useState("");
-  const [selectedClassIds, setSelectedClassIds] = useState<Set<number>>(new Set());
-  const [classImageCounts, setClassImageCounts] = useState<ProjectClassImageCount[] | null>(null);
-  const [classImageCountError, setClassImageCountError] = useState<string | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const normalizedName = name.trim();
-  const sourceDatasetKey = target.datasets.map((dataset) => dataset.id).join(",");
-  const classImageCountById = new Map(
-    (classImageCounts ?? []).map((item) => [item.class_id, item.image_count]),
-  );
-
-  useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [busy, onClose]);
-
-  useEffect(() => {
-    let active = true;
-    const sourceDatasetIds = sourceDatasetKey.split(",").map(Number);
-    setClassImageCounts(null);
-    setClassImageCountError(null);
-    void getProjectClassImageCounts(target.project.id, sourceDatasetIds)
-      .then((response) => {
-        if (active) setClassImageCounts(response.items);
-      })
-      .catch(() => {
-        if (active) {
-          setClassImageCounts([]);
-          setClassImageCountError("이미지 수를 불러오지 못했습니다.");
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [sourceDatasetKey, target.project.id]);
-
-  const toggleClass = (classId: number) => {
-    setSelectedClassIds((current) => {
-      const next = new Set(current);
-      if (next.has(classId)) next.delete(classId);
-      else next.add(classId);
-      return next;
-    });
-  };
-
-  const selectedClassIdsInProjectOrder = target.project.classes
-    .filter((projectClass) => selectedClassIds.has(projectClass.class_id))
-    .map((projectClass) => projectClass.class_id);
-
-  return (
-    <div
-      className="dialog-backdrop"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
-      }}
-    >
-      <section
-        className="dialog project-action-dialog class-extraction-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="class-extraction-title"
-        aria-describedby="class-extraction-description"
-      >
-        <button
-          className="btn btn-ghost btn-sm dialog-close"
-          type="button"
-          aria-label="닫기"
-          disabled={busy}
-          onClick={onClose}
-        ><Icon name="x" size={16} /></button>
-        <h2 className="dialog-title" id="class-extraction-title">클래스 분리</h2>
-        <p className="merge-dataset-copy" id="class-extraction-description">
-          선택한 데이터셋을 원본으로 사용해 고른 클래스의 이미지와 라벨로 새 데이터셋을 만듭니다. 선택한 클래스의 라벨이 하나도 없는 이미지는 제외되며, 포함된 이미지에서도 선택하지 않은 클래스의 라벨은 제외됩니다. 원본 데이터셋은 변경되지 않습니다.
-        </p>
-        <ul className="class-extraction-source-list" aria-label="분리 원본 데이터셋">
-          {target.datasets.map((dataset) => (
-            <li key={dataset.id}>
-              <span>{dataset.name}</span>
-              <span className="mono">이미지 {dataset.image_count.toLocaleString()}개</span>
-            </li>
-          ))}
-        </ul>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (normalizedName && selectedClassIdsInProjectOrder.length > 0) {
-              onSubmit(normalizedName, selectedClassIdsInProjectOrder);
-            }
-          }}
-        >
-          <div className="field class-extraction-name-field">
-            <label htmlFor="class-extraction-name">새 데이터셋 이름</label>
-            <input
-              className={`input${error ? " is-error" : ""}`}
-              id="class-extraction-name"
-              ref={inputRef}
-              value={name}
-              maxLength={255}
-              placeholder="새 데이터셋 이름 입력"
-              disabled={busy}
-              onChange={(event) => setName(event.target.value)}
-            />
-          </div>
-          <fieldset className="class-extraction-fieldset" disabled={busy}>
-            <legend>분리할 클래스</legend>
-            <div className="class-extraction-class-list">
-              {target.project.classes.map((projectClass) => (
-                <label className="class-input-option class-extraction-class-option" key={projectClass.class_id}>
-                  <input
-                    type="checkbox"
-                    name="class-extraction-classes"
-                    value={projectClass.class_id}
-                    checked={selectedClassIds.has(projectClass.class_id)}
-                    onChange={() => toggleClass(projectClass.class_id)}
-                  />
-                  <i aria-hidden="true" style={{ background: projectClass.color }} />
-                  <span className="class-extraction-class-name">{projectClass.name}</span>
-                  <span className="class-extraction-class-image-count mono">
-                    {classImageCounts === null
-                      ? "집계 중…"
-                      : classImageCountError
-                        ? "이미지 —"
-                        : `이미지 ${(classImageCountById.get(projectClass.class_id) ?? 0).toLocaleString()}장`}
-                  </span>
-                </label>
-              ))}
-            </div>
-            <span className="class-extraction-count" role="status">
-              선택한 클래스 {selectedClassIds.size.toLocaleString()}개
-            </span>
-            {classImageCountError ? (
-              <span className="class-extraction-count is-error" role="status">
-                {classImageCountError}
-              </span>
-            ) : null}
-          </fieldset>
-          {error ? <div className="error-text project-dialog-error" role="alert">{error}</div> : null}
-          <div className="dialog-actions">
-            <button className="btn btn-secondary" type="button" disabled={busy} onClick={onClose}>취소</button>
-            <button
-              className="btn btn-primary"
-              type="submit"
-              disabled={busy || !normalizedName || selectedClassIds.size === 0}
-            >{busy ? "분리 중…" : "분리"}</button>
-          </div>
-        </form>
-      </section>
     </div>
   );
 }

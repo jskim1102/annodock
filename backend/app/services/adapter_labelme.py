@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import posixpath
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath, PureWindowsPath
 
 from app.services.annotations_ir import (
@@ -16,12 +16,19 @@ from app.services.format_detect import load_json_document
 from app.services.labels import IssueData
 
 
+POLYGON_SAMPLE_LIMIT = 3
+
+
 @dataclass(frozen=True)
 class LabelMeAdapterResult:
     ir: AnnotationIR
     issues: tuple[IssueData, ...]
     source_by_image: dict[str, str]
     documents: tuple[str, ...]
+    # bbox projects only: valid polygon shapes per document, and the first few
+    # images' polygons (image -> objects -> parts -> points) for the preview.
+    polygon_counts: dict[str, int] = field(default_factory=dict)
+    polygon_samples: dict[str, tuple] = field(default_factory=dict)
 
 
 def _index_images(images: list[CollectedFile]) -> tuple[
@@ -59,6 +66,7 @@ def _shape_type(shape: dict):
 
 async def adapt_labelme(
     items: list[CollectedFile], *, labelme_paths: set[str], label_type: str | None,
+    convert_polygons: bool = True,
 ) -> LabelMeAdapterResult:
     item_by_path = {item.rel_path: item for item in items}
     documents = tuple(sorted(labelme_paths & item_by_path.keys()))
@@ -109,6 +117,9 @@ async def adapt_labelme(
         issues.append(IssueData("broken_label", source_by_image[rel_path],
                                 f"{rel_path}: 이미지 크기를 읽지 못했습니다: {error}"))
     shapes_by_image: dict[str, list[tuple[str, tuple[float, ...], tuple[float, ...] | None]]] = {}
+    polygon_counts: dict[str, int] = {}
+    polygon_samples: dict[str, tuple] = {}
+    unconverted: list[str] = []
     for rel_path, (width, height) in dimensions.items():
         payload = payloads[rel_path]
         source_path = source_by_image[rel_path]
@@ -117,6 +128,7 @@ async def adapt_labelme(
             issues.append(IssueData("broken_label", source_path,
                 f"{rel_path}: 메타데이터의 크기 {declared!r}와 실제 크기 {(width, height)!r}가 달라 실제 이미지 크기를 사용했습니다."))
         accepted = shapes_by_image[rel_path] = []
+        polygons: list[tuple[float, ...]] = []
         unsupported: Counter[str] = Counter()
         for index, shape in enumerate(payload["shapes"]):
             if not isinstance(shape, dict):
@@ -136,6 +148,8 @@ async def adapt_labelme(
                 points = normalize_pixel_points([v for pair in pairs for v in pair], width, height)
                 if kind == "polygon":
                     bounds = polygon_bounds(points)
+                    if label_type == "bbox":
+                        polygons.append(points)
                     accepted.append((name.strip(), bounds, None if label_type == "bbox" else points))
                 else:
                     left, right = min(points[::2]), max(points[::2])
@@ -149,6 +163,18 @@ async def adapt_labelme(
             detail = ", ".join(f"{kind}: {count}" for kind, count in sorted(unsupported.items()))
             issues.append(IssueData("broken_label", source_path,
                                     f"지원하지 않는 LabelMe 도형 {sum(unsupported.values())}개를 제외했습니다 ({detail})."))
+        if polygons:
+            polygon_counts[source_path] = len(polygons)
+            if len(polygon_samples) < POLYGON_SAMPLE_LIMIT:
+                polygon_samples[rel_path] = tuple((points,) for points in polygons)
+            if not convert_polygons:
+                # 박스로 변환하지 않기로 한 업로드 (2026-12-07 사용자 — 변환할지 묻는다): 예전처럼 라벨 파일 전체를 제외한다.
+                issues.append(IssueData("label_type_mismatch", source_path,
+                                        "bbox 프로젝트에 polygon 라벨이 있어 라벨 파일 전체를 제외했습니다 (박스로 변환하지 않음)."))
+                unconverted.append(rel_path)
+    for rel_path in unconverted:
+        del shapes_by_image[rel_path]
+        del source_by_image[rel_path]
     normalized = normalize_source_classes([
         SourceClass(None, name) for shapes in shapes_by_image.values() for name, _, _ in shapes
     ])
@@ -157,4 +183,4 @@ async def adapt_labelme(
         IRBox(class_ids[name], *bounds, points=points) for name, bounds, points in shapes_by_image[rel_path]
     )) for rel_path in sorted(shapes_by_image))
     return LabelMeAdapterResult(AnnotationIR(ir_images, normalized.classes, normalized.mappings),
-                                tuple(issues), source_by_image, documents)
+                                tuple(issues), source_by_image, documents, polygon_counts, polygon_samples)

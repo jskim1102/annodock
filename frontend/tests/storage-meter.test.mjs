@@ -72,31 +72,6 @@ test("every started upload attempt invalidates quota from finally", () => {
   assert.equal(handler.match(/invalidateStorageQuotaCache\(\)/g)?.length, 1);
 });
 
-test("successful merge and extraction mutations each invalidate quota exactly once", () => {
-  const mergeStart = projectsPage.indexOf("const submitMerge = async");
-  const mergeEnd = projectsPage.indexOf("const useExistingMergedDataset", mergeStart);
-  const mergeHandler = projectsPage.slice(mergeStart, mergeEnd);
-  assert.match(
-    mergeHandler,
-    /const merged = [\s\S]*?await mergeDatasets\([\s\S]*?\);\s*invalidateStorageQuotaCache\(\);\s*await continueMergedAction/,
-  );
-  assert.equal(mergeHandler.match(/invalidateStorageQuotaCache\(\)/g)?.length, 1);
-
-  const conflictStart = projectsPage.indexOf("const useExistingMergedDataset");
-  const conflictEnd = projectsPage.indexOf("const submitClassExtraction", conflictStart);
-  const conflictHandler = projectsPage.slice(conflictStart, conflictEnd);
-  assert.doesNotMatch(conflictHandler, /invalidateStorageQuotaCache\(\)/);
-
-  const extractionStart = projectsPage.indexOf("const submitClassExtraction = async");
-  const extractionEnd = projectsPage.indexOf("const removeProjectFromView", extractionStart);
-  const extractionHandler = projectsPage.slice(extractionStart, extractionEnd);
-  assert.match(
-    extractionHandler,
-    /await extractDatasetClasses\([\s\S]*?\);\s*invalidateStorageQuotaCache\(\);\s*try \{\s*await syncProjectsAfterDatasetMutation/,
-  );
-  assert.equal(extractionHandler.match(/invalidateStorageQuotaCache\(\)/g)?.length, 1);
-});
-
 test("run detail polling invalidates quota once on an observed active-to-terminal transition", () => {
   assert.match(runDetailPage, /const observedRunStateRef = useRef<RunState \| null>\(null\)/);
   assert.match(runDetailPage, /observedRunStateRef\.current = null/);

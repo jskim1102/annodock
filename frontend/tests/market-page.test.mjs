@@ -219,16 +219,10 @@ test("search, filter group and grid expose their accessible names", async t => {
 });
 
 for (const [kind, role] of [["personal", "owner"], ["team", "viewer"], ["team", "editor"], ["team", "admin"], ["team", "owner"]]) {
-  test(`${kind} ${role} sees market as the fourth adjacent workspace link`, async t => {
+  test(`${kind} ${role} has no market link in the app sidebar`, async t => {
     const h = await harness(t, { shell: true, kind, role });
     const links = h.find(node => node.props?.className === "sidebar-link");
-    assert.deepEqual(links.map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71", "/market?ws=71", "/labeling-market?ws=71"]);
-    assert.equal(textOf(links[4]), "라벨링 마켓");
-    assert.equal(textOf(links[3]), "데이터셋 마켓");
-    assert.equal(links[3].props["aria-current"], "page");
-    assert.ok(links.slice(0, 3).every(node => node.props["aria-current"] === undefined));
-    const icon = elements(links[3], node => node.props?.name === "store")[0];
-    assert.equal(icon.props.size, 15);
+    assert.deepEqual(links.map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71"]);
     const nav = h.find(node => node.type === "nav")[0];
     assert.equal(elements(nav, node => node.type === "hr" || node.props?.role === "separator").length, 0);
   });

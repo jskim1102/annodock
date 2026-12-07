@@ -7,7 +7,7 @@ import { Icon } from "../components/Icon";
 
 const FIELDS = ["전체", "건설·안전", "물류", "교통", "제조", "농업"] as const;
 
-export function MarketPage() {
+export function MarketPage({ Shell = AppShell }: { Shell?: typeof AppShell } = {}) {
   const [catalog, setCatalog] = useState<MarketListing[]>([]);
   const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
   const [error, setError] = useState("");
@@ -58,7 +58,7 @@ export function MarketPage() {
       : `${field} 데이터셋 ${datasets.length}개`;
 
   return (
-    <AppShell active="market" breadcrumb="데이터셋 마켓" mainClassName="market-page">
+    <Shell active="market" breadcrumb="데이터셋 마켓" mainClassName="market-page">
       <div className="page-heading-row market-heading">
         <div className="market-title">
           <h1>데이터셋 마켓</h1>
@@ -110,6 +110,6 @@ export function MarketPage() {
         )) : null}
       </div>
       <div className="empty market-empty" hidden={phase !== "ready" || datasets.length > 0}>{catalog.length === 0 ? "아직 등록된 데이터셋이 없습니다" : "검색 결과가 없어요"}</div>
-    </AppShell>
+    </Shell>
   );
 }

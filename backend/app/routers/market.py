@@ -1,4 +1,4 @@
-"""Authenticated catalog with a strictly bounded thumbnail-only preview."""
+"""Public catalog with a strictly bounded thumbnail-only preview."""
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -8,7 +8,6 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
-from app.deps import CurrentUserDep
 from app.models import Dataset, DatasetClass, Image, MarketListing
 from app.services.storage import StorageBoundaryError, contained_storage_path
 
@@ -61,12 +60,12 @@ async def listing_rows(session: AsyncSession, *, admin=False, listing_id=None):
 
 
 @router.get("/listings")
-async def market_listings(_user: CurrentUserDep, session: Session):
+async def market_listings(session: Session):
     return {"listings": await listing_rows(session)}
 
 
 @router.get("/listings/{listing_id}/preview/{n}")
-async def market_preview(listing_id: int, n: int, request: Request, _user: CurrentUserDep, session: Session):
+async def market_preview(listing_id: int, n: int, request: Request, session: Session):
     if not 0 <= n < 6 or not 0 < listing_id <= 2**31 - 1:
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     path = await session.scalar(select(Image.thumb_path).join(MarketListing, MarketListing.dataset_id == Image.dataset_id)

@@ -23,7 +23,7 @@ test("project actions stay in the card header and selection chips stay in the ca
   assert.notEqual(headerEnd, -1);
   assert.notEqual(bodyStart, -1);
   assert.notEqual(tableStart, -1);
-  assert.match(headerMarkup, /dataset-actions[\s\S]*AI 학습[\s\S]*병합[\s\S]*데이터셋/);
+  assert.match(headerMarkup, /dataset-actions[\s\S]*AI 학습[\s\S]*데이터셋/);
   assert.match(chipMarkup, /project-chip-strip[\s\S]*class-image-count is-total/);
   assert.doesNotMatch(chipMarkup, /dataset-actions/);
   assert.doesNotMatch(projectsPage, /project-class-summary-row/);

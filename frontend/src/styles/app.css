@@ -1600,11 +1600,6 @@
   position: relative;
 }
 
-.merge-datasets-dialog,
-.class-extraction-dialog {
-  width: 620px;
-}
-
 .project-merge-dialog {
   width: min(760px, calc(100vw - 48px));
   max-height: calc(100vh - 48px);
@@ -1790,233 +1785,11 @@
   text-align: center;
 }
 
-.class-extraction-dialog {
-  max-height: calc(100vh - 48px);
-  overflow-y: auto;
-}
-
 .merge-dataset-copy {
   margin: 0 0 var(--space-5);
   color: var(--color-muted);
   font-size: var(--text-sm);
   line-height: 1.6;
-}
-
-.merge-dataset-list,
-.class-extraction-source-list {
-  display: grid;
-  max-height: 180px;
-  gap: var(--space-3);
-  padding: var(--space-4);
-  margin: 0 0 var(--space-6);
-  overflow-y: auto;
-  list-style: none;
-  background: var(--color-surface-2);
-  border: 1px solid var(--color-divider);
-  border-radius: var(--radius-sm);
-}
-
-.merge-dataset-list li,
-.class-extraction-source-list li {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-5);
-  font-size: var(--text-sm);
-}
-
-.merge-dataset-list li > span:first-child,
-.class-extraction-source-list li > span:first-child {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.merge-dataset-list .mono,
-.class-extraction-source-list .mono {
-  flex: none;
-  color: var(--color-muted);
-  font-size: var(--text-xs);
-}
-
-.merge-name-field {
-  margin-bottom: 0;
-}
-
-.class-extraction-name-field {
-  margin-bottom: var(--space-6);
-}
-
-.class-extraction-fieldset {
-  min-width: 0;
-  padding: 0;
-  margin: 0;
-  border: 0;
-}
-
-.class-extraction-fieldset legend {
-  margin-bottom: var(--space-3);
-  color: var(--color-text);
-  font-size: var(--text-sm);
-  font-weight: 600;
-}
-
-.class-extraction-class-list {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  max-height: 240px;
-  gap: var(--space-3);
-  padding: 2px;
-  overflow-y: auto;
-}
-
-.class-extraction-class-option {
-  min-width: 0;
-}
-
-.class-extraction-class-option > i {
-  width: 10px;
-  height: 10px;
-  flex: none;
-  border-radius: 50%;
-}
-
-.class-extraction-class-option > .class-extraction-class-name {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.class-extraction-class-image-count {
-  flex: none;
-  margin-left: auto;
-  color: var(--color-muted);
-  font-size: var(--text-xs);
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.class-extraction-fieldset:disabled .class-extraction-class-option {
-  cursor: not-allowed;
-  opacity: .6;
-}
-
-.class-extraction-count {
-  display: block;
-  margin-top: var(--space-3);
-  color: var(--color-muted);
-  font-size: var(--text-xs);
-}
-
-.merge-target-copy {
-  padding: var(--space-4);
-  margin: 0;
-  color: var(--color-text);
-  background: var(--color-surface-2);
-  border: 1px solid var(--color-divider);
-  border-radius: var(--radius-sm);
-  font-size: var(--text-sm);
-}
-
-.merge-target-fieldset {
-  padding: 0;
-  margin: 0;
-  border: 0;
-}
-
-.merge-target-fieldset legend {
-  margin-bottom: var(--space-3);
-  color: var(--color-text);
-  font-size: var(--text-sm);
-  font-weight: 600;
-}
-
-.merge-target-options {
-  display: grid;
-  gap: var(--space-3);
-}
-
-.merge-target-option {
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
-  padding: var(--space-4);
-  background: var(--color-surface);
-  border: 1px solid var(--color-divider);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-}
-
-.merge-target-option:has(input:checked) {
-  border-color: var(--color-accent);
-}
-
-.merge-target-option > span {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-}
-
-.merge-target-option small,
-.merge-target-warning {
-  color: var(--color-muted);
-  font-size: var(--text-xs);
-}
-
-.merge-target-warning {
-  margin: var(--space-3) 0 0;
-}
-
-.merge-conflict-notice {
-  padding: var(--space-4);
-  margin-top: var(--space-5);
-  color: var(--color-warn);
-  background: var(--color-warn-weak);
-  border: 1px solid var(--color-warn);
-  border-radius: var(--radius-sm);
-}
-
-.merge-conflict-notice > strong {
-  display: block;
-  font-size: var(--text-sm);
-}
-
-.merge-conflict-notice p {
-  margin: var(--space-3) 0;
-  color: var(--color-text);
-  font-size: var(--text-xs);
-  line-height: 1.55;
-}
-
-.merge-conflict-notice dl {
-  display: grid;
-  gap: var(--space-2);
-  margin: 0;
-}
-
-.merge-conflict-notice dl > div {
-  display: grid;
-  grid-template-columns: 108px minmax(0, 1fr);
-  gap: var(--space-3);
-  font-size: var(--text-xs);
-}
-
-.merge-conflict-notice dt {
-  color: var(--color-muted);
-}
-
-.merge-conflict-notice dd {
-  min-width: 0;
-  margin: 0;
-  color: var(--color-text);
-  overflow-wrap: anywhere;
 }
 
 .project-delete-warning {
@@ -2305,77 +2078,6 @@
   display: block;
   margin-top: var(--space-2);
   line-height: 1.55;
-}
-
-.upload-merge-target-fieldset {
-  padding: 0;
-  margin: var(--space-6) 0 0;
-  border: 0;
-}
-
-.upload-merge-target-fieldset legend {
-  margin-bottom: var(--space-2);
-  color: var(--color-text);
-  font-size: var(--text-sm);
-  font-weight: 600;
-}
-
-.upload-merge-target-copy {
-  margin: 0 0 var(--space-4);
-  color: var(--color-muted);
-  font-size: var(--text-xs);
-}
-
-.upload-merge-target-options {
-  display: grid;
-  max-height: 180px;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-3);
-  overflow-y: auto;
-}
-
-.upload-merge-target-option {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: var(--space-4);
-  padding: var(--space-4);
-  background: var(--color-surface);
-  border: 1px solid var(--color-divider);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-}
-
-.upload-merge-target-option:has(input:checked) {
-  border-color: var(--color-accent);
-}
-
-.upload-merge-target-option:has(input:disabled) {
-  cursor: default;
-}
-
-.upload-merge-target-option > span {
-  display: grid;
-  min-width: 0;
-  gap: var(--space-1);
-}
-
-.upload-merge-target-option strong,
-.upload-merge-target-option small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.upload-merge-target-option strong {
-  color: var(--color-text);
-  font-size: var(--text-sm);
-  font-weight: 600;
-}
-
-.upload-merge-target-option small {
-  color: var(--color-muted);
-  font-size: var(--text-xs);
 }
 
 .drop-zone {
@@ -2768,6 +2470,86 @@
 
 .class-resolution-actions .btn {
   flex: none;
+}
+
+/* 다각형 → 박스 변환 묻기 (2026-12-07 사용자) — 같은 샘플 이미지에 올린 다각형과 변환 뒤의 박스를 나란히 */
+.polygon-conversion-samples {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.polygon-conversion-samples > svg {
+  color: var(--color-muted);
+}
+
+.polygon-conversion-samples figure {
+  min-width: 0;
+  margin: 0;
+}
+
+.polygon-conversion-samples figcaption {
+  margin-top: var(--space-2);
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
+.polygon-sample-frame {
+  position: relative;
+  overflow: hidden;
+  color: var(--color-accent);
+  background: var(--color-surface);
+  border: 1px solid var(--color-divider);
+  border-radius: var(--radius-sm);
+}
+
+.polygon-sample-frame img,
+.polygon-sample-blank {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* 그림이 없거나 아직 못 불러왔으면 윤곽만 보일 자리를 잡아 둔다 */
+.polygon-sample-frame img:not([src]),
+.polygon-sample-blank {
+  aspect-ratio: 4 / 3;
+}
+
+.polygon-sample-frame svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.polygon-sample-frame polygon,
+.polygon-sample-frame rect {
+  fill: color-mix(in srgb, currentColor 18%, transparent);
+  stroke: currentColor;
+  stroke-width: 2px;
+  vector-effect: non-scaling-stroke;
+}
+
+.polygon-conversion-file {
+  margin: var(--space-3) 0 0;
+  color: var(--color-muted);
+  font-size: var(--text-2xs);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .polygon-conversion-samples {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .polygon-conversion-samples > svg {
+    justify-self: center;
+    transform: rotate(90deg);
+  }
 }
 
 .issue-list {
@@ -5032,7 +4814,7 @@ td.member-actions { display: table-cell; position: relative; text-align: right; 
                         font-size: var(--text-sm); }
 .admin-market-discard span { flex: 1; }
 
-/* 라벨링 마켓으로 올리기 확인 창 = .dialog 재사용, 폭만 */
+/* 라벨링 스튜디오로 올리기 확인 창 = .dialog 재사용, 폭만 */
 .admin-market-dialog { width: 480px; }
 .admin-market-dialog p { margin: 0 0 var(--space-5); color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); }
 .admin-market-dialog .seg-opt { min-width: 96px; }

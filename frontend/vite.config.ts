@@ -48,6 +48,12 @@ export default defineConfig(({ command, mode }) => {
   return {
     envDir: "..",
     plugins: [react()],
+    // 마켓 주소 나누기는 빌드한 것에만 건다 — dev 서버는 같은 .env 를 읽어도 마켓을 이 주소 안에서 연다.
+    define: {
+      __MARKET_HOST__: JSON.stringify(command === "build" ? env.MARKET_HOST ?? "" : ""),
+      // market 주소의 화면이 제품으로 돌아가는 링크에 쓴다.
+      __APP_URL__: JSON.stringify(command === "build" ? env.PUBLIC_APP_URL ?? "" : ""),
+    },
     server,
   };
 });

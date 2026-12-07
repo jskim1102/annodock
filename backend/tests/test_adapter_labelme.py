@@ -34,9 +34,9 @@ def document(root, shapes, name="frame.json", **overrides):
     return path
 
 
-async def adapt(root, paths=None, label_type="polygon"):
+async def adapt(root, paths=None, label_type="polygon", **options):
     return await adapt_labelme(collect_directory(root, ("jpg", "png")),
-                               labelme_paths=paths or {"frame.json"}, label_type=label_type)
+                               labelme_paths=paths or {"frame.json"}, label_type=label_type, **options)
 
 
 async def test_same_stem_wins_over_stale_reference_and_uses_actual_size(tmp_path):
@@ -94,6 +94,27 @@ async def test_bbox_project_reads_polygons_as_their_enclosing_boxes(tmp_path):
     assert polygon.points is None and rectangle.points is None
     assert (polygon.cx, polygon.cy, polygon.w, polygon.h) == pytest.approx((.5, .45, .8, .7))
     assert (rectangle.cx, rectangle.cy, rectangle.w, rectangle.h) == pytest.approx((.15, .2, .1, .2))
+
+
+async def test_bbox_project_can_decline_polygon_conversion(tmp_path):
+    """변환하지 않기로 하면 다각형이 든 LabelMe 파일 전체를 빼고, 무엇이 다각형이었는지는 그대로 알려 준다 (2026-12-07 사용자)."""
+    image(tmp_path)
+    image(tmp_path, "boxes.jpg")
+    document(tmp_path, [shape(), shape("rectangle", [[10, 5], [20, 15]])])
+    document(tmp_path, [shape("rectangle", [[10, 5], [20, 15]], label="crate")], name="boxes.json")
+
+    both = {"frame.json", "boxes.json"}
+    converted = await adapt(tmp_path, both, label_type="bbox")
+    assert converted.polygon_counts == {"frame.json": 1}
+    assert converted.polygon_samples == {"frame.jpg": ((pytest.approx((.1, .1, .9, .2, .4, .8)),),)}
+
+    declined = await adapt(tmp_path, both, label_type="bbox", convert_polygons=False)
+    assert declined.polygon_counts == converted.polygon_counts
+    assert [item.rel_path for item in declined.ir.images] == ["boxes.jpg"]
+    assert [row.name for row in declined.ir.classes] == ["crate"]
+    assert declined.source_by_image == {"boxes.jpg": "boxes.json"}
+    assert [(issue.kind, issue.path) for issue in declined.issues] == [("label_type_mismatch", "frame.json")]
+    assert "박스로 변환하지 않음" in declined.issues[0].detail
 
 
 async def test_rectangle_extrema_and_boundary_clamping(tmp_path):

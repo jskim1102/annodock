@@ -28,14 +28,34 @@ export interface ClassNameConflict {
   uploaded_name: string;
 }
 
+// 박스 프로젝트에 다각형 라벨이 올라오면 박스로 바꿀지 묻는다 (2026-12-07 사용자).
+export type PolygonConversionAction = "convert" | "skip";
+
+export interface PolygonConversionSample {
+  image_path: string;
+  /** objects → parts → flat normalized x, y pairs */
+  objects: number[][][];
+  has_image: boolean;
+}
+
+export interface PolygonConversion {
+  key: string;
+  objects: number;
+  files: number;
+  /** 이미 고른 값 — 있으면 다시 묻지 않는다 */
+  decided?: PolygonConversionAction | null;
+  sample?: PolygonConversionSample | null;
+}
+
 export interface ClassResolutionPlan {
   revision: string;
   conflicts: ClassNameConflict[];
+  polygon_conversion?: PolygonConversion | null;
 }
 
 export interface ClassResolutionChoice {
   key: string;
-  action: ClassResolutionAction;
+  action: ClassResolutionAction | PolygonConversionAction;
 }
 
 export interface ClassResolutionRequest {
@@ -90,30 +110,9 @@ export interface DatasetListItem extends DatasetRow {
   source_datasets: DatasetListItem[];
 }
 
-export interface DatasetMergeInput {
-  name: string;
-  dataset_ids: number[];
-  purpose: "merge" | "train";
-}
-
-export interface DatasetClassExtractionInput {
-  name: string;
-  dataset_ids: number[];
-  class_ids: number[];
-}
-
-export interface DatasetMergeSourcesInput {
-  dataset_ids: number[];
-  purpose: "merge" | "train";
-}
-
-export interface DatasetMergeOverlap {
-  code: "dataset_merge_source_overlap";
-  merged_dataset: {
-    id: number;
-    name: string;
-    source_dataset_ids: number[];
-  };
+export interface UploadCommitResult {
+  datasets: DatasetRow[];
+  job_id: number | null;
 }
 
 export interface DatasetDetail extends DatasetRow {
@@ -588,78 +587,41 @@ function waitForNextJobPoll(): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, 500));
 }
 
-async function waitForMergedDataset(
-  queued: DatasetListItem,
-  workspaceId: number | null,
-): Promise<DatasetListItem> {
-  const jobId = queued.active_job?.job_id;
-  if (jobId === undefined) return queued;
+export function commitUploadDatasets(
+  ids: number[],
+  workspaceId?: number | null,
+  name?: string,
+): Promise<UploadCommitResult> {
+  // name is sent only when the upload has two or more bundles: the server joins them into one dataset.
+  const body = name === undefined ? { dataset_ids: ids } : { dataset_ids: ids, name };
+  return requestJson("/api/datasets/upload-commit", { ...jsonInit("POST", body), workspaceId });
+}
+
+export async function waitForUploadMerge(
+  result: UploadCommitResult,
+  workspaceId: number | null = captureWorkspaceId(),
+): Promise<void> {
+  if (result.job_id === null) return;
 
   while (true) {
-    const job = await getJob(jobId, workspaceId);
+    const job = await getJob(result.job_id, workspaceId);
+    if (job.state === "done") return;
     if (job.state === "failed") {
-      let detail = "데이터셋 병합 작업에 실패했습니다.";
+      let detail = "데이터셋을 하나로 합치지 못했습니다.";
       try {
-        const issues = await getAllIssues(queued.id, workspaceId);
+        const issues = await getAllIssues(result.datasets[0].id, workspaceId);
         detail = issues[0]?.detail || detail;
       } catch {
         // Preserve the terminal job failure when issue details are unavailable.
       }
-      throw new ApiError(500, detail);
-    }
-    if (job.state === "done") {
-      const completed = job.datasets.find((dataset) => dataset.id === queued.id);
-      if (!completed || completed.status !== "ready") {
-        throw new ApiError(500, "병합 결과 데이터셋을 확인할 수 없습니다.");
-      }
-      return {
-        ...queued,
-        name: completed.name,
-        status: completed.status,
-        image_count: completed.image_count,
-        annotation_count: completed.annotation_count,
-        class_count: completed.class_count,
-        active_job: null,
-      };
+      throw new ApiError(409, detail, { code: "upload_merge_failed" });
     }
     await waitForNextJobPoll();
   }
 }
 
-export function commitUploadDatasets(ids: number[], workspaceId?: number | null, forMerge = false): Promise<DatasetRow[]> {
-  return requestJson("/api/datasets/upload-commit", { ...jsonInit("POST", { dataset_ids: ids, for_merge: forMerge }), workspaceId });
-}
-
 export function discardUploadDatasets(ids: number[], workspaceId?: number | null, keepalive = false): Promise<void> {
   return requestJson("/api/datasets/upload-discard", { ...jsonInit("POST", { dataset_ids: ids }), workspaceId, keepalive });
-}
-
-export async function mergeDatasets(
-  input: DatasetMergeInput,
-  workspaceId: number | null = captureWorkspaceId(),
-): Promise<DatasetListItem> {
-  const queued = await requestJson<DatasetListItem>(
-    "/api/datasets/merge",
-    { ...jsonInit("POST", input), workspaceId },
-  );
-  return waitForMergedDataset(queued, workspaceId);
-}
-
-export function extractDatasetClasses(
-  input: DatasetClassExtractionInput,
-): Promise<DatasetRow> {
-  return requestJson<DatasetRow>("/api/datasets/extract", jsonInit("POST", input));
-}
-
-export function extendMergedDataset(
-  mergedDatasetId: number,
-  input: DatasetMergeSourcesInput,
-  workspaceId?: number | null,
-): Promise<DatasetListItem> {
-  return requestJson<DatasetListItem>(
-    `/api/datasets/${mergedDatasetId}/merge-sources`,
-    { ...jsonInit("POST", input), workspaceId },
-  );
 }
 
 export function getDataset(datasetId: number, workspaceId?: number | null): Promise<DatasetDetail> {
@@ -730,6 +692,11 @@ export function imageResourceUrl(imageId: number, kind: "file" | "thumb" = "file
 
 export function getJob(jobId: number, workspaceId?: number | null): Promise<Job> {
   return requestJson(`/api/jobs/${jobId}`, { workspaceId });
+}
+
+export function jobPolygonSamplePath(jobId: number, revision: string): string {
+  // revision 은 주소를 계획마다 다르게 해서 예전 미리보기가 캐시에서 나오지 않게 한다
+  return `/api/jobs/${jobId}/polygon-sample?revision=${revision.slice(0, 16)}`;
 }
 
 export function resolveJobClassConflicts(

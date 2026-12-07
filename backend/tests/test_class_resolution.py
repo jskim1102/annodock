@@ -19,6 +19,13 @@ from app.models import (
     ProjectClass,
     UploadJob,
 )
+from app.services.class_resolution import (
+    build_class_resolution_plan,
+    carried_resolutions,
+    polygon_action,
+    polygon_sample_objects,
+    validate_class_resolutions,
+)
 from app.services.collect import CollectedFile
 from app.services.ingest import (
     ClassResolutionRequired,
@@ -564,3 +571,189 @@ async def test_resolved_upload_draft_stays_hidden_until_commit(
         row["id"] == dataset_id
         for row in project_after.json()["datasets"]
     )
+
+
+# ── 박스 프로젝트에 올라온 다각형을 박스로 바꿀지 묻기 (2026-12-07 사용자) ──
+
+def _polygon_files(tmp_path: Path, *, class_names: str | None) -> list[CollectedFile]:
+    image = tmp_path / "worker.jpg"
+    PillowImage.new("RGB", (32, 24), (40, 80, 120)).save(image, "JPEG")
+    label = tmp_path / "worker.txt"
+    label.write_text("1 0.1 0.1 0.9 0.2 0.4 0.8\n", encoding="utf-8")
+    files = [
+        _collected(image, "images/train/worker.jpg", "image"),
+        _collected(label, "labels/train/worker.txt", "label"),
+    ]
+    if class_names is not None:
+        names = tmp_path / "obj.names"
+        names.write_text(class_names, encoding="utf-8")
+        files.insert(0, _collected(names, "obj.names", "classfile"))
+    return files
+
+
+async def _resume(app, job_id: int, files: list[CollectedFile]) -> None:
+    await ingest_collected(
+        app.state.settings,
+        app.state.session_factory,
+        job_id,
+        files,
+        require_class_resolution=True,
+    )
+
+
+async def test_polygon_question_is_asked_with_the_class_question_and_convert_applies_both(
+    client,
+    app,
+    tmp_path: Path,
+) -> None:
+    project_id, dataset_id, job_id, _ = await _project_dataset_job(client, app)
+    files = _polygon_files(tmp_path, class_names="person\norklift\n")
+
+    plan = await _pause_for_resolution(app, job_id, files)
+
+    assert [conflict["key"] for conflict in plan["conflicts"]] == ["class:1"]
+    polygon = plan["polygon_conversion"]
+    assert (polygon["key"], polygon["objects"], polygon["files"]) == ("polygon_conversion", 1, 1)
+    assert "decided" not in polygon
+    # 이 시험의 작업에는 업로드 원본 폴더가 없어 미리보기 그림은 못 만든다 — 윤곽은 그대로 준다
+    assert polygon["sample"] == {
+        "image_path": "images/train/worker.jpg",
+        "objects": [[[0.1, 0.1, 0.9, 0.2, 0.4, 0.8]]],
+        "has_image": False,
+    }
+    assert (await client.get(f"/api/jobs/{job_id}/polygon-sample")).status_code == 404
+
+    class_answer = {"key": "class:1", "action": "use_project"}
+    for resolutions, message in [
+        ([class_answer], "다각형 라벨을 박스로 변환할지 선택해 주세요."),
+        ([class_answer, {"key": "polygon_conversion", "action": "use_project"}], "다각형 변환 선택값이 올바르지 않습니다."),
+        ([class_answer, {"key": "polygon_conversion", "action": "convert"},
+          {"key": "polygon_conversion", "action": "skip"}], "다각형 변환 선택값이 올바르지 않습니다."),
+        ([{"key": "class:1", "action": "convert"}, {"key": "polygon_conversion", "action": "convert"}],
+         "클래스 명칭 선택값이 올바르지 않습니다."),
+    ]:
+        rejected = await client.post(
+            f"/api/jobs/{job_id}/class-resolution",
+            json={"revision": plan["revision"], "resolutions": resolutions},
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"] == message
+
+    accepted = await client.post(
+        f"/api/jobs/{job_id}/class-resolution",
+        json={"revision": plan["revision"], "resolutions": [
+            class_answer, {"key": "polygon_conversion", "action": "convert"},
+        ]},
+    )
+    assert accepted.status_code == 202, accepted.text
+    await _resume(app, job_id, files)
+
+    async with app.state.session_factory() as session:
+        annotation = await session.scalar(
+            select(Annotation).join(Image, Image.id == Annotation.image_id)
+            .where(Image.dataset_id == dataset_id)
+        )
+        job = await session.get(UploadJob, job_id)
+        project_class = await session.get(ProjectClass, (project_id, 1))
+        assert job is not None and job.state == "done"
+        assert job.class_resolution_plan is None and job.class_resolutions is None
+        assert annotation is not None and annotation.class_id == 1 and annotation.points is None
+        assert [annotation.cx, annotation.cy, annotation.w, annotation.h] == pytest.approx([.5, .45, .8, .7])
+        assert project_class is not None and project_class.name == "forklift"
+        assert await session.scalar(
+            select(func.count(ImportIssue.id)).where(ImportIssue.job_id == job_id)
+        ) == 0
+
+
+async def test_declined_conversion_drops_the_labels_and_their_class_question(
+    client,
+    app,
+    tmp_path: Path,
+) -> None:
+    """변환하지 않으면 그 라벨이 만든 클래스 질문도 사라진다 — 다시 묻지 않고, 프로젝트 클래스 이름도 바꾸지 않는다."""
+    project_id, dataset_id, job_id, _ = await _project_dataset_job(client, app)
+    files = _polygon_files(tmp_path, class_names=None)
+
+    plan = await _pause_for_resolution(app, job_id, files)
+    assert [(c["key"], c["project_name"], c["uploaded_name"]) for c in plan["conflicts"]] == [
+        ("class:1", "forklift", "1"),
+    ]
+    accepted = await client.post(
+        f"/api/jobs/{job_id}/class-resolution",
+        json={"revision": plan["revision"], "resolutions": [
+            {"key": "class:1", "action": "use_upload"},
+            {"key": "polygon_conversion", "action": "skip"},
+        ]},
+    )
+    assert accepted.status_code == 202, accepted.text
+    await _resume(app, job_id, files)
+
+    async with app.state.session_factory() as session:
+        job = await session.get(UploadJob, job_id)
+        assert job is not None and job.state == "done"
+        assert await session.scalar(
+            select(func.count(Image.id)).where(Image.dataset_id == dataset_id)
+        ) == 1
+        assert await session.scalar(
+            select(func.count(Annotation.id)).join(Image, Image.id == Annotation.image_id)
+            .where(Image.dataset_id == dataset_id)
+        ) == 0
+        names = {
+            row.class_id: row.name for row in (await session.scalars(
+                select(ProjectClass).where(ProjectClass.project_id == project_id)
+            )).all()
+        }
+        assert names == {0: "person", 1: "forklift"}
+        issues = (await session.scalars(
+            select(ImportIssue).where(ImportIssue.job_id == job_id)
+        )).all()
+        assert [issue.kind for issue in issues if issue.kind == "label_type_mismatch"] == ["label_type_mismatch"]
+        assert not [issue for issue in issues if issue.kind in ("class_conflict", "class_registered")]
+
+
+async def test_polygon_decision_helpers() -> None:
+    def plan(conflict_name: str = "orklift", decided=None, counts=None):
+        return build_class_resolution_plan(
+            dataset_id=1, project_id=1,
+            project_classes={0: "person", 1: "forklift"},
+            uploaded_classes={0: "person", 1: conflict_name},
+            class_sources={0: "obj.names", 1: "obj.names"},
+            polygon_counts={"a.txt": 2} if counts is None else counts,
+            polygon_decided=decided,
+        )
+
+    asked = plan()
+    class_only = plan(counts={})
+    assert "polygon_conversion" not in class_only
+    # 다각형이 없는 계획의 revision 은 예전 계산과 같다 (같은 입력 · polygon 인자 없음)
+    assert class_only["revision"] == build_class_resolution_plan(
+        dataset_id=1, project_id=1, project_classes={0: "person", 1: "forklift"},
+        uploaded_classes={0: "person", 1: "orklift"}, class_sources={0: "obj.names", 1: "obj.names"},
+    )["revision"]
+    assert asked["revision"] != class_only["revision"] != plan(decided="skip")["revision"]
+
+    answers = [{"key": "class:1", "action": "use_upload"}, {"key": "polygon_conversion", "action": "skip"}]
+    assert validate_class_resolutions(asked, answers) == {"class:1": "use_upload"}
+    assert polygon_action(asked, answers) == "skip"
+    assert polygon_action(asked, None) is None and polygon_action(class_only, answers) is None
+    assert polygon_action(plan(decided="convert"), [answers[0]]) == "convert"
+    with pytest.raises(ValueError):   # 이미 정한 계획에는 다각형 답을 다시 받지 않는다
+        validate_class_resolutions(plan(decided="skip"), answers)
+    assert validate_class_resolutions(plan(decided="skip"), [answers[0]]) == {"class:1": "use_upload"}
+
+    # 결정 뒤 다시 세운 계획으로 답을 옮긴다 — 같은 다각형 · 같은 질문일 때만
+    assert carried_resolutions(plan(decided="skip"), asked, answers) == [answers[0]]
+    no_conflicts = build_class_resolution_plan(
+        dataset_id=1, project_id=1, project_classes={0: "person", 1: "forklift"},
+        uploaded_classes={}, class_sources={}, polygon_counts={"a.txt": 2}, polygon_decided="skip",
+    )
+    assert carried_resolutions(no_conflicts, asked, answers) == []
+    assert carried_resolutions(plan("other", decided="skip"), asked, answers) is None
+    assert carried_resolutions(plan(decided="skip", counts={"a.txt": 3}), asked, answers) is None
+    assert carried_resolutions(plan(), asked, answers) is None
+    assert carried_resolutions(plan(decided="skip"), asked, None) is None
+
+    # 미리보기 윤곽은 객체 30개 · 꼭짓점 200개로 줄인다
+    ring = tuple(value for index in range(1000) for value in (index / 1000, 0.5))
+    sample = polygon_sample_objects([(ring,)] * 40)
+    assert len(sample) == 30 and len(sample[0][0]) == 400 and sample[0][0][:2] == [0.0, 0.5]

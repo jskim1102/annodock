@@ -86,10 +86,12 @@ const eventAllowed = (type) => {
   return window.dispatchEvent(event);
 };
 
-async function finishedPage(t, { extend = false, overrides = {} } = {}) {
+const reserved = { datasets: [{ id: 20, name: "합본", status: "pending" }], job_id: 55 };
+
+async function finishedPage(t, { role = "owner", names = ["a.zip", "b.zip"], overrides = {} } = {}) {
   let nextId = 10;
   const result = id => ({ id, name: String(id), status: "ready", image_count: 1, annotation_count: 2, class_count: 1 });
-  const view = await harness(t, "UploadPage", "owner", {}, {
+  const view = await harness(t, "UploadPage", role, {}, {
     createDatasetForUpload: () => result(++nextId),
     withUploadBatchRestart: (_id, run) => run(),
     beginUploadBatch: id => ({ knownJobId: id }),
@@ -97,25 +99,26 @@ async function finishedPage(t, { extend = false, overrides = {} } = {}) {
     getAllIssues: () => [],
     clearUploadDatasetTarget: () => {}, clearUploadBatchResume: () => {},
     invalidateStorageQuotaCache: () => {}, rememberUploadDatasetTarget: () => {},
-    commitUploadDatasets: () => [result(11), result(12), result(13)],
-    mergeDatasets: () => result(20), extendMergedDataset: () => result(21),
+    commitUploadDatasets: () => reserved, waitForUploadMerge: () => {},
     discardUploadDatasets: () => {},
     ...overrides,
   });
-  if (extend) view.find(n => n.type === "input" && n.props.type === "radio" && n.props.value).props.onChange();
   view.find(n => n.type === "input" && n.props.type === "file").props.onChange({
-    target: { files: [new File(["a"], "a.zip"), new File(["b"], "b.zip")] },
+    target: { files: names.map(name => new File([name], name)) },
   });
   await view.flush();
-  view.find(n => n.props.id === "dataset-name").props.onChange({ target: { value: "합본" } });
-  view.button("업로드 시작").props.onClick();
-  await view.flush();
+  // 묶음이 하나면 이름이 저절로 채워져 바로 올라간다
+  if (names.length > 1) {
+    view.find(n => n.props.id === "dataset-name").props.onChange({ target: { value: "합본" } });
+    view.button("업로드 시작").props.onClick();
+    await view.flush();
+  }
   assert.ok(view.button("업로드 완료"));
   return view;
 }
 
 const finishingCalls = view => view.context.calls.filter(([name]) =>
-  ["commitUploadDatasets", "mergeDatasets", "extendMergedDataset", "discardUploadDatasets"].includes(name));
+  ["commitUploadDatasets", "waitForUploadMerge", "discardUploadDatasets"].includes(name));
 
 test("reselecting files replaces a discarded saved target and resumes a surviving target", async t => {
   const saved = [41, 42];
@@ -130,26 +133,46 @@ test("reselecting files replaces a discarded saved target and resumes a survivin
   assert.equal(view.context.calls.filter(([name]) => name === "createDatasetForUpload").length, 1);
   view.button("업로드 완료").props.onClick();
   await view.flush();
-  assert.deepEqual(finishingCalls(view)[0], ["commitUploadDatasets", [11, 42], 71, true]);
+  assert.deepEqual(finishingCalls(view)[0], ["commitUploadDatasets", [11, 42], 71, "합본"]);
 });
 
-for (const extend of [false, true]) {
-  test(`completion publishes every target before ${extend ? "extending" : "merging"}`, async t => {
-    const view = await finishedPage(t, { extend });
+for (const role of ["owner", "editor"]) {
+  test(`${role}: several bundles are committed once under the typed name and leave after the merge job`, async t => {
+    let finishMerge;
+    const view = await finishedPage(t, { role, overrides: {
+      waitForUploadMerge: () => new Promise(resolve => { finishMerge = resolve; }),
+    } });
     assert.deepEqual(finishingCalls(view), []);
     assert.equal(view.context.calls.some(([n]) => n === "getDataset" || n === "clearUploadDatasetTarget"), false);
     view.button("업로드 완료").props.onClick();
     await view.flush();
-    const [commit, merge] = finishingCalls(view);
-    assert.deepEqual(commit, ["commitUploadDatasets", [11, 12], 71, true]);
-    assert.equal(merge[0], extend ? "extendMergedDataset" : "mergeDatasets");
-    assert.deepEqual(merge.at(-2).dataset_ids, [11, 12, 13]);
+    assert.deepEqual(finishingCalls(view), [
+      ["commitUploadDatasets", [11, 12], 71, "합본"], ["waitForUploadMerge", reserved, 71],
+    ]);
+    // 합치는 동안에는 떠나지 않고, 탭을 닫아도 초안을 지우지 않는다
+    assert.deepEqual(view.context.navigated, []);
+    assert.match(view.text(), /2개 항목을 데이터셋 하나로 합치는 중/);
+    eventAllowed("pagehide");
+    assert.equal(finishingCalls(view).length, 2);
+    finishMerge();
+    await view.flush();
     assert.deepEqual(view.context.navigated, ["/projects"]);
     assert.equal(eventAllowed("beforeunload"), true);
     eventAllowed("pagehide");
     assert.equal(finishingCalls(view).length, 2);
   });
 }
+
+test("one bundle is committed without a name and waits for no merge job", async t => {
+  const view = await finishedPage(t, { names: ["a.zip"], overrides: {
+    commitUploadDatasets: () => ({ datasets: [{ id: 11 }], job_id: null }),
+    waitForUploadMerge: () => assert.fail("a single bundle has no merge job"),
+  } });
+  view.button("업로드 완료").props.onClick();
+  await view.flush();
+  assert.deepEqual(finishingCalls(view), [["commitUploadDatasets", [11], 71, undefined]]);
+  assert.deepEqual(view.context.navigated, ["/projects"]);
+});
 
 test("pagehide preserves drafts during commit and discards them after a failed commit", async t => {
   let rejectCommit;
@@ -158,21 +181,24 @@ test("pagehide preserves drafts during commit and discards them after a failed c
   } });
   view.button("업로드 완료").props.onClick();
   eventAllowed("pagehide");
-  assert.deepEqual(finishingCalls(view), [["commitUploadDatasets", [11, 12], 71, true]]);
+  assert.deepEqual(finishingCalls(view), [["commitUploadDatasets", [11, 12], 71, "합본"]]);
   assert.equal(view.context.calls.some(([name]) => name === "clearUploadDatasetTarget"), false);
   rejectCommit(Error("commit failed"));
   await view.flush();
   eventAllowed("pagehide");
   assert.deepEqual(finishingCalls(view), [
-    ["commitUploadDatasets", [11, 12], 71, true], ["discardUploadDatasets", [11, 12], 71, true],
+    ["commitUploadDatasets", [11, 12], 71, "합본"], ["discardUploadDatasets", [11, 12], 71, true],
   ]);
 });
 
-test("a failed commit retries, and after publication only the failed merge retries", async t => {
-  let rejectCommit, commits = 0, merges = 0;
+test("a lost poll waits for the same merge job again, and a failed merge job is reserved again", async t => {
+  let rejectCommit, commits = 0, waits = 0;
   const view = await finishedPage(t, { overrides: {
-    commitUploadDatasets: () => ++commits === 1 ? new Promise((_, reject) => { rejectCommit = reject; }) : [{ id: 11 }, { id: 12 }],
-    mergeDatasets: () => { if (++merges === 1) throw Error("merge failed"); return { image_count: 2, annotation_count: 4, class_count: 1 }; },
+    commitUploadDatasets: () => ++commits === 1 ? new Promise((_, reject) => { rejectCommit = reject; }) : reserved,
+    waitForUploadMerge: () => {
+      if (++waits === 1) throw new TypeError("network lost");
+      if (waits === 2) throw new ApiError(409, "merge failed", { code: "upload_merge_failed" });
+    },
   } });
   const click = () => view.button("업로드 완료").props.onClick();
   click();
@@ -186,14 +212,21 @@ test("a failed commit retries, and after publication only the failed merge retri
   assert.deepEqual(view.context.navigated, []);
   click();
   await view.flush();
+  assert.match(view.text(), /network lost/);
+  assert.equal(commits, 2);
+  // 작업이 아직 돌 수 있다 — 다시 예약하지 않고 같은 작업을 기다린다
+  click();
+  await view.flush();
   assert.match(view.text(), /merge failed/);
-  assert.equal(eventAllowed("beforeunload"), true);
-  assert.equal(eventAllowed("annodock:before-navigate"), true);
+  assert.equal(commits, 2);
+  assert.equal(waits, 2);
+  // 합치기가 끝나지 않았으므로 아직 초안이다 — 떠나면 지워진다고 묻는다
+  assert.equal(eventAllowed("beforeunload"), false);
   assert.deepEqual(view.context.navigated, []);
   click();
   await view.flush();
-  assert.equal(commits, 2);
-  assert.equal(merges, 2);
+  assert.equal(commits, 3);
+  assert.equal(waits, 3);
   assert.deepEqual(view.context.navigated, ["/projects"]);
 });
 
@@ -212,21 +245,19 @@ for (const closeTab of [false, true]) {
   });
 }
 
-test("a split over the merge limit only publishes after choosing to skip the merge", async t => {
+test("a split over the 200 dataset limit shows the error and offers no way to publish the bundles separately", async t => {
   const view = await finishedPage(t, { overrides: {
-    commitUploadDatasets: (_ids, _workspace, forMerge) => {
-      if (forMerge) throw new ApiError(409, "분할 후 데이터셋이 201개입니다.", {code: "too_many_merge_sources"});
-      return [{ id: 11 }, { id: 12 }];
+    commitUploadDatasets: () => {
+      throw new ApiError(409, "분할 후 데이터셋이 201개입니다.", {code: "too_many_merge_sources"});
     },
   } });
   view.button("업로드 완료").props.onClick();
   await view.flush();
   assert.deepEqual(view.context.navigated, []);
-  view.button("병합 없이 업로드 완료").props.onClick();
-  await view.flush();
-  assert.deepEqual(finishingCalls(view).map(call => [call[0], call[3]]),
-    [["commitUploadDatasets", true], ["commitUploadDatasets", false]]);
-  assert.deepEqual(view.context.navigated, ["/projects"]);
+  assert.match(view.text(), /분할 후 데이터셋이 201개입니다\./);
+  assert.equal(view.button("병합 없이 업로드 완료"), undefined);
+  assert.doesNotMatch(uploadPage, /병합 없이|mergeLimitReached/);
+  assert.equal(eventAllowed("beforeunload"), false);
 });
 
 // 라벨 없이 이미지만 올린 결과

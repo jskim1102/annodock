@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -13,7 +14,16 @@ from app.auth.jwks import JWKSVerificationError, JWKSVerifier
 from app.deps import CurrentUser
 
 
-def _is_protected_api_path(path: str) -> bool:
+# The market catalog is readable without login: only these four GET paths.
+# Anything else added under /api/market stays protected by default.
+_PUBLIC_MARKET_READ = re.compile(
+    r"/api/(?:labeling-)?market/listings(?:/[0-9]+/preview/[0-9]+)?"
+)
+
+
+def _is_protected_api_path(path: str, method: str) -> bool:
+    if method == "GET" and _PUBLIC_MARKET_READ.fullmatch(path):
+        return False
     is_api_path = path == "/api" or path.startswith("/api/")
     return is_api_path and path != "/api/health"
 
@@ -38,7 +48,7 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        if not _is_protected_api_path(request.url.path):
+        if not _is_protected_api_path(request.url.path, request.method):
             return await call_next(request)
 
         authorization = request.headers.get("Authorization")

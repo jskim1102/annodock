@@ -370,7 +370,7 @@ test("the one upload button picks when nothing is selected and otherwise starts,
   assert.notEqual(buttonStart, -1);
   assert.notEqual(buttonEnd, -1);
   // 끝나기 전에는 버튼 하나. 끝난 뒤에는 "업로드 완료" 와, 이미지만 올린 관리자에게 그 왼쪽의 "클래스 설정"
-  assert.match(uploadPage.slice(actionsStart, buttonStart), /\{done \? \(\s*<>[\s\S]*?\{canManage && stats\.annotations === 0 \? \(\s*<button className="btn btn-secondary"[^\n]*>클래스 설정<\/button>\s*\) : null\}\s*[\s\S]*?<button className="btn btn-primary".*?>\{mergeLimitReached \? "병합 없이 업로드 완료" : "업로드 완료"\}<\/button>\s*<\/>\s*\) : \(/);
+  assert.match(uploadPage.slice(actionsStart, buttonStart), /\{done \? \(\s*<>[\s\S]*?\{canManage && stats\.annotations === 0 \? \(\s*<button className="btn btn-secondary"[^\n]*>클래스 설정<\/button>\s*\) : null\}\s*[\s\S]*?<button className="btn btn-primary".*?>업로드 완료<\/button>\s*<\/>\s*\) : \(/);
   assert.equal(uploadPage.slice(actionsStart, actionsEnd).match(/className="btn /g).length, 3);
 
   const uploadStartButton = uploadPage.slice(buttonStart, buttonEnd);
@@ -434,8 +434,12 @@ test("the upload page chooses grouping automatically and uploads each source seq
   assert.match(uploadPage, /aria-invalid=\{datasetNameMissing\}/);
   assert.match(uploadPage, /aria-describedby="dataset-name-hint"/);
   assert.match(uploadPage, /datasetNameMissing \? "error-text" : "hint"/);
-  assert.match(uploadPage, /병합 데이터셋 이름을 입력해야 업로드를 시작할 수 있습니다\./);
-  assert.match(uploadPage, /개 항목을 각각 업로드한 뒤 이 이름으로 자동 병합합니다/);
+  assert.match(uploadPage, /"데이터셋 이름을 입력해야 업로드를 시작할 수 있습니다\."/);
+  assert.match(uploadPage, /개 항목을 데이터셋 하나로 올립니다\./);
+  assert.match(uploadPage, /placeholder="데이터셋 이름 입력"/);
+  assert.match(uploadPage, /한 번에 올릴 수 있는 항목은 최대 200개입니다\./);
+  assert.equal(uploadPage.match(/한 번에 올릴 수 있는 폴더·ZIP은 최대 200개입니다\./g).length, 2);
+  assert.doesNotMatch(uploadPage, /병합|각각 데이터셋으로 업로드/);
   assert.match(uploadPage, /for \(const unit of uploadPlan\)/);
   assert.match(uploadPage, /createDatasetForUpload\(candidateName, project\.id, workspaceId\)/);
   assert.match(uploadPage, /reason instanceof ApiError && reason\.status === 409/);
@@ -461,43 +465,27 @@ test("the upload page chooses grouping automatically and uploads each source seq
     /collectDroppedSources\(event\.dataTransfer, setCollectionProgress\)/,
   );
   assert.match(uploadPage, /disabled=\{busy \|\| collecting \|\| hasUploadTargets/);
-  assert.match(uploadPage, /개 데이터셋은 완료되었습니다\./);
+  assert.match(uploadPage, /개 항목은 완료되었습니다\./);
   assert.match(uploadPage, /개 전송 배치는 서버에 보존되었습니다\. 재시도하면 이어서 진행합니다\./);
   assert.match(uploadPage, /summaryScope: String\(targetId\)/);
   assert.match(uploadPage, /detail\.status !== "ready"/);
   assert.match(uploadPage, /uploadPlan\.length > 200/);
-  assert.match(uploadPage, /const merged = await mergeDatasets\(\{/);
-  assert.match(uploadPage, /dataset_ids: completed\.map\(\(dataset\) => dataset\.id\)/);
-  assert.match(
-    uploadPage,
-    /const merged = await mergeDatasets\(\{[\s\S]*?purpose:\s*"merge"/,
-  );
-  assert.match(uploadPage, /setStats\(\{[\s\S]*images: merged\.image_count,[\s\S]*annotations: merged\.annotation_count,[\s\S]*classes: merged\.class_count/);
+  // 묶음이 둘 이상이면 이름을 실어 한 번만 공개를 부르고, 서버의 합치기 작업을 기다린다
+  assert.match(uploadPage, /const name = uploadPlan\.length > 1 \? datasetName\.trim\(\) : undefined;/);
+  assert.match(uploadPage, /mergeJobRef\.current \?\? await commitUploadDatasets\(Object\.values\(targetsRef\.current\), workspaceId, name\)/);
+  assert.match(uploadPage, /await waitForUploadMerge\(reserved, workspaceId\);/);
+  assert.match(uploadPage, /await waitForUploadMerge[\s\S]*?committedRef\.current = reserved\.datasets;[\s\S]*?navigateWithinApp\(appHref\("\/projects"\)\)/);
+  assert.doesNotMatch(uploadPage, /mergeDatasets|extendMergedDataset|forMerge|for_merge/);
+  assert.match(apiClient, /const body = name === undefined \? \{ dataset_ids: ids \} : \{ dataset_ids: ids, name \};/);
+  assert.doesNotMatch(apiClient, /for_merge/);
   assert.doesNotMatch(appCss, /\.upload-mode-options/);
   assert.doesNotMatch(appCss, /\.upload-mode-option:has\(input:checked\)/);
 });
 
-test("uploads can append to one of the project's ready merged datasets", () => {
-  assert.match(apiClient, /export function extendMergedDataset/);
-  assert.match(uploadPage, /project\?\.datasets\.filter\([\s\S]*?dataset\.is_merged[\s\S]*?dataset\.status === "ready"/);
-  assert.match(uploadPage, /const \[mergeIntoDatasetId, setMergeIntoDatasetId\] = useState<number \| null>\(null\)/);
-  assert.match(uploadPage, /<fieldset[\s\S]*?className="upload-merge-target-fieldset"/);
-  assert.match(uploadPage, /name="upload-merge-target"/);
-  assert.match(uploadPage, /새 데이터셋으로 추가/);
-  assert.match(uploadPage, /mergedUploadTargets\.map\(\(dataset\) =>/);
-  assert.match(uploadPage, /checked=\{mergeIntoDatasetId === dataset\.id\}/);
-  assert.match(uploadPage, /disabled=\{busy \|\| hasUploadTargets \|\| pendingClassResolution !== null\}/);
-  assert.match(uploadPage, /const selectedMergedDataset = mergedUploadTargets\.find/);
-  assert.match(uploadPage, /const merged = await extendMergedDataset\(selectedMergedDataset\.id, \{/);
-  assert.match(uploadPage, /dataset_ids: completed\.map\(\(dataset\) => dataset\.id\)/);
-  assert.match(
-    uploadPage,
-    /const merged = await extendMergedDataset\(selectedMergedDataset\.id, \{[\s\S]*?purpose:\s*"merge"/,
-  );
-  assert.match(uploadPage, /기존 병합 데이터셋에 포함 완료/);
-  assert.match(uploadPage, /\$\{selectedMergedDataset\.name\}에 포함합니다\./);
-  assert.match(appCss, /\.upload-merge-target-fieldset\s*\{/);
-  assert.match(appCss, /\.upload-merge-target-option:has\(input:checked\)/);
+test("the upload page offers no existing merged dataset to append to", () => {
+  assert.doesNotMatch(uploadPage, /upload-merge-target|mergeIntoDatasetId|mergedUploadTargets|selectedMergedDataset/);
+  assert.doesNotMatch(uploadPage, /type="radio"/);
+  assert.doesNotMatch(appCss, /upload-merge-target/);
 });
 
 test("upload-created datasets request a hidden draft", () => {

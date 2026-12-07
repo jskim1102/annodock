@@ -29,12 +29,6 @@ from app.models import (
     ProjectClass,
     UploadJob,
 )
-from app.services.dataset_extract import (
-    DatasetExtractConflict,
-    DatasetExtractNotFound,
-    DatasetExtractQuotaExceeded,
-    extract_dataset_snapshot,
-)
 from app.services.dataset_merge import (
     DatasetMergeConflict,
     DatasetMergeNotFound,
@@ -44,7 +38,7 @@ from app.services.dataset_merge import (
 from app.services.jobs import enqueue_dataset_merge_job
 from app.services.dataset_deletion import delete_locked_datasets
 from app.services.storage import create_dataset_storage, storage_relative_path
-from app.services.upload_drafts import MAX_MERGE_SOURCES, commit_uploads, discard_uploads
+from app.services.upload_drafts import MAX_MERGE_SOURCES, commit_uploads, discard_uploads, reserve_upload_merge
 
 
 router = APIRouter(prefix="/api/datasets", tags=["datasets"])
@@ -176,7 +170,18 @@ class UploadDatasetIds(BaseModel):
 
 
 class UploadCommitRequest(UploadDatasetIds):
-    for_merge: bool = False
+    # Sent only when the upload has two or more bundles: they become one dataset of this name.
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value: str | None) -> str | None:
+        return None if value is None else DatasetName.normalize_name(value)
+
+
+class UploadCommitResult(BaseModel):
+    datasets: list[DatasetRow]
+    job_id: int | None
 
 
 class DatasetMergeSourcesRequest(UploadDatasetIds):
@@ -189,30 +194,6 @@ class DatasetMergeSourcesRequest(UploadDatasetIds):
             raise ValueError("dataset ids must be positive")
         if len(set(value)) != len(value):
             raise ValueError("dataset ids must be unique")
-        return value
-
-class DatasetExtractRequest(DatasetName):
-    model_config = ConfigDict(extra="forbid")
-
-    dataset_ids: list[int] = Field(min_length=1, max_length=200)
-    class_ids: list[int] = Field(min_length=1, max_length=200)
-
-    @field_validator("dataset_ids")
-    @classmethod
-    def validate_dataset_ids(cls, value: list[int]) -> list[int]:
-        if any(dataset_id <= 0 for dataset_id in value):
-            raise ValueError("dataset ids must be positive")
-        if len(set(value)) != len(value):
-            raise ValueError("dataset ids must be unique")
-        return value
-
-    @field_validator("class_ids")
-    @classmethod
-    def validate_class_ids(cls, value: list[int]) -> list[int]:
-        if any(class_id < 0 for class_id in value):
-            raise ValueError("class ids must be non-negative")
-        if len(set(value)) != len(value):
-            raise ValueError("class ids must be unique")
         return value
 
 
@@ -468,11 +449,24 @@ async def list_datasets(
     )
 
 
-@router.post("/upload-commit", response_model=list[DatasetRow])
+@router.post("/upload-commit", response_model=UploadCommitResult)
 async def commit_dataset_uploads(
-    body: UploadCommitRequest, session: Session, current_workspace: EditorWorkspaceDep, current_user: CurrentUserDep,
+    body: UploadCommitRequest, request: Request, session: Session, current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
 ):
-    return await commit_uploads(session, current_workspace.id, current_user.id, body.dataset_ids, for_merge=body.for_merge)
+    if body.name is None:
+        datasets = await commit_uploads(session, current_workspace.id, current_user.id, body.dataset_ids)
+        return {"datasets": datasets, "job_id": None}
+    try:
+        target, job = await reserve_upload_merge(
+            session, request.app.state.settings.storage_dir, current_workspace.id, current_user.id,
+            body.dataset_ids, body.name,
+        )
+    except IntegrityError as error:
+        raise _duplicate_name() from error
+    if job.state == "queued" and request.app.state.auto_start_jobs:
+        enqueue_dataset_merge_job(request.app, job.id)
+    return {"datasets": [target], "job_id": job.id}
 
 
 @router.post("/upload-discard", status_code=204)
@@ -527,33 +521,6 @@ async def create_merged_dataset(
         active_job=_active_job(result.job),
         source_datasets=[_source_row(source, None) for source in result.sources],
     )
-
-
-@router.post("/extract", status_code=201, response_model=DatasetRow)
-async def create_extracted_dataset(
-    body: DatasetExtractRequest,
-    request: Request,
-    session: Session,
-    current_workspace: AdminWorkspaceDep,
-) -> Dataset:
-    try:
-        result = await extract_dataset_snapshot(
-            request.app.state.settings,
-            session,
-            name=body.name,
-            dataset_ids=body.dataset_ids,
-            class_ids=body.class_ids,
-            workspace_id=current_workspace.id,
-        )
-    except DatasetExtractNotFound as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
-    except DatasetExtractConflict as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    except DatasetExtractQuotaExceeded as error:
-        raise HTTPException(status_code=413, detail=str(error)) from error
-    except IntegrityError as error:
-        raise _duplicate_name() from error
-    return result.dataset
 
 
 @router.post(

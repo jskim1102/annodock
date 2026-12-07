@@ -16,6 +16,10 @@ from app.services.quota import path_tree_bytes
 from app.services.labels import yolo_line
 
 
+# Files are named by run_images.id: "<id>" (inference input) and "<id>.thumb".
+INFERENCE_ARCHIVE = "inference-images"
+
+
 def _safe_segment(value: str, *, field: str) -> str:
     if (
         not value
@@ -82,8 +86,14 @@ def build_run_directory(
     class_names: Mapping[int, str],
     *,
     split_mode: str,
+    archive_ids: Mapping[int, int] | None = None,
 ) -> Path:
-    """Create hardlinked images, regenerated labels, and data.yaml."""
+    """Create hardlinked images, regenerated labels, and data.yaml.
+
+    ``archive_ids`` maps image id to run_images id. Those images (and their
+    thumbnails) are also linked into ``workdir/inference-images`` so the
+    result viewer keeps working after the datasets are deleted.
+    """
     # Dataset class IDs follow the project-wide catalog and may be sparse
     # after selected-class extraction. Ultralytics files require dense IDs.
     source_class_ids = sorted(class_names)
@@ -128,6 +138,15 @@ def build_run_directory(
                 _label_text(image.annotations, class_id_remap),
                 encoding="utf-8",
             )
+
+    if archive_ids is not None:
+        archive = workdir / INFERENCE_ARCHIVE
+        _mkdir(archive)
+        for image in assignments.get("test" if split_mode == "3way" else "valid", ()):
+            run_image_id = archive_ids[image.id]
+            _link_or_copy(image.file_path, archive / str(run_image_id))
+            if image.thumb_path is not None and image.thumb_path.is_file():
+                _link_or_copy(image.thumb_path, archive / f"{run_image_id}.thumb")
 
     payload: dict[str, object] = {
         "path": str(workdir.resolve()),

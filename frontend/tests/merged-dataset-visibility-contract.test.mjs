@@ -83,15 +83,6 @@ test("source details use a semantic nested table with selection, dataset, image,
   assert.doesNotMatch(projectsPage, /dataset\.source_datasets\.map\(\(source\)[\s\S]*?<li key=\{source\.id\}>/);
 });
 
-test("merged datasets can be extended or consolidated from the merge dialog", () => {
-  assert.match(projectsPage, /datasets\.filter\(\(dataset\) => dataset\.is_merged\)/);
-  assert.match(projectsPage, /extendMergedDataset/);
-  assert.doesNotMatch(
-    projectsPage,
-    /병합 데이터셋은 다른 데이터셋과 다시 합칠 수 없습니다/,
-  );
-});
-
 test("merged source details avoid decorative timelines and dots", () => {
   const combined = projectsPage + appCss;
   assert.doesNotMatch(combined, /merged-source-(?:timeline|marker|dot)/);

@@ -71,6 +71,12 @@ def assembled_upload_path(settings: Settings, upload_id: int) -> Path:
     return upload_directory(settings, upload_id) / "source"
 
 
+def polygon_sample_path(settings: Settings, upload_id: int) -> Path:
+    """Preview shown with the polygon-to-box question; removed with the upload directory."""
+
+    return upload_directory(settings, upload_id) / "polygon-sample.jpg"
+
+
 def upload_file_key(filename: str) -> str:
     """Return the stable identity used for idempotent manifest session pages."""
 

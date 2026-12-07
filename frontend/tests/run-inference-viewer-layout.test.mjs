@@ -59,3 +59,8 @@ test("the inference stage and thumbnails match the full-width viewer hierarchy",
   assert.match(thumbRule, /min-width:\s*96px/);
   assert.match(thumbRule, /opacity:\s*\.5/);
 });
+
+test("inference thumbnails come from the run, not from the dataset that may be deleted", () => {
+  assert.match(runDetailPage, /<AuthenticatedImage resourcePath=\{runInferenceThumbUrl\(runId, item\.id\)\} alt="" \/>/);
+  assert.doesNotMatch(runDetailPage, /imageResourceUrl|item\.image_id/);
+});

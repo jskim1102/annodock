@@ -177,7 +177,7 @@ async def test_inference_images_uses_run_split_and_cursor_pagination(
         for item in first.json()["items"]
     )
     cursor = first.json()["next_cursor"]
-    assert cursor == rows["valid"][1][1]
+    assert cursor == rows["valid"][1][0]
 
     second = await client.get(
         f"/api/runs/{run_id}/inference-images?limit=2&cursor={cursor}"
@@ -186,7 +186,7 @@ async def test_inference_images_uses_run_split_and_cursor_pagination(
         row[0] for row in rows["valid"][2:4]
     ]
     assert second.json()["total"] is None
-    assert second.json()["next_cursor"] == rows["valid"][3][1]
+    assert second.json()["next_cursor"] == rows["valid"][3][0]
 
     final = await client.get(
         f"/api/runs/{run_id}/inference-images?limit=2&cursor={second.json()['next_cursor']}"
@@ -328,3 +328,69 @@ async def test_render_prediction_file_caches_cpu_model_and_returns_png(
         assert rendered.format == "PNG"
         assert rendered.getpixel((4, 5)) == (255, 0, 0)
     assert second == first
+
+
+@pytest.mark.parametrize("archived", [True, False])
+async def test_result_viewer_after_the_dataset_is_deleted(
+    client,
+    app,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    archived: bool,
+) -> None:
+    """(다) 학습 기록에 보관한 이미지는 데이터셋이 없어져도 보인다. 보관이 없는 옛 기록은 옛 방식 그대로."""
+    run_id, rows, best_path = await _persist_run_with_images(
+        app,
+        tmp_path,
+        split_mode="2way",
+        splits=("train", "valid", "valid", "valid"),
+    )
+    valid_ids = [row[0] for row in rows["valid"]]
+    selected_id, _image_id, source = rows["valid"][0]
+    archive = best_path.parent / "inference-images"
+    if archived:
+        archive.mkdir()
+        for run_image_id in valid_ids:
+            (archive / str(run_image_id)).write_bytes(_png_bytes())
+            (archive / f"{run_image_id}.thumb").write_bytes(b"kept-thumb")
+    observed: list[Path] = []
+
+    def fake_render(_model_path: Path, image_path: Path, _imgsz: int) -> bytes:
+        observed.append(image_path)
+        return b"rendered-png"
+
+    monkeypatch.setattr("app.routers.runs.render_prediction_file", fake_render)
+    listing = f"/api/runs/{run_id}/inference-images"
+    one = f"{listing}/{selected_id}"
+
+    # 데이터셋이 있을 때: 둘 다 되고, 보관이 있으면 보관 파일을 쓴다.
+    assert (await client.get(listing)).json()["total"] == 3
+    assert (await client.post(one)).status_code == 200
+    assert observed[-1] == (archive / str(selected_id) if archived else source.resolve())
+    thumb = await client.get(f"{one}/thumb")
+    assert thumb.status_code == 200 and thumb.headers["content-type"] == "image/jpeg"
+    assert thumb.content == (b"kept-thumb" if archived else _png_bytes())
+    assert (await client.get(f"{listing}/{rows['train'][0][0]}/thumb")).status_code == 404
+
+    async with app.state.session_factory() as session:
+        run = await session.get(TrainingRun, run_id)
+        dataset_id = run.dataset_id
+    assert (await client.delete(f"/api/datasets/{dataset_id}")).status_code == 204
+    assert not source.exists()
+
+    page = (await client.get(f"{listing}?limit=2")).json()
+    after = await client.post(one)
+    thumb = await client.get(f"{one}/thumb")
+    if archived:
+        assert page["total"] == 3 and page["next_cursor"] == valid_ids[1]
+        assert page["items"] == [
+            {"id": run_image_id, "image_id": None, "filename": f"image-{index:04d}.png"}
+            for index, run_image_id in zip((2, 3), valid_ids[:2])
+        ]
+        assert after.status_code == 200 and observed[-1] == archive / str(selected_id)
+        assert thumb.status_code == 200 and thumb.content == b"kept-thumb"
+    else:
+        assert page["total"] == 0 and page["items"] == []
+        assert after.status_code == 410
+        assert after.json()["detail"] == "원본 데이터셋 이미지가 삭제되었습니다."
+        assert thumb.status_code == 404

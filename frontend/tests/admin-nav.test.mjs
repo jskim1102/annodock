@@ -496,7 +496,7 @@ for (const [name, options] of [
   test(`${name} preserves the normal sidebar and brand`, async (t) => {
     const h = await harness(t, { shell: true, ...options });
     await h.settle();
-    assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/market", "/labeling-market"]);
+    assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members"]);
     assert.equal(brandHref(h), "/projects");
   });
   test(`${name} keeps the authenticated root on projects`, async (t) => {
@@ -518,7 +518,7 @@ test("the unauthenticated root stays on login without an admin probe", async (t)
 test("an unauthenticated shell never adopts an admin menu", async (t) => {
   const h = await harness(t, { shell: true, session: anonymous, granted: true });
   await h.settle();
-  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/market", "/labeling-market"]);
+  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members"]);
   assert.equal(brandHref(h), "/projects");
 });
 
@@ -581,7 +581,7 @@ test("switching accounts clears the admin sidebar while the new verdict is pendi
   assert.equal(brandHref(h), "/projects");
   next.resolve(false);
   await h.settle();
-  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/market", "/labeling-market"]);
+  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members"]);
 });
 
 test("valid tokens can confirm admin navigation without profile metadata", async (t) => {
@@ -609,7 +609,7 @@ test("a rotating token keeps the same user’s menu until the new server verdict
   assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market"]);
   refreshed.resolve(false);
   await h.settle();
-  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/market", "/labeling-market"]);
+  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members"]);
   assert.equal(h.probeCalls.length, 2);
 });
 
@@ -825,7 +825,7 @@ for (const admin of [false, true]) {
     assert.equal(pageName(h), admin ? "AdminMarketPage" : "RunsPage");
     assert.equal(elements(h.firstPaint, node => node.props?.className === "sidebar-brand")[0].props.href,
       admin ? "/admin?ws=1" : "/projects?ws=1");
-    assert.equal(sidebarLinks({tree: h.firstPaint}).length, admin ? 2 : 5);
+    assert.equal(sidebarLinks({tree: h.firstPaint}).length, admin ? 2 : 3);
     assert.ok(elements(h.firstPaint, node => node.props?.children === "10 / 1024").length);
     await h.settle();
     assert.deepEqual(h.historyCalls, [["push", path]]);

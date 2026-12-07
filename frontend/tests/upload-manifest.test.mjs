@@ -528,8 +528,6 @@ async function loadUploadHandler(api, unit) {
     uploadPlan: [unit],
     sources: [],
     datasetName: unit.name,
-    mergeIntoDatasetId: null,
-    selectedMergedDataset: null,
     targetsRef: { current: { [unit.key]: 51 } },
     uploadDatasetResults: {},
     completedBatchCounts: {},

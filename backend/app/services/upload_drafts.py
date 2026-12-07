@@ -1,17 +1,23 @@
 """Publish or reclaim an uploader's complete group of staged datasets."""
 
 import asyncio
+import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import HTTPException
 from sqlalchemy import and_, delete, func, or_, select, tuple_, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db import set_local_lock_timeout
-from app.models import Annotation, Dataset, DatasetClass, Image, Project, ProjectClass, UploadBatch, UploadJob, UploadSession
+from app.models import (
+    Annotation, Dataset, DatasetClass, DatasetMergeSource, Image, Project, ProjectClass, UploadBatch, UploadJob,
+    UploadSession,
+)
 from app.services.cleanup import _latest_tree_mtime
 from app.services.dataset_deletion import delete_locked_datasets
+from app.services.storage import create_dataset_storage, storage_relative_path
 
 
 MAX_MERGE_SOURCES = 200
@@ -46,6 +52,40 @@ def _class_in_datasets(dataset_filter):
     ).exists()
 
 
+async def add_classes_to_project_datasets(
+    session: AsyncSession, project_id: int, classes: dict[int, str], *, skip: list[int],
+) -> None:
+    """Make newly published project classes available in every visible dataset.
+
+    모든 클래스는 프로젝트의 것이다 (2026-12-07 사용자) — 업로드로 새로 등록된 클래스도 "클래스 수정" 에서 더한 것처럼
+    프로젝트의 다른 데이터셋에 보여야 한다. 그 번호를 이미 가진 데이터셋은 건드리지 않는다.
+    The caller holds the project lock; ``skip`` lists datasets it already updated.
+    """
+
+    if not classes:
+        return
+    dataset_ids = list(await session.scalars(select(Dataset.id).where(
+        Dataset.project_id == project_id, Dataset.is_placeholder.is_(False), Dataset.id.not_in(skip),
+    ).order_by(Dataset.id).with_for_update()))
+    if not dataset_ids:
+        return
+    present = {tuple(row) for row in await session.execute(
+        select(DatasetClass.dataset_id, DatasetClass.class_id).where(
+            DatasetClass.dataset_id.in_(dataset_ids), DatasetClass.class_id.in_(classes),
+        )
+    )}
+    session.add_all([
+        DatasetClass(dataset_id=dataset_id, class_id=class_id, name=name)
+        for dataset_id in dataset_ids for class_id, name in classes.items()
+        if (dataset_id, class_id) not in present
+    ])
+    await session.flush()
+    await session.execute(update(Dataset).where(Dataset.id.in_(dataset_ids)).values(class_count=(
+        select(func.count()).select_from(DatasetClass)
+        .where(DatasetClass.dataset_id == Dataset.id).scalar_subquery()
+    )).execution_options(synchronize_session=False))
+
+
 async def _sync_published_classes(session: AsyncSession, drafts: list[Dataset]) -> None:
     by_id = {part.id: part for part in drafts}
     changes = await session.execute(select(Dataset.id, ProjectClass.class_id, ProjectClass.name, DatasetClass)
@@ -61,41 +101,141 @@ async def _sync_published_classes(session: AsyncSession, drafts: list[Dataset]) 
             existing.name = name
 
 
-async def commit_uploads(session: AsyncSession, workspace_id: int, user_id: int, ids: list[int], *, for_merge: bool = False):
-    parts = await _lock_parts(session, _upload_parts(workspace_id, user_id, ids, include_visible=True))
-    if not set(ids).issubset(part.id for part in parts):
-        raise HTTPException(404, "데이터셋을 찾을 수 없습니다.")
-    if for_merge and len(parts) > MAX_MERGE_SOURCES:
-        raise HTTPException(409, detail={
-            "code": "too_many_merge_sources",
-            "message": f"분할 후 데이터셋이 {len(parts)}개입니다. 한 번에 {MAX_MERGE_SOURCES}개까지 병합할 수 있습니다.",
-        })
-    drafts = [part for part in parts if part.is_placeholder]
-    if drafts:
-        draft_ids = [part.id for part in drafts]
-        active = await session.scalar(select(UploadJob.id).where(
-            UploadJob.dataset_id.in_(draft_ids),
-            UploadJob.state.in_(("queued", "running", "awaiting_class_resolution")),
-        ).limit(1))
-        if active is not None or any(part.status != "ready" for part in drafts):
-            raise HTTPException(409, "업로드 처리가 끝나지 않았습니다.")
-        for part in drafts:
-            part.is_placeholder = False
-        await session.execute(update(ProjectClass).where(
-            ProjectClass.upload_dataset_id.is_not(None),
-            _class_in_datasets(Dataset.id.in_(draft_ids)),
-        ).values(upload_dataset_id=None))
-        await _sync_published_classes(session, drafts)
-        await session.execute(update(Project).where(
-            Project.id.in_({part.project_id for part in drafts}),
-        ).values(updated_at=func.now()))
-    await session.commit()
-    # Preserve selection order when the client uses the result as merge sources.
+def _selection_order(parts: list[Dataset], ids: list[int]) -> list[Dataset]:
     groups = {part.id: part.upload_group_id or part.id for part in parts}
     group_order = {}
     for key in ids:
         group_order.setdefault(groups[key], len(group_order))
     return sorted(parts, key=lambda part: (group_order[groups[part.id]], part.upload_part_index or 0))
+
+
+async def _require_processed(session: AsyncSession, drafts: list[Dataset]) -> None:
+    active = await session.scalar(select(UploadJob.id).where(
+        UploadJob.dataset_id.in_([part.id for part in drafts]),
+        UploadJob.state.in_(("queued", "running", "awaiting_class_resolution")),
+    ).limit(1))
+    if active is not None or any(part.status != "ready" for part in drafts):
+        raise HTTPException(409, "업로드 처리가 끝나지 않았습니다.")
+
+
+async def commit_uploads(session: AsyncSession, workspace_id: int, user_id: int, ids: list[int], *, commit: bool = True):
+    parts = await _lock_parts(session, _upload_parts(workspace_id, user_id, ids, include_visible=True))
+    if not set(ids).issubset(part.id for part in parts):
+        raise HTTPException(404, "데이터셋을 찾을 수 없습니다.")
+    drafts = [part for part in parts if part.is_placeholder]
+    if drafts:
+        draft_ids = [part.id for part in drafts]
+        await _require_processed(session, drafts)
+        for part in drafts:
+            part.is_placeholder = False
+        published = (await session.execute(
+            update(ProjectClass).where(
+                ProjectClass.upload_dataset_id.is_not(None),
+                _class_in_datasets(Dataset.id.in_(draft_ids)),
+            ).values(upload_dataset_id=None)
+            .returning(ProjectClass.project_id, ProjectClass.class_id, ProjectClass.name)
+        )).all()
+        await _sync_published_classes(session, drafts)
+        by_project: dict[int, dict[int, str]] = {}
+        for project_id, class_id, name in published:
+            by_project.setdefault(project_id, {})[class_id] = name
+        for project_id, classes in by_project.items():
+            await add_classes_to_project_datasets(session, project_id, classes, skip=draft_ids)
+        await session.execute(update(Project).where(
+            Project.id.in_({part.project_id for part in drafts}),
+        ).values(updated_at=func.now()))
+    if commit:
+        await session.commit()
+    # Preserve selection order when the client uses the result as merge sources.
+    return _selection_order(parts, ids)
+
+
+def _merge_targets(source_ids: list[int]):
+    """Hidden datasets reserved to absorb these upload drafts."""
+    return select(Dataset).where(
+        Dataset.is_placeholder.is_(True),
+        Dataset.id.in_(select(DatasetMergeSource.merged_dataset_id).where(
+            DatasetMergeSource.source_dataset_id.in_(source_ids),
+        )),
+    ).order_by(Dataset.id).with_for_update()
+
+
+async def reserve_upload_merge(
+    session: AsyncSession, storage_dir: Path, workspace_id: int, user_id: int, ids: list[int], name: str,
+) -> tuple[Dataset, UploadJob]:
+    """Reserve the single dataset that one multi-bundle upload becomes.
+
+    Nothing is published here: the merge job publishes the drafts, fills the
+    target and deletes the drafts in one transaction.
+    """
+
+    parts = await _lock_parts(session, _upload_parts(workspace_id, user_id, ids).where(
+        Dataset.is_placeholder.is_(True), Dataset.is_merged.is_(False),
+    ))
+    if not set(ids).issubset(part.id for part in parts):
+        raise HTTPException(404, "데이터셋을 찾을 수 없습니다.")
+    if len(parts) < 2:
+        raise HTTPException(422, "합칠 업로드가 2개 이상이어야 합니다.")
+    if len(parts) > MAX_MERGE_SOURCES:
+        raise HTTPException(409, detail={
+            "code": "too_many_merge_sources",
+            "message": f"올릴 항목이 {len(parts)}개입니다. 한 번에 올릴 수 있는 항목은 {MAX_MERGE_SOURCES}개까지입니다.",
+        })
+    await _require_processed(session, parts)
+    part_ids = [part.id for part in parts]
+    targets = list(await session.scalars(_merge_targets(part_ids).where(
+        Dataset.workspace_id == workspace_id, Dataset.created_by == user_id,
+    )))
+    target = targets[0] if targets else None
+    if target is not None:
+        job = await session.scalar(select(UploadJob).where(
+            UploadJob.dataset_id == target.id, UploadJob.state.in_(("queued", "running")),
+        ).order_by(UploadJob.id.desc()).limit(1))
+        if job is not None:
+            return target, job
+    created: Path | None = None
+    try:
+        # Draft names are bundle names the user never sees: one must not block the chosen name.
+        for part in parts:
+            if part.name == name and part is not target:
+                part.name = f"{name[:200]}-{part.id}"
+        await session.flush()
+        if target is None:
+            target = Dataset(
+                workspace_id=workspace_id, project_id=parts[0].project_id, name=name, status="pending",
+                storage_path="", is_merged=True, merge_purpose="merge", is_placeholder=True, created_by=user_id,
+            )
+            session.add(target)
+            await session.flush()
+            created = create_dataset_storage(storage_dir, target.id)
+            # Never left empty: deleting a dataset resolves this path.
+            target.storage_path = storage_relative_path(storage_dir, created)
+        else:
+            target.name = name
+            target.status = "pending"
+        await session.execute(delete(DatasetMergeSource).where(or_(
+            DatasetMergeSource.merged_dataset_id.in_([item.id for item in targets]),
+            DatasetMergeSource.source_dataset_id.in_(part_ids),
+        )))
+        session.add_all([
+            DatasetMergeSource(merged_dataset_id=target.id, source_dataset_id=part.id, position=position)
+            for position, part in enumerate(_selection_order(parts, ids))
+        ])
+        image_total = sum(part.image_count for part in parts)
+        job = UploadJob(
+            dataset_id=target.id, kind="dataset_merge", state="queued", phase="queued", total=image_total,
+            processed=0, image_total=image_total, image_processed=0, upload_ids=[],
+        )
+        session.add(job)
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        if created is not None:
+            shutil.rmtree(created, ignore_errors=True)
+        raise
+    await session.refresh(target)
+    await session.refresh(job)
+    return target, job
 
 
 async def _delete_drafts(session: AsyncSession, storage_dir: Path, drafts: list[Dataset]):
@@ -109,7 +249,9 @@ async def _delete_drafts(session: AsyncSession, storage_dir: Path, drafts: list[
             Annotation.class_id == ProjectClass.class_id,
         ).exists(),
     ))
-    await delete_locked_datasets(session, storage_dir, drafts)
+    # A reserved merge target must not keep holding its name once its drafts are gone.
+    targets = list(await session.scalars(_merge_targets(ids)))
+    await delete_locked_datasets(session, storage_dir, [*drafts, *targets])
 
 
 async def discard_uploads(
@@ -148,6 +290,14 @@ async def _expired(
     upload_ttl: timedelta, resolution_ttl: timedelta,
 ) -> bool:
     ids = [part.id for part in drafts]
+    # A reserved merge ("업로드 완료" pressed) keeps its drafts until the merge job ends.
+    if await session.scalar(select(UploadJob.id).where(
+        UploadJob.dataset_id.in_(select(DatasetMergeSource.merged_dataset_id).where(
+            DatasetMergeSource.source_dataset_id.in_(ids),
+        )),
+        UploadJob.state.in_(("queued", "running")),
+    ).limit(1)) is not None:
+        return False
     jobs = (await session.execute(select(UploadJob.state, UploadJob.updated_at).where(
         UploadJob.dataset_id.in_(ids),
     ).with_for_update())).all()

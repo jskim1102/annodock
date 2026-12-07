@@ -5,11 +5,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import set_local_lock_timeout
-from app.models import Dataset, DatasetMergeSource, TrainingRun, UploadSession
+from app.models import Dataset, DatasetMergeSource, Image, RunImage, TrainingRun, UploadSession
 from app.services.quota import (
     apply_dataset_storage_release,
     decrease_bytes_used,
@@ -30,7 +30,13 @@ async def delete_locked_datasets(
     active_run_id = await session.scalar(
         select(TrainingRun.id)
         .where(
-            TrainingRun.dataset_id.in_(target_ids),
+            or_(
+                TrainingRun.dataset_id.in_(target_ids),
+                # A run of several datasets names only the first one.
+                select(RunImage.id).join(Image, Image.id == RunImage.image_id).where(
+                    RunImage.run_id == TrainingRun.id, Image.dataset_id.in_(target_ids),
+                ).exists(),
+            ),
             TrainingRun.workspace_id == workspace_id,
             TrainingRun.state.in_(("running", "canceling")),
         )

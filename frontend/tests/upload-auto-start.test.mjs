@@ -24,7 +24,7 @@ test("several picked items wait for a dataset name, then the same button starts 
   fileInput(view).props.onChange({ target: { files: [new File(["x"], "a.zip"), new File(["x"], "b.zip")] } });
   await view.flush();
   assert.equal(created(view).length, 0);
-  assert.match(view.text(), /병합 데이터셋 이름을 입력해야 업로드를 시작할 수 있습니다/);
+  assert.match(view.text(), /데이터셋 이름을 입력해야 업로드를 시작할 수 있습니다/);
   assert.equal(Boolean(view.button("업로드")), false);
 
   view.find(node => node.type === "input" && node.props.id === "dataset-name").props.onChange({ target: { value: "합본" } });
@@ -72,7 +72,7 @@ test("a finished upload shows only the 업로드 완료 button, which returns to
     withUploadBatchRestart: (_target, run) => run(),
     beginUploadBatch: () => ({ knownJobId: 7 }),
     pollUploadJob: () => ({ state: "done", datasets: [uploaded] }),
-    commitUploadDatasets: () => [uploaded],
+    commitUploadDatasets: () => ({ datasets: [uploaded], job_id: null }),
     getAllIssues: () => [],
     rememberUploadDatasetTarget: () => {},
     clearUploadDatasetTarget: () => {},

@@ -6,6 +6,7 @@ import re
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,12 +15,14 @@ from app.db import get_session
 from app.deps import CurrentUserDep, CurrentWorkspaceDep, EditorWorkspaceDep
 from app.models import Dataset, ImportIssue, Project, ProjectClass, UploadJob
 from app.services.class_resolution import (
+    POLYGON_KEY,
     ClassResolutionNameConflict,
     project_renames_for_resolutions,
     validate_class_resolutions,
 )
 from app.services.jobs import enqueue_upload_batch_job
 from app.services.labels import class_catalog_issue
+from app.services.uploads import polygon_sample_path
 
 
 router = APIRouter(tags=["jobs"])
@@ -34,9 +37,27 @@ class ClassNameConflictResponse(BaseModel):
     uploaded_name: str
 
 
+class PolygonSampleResponse(BaseModel):
+    image_path: str
+    # objects -> parts -> flat normalized x, y pairs
+    objects: list[list[list[float]]]
+    has_image: bool
+
+
+class PolygonConversionResponse(BaseModel):
+    """Polygon labels uploaded to a bbox project; the user chooses convert or skip."""
+
+    key: str
+    objects: int
+    files: int
+    decided: Literal["convert", "skip"] | None = None
+    sample: PolygonSampleResponse | None = None
+
+
 class ClassResolutionPlanResponse(BaseModel):
     revision: str
     conflicts: list[ClassNameConflictResponse]
+    polygon_conversion: PolygonConversionResponse | None = None
 
 
 class JobDatasetResponse(BaseModel):
@@ -71,7 +92,8 @@ class JobResponse(BaseModel):
 
 class ClassResolutionChoice(BaseModel):
     key: str = Field(min_length=1, max_length=255)
-    action: Literal["use_project", "use_upload"]
+    # use_project / use_upload answer a class entry; convert / skip answer polygon_conversion.
+    action: Literal["use_project", "use_upload", "convert", "skip"]
 
 
 class ClassResolutionRequest(BaseModel):
@@ -195,6 +217,48 @@ async def get_job(
             )
             for item in datasets
         ],
+    )
+
+
+@router.get("/api/jobs/{job_id}/polygon-sample")
+async def get_polygon_sample(
+    job_id: int,
+    request: Request,
+    session: Session,
+    current_workspace: CurrentWorkspaceDep,
+    current_user: CurrentUserDep,
+) -> FileResponse:
+    """Serve the preview image shown with a paused upload's polygon question."""
+
+    job = await session.scalar(
+        select(UploadJob)
+        .join(Dataset, Dataset.id == UploadJob.dataset_id)
+        .where(
+            UploadJob.id == job_id,
+            Dataset.workspace_id == current_workspace.id,
+            _upload_readable_by(current_user.id),
+        )
+    )
+    plan = (
+        job.class_resolution_plan
+        if job is not None and job.state == "awaiting_class_resolution"
+        else None
+    )
+    polygon = plan.get(POLYGON_KEY) if isinstance(plan, dict) else None
+    sample = polygon.get("sample") if isinstance(polygon, dict) else None
+    if (
+        not isinstance(sample, dict)
+        or sample.get("has_image") is not True
+        or not job.upload_ids
+    ):
+        raise HTTPException(status_code=404, detail="미리보기를 찾을 수 없습니다.")
+    path = polygon_sample_path(request.app.state.settings, job.upload_ids[0])
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="미리보기를 찾을 수 없습니다.")
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, no-store"},
     )
 
 

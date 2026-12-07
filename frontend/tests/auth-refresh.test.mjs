@@ -526,32 +526,27 @@ test("apiFetch aborts an API request that never answers", async (t) => {
   assert.equal(harness.clearCalls, 0);
 });
 
-test("dataset merge follows its durable job instead of extending one HTTP request", async (t) => {
+test("a multi-bundle upload follows its durable merge job instead of extending one HTTP request", async (t) => {
   const requestedDeadlines = [];
-  const requestedPaths = [];
+  const requests = [];
   installBrowserGlobals(t, {
-    fetchImpl: async (path) => {
-      requestedPaths.push(path);
-      const body = path === "/api/datasets/merge"
+    fetchImpl: async (path, init) => {
+      requests.push([path, init?.body ?? null]);
+      const body = path === "/api/datasets/upload-commit"
         ? {
-            id: 391,
-            project_id: 113,
-            name: "forklift_training",
-            image_count: 0,
-            annotation_count: 0,
-            class_count: 0,
-            created_at: "2026-09-04T06:17:41Z",
-            status: "pending",
-            is_merged: true,
-            active_job: {
-              job_id: 77,
-              state: "queued",
-              phase: "queued",
-              total: 104_822,
-              processed: 0,
-              failed: 0,
-            },
-            source_datasets: [],
+            datasets: [{
+              id: 391,
+              project_id: 113,
+              name: "forklift_training",
+              image_count: 0,
+              annotation_count: 0,
+              class_count: 0,
+              created_at: "2026-09-04T06:17:41Z",
+              status: "pending",
+              is_merged: true,
+              merge_purpose: "merge",
+            }],
+            job_id: 77,
           }
         : {
             job_id: 77,
@@ -562,17 +557,10 @@ test("dataset merge follows its durable job instead of extending one HTTP reques
             failed: 0,
             image_total: 104_822,
             image_processed: 104_822,
-            datasets: [{
-              id: 391,
-              name: "forklift_training",
-              image_count: 104_822,
-              annotation_count: 108_464,
-              class_count: 2,
-              status: "ready",
-            }],
+            datasets: [],
           };
       return new Response(JSON.stringify(body), {
-        status: path === "/api/datasets/merge" ? 202 : 200,
+        status: 200,
         headers: { "Content-Type": "application/json" },
       });
     },
@@ -592,15 +580,14 @@ test("dataset merge follows its durable job instead of extending one HTTP reques
   };
   const client = await loadApiClient(harness);
 
-  const merged = await client.mergeDatasets({
-    name: "forklift_training",
-    dataset_ids: Array.from({ length: 22 }, (_value, index) => index + 301),
-  });
+  const reserved = await client.commitUploadDatasets([301, 302], null, "forklift_training");
+  await client.waitForUploadMerge(reserved, null);
 
-  assert.equal(merged.id, 391);
-  assert.equal(merged.status, "ready");
-  assert.equal(merged.image_count, 104_822);
-  assert.deepEqual(requestedPaths, ["/api/datasets/merge", "/api/jobs/77"]);
+  assert.equal(reserved.job_id, 77);
+  assert.deepEqual(requests, [
+    ["/api/datasets/upload-commit", JSON.stringify({ dataset_ids: [301, 302], name: "forklift_training" })],
+    ["/api/jobs/77", null],
+  ]);
   assert.deepEqual(requestedDeadlines, [120_000, 120_000]);
   assert.equal(harness.refreshCalls, 0);
 });

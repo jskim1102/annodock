@@ -37,10 +37,15 @@ const RATIO_FIELD_BY_KEY: Record<SplitKey, TrainingNumericField> = {
   test: "testRatio",
 };
 
-export function TrainPage({ datasetId }: { datasetId: number }) {
+const NO_EXTRA_DATASETS: number[] = [];
+
+export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { datasetId: number; extraDatasetIds?: number[] }) {
   const { active } = useWorkspace();
   const canManage = active?.role === "admin" || active?.role === "owner";
   const [dataset, setDataset] = useState<DatasetDetail | null>(null);
+  // 함께 학습할 나머지 데이터셋. 학습용 데이터셋은 따로 만들지 않는다 — 서버가 run 안에서만 합친다.
+  const [extraDatasets, setExtraDatasets] = useState<DatasetDetail[]>([]);
+  const extraKey = extraDatasetIds.join(",");
   const [labelType, setLabelType] = useState<"bbox" | "polygon" | null>(null);
   const [classImageCounts, setClassImageCounts] = useState<ProjectClassImageCount[]>([]);
   const [classImageCountsLoading, setClassImageCountsLoading] = useState(true);
@@ -94,21 +99,22 @@ export function TrainPage({ datasetId }: { datasetId: number }) {
     setClassImageCountsError(null);
     setModels([]);
     setWeights("");
-    void getDataset(datasetId)
-      .then(async (detail) => {
+    void Promise.all([datasetId, ...extraDatasetIds].map((id) => getDataset(id)))
+      .then(async ([detail, ...extras]) => {
         const project = await getProject(detail.project_id);
         const type = project.label_type ?? "bbox";
         const presets = await getModels(type);
-        return { detail, presets, type };
+        return { detail, extras, presets, type };
       })
-      .then(({ detail, presets, type }) => {
+      .then(({ detail, extras, presets, type }) => {
         if (!active) return;
         setDataset(detail);
+        setExtraDatasets(extras);
         setLabelType(type);
         setModels(presets);
         const defaultWeights = type === "polygon" ? "yolo26s-seg.pt" : "yolo26s.pt";
         setWeights(presets.find((model) => model.name === defaultWeights)?.name ?? presets[0]?.name ?? "");
-        void getProjectClassImageCounts(detail.project_id, [datasetId])
+        void getProjectClassImageCounts(detail.project_id, [datasetId, ...extraDatasetIds])
           .then((result) => {
             if (active) setClassImageCounts(result.items);
           })
@@ -130,7 +136,7 @@ export function TrainPage({ datasetId }: { datasetId: number }) {
         }
       });
     return () => { active = false; };
-  }, [datasetId]);
+  }, [datasetId, extraKey]);
 
   const applyRecommendation = (next: TrainingRecommendation) => {
     setRecommendation(next);
@@ -161,6 +167,7 @@ export function TrainPage({ datasetId }: { datasetId: number }) {
         trainRatio: ratios.train / 100,
         excludeUnlabeledImages,
         includeUnlabeledImagesInTest,
+        extraDatasetIds,
       });
       applyRecommendation(next);
     } catch (reason: unknown) {
@@ -184,6 +191,7 @@ export function TrainPage({ datasetId }: { datasetId: number }) {
       trainRatio: ratios.train / 100,
       excludeUnlabeledImages,
       includeUnlabeledImagesInTest,
+      extraDatasetIds,
     })
       .then((next) => {
         if (active) applyRecommendation(next);
@@ -199,14 +207,18 @@ export function TrainPage({ datasetId }: { datasetId: number }) {
         if (active) setRecommendationLoading(false);
       });
     return () => { active = false; };
-  }, [dataset, weights, excludeUnlabeledImages, includeUnlabeledImagesInTest]);
+  }, [dataset, extraKey, weights, excludeUnlabeledImages, includeUnlabeledImagesInTest]);
 
   const ratios = {
     train: Number(ratioInputs.train),
     valid: Number(ratioInputs.valid),
     test: Number(ratioInputs.test),
   };
-  const totalImages = dataset?.image_count ?? 0;
+  const totalImages = (dataset?.image_count ?? 0)
+    + extraDatasets.reduce((sum, extra) => sum + extra.image_count, 0);
+  const datasetLabel = dataset === null
+    ? null
+    : extraDatasets.length > 0 ? `${dataset.name} 외 ${extraDatasets.length}개` : dataset.name;
   const eligibleImages = (
     excludeUnlabeledImages
       ? recommendation?.labeled_images ?? totalImages
@@ -367,6 +379,7 @@ export function TrainPage({ datasetId }: { datasetId: number }) {
         split_mode: splitMode,
         ratios: Object.fromEntries(splitKeys.map((key) => [key, ratios[key] / 100])),
         ...(parsedSeed === undefined ? {} : { seed: parsedSeed }),
+        ...(extraDatasetIds.length === 0 ? {} : { extra_dataset_ids: extraDatasetIds }),
       });
       if (!form.isConnected) return;
       setWarnings(result.warnings);
@@ -384,7 +397,7 @@ export function TrainPage({ datasetId }: { datasetId: number }) {
   return (
     <AppShell
       active="projects"
-      breadcrumb={<><BreadcrumbLink href="/projects">프로젝트</BreadcrumbLink><span>/</span><BreadcrumbLink href="/projects">{dataset?.name ?? `데이터셋 ${datasetId}`}</BreadcrumbLink><span>/</span><strong>학습</strong></>}
+      breadcrumb={<><BreadcrumbLink href="/projects">프로젝트</BreadcrumbLink><span>/</span><BreadcrumbLink href="/projects">{datasetLabel ?? `데이터셋 ${datasetId}`}</BreadcrumbLink><span>/</span><strong>학습</strong></>}
     >
       <h1 className="page-title">학습 설정</h1>
       <form noValidate onSubmit={(event) => void submit(event)}>
@@ -392,7 +405,7 @@ export function TrainPage({ datasetId }: { datasetId: number }) {
           <section className="card training-form-card">
             <div className="field">
               <label className="training-section-label" htmlFor="run-name">run</label>
-              <input className="input" id="run-name" value={dataset ? `${dataset.name} · 자동 생성` : "자동 생성"} disabled readOnly />
+              <input className="input" id="run-name" value={datasetLabel ? `${datasetLabel} · 자동 생성` : "자동 생성"} disabled readOnly />
             </div>
             <div className="field">
               <span className="field-label training-section-label">분할</span>
@@ -597,10 +610,16 @@ export function TrainPage({ datasetId }: { datasetId: number }) {
           </section>
 
           <section className="card training-summary-card">
-            <h2 className="card-title">{dataset?.name ?? "데이터셋 로딩 중"}</h2>
+            <h2 className="card-title">{datasetLabel ?? "데이터셋 로딩 중"}</h2>
             {labelType !== null ? <p className="hint">{labelType === "polygon" ? "다각형 · 세그멘테이션 학습" : "박스 · 객체 탐지 학습"}</p> : null}
-            <div className="card-meta">학습 데이터 — 단일 데이터셋</div>
-            <div className="training-dataset-list"><div className="training-dataset-row"><span className="checkbox is-on"><Icon name="check" size={10} /></span><span>{dataset?.name ?? `데이터셋 ${datasetId}`}</span><span className="mono">{selectedTotal.toLocaleString()}</span></div></div>
+            <div className="card-meta">학습 데이터 — {extraDatasetIds.length > 0 ? `데이터셋 ${(extraDatasetIds.length + 1).toLocaleString()}개` : "단일 데이터셋"}</div>
+            <div className="training-dataset-list">
+              {extraDatasets.length > 0 && dataset !== null ? [dataset, ...extraDatasets].map((item) => (
+                <div className="training-dataset-row" key={item.id}><span className="checkbox is-on"><Icon name="check" size={10} /></span><span>{item.name}</span><span className="mono">{item.image_count.toLocaleString()}</span></div>
+              )) : (
+                <div className="training-dataset-row"><span className="checkbox is-on"><Icon name="check" size={10} /></span><span>{dataset?.name ?? `데이터셋 ${datasetId}`}</span><span className="mono">{selectedTotal.toLocaleString()}</span></div>
+              )}
+            </div>
             <div className="training-class-image-list" aria-label="학습 데이터셋의 클래스 이미지 수 및 전체 이미지 수">
               {classImageCountsError ? (
                 <span className="training-class-image-message is-error">{classImageCountsError}</span>

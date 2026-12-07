@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from app.services.annotations_ir import (
@@ -24,12 +24,19 @@ from app.services.format_detect import load_json_document
 from app.services.labels import IssueData
 
 
+POLYGON_SAMPLE_LIMIT = 3
+
+
 @dataclass(frozen=True)
 class CocoAdapterResult:
     ir: AnnotationIR
     issues: tuple[IssueData, ...]
     source_by_image: dict[str, str]
     documents: tuple[str, ...]
+    # Non-polygon projects only: bbox-less polygon objects per document, and the
+    # first few images' polygons (image -> objects -> parts -> points) for the preview.
+    polygon_counts: dict[str, int] = field(default_factory=dict)
+    polygon_samples: dict[str, tuple] = field(default_factory=dict)
 
 
 def _issue(kind: str, path: str, detail: str) -> IssueData:
@@ -75,6 +82,7 @@ async def adapt_coco(
     *,
     coco_paths: set[str],
     label_type: str = "bbox",
+    convert_polygons: bool = True,
 ) -> CocoAdapterResult:
     documents = tuple(
         sorted(path for path in coco_paths if any(
@@ -203,6 +211,8 @@ async def adapt_coco(
             )
 
     boxes_by_image: dict[str, list[IRBox]] = defaultdict(list)
+    polygon_counts: Counter[str] = Counter()
+    polygon_samples: dict[str, list] = {}
     for source_path, payload in payloads:
         polygon_skips: Counter[str] = Counter()
         for annotation in payload.get("annotations", []):
@@ -269,8 +279,18 @@ async def adapt_coco(
                     continue
                 try:
                     class_id = class_id_by_source[int(annotation["category_id"])]
-                    # 조각마다 다각형 프로젝트와 같은 검사(면적 0 · 경계 밖)를 거친다.
-                    bounds = [polygon_bounds(normalize_pixel_points(part, *actual)) for part in parts]
+                    # 다각형 프로젝트와 같다: 경계 밖 점은 객체 전체를 무효로 하고, 면적 0 조각은 그 조각만 건너뛴다.
+                    bounds = []
+                    outlines = []
+                    for part in parts:
+                        points = normalize_pixel_points(part, *actual)
+                        try:
+                            bounds.append(polygon_bounds(points))
+                        except ValueError:
+                            continue
+                        outlines.append(points)
+                    if not bounds:
+                        raise ValueError("다각형의 면적은 0보다 커야 합니다.")
                     left, right = min(cx - w / 2 for cx, _, w, _ in bounds), max(cx + w / 2 for cx, _, w, _ in bounds)
                     top, bottom = min(cy - h / 2 for _, cy, _, h in bounds), max(cy + h / 2 for _, cy, _, h in bounds)
                     box = IRBox(class_id, (left + right) / 2, (top + bottom) / 2, right - left, bottom - top)
@@ -278,7 +298,11 @@ async def adapt_coco(
                     issues.append(_issue("broken_label", source_path,
                                          f"라벨 ID {annotation.get('id')!r} 항목을 제외했습니다: {error}"))
                     continue
-                boxes_by_image[image_item.rel_path].append(box)
+                polygon_counts[source_path] += 1
+                if image_item.rel_path in polygon_samples or len(polygon_samples) < POLYGON_SAMPLE_LIMIT:
+                    polygon_samples.setdefault(image_item.rel_path, []).append(tuple(outlines))
+                if convert_polygons:
+                    boxes_by_image[image_item.rel_path].append(box)
                 continue
             try:
                 source_class_id = int(annotation["category_id"])
@@ -306,6 +330,10 @@ async def adapt_coco(
             issues.append(_issue("broken_label", source_path, "제외한 COCO 다각형 라벨: " + "; ".join(
                 f"{reason}: {count}" for reason, count in sorted(polygon_skips.items())
             )))
+        if polygon_counts[source_path] and not convert_polygons:
+            # 박스로 변환하지 않기로 한 업로드 (2026-12-07 사용자 — 변환할지 묻는다): bbox 가 있는 라벨만 남긴다.
+            issues.append(_issue("label_type_mismatch", source_path,
+                                 f"bbox 없이 다각형만 있는 라벨 {polygon_counts[source_path]}개를 제외했습니다 (박스로 변환하지 않음)."))
 
     ir_images = tuple(
         IRImage(
@@ -326,4 +354,6 @@ async def adapt_coco(
         issues=tuple(issues),
         source_by_image=source_by_image,
         documents=documents,
+        polygon_counts={path: count for path, count in polygon_counts.items() if count},
+        polygon_samples={path: tuple(objects) for path, objects in polygon_samples.items()},
     )

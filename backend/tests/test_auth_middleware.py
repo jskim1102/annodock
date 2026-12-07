@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 from app.auth.jwks import JWKSVerifier
+from app.auth.middleware import _is_protected_api_path
 from app.deps import CurrentUserDep
 from app.main import create_app
 
@@ -126,8 +127,46 @@ def tamper_signature(token: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_health_is_the_only_unprotected_api_path(protected_client) -> None:
+async def test_health_and_market_reads_are_the_only_unprotected_api_paths(protected_client) -> None:
     client, _fetch_count = protected_client
+
+    for method, path, protected in [
+        ("GET", "/api/health", False),
+        ("GET", "/api/market/listings", False),
+        ("GET", "/api/market/listings/7/preview/0", False),
+        ("GET", "/api/labeling-market/listings", False),
+        ("GET", "/api/labeling-market/listings/7/preview/5", False),
+        ("POST", "/api/market/listings", True),
+        ("HEAD", "/api/market/listings", True),
+        ("DELETE", "/api/labeling-market/listings/7/preview/0", True),
+        ("GET", "/api/market", True),
+        ("GET", "/api/market/listings/", True),
+        ("GET", "/api/market/listings/7", True),
+        ("GET", "/api/market/listings/7/preview/-1", True),
+        ("GET", "/api/market/listings/7/preview/0/x", True),
+        ("GET", "/api/market/listings/../datasets", True),
+        ("GET", "/api/admin/market/listings", True),
+        ("GET", "/api/admin/labeling-market/listings", True),
+        ("GET", "/api/admin/market/listings/7/preview/0", True),
+        ("GET", "/api/datasets", True),
+        ("GET", "/api", True),
+    ]:
+        assert _is_protected_api_path(path, method) is protected, (method, path)
+
+    # Every registered route: only health and the four market reads are open.
+    is_open = set()
+    for route in client._transport.app.routes:
+        for method in getattr(route, "methods", None) or ():
+            path = route.path.replace("{listing_id}", "1").replace("{n}", "0")
+            if path.startswith("/api") and not _is_protected_api_path(path, method):
+                is_open.add((method, route.path))
+    assert is_open == {
+        ("GET", "/api/health"),
+        ("GET", "/api/market/listings"),
+        ("GET", "/api/market/listings/{listing_id}/preview/{n}"),
+        ("GET", "/api/labeling-market/listings"),
+        ("GET", "/api/labeling-market/listings/{listing_id}/preview/{n}"),
+    }
 
     health = await client.get("/api/health")
     models = await client.get("/api/models")

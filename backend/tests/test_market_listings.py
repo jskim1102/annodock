@@ -1,3 +1,4 @@
+import httpx
 import pytest
 from sqlalchemy import select
 
@@ -35,6 +36,18 @@ async def test_publish_preview_boundary_and_private_dataset(client, app, market_
     assert rows[0]["title"] == "화재" and rows[0]["price"] == 0
     assert rows[0]["image_count"] == 8 and rows[0]["class_names"] == ["fire"] and rows[0]["preview_count"] == 6
     assert "dataset_id" not in rows[0] and "source_folder" not in rows[0]
+    # Logged-out visitors (market address) see the same published catalog.
+    for headers in ({}, {"Authorization": "Bearer broken"}):
+        async with httpx.AsyncClient(transport=client._transport, base_url="http://test", headers=headers) as guest:
+            guest_rows = (await guest.get(public)).json()["listings"]
+            assert guest_rows == rows
+            assert not {"dataset_id", "source_folder", "status", "updated_at"}.intersection(guest_rows[0])
+            preview = await guest.get(f"{public}/{listing_id}/preview/0")
+            assert preview.status_code == 200 and preview.headers["content-type"].startswith("image/")
+            assert (await guest.post(public)).status_code == 401
+            for path in ("/api/admin/market/listings", f"/api/admin/market/listings/{listing_id}/preview/0",
+                         "/api/datasets", f"/api/datasets/{row['dataset_id']}"):
+                assert (await guest.get(path)).status_code == 401, path
     for n in range(6):
         response = await client.get(f"{public}/{listing_id}/preview/{n}", headers=auth_headers(2))
         assert response.status_code == 200 and response.headers["content-type"].startswith("image/")
@@ -50,6 +63,9 @@ async def test_publish_preview_boundary_and_private_dataset(client, app, market_
         assert (await client.get(path, headers=auth_headers(2))).status_code == 404
     assert (await client.patch(edit, json={"status": "draft"})).status_code == 200
     assert (await client.get(public)).json()["listings"] == []
+    assert (await client.get(f"{public}/{listing_id}/preview/0")).status_code == 404
+    client.headers.pop("Authorization")
+    assert (await client.get(public)).json() == {"listings": []}
     assert (await client.get(f"{public}/{listing_id}/preview/0")).status_code == 404
 
 
@@ -68,4 +84,6 @@ async def test_listing_auth_and_blank_title(client, app, market_admin, auth_head
     assert (await client.get("/api/admin/market/listings", headers=auth_headers(2))).status_code == 403
     assert (await client.patch(path, json={"title": "   ", "price": 9, "status": "published"})).status_code == 422
     client.headers.pop("Authorization")
-    assert (await client.get("/api/market/listings")).status_code == 401
+    assert (await client.get("/api/market/listings")).status_code == 200
+    assert (await client.get("/api/admin/market/listings")).status_code == 401
+    assert (await client.patch(path, json={"price": 9})).status_code == 401

@@ -25,6 +25,7 @@ from app.services.cancel import (
     cancel_training_run,
 )
 from app.services.training import (
+    MIXED_PROJECT_DETAIL,
     TrainingConfig,
     TrainingRequestError,
     start_training,
@@ -53,6 +54,8 @@ class TrainRequest(BaseModel):
     seed: int | None = None
     exclude_unlabeled_images: bool = False
     include_unlabeled_images_in_test: bool = False
+    # Other datasets of the same project trained together with the one in the URL.
+    extra_dataset_ids: list[int] = Field(default_factory=list, max_length=199)
     device: Literal[0] = 0
     optimizer: Literal[
         "Adam",
@@ -94,6 +97,15 @@ class TrainRequest(BaseModel):
     def validate_weights(cls, value: str) -> str:
         if not is_preset(value):
             raise ValueError("weights must be an allowed preset")
+        return value
+
+    @field_validator("extra_dataset_ids")
+    @classmethod
+    def validate_extra_dataset_ids(cls, value: list[int]) -> list[int]:
+        if any(dataset_id <= 0 for dataset_id in value):
+            raise ValueError("dataset ids must be positive")
+        if len(set(value)) != len(value):
+            raise ValueError("dataset ids must be unique")
         return value
 
     @field_validator("batch")
@@ -206,18 +218,24 @@ async def training_recommendation(
     train_ratio: float = Query(default=0.7, gt=0, le=1),
     exclude_unlabeled_images: bool = Query(default=False),
     include_unlabeled_images_in_test: bool = Query(default=False),
+    extra_dataset_ids: Annotated[list[int], Query()] = [],
 ) -> TrainingRecommendationResponse:
     if not is_preset(weights):
         raise HTTPException(status_code=422, detail="허용된 preset이 아닙니다.")
-    dataset = await session.scalar(
+    dataset_ids = {dataset_id, *extra_dataset_ids}
+    datasets = (await session.scalars(
         select(Dataset).where(
-            Dataset.id == dataset_id,
+            Dataset.id.in_(dataset_ids),
             Dataset.workspace_id == current_workspace.id,
             Dataset.is_placeholder.is_(False),
         )
-    )
-    if dataset is None:
+    )).all()
+    if len(datasets) != len(dataset_ids):
         raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
+    dataset = next(row for row in datasets if row.id == dataset_id)
+    if any(row.project_id != dataset.project_id for row in datasets):
+        raise HTTPException(status_code=400, detail=MIXED_PROJECT_DETAIL)
+    total_images = sum(row.image_count for row in datasets)
     label_type = await session.scalar(select(Project.label_type).where(Project.id == dataset.project_id))
     if not is_preset(weights, label_type):
         raise HTTPException(status_code=422, detail="프로젝트 라벨 유형에 맞는 학습 모델을 선택하세요.")
@@ -250,7 +268,7 @@ async def training_recommendation(
             )
             .select_from(Image)
             .outerjoin(Annotation, Annotation.image_id == Image.id)
-            .where(Image.dataset_id == dataset_id)
+            .where(Image.dataset_id.in_(dataset_ids))
         )
     ).one()
     count = int(annotation_count or 0)
@@ -258,7 +276,7 @@ async def training_recommendation(
     eligible_images = (
         labeled_images
         if exclude_unlabeled_images or include_unlabeled_images_in_test
-        else dataset.image_count
+        else total_images
     )
     profile = TrainingDatasetProfile(
         image_count=eligible_images,
@@ -275,9 +293,9 @@ async def training_recommendation(
     return TrainingRecommendationResponse(
         **{
             **recommendation.__dict__,
-            "total_images": dataset.image_count,
+            "total_images": total_images,
             "labeled_images": labeled_images,
-            "unlabeled_images": dataset.image_count - labeled_images,
+            "unlabeled_images": total_images - labeled_images,
             "reasons": list(recommendation.reasons),
         }
     )
@@ -293,6 +311,8 @@ async def submit_training(
     current_user: CurrentUserDep,
 ) -> TrainResponse:
     assert body.ratios is not None
+    if dataset_id in body.extra_dataset_ids:
+        raise HTTPException(status_code=422, detail="extra_dataset_ids must not repeat the dataset")
     try:
         result = await start_training(
             session,
@@ -314,6 +334,7 @@ async def submit_training(
                 training_args=body.training_args(),
             ),
             created_by=current_user.id,
+            extra_dataset_ids=body.extra_dataset_ids,
         )
     except TrainingRequestError as error:
         raise HTTPException(

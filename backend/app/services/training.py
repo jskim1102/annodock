@@ -10,7 +10,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping
+from typing import Sequence
 
 import torch
 from sqlalchemy import select, update
@@ -74,6 +74,8 @@ CONTAINER_DETAIL = (
     "dev.sh 호스트 환경에서 실행하세요."
 )
 DATASET_NOT_FOUND_DETAIL = "데이터셋을 찾을 수 없습니다."
+MIXED_PROJECT_DETAIL = "같은 프로젝트의 데이터셋만 함께 학습할 수 있습니다."
+MIXED_CLASS_DETAIL = "데이터셋마다 클래스 구성이 달라 함께 학습할 수 없습니다."
 WORKER_START_DETAIL = (
     "학습 워커를 시작하지 못했습니다. 학습 기록에서 오류를 확인하세요."
 )
@@ -198,6 +200,7 @@ async def _mark_spawn_failed(
         f"워커 시작 실패: {error}",
         workspace_id=workspace_id,
         storage_dir=storage_dir,
+        no_worker=True,
     )
 
 
@@ -209,6 +212,7 @@ async def mark_training_failed(
     workspace_id: int | None = None,
     active_states: tuple[str, ...] = ("running",),
     storage_dir: Path | None = None,
+    no_worker: bool = False,
 ) -> bool:
     """Atomically persist the first active-run failure reason."""
     predicates = [
@@ -230,7 +234,8 @@ async def mark_training_failed(
         and run.pid_started_at is not None
         and run.boot_id is not None
     )
-    if storage_dir is not None and pid_confirmed:
+    # no_worker: the worker never started, so nothing else uses the workdir.
+    if storage_dir is not None and (pid_confirmed or no_worker):
         out_dir = contained_storage_path(storage_dir, run.out_dir)
         try:
             artifact_bytes = await asyncio.to_thread(
@@ -278,21 +283,33 @@ async def start_training(
     config: TrainingConfig,
     *,
     created_by: int,
+    extra_dataset_ids: Sequence[int] = (),
 ) -> StartTrainingResult:
-    """Validate, atomically claim the GPU slot, split, and materialize a run."""
+    """Validate, atomically claim the GPU slot, split, and materialize a run.
+
+    ``extra_dataset_ids`` are trained together with ``dataset_id``. No dataset
+    row is created for the combination: it only exists as the run's workdir.
+    """
     # Serialize run submission with dataset deletion and class rename. This
     # makes the generated data.yaml a coherent submit-time snapshot.
-    dataset = await session.scalar(
-        select(Dataset)
-        .where(
-            Dataset.id == dataset_id,
-            Dataset.workspace_id == workspace_id,
-            Dataset.is_placeholder.is_(False),
+    dataset_ids = [dataset_id, *extra_dataset_ids]
+    datasets = (
+        await session.scalars(
+            select(Dataset)
+            .where(
+                Dataset.id.in_(dataset_ids),
+                Dataset.workspace_id == workspace_id,
+                Dataset.is_placeholder.is_(False),
+            )
+            .order_by(Dataset.id)
+            .with_for_update()
         )
-        .with_for_update()
-    )
-    if dataset is None:
+    ).all()
+    if len(datasets) != len(set(dataset_ids)):
         raise TrainingRequestError(404, DATASET_NOT_FOUND_DETAIL)
+    dataset = next(row for row in datasets if row.id == dataset_id)
+    if any(row.project_id != dataset.project_id for row in datasets):
+        raise TrainingRequestError(400, MIXED_PROJECT_DETAIL)
     label_type = await session.scalar(select(Project.label_type).where(Project.id == dataset.project_id))
     if not is_preset(config.weights, label_type):
         raise TrainingRequestError(422, "프로젝트 라벨 유형에 맞는 학습 모델을 선택하세요.")
@@ -314,22 +331,26 @@ async def start_training(
     if not torch.cuda.is_available():
         raise TrainingRequestError(400, GPU_DETAIL)
 
-    classes = (
+    class_names: dict[int, str] = {}
+    for row in (
         await session.scalars(
             select(DatasetClass)
-            .where(DatasetClass.dataset_id == dataset_id)
+            .where(DatasetClass.dataset_id.in_(dataset_ids))
             .order_by(DatasetClass.class_id)
         )
-    ).all()
+    ).all():
+        # One number meaning two things would train silently wrong labels.
+        if class_names.setdefault(row.class_id, row.name) != row.name:
+            raise TrainingRequestError(400, MIXED_CLASS_DETAIL)
     used_class_ids = (
         await session.scalars(
             select(Annotation.class_id)
             .join(Image, Image.id == Annotation.image_id)
-            .where(Image.dataset_id == dataset_id)
+            .where(Image.dataset_id.in_(dataset_ids))
             .distinct()
         )
     ).all()
-    configured_class_ids = [row.class_id for row in classes]
+    configured_class_ids = list(class_names)
     configured_class_id_set = set(configured_class_ids)
     has_unknown_class_ids = not set(used_class_ids).issubset(
         configured_class_id_set
@@ -337,14 +358,15 @@ async def start_training(
     has_gapped_catalog = configured_class_ids != list(
         range(len(configured_class_ids))
     )
+    # 분리 기능은 2026-12-07 없앰 — 이미 있는 분리 데이터셋은 번호가 비어도 학습한다.
     if has_unknown_class_ids or (
-        has_gapped_catalog and not dataset.is_extracted
+        has_gapped_catalog and not any(row.is_extracted for row in datasets)
     ):
         raise TrainingRequestError(400, GAPPED_CLASS_DETAIL)
 
     all_images = await load_dataset_images(
         session,
-        dataset_id,
+        dataset_ids,
         settings.storage_dir,
     )
     if any((annotation.points is not None) != (label_type == "polygon")
@@ -387,7 +409,10 @@ async def start_training(
         workspace_id=workspace_id,
         created_by=created_by,
         dataset_id=dataset.id,
-        dataset_name=dataset.name,
+        dataset_name=(
+            f"{dataset.name[:240]} 외 {len(datasets) - 1}개"
+            if len(datasets) > 1 else dataset.name
+        ),
         weights=config.weights,
         epochs=config.epochs,
         imgsz=config.imgsz,
@@ -411,17 +436,20 @@ async def start_training(
         settings.storage_dir.resolve() / "training-runs" / str(run.id)
     )
     run.out_dir = storage_relative_path(settings.storage_dir, out_dir)
-    persist_run_images(session, run.id, split_result.assignments)
-    class_names: Mapping[int, str] = {
-        row.class_id: row.name for row in classes
-    }
+    run_images = persist_run_images(session, run.id, split_result.assignments)
     try:
+        await session.flush()
+        inference_split = "test" if config.split_mode == "3way" else "valid"
         await asyncio.to_thread(
             build_run_directory,
             out_dir,
             split_result.assignments,
             class_names,
             split_mode=config.split_mode,
+            archive_ids={
+                row.image_id: row.id
+                for row in run_images if row.split == inference_split
+            },
         )
         await session.commit()
     except Exception:

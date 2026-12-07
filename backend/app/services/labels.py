@@ -58,6 +58,9 @@ def class_catalog_issue(
 class ParsedLabel:
     boxes: list[ParsedBox]
     issues: list[IssueData]
+    # Valid polygons found for a bbox project: converted to enclosing boxes, or
+    # (convert_polygons=False) the reason the whole label file was excluded.
+    polygons: tuple[tuple[float, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -84,9 +87,12 @@ def parse_yolo_label(
     rel_path: str | None = None,
     *,
     label_type: str | None = None,
+    convert_polygons: bool = True,
 ) -> ParsedLabel:
     boxes: list[ParsedBox] = []
     issues: list[IssueData] = []
+    polygons: list[tuple[float, ...]] = []
+    first_polygon_line = 0
     issue_path = rel_path or path.name
     content = path.read_text(encoding="utf-8-sig")
 
@@ -133,11 +139,21 @@ def parse_yolo_label(
             except ValueError as error:
                 issues.append(_broken(issue_path, line_number, str(error)))
                 continue
+            if label_type == "bbox":
+                polygons.append(values)
+                first_polygon_line = first_polygon_line or line_number
             boxes.append(ParsedBox(class_id, *bounds, points=None if label_type == "bbox" else values))
         else:
             boxes.append(ParsedBox(class_id, *values))
 
-    return ParsedLabel(boxes=boxes, issues=issues)
+    if polygons and not convert_polygons:
+        # 박스로 변환하지 않기로 한 업로드 (2026-12-07 사용자 — 변환할지 묻는다): 예전처럼 라벨 파일 전체를 제외한다.
+        issues.append(IssueData(
+            "label_type_mismatch", issue_path,
+            f"{first_polygon_line}행: bbox 프로젝트에 polygon 라벨이 있어 라벨 파일 전체를 제외했습니다 (박스로 변환하지 않음).",
+        ))
+        return ParsedLabel(boxes=[], issues=issues, polygons=tuple(polygons))
+    return ParsedLabel(boxes=boxes, issues=issues, polygons=tuple(polygons))
 
 
 def _classes_from_text(path: Path) -> dict[int, str]:

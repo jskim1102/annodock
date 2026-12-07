@@ -1812,9 +1812,8 @@ async def test_extend_merged_dataset_rejects_invalid_target_and_cross_project_so
     assert cross_project.json()["detail"] == "같은 프로젝트의 데이터셋만 합칠 수 있습니다."
 
 
-@pytest.mark.parametrize("operation", ["merge", "extract"])
 async def test_new_snapshot_labels_preserve_content_without_copying_assignment_or_actor_history(
-    client: httpx.AsyncClient, app, operation: str,
+    client: httpx.AsyncClient, app,
 ) -> None:
     project = await client.post("/api/projects", json={
         "name": f"test-merge-label-state-{uuid4().hex}",
@@ -1875,13 +1874,10 @@ async def test_new_snapshot_labels_preserve_content_without_copying_assignment_o
         expected = {
             image.stem: (status, image.box_count, image.has_label_source, image.is_modified)
             for image, status in zip(sources, expected_labels, strict=True)
-            if operation == "merge" or image.box_count > 0
         }
 
-    body = {"name": f"test-merge-label-snapshot-{operation}-{uuid4().hex}", "dataset_ids": source_ids}
-    if operation == "extract":
-        body["class_ids"] = [0]
-    response = await client.post(f"/api/datasets/{operation}", json=body)
+    body = {"name": f"test-merge-label-snapshot-{uuid4().hex}", "dataset_ids": source_ids}
+    response = await client.post("/api/datasets/merge", json=body)
     assert response.status_code == 201, response.text
     target_id = response.json()["id"]
     async with app.state.session_factory() as session:

@@ -10,7 +10,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, TypeVar
 from uuid import uuid4
 
@@ -42,12 +42,23 @@ from app.services.collect import (
     collect_zip,
 )
 from app.services.class_resolution import (
+    POLYGON_KEY,
     ClassResolutionNameConflict,
+    PolygonSample,
     build_class_resolution_plan,
+    carried_resolutions,
+    polygon_action,
+    polygon_fingerprint,
+    polygon_sample_objects,
     project_renames_for_resolutions,
     validate_class_resolutions,
 )
-from app.services.derive import ImageDecodeError, PreparedImage, prepare_image
+from app.services.derive import (
+    ImageDecodeError,
+    PreparedImage,
+    prepare_image,
+    write_preview,
+)
 from app.services.dataset_partition import (
     balanced_image_partition_sizes,
     dataset_partition_name,
@@ -82,9 +93,11 @@ from app.services.split import (
     training_group_key as build_training_group_key,
     training_source_key as build_training_source_key,
 )
+from app.services.upload_drafts import add_classes_to_project_datasets
 from app.services.uploads import (
     assemble_uploads,
     assembled_upload_path,
+    polygon_sample_path,
     upload_directory,
     upload_ids_match,
 )
@@ -96,6 +109,7 @@ BeforeCommit = Callable[[], None]
 FORMAT_PRIORITY = ("yolo", "coco", "voc", "labelme")
 IMAGE_PREPARE_CONCURRENCY = 4
 PROGRESS_PUBLISH_INTERVAL_SECONDS = 0.5
+POLYGON_SAMPLE_LIMIT = 3
 
 
 class ClassResolutionRequired(RuntimeError):
@@ -316,6 +330,44 @@ async def _finish_file_write(operation: Coroutine[Any, Any, _FileResult]) -> _Fi
         raise
 
 
+async def _polygon_sample(
+    settings: Settings,
+    upload_ids: list[int],
+    candidates: list[tuple[CollectedFile, tuple]],
+) -> PolygonSample | None:
+    """Describe one uploaded image's polygons for the conversion question.
+
+    The preview image is best effort: an unreadable image moves on to the next
+    candidate, and without any preview the outlines are still returned.
+    """
+
+    if not candidates:
+        return None
+    for image, objects in candidates if upload_ids else ():
+        extension = PurePosixPath(image.rel_path).suffix.removeprefix(".").lower()
+        try:
+            await _finish_file_write(
+                write_preview(
+                    image.abs_path,
+                    extension,
+                    polygon_sample_path(settings, upload_ids[0]),
+                )
+            )
+        except (ImageDecodeError, OSError):
+            continue
+        return {
+            "image_path": image.rel_path,
+            "objects": polygon_sample_objects(objects),
+            "has_image": True,
+        }
+    image, objects = candidates[0]
+    return {
+        "image_path": image.rel_path,
+        "objects": polygon_sample_objects(objects),
+        "has_image": False,
+    }
+
+
 async def ingest_collected(
     settings: Settings,
     session_factory: async_sessionmaker[AsyncSession],
@@ -340,6 +392,21 @@ async def ingest_collected(
             .join(UploadJob, UploadJob.dataset_id == Dataset.id)
             .where(UploadJob.id == job_id)
         )
+        # 박스 프로젝트에 올라온 다각형을 박스로 바꿀지는 사용자가 정한다 (2026-12-07 사용자).
+        # 답을 받기 전에는 바꾸는 것으로 읽어 계획을 세우고, "변환 안 함" 을 받은 뒤에는 그 라벨을 제외하고 읽는다.
+        polygon_decision = None
+        if require_class_resolution and project_label_type == "bbox":
+            stored_decision = (
+                await checkpoint_session.execute(
+                    select(
+                        UploadJob.class_resolution_plan,
+                        UploadJob.class_resolutions,
+                    ).where(UploadJob.id == job_id)
+                )
+            ).one_or_none()
+            if stored_decision is not None:
+                polygon_decision = polygon_action(*stored_decision)
+    convert_polygons = polygon_decision != "skip"
     if durable_cursor is None:
         raise LookupError(f"업로드 작업을 찾을 수 없습니다 (ID {job_id}).")
     for index, phase in enumerate(initial_phases):
@@ -380,7 +447,12 @@ async def ingest_collected(
             if annotation_format == "labelme"
         }
         coco_result = (
-            await adapt_coco(items, coco_paths=coco_paths, label_type=project_label_type)
+            await adapt_coco(
+                items,
+                coco_paths=coco_paths,
+                label_type=project_label_type,
+                convert_polygons=convert_polygons,
+            )
             if coco_paths
             else None
         )
@@ -390,7 +462,12 @@ async def ingest_collected(
             else None
         )
         labelme_result = (
-            await adapt_labelme(items, labelme_paths=labelme_paths, label_type=project_label_type)
+            await adapt_labelme(
+                items,
+                labelme_paths=labelme_paths,
+                label_type=project_label_type,
+                convert_polygons=convert_polygons,
+            )
             if labelme_paths else None
         )
     except Exception as error:
@@ -423,6 +500,8 @@ async def ingest_collected(
     parsed_labels: dict[PairKey, list] = {}
     empty_yolo_label_keys: set[PairKey] = set()
     rejected_yolo_label_keys: set[PairKey] = set()
+    polygon_counts: dict[str, int] = {}
+    yolo_polygon_samples: dict[PairKey, tuple] = {}
     seen_class_ids: set[int] = set()
     active_staging: Path | None = None
     active_final_chunk: Path | None = None
@@ -583,9 +662,16 @@ async def ingest_collected(
                     class_constraint,
                     label.rel_path,
                     label_type=project.label_type,
+                    convert_polygons=convert_polygons,
                 )
                 parsed_labels[key] = parsed.boxes
                 issues.extend(parsed.issues)
+                if parsed.polygons:
+                    polygon_counts[label.rel_path] = len(parsed.polygons)
+                    if len(yolo_polygon_samples) < POLYGON_SAMPLE_LIMIT:
+                        yolo_polygon_samples[key] = tuple(
+                            (points,) for points in parsed.polygons
+                        )
                 if any(issue.kind == "label_type_mismatch" for issue in parsed.issues):
                     rejected_yolo_label_keys.add(key)
                 if not parsed.boxes and not parsed.issues:
@@ -731,27 +817,53 @@ async def ingest_collected(
             resolved_conflict_ids: set[int] = set()
             project_renames: dict[int, str] = {}
             if require_class_resolution:
+                for adapter in (labelme_result, coco_result):
+                    if adapter is not None:
+                        polygon_counts.update(adapter.polygon_counts)
+                stored_plan = job.class_resolution_plan
+                stored_resolutions = job.class_resolutions
+                stored_polygon = (
+                    stored_plan.get(POLYGON_KEY)
+                    if isinstance(stored_plan, dict)
+                    else None
+                )
+                # A stored decision only counts for the polygon labels it was made for.
+                polygon_decided = (
+                    polygon_decision
+                    if isinstance(stored_polygon, dict)
+                    and stored_polygon.get("fingerprint")
+                    == polygon_fingerprint(polygon_counts)
+                    else None
+                )
                 resolution_plan = build_class_resolution_plan(
                     dataset_id=dataset.id,
                     project_id=project.id,
                     project_classes=project_classes,
                     uploaded_classes=uploaded_classes,
                     class_sources=class_sources,
+                    polygon_counts=polygon_counts,
+                    polygon_decided=polygon_decided,
                 )
-                if resolution_plan["conflicts"]:
-                    stored_plan = job.class_resolution_plan
-                    stored_resolutions = job.class_resolutions
-                    should_pause = (
-                        not isinstance(stored_plan, dict)
-                        or stored_plan.get("revision")
-                        != resolution_plan["revision"]
-                        or stored_resolutions is None
-                    )
+                polygon_plan = resolution_plan.get(POLYGON_KEY)
+                if resolution_plan["conflicts"] or polygon_plan is not None:
+                    answers = None
+                    if isinstance(stored_plan, dict) and stored_resolutions is not None:
+                        if stored_plan.get("revision") == resolution_plan["revision"]:
+                            answers = stored_resolutions
+                        elif polygon_plan is not None:
+                            # The plan the user answered was built before the
+                            # polygon decision; match its answers by content.
+                            answers = carried_resolutions(
+                                resolution_plan,
+                                stored_plan,
+                                stored_resolutions,
+                            )
+                    should_pause = answers is None
                     if not should_pause:
                         try:
                             resolution_actions = validate_class_resolutions(
                                 resolution_plan,
-                                stored_resolutions,
+                                answers,
                             )
                             project_renames = (
                                 project_renames_for_resolutions(
@@ -769,6 +881,30 @@ async def ingest_collected(
                         project_renames = {}
 
                     if should_pause:
+                        if polygon_plan is not None and "decided" not in polygon_plan:
+                            image_items = {
+                                item.rel_path: item
+                                for item in image_by_key.values()
+                            }
+                            candidates = [
+                                (image_by_key[key], objects)
+                                for key, objects in yolo_polygon_samples.items()
+                                if key in image_by_key
+                            ]
+                            for adapter in (labelme_result, coco_result):
+                                if adapter is not None:
+                                    candidates.extend(
+                                        (image_items[path], objects)
+                                        for path, objects in adapter.polygon_samples.items()
+                                        if path in image_items
+                                    )
+                            sample = await _polygon_sample(
+                                settings,
+                                list(job.upload_ids),
+                                candidates,
+                            )
+                            if sample is not None:
+                                polygon_plan["sample"] = sample
                         job.state = "awaiting_class_resolution"
                         job.phase = "awaiting_class_resolution"
                         job.class_resolution_plan = resolution_plan
@@ -1417,6 +1553,12 @@ async def ingest_collected(
                         for class_id, name in new_project_classes.items()
                     ]
                 )
+                if draft_id is None:
+                    # 바로 공개되는 업로드 — 새 클래스를 프로젝트의 다른 데이터셋에도 넣는다 (초안은 업로드 완료 때)
+                    await add_classes_to_project_datasets(
+                        session, current_project.id, new_project_classes,
+                        skip=[part.id for part in upload_parts],
+                    )
                 for class_id, name in project_renames.items():
                     await session.execute(
                         update(ProjectClass)
@@ -1566,6 +1708,11 @@ async def ingest_collected(
                     for class_id, name in new_project_classes.items()
                 ]
             )
+            if draft_id is None:
+                await add_classes_to_project_datasets(
+                    session, current_project.id, new_project_classes,
+                    skip=[part.id for part in upload_parts],
+                )
             for class_id, name in project_renames.items():
                 await session.execute(
                     update(ProjectClass)

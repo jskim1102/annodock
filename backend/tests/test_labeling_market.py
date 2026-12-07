@@ -4,6 +4,7 @@ import asyncio
 import os
 from pathlib import Path
 
+import httpx
 import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
@@ -100,6 +101,12 @@ async def test_public_catalog_is_thumbnail_only_and_preserves_private_dataset_bo
         response = await client.get(f"{preview}/{n}", headers=auth_headers(2))
         assert response.status_code == 200 and response.headers["content-type"].startswith("image/")
         assert response.headers["cache-control"] == "private, no-store"
+    async with httpx.AsyncClient(transport=client._transport, base_url="http://test") as guest:
+        guest_rows = (await guest.get(PUBLIC)).json()["listings"]
+        assert guest_rows == public
+        assert not {"dataset_id", "source_folder", "status", "updated_at"}.intersection(guest_rows[0])
+        response = await guest.get(f"{preview}/0")
+        assert response.status_code == 200 and response.headers["content-type"].startswith("image/")
     for n in (-1, 6, 99):
         assert (await client.get(f"{preview}/{n}", headers=auth_headers(2))).status_code == 404
     assert (await client.get(f"{PUBLIC}/{2**80}/preview/0")).status_code == 404
@@ -114,8 +121,13 @@ async def test_public_catalog_is_thumbnail_only_and_preserves_private_dataset_bo
     assert (await client.get(ADMIN, headers=auth_headers(2))).status_code == 403
     assert (await client.patch(edit, json={"title": "not allowed"}, headers=auth_headers(2))).status_code == 403
     client.headers.pop("Authorization")
-    assert (await client.get(PUBLIC)).status_code == 401
-    assert (await client.get(f"{preview}/0")).status_code == 401
+    # Logged out: the public read paths answer, and a draft stays hidden.
+    assert (await client.get(PUBLIC)).json() == {"listings": []}
+    assert (await client.get(f"{preview}/0")).status_code == 404
+    assert (await client.post(PUBLIC)).status_code == 401
+    assert (await client.get(ADMIN)).status_code == 401
+    assert (await client.get(f"{ADMIN}/{row['id']}/preview/0")).status_code == 401
+    assert (await client.get(f"/api/datasets/{row['dataset_id']}")).status_code == 401
 
 
 @pytest.mark.parametrize("body", [{"label_type": "line"}, {}, {"label_type": None}, {"label_type": "bbox", "price": 5}])

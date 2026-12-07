@@ -140,7 +140,8 @@ async def test_row1_all_roles_can_read_download_and_preview(client, auth_headers
              f"/api/jobs/{graph['job_id']}", "/api/runs", f"/api/runs/{graph['run_id']}",
              f"/api/runs/{graph['run_id']}/metrics", f"/api/runs/{graph['run_id']}/log",
              f"/api/runs/{graph['run_id']}/artifacts/best.pt",
-             f"/api/runs/{graph['run_id']}/inference-images", "/api/storage"]
+             f"/api/runs/{graph['run_id']}/inference-images",
+             f"/api/runs/{graph['run_id']}/inference-images/{graph['run_image_id']}/thumb", "/api/storage"]
     for path in paths:
         response = await client.get(path, headers=headers)
         assert response.status_code == 200, (role, path, response.text)
@@ -363,8 +364,6 @@ def _admin_requests(graph):
         ("DELETE", f"/api/datasets/{dataset}", {}),
         ("POST", "/api/datasets/merge", {"json": {"name": _name("merge"),
             "dataset_ids": graph["dataset_ids"][:2]}}),
-        ("POST", "/api/datasets/extract", {"json": {"name": _name("extract"),
-            "dataset_ids": [dataset], "class_ids": [0]}}),
         ("POST", f"/api/datasets/{dataset}/merge-sources", {"json": {
             "dataset_ids": [graph["dataset_ids"][1]]}}),
         ("POST", f"/api/datasets/{dataset}/train", {"json": TRAIN_BODY}),
@@ -418,11 +417,8 @@ async def test_row4_editor_denied_admin_can_merge_projects(client, auth_headers,
     assert allowed.status_code == 201, allowed.text
 
 
-async def test_row4_admin_can_extract_merge_and_extend_datasets(client, auth_headers, graph):
+async def test_row4_admin_can_merge_and_extend_datasets(client, auth_headers, graph):
     headers = _headers(auth_headers, graph, "admin")
-    extracted = await client.post("/api/datasets/extract", headers=headers, json={
-        "name": _name("extracted"), "dataset_ids": [graph["dataset_id"]], "class_ids": [0]})
-    assert extracted.status_code == 201, extracted.text
     merged = await client.post("/api/datasets/merge", headers=headers, json={
         "name": _name("merged"), "dataset_ids": graph["dataset_ids"][:2]})
     assert merged.status_code == 201, merged.text
@@ -494,7 +490,7 @@ async def test_scope_misses_stay_404_before_insufficient_role(client, app, auth_
     # Resource IDs in paths belong to the first workspace. Body-only creation
     # routes have no existing path resource to hide from an insufficient role.
     for method, path, kwargs in [*_upload_requests(graph), *_admin_requests(graph)]:
-        if path in {"/api/projects", "/api/datasets", "/api/datasets/merge", "/api/datasets/extract"}:
+        if path in {"/api/projects", "/api/datasets", "/api/datasets/merge"}:
             continue
         response = await client.request(method, path, headers=headers, **kwargs)
         assert response.status_code == 404, (method, path, response.text)

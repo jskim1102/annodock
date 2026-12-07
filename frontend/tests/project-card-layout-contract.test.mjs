@@ -36,7 +36,7 @@ test("projects render as expandable cards with metadata and header actions", () 
   );
   assert.match(headerMarkup, /생성/);
   assert.match(headerMarkup, /dateLabel\(project\.created_at\)/);
-  assert.match(headerMarkup, /AI 학습[\s\S]*병합[\s\S]*데이터셋/);
+  assert.match(headerMarkup, /AI 학습[\s\S]*데이터셋/);
 });
 
 test("the expansion toggle and card body have a labelled ARIA relationship", () => {

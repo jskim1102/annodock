@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -9,12 +10,13 @@ from PIL import Image as PillowImage
 from sqlalchemy import select
 
 from app.models import (
-    Dataset, DatasetClass, Image, ProjectClass, UploadBatch, UploadJob, UploadSession, WorkspaceMember,
+    Dataset, DatasetClass, DatasetMergeSource, Image, ProjectClass, UploadBatch, UploadJob, UploadSession, WorkspaceMember,
     WorkspaceStorage,
 )
+from app.services import dataset_merge
 from app.services.collect import CollectedFile
 from app.services.ingest import ClassResolutionRequired, _finish_file_write, ingest_collected
-from app.services.quota import get_bytes_used
+from app.services.quota import get_bytes_used, get_referenced_bytes
 from app.services.upload_drafts import sweep_upload_drafts
 from tests.test_dataset_merge import training_body
 
@@ -110,7 +112,7 @@ async def test_hidden_from_members_and_actions_until_atomic_commit(client, app, 
     assert edited.status_code == 200, edited.text
     for _ in range(2):
         committed = await client.post(COMMIT, json=body, headers=editor)
-        assert committed.status_code == 200 and committed.json()[0]["status"] == "ready"
+        assert committed.status_code == 200 and committed.json()["datasets"][0]["status"] == "ready"
     assert (await client.post(COMMIT, json=body, headers=owner)).status_code == 200
     assert (await client.post(COMMIT, json=body)).status_code == 404  # different workspace
     for url in progress:
@@ -274,7 +276,7 @@ async def test_legacy_ingest_and_catalog_changes_while_waiting(client, app, tmp_
     rename = await client.patch(f"/api/projects/{pid}/classes/1", json={"name": "hound"})
     assert rename.status_code == 200
     committed = await client.post(COMMIT, json={"dataset_ids": [waiting]})
-    assert committed.json()[0]["class_count"] == 2
+    assert committed.json()["datasets"][0]["class_count"] == 2
     assert (await client.get(f"/api/datasets/{waiting}/classes")).json()["classes"] == [
         {"class_id": 0, "name": "cat"}, {"class_id": 1, "name": "hound"},
     ]
@@ -302,7 +304,7 @@ async def test_classes_set_after_an_image_only_upload_reach_the_dataset_on_commi
     assert (await client.get(f"/api/datasets/{waiting}")).status_code == 404
     committed = await client.post(COMMIT, json={"dataset_ids": [waiting]})
     assert committed.status_code == 200, committed.text
-    assert committed.json()[0]["class_count"] == 2
+    assert committed.json()["datasets"][0]["class_count"] == 2
     assert (await client.get(f"/api/datasets/{waiting}/classes")).json()["classes"] == [
         {"class_id": 0, "name": "fire"}, {"class_id": 1, "name": "smoke"},
     ]
@@ -357,10 +359,11 @@ async def test_legacy_parts_survive_discard_and_expiry_and_commit_with_new_draft
     assert (await client.get(f"/api/datasets/{pending}")).status_code == 404
     response = await client.post(COMMIT, json={"dataset_ids": [parts[1], pending]})
     assert response.status_code == 200, response.text
-    assert [row["id"] for row in response.json()] == [*parts, pending]
+    assert response.json()["job_id"] is None
+    assert [row["id"] for row in response.json()["datasets"]] == [*parts, pending]
 
 
-async def test_merge_extend_extract_train_and_project_moves(client, app, tmp_path):
+async def test_merge_extend_train_and_project_moves(client, app, tmp_path):
     parent = await project(client)
     pid = parent["id"]
     other = await project(client)
@@ -370,9 +373,6 @@ async def test_merge_extend_extract_train_and_project_moves(client, app, tmp_pat
         await process(app, tmp_path, dataset_id)
     merge = {"name": "test-merge-confirmed", "dataset_ids": ids[:2]}
     assert (await client.post("/api/datasets/merge", json=merge)).status_code == 404
-    assert (await client.post("/api/datasets/extract", json={
-        "name": "test-extract", "dataset_ids": [ids[0]], "class_ids": [0],
-    })).status_code == 404
     assert (await client.post(f"/api/datasets/{ids[0]}/train", json=training_body())).status_code == 404
     assert (await client.post(f"/api/projects/{pid}/transfer", json={
         "target_workspace_id": target_workspace,
@@ -403,9 +403,150 @@ async def test_merge_limit_counts_all_parts_before_publication(client, app):
         session.add_all(parts)
         await session.commit()
         body = {"dataset_ids": [parts[0].id]}
-    rejected = await client.post(COMMIT, json={**body, "for_merge": True})
+    rejected = await client.post(COMMIT, json={**body, "name": f"test-one-{group}"})
     assert rejected.status_code == 409
     assert rejected.json()["detail"]["code"] == "too_many_merge_sources"
     assert (await client.get(f"/api/projects/{pid}")).json()["dataset_count"] == 0
     published = await client.post(COMMIT, json=body)
-    assert published.status_code == 200 and len(published.json()) == 201
+    assert published.status_code == 200 and len(published.json()["datasets"]) == 201
+
+
+async def _merge_state(app, workspace):
+    async with app.state.session_factory() as session:
+        rows = list(await session.scalars(select(Dataset).where(Dataset.workspace_id == workspace).order_by(Dataset.id)))
+        links = list(await session.scalars(select(DatasetMergeSource.source_dataset_id)))
+        return rows, links, await get_bytes_used(session, workspace)
+
+
+@pytest.mark.parametrize("hardlink", [True, False])
+async def test_several_bundles_become_one_ordinary_dataset(client, app, tmp_path, auth_headers, monkeypatch, hardlink):
+    """(가) 여러 묶음을 한 번에 올려도 데이터셋 하나 — editor 도, 용량은 합치기 전과 같다."""
+    workspace, owner, editor = await team(client, app, auth_headers)
+    pid = (await project(client, owner))["id"]
+    ids = [await draft(client, pid, editor) for _ in range(2)]
+    upload = await client.post(f"/api/datasets/{ids[0]}/uploads", headers=editor, json={
+        "filename": "file.zip", "size": 10, "chunk_size": 10, "kind": "zip",
+    })
+    assert upload.status_code == 201, upload.text
+    for dataset_id in ids:
+        await process(app, tmp_path, dataset_id, count=2)
+    storage = app.state.settings.storage_dir
+    rows, _, used = await _merge_state(app, workspace)
+    gone = [storage / row.storage_path for row in rows] + [storage / "uploads" / str(upload.json()["upload_id"])]
+    assert used > 0 and all(path.is_dir() for path in gone)
+    name = f"test-one-{uuid4().hex}"
+    body = {"dataset_ids": ids, "name": name}
+
+    assert (await client.post(COMMIT, json={"dataset_ids": ids[:1], "name": name}, headers=editor)).status_code == 422
+    assert (await client.post(COMMIT, json=body, headers=owner)).status_code == 404  # not the uploader's drafts
+    reserved = await client.post(COMMIT, json=body, headers=editor)
+    assert reserved.status_code == 200, reserved.text
+    job_id, (target,) = reserved.json()["job_id"], reserved.json()["datasets"]
+    assert target["status"] == "pending" and target["name"] == name
+    # 예약만 한 상태: 프로젝트에는 아무것도 보이지 않는다. 다시 부르면 같은 작업.
+    assert (await client.get(f"/api/projects/{pid}", headers=owner)).json()["datasets"] == []
+    assert (await client.get("/api/datasets", headers=owner)).json()["total"] == 0
+    assert (await client.post(COMMIT, json=body, headers=editor)).json()["job_id"] == job_id
+    assert (await client.get(f"/api/jobs/{job_id}", headers=editor)).json()["state"] == "queued"
+
+    # 합치는 중 실패: 전부 초안으로 돌아가고, 다시 누르면 새 작업으로 된다.
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("test-copy-failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dataset_merge, "copy_source_images", broken)
+        await dataset_merge.run_dataset_merge_job(app.state.settings, app.state.session_factory, job_id)
+    assert (await client.get(f"/api/jobs/{job_id}", headers=editor)).json()["state"] == "failed"
+    issues = (await client.get(f"/api/datasets/{target['id']}/issues", headers=editor)).json()["items"]
+    assert issues[0]["detail"] == "test-copy-failed"
+    assert (await client.get(f"/api/projects/{pid}", headers=owner)).json()["dataset_count"] == 0
+    rows, links, failed_used = await _merge_state(app, workspace)
+    assert [row.is_placeholder for row in rows] == [True] * 3 and sorted(links) == ids and failed_used == used
+    assert all(path.is_dir() for path in gone)
+
+    retried = (await client.post(COMMIT, json=body, headers=editor)).json()
+    assert retried["job_id"] != job_id and retried["datasets"][0]["id"] == target["id"]
+    if not hardlink:
+        def fail_link(_source, _target):
+            raise OSError(errno.EXDEV, "cross-device link")
+
+        monkeypatch.setattr(dataset_merge.os, "link", fail_link)
+    await dataset_merge.run_dataset_merge_job(app.state.settings, app.state.session_factory, retried["job_id"])
+    assert (await client.get(f"/api/jobs/{retried['job_id']}", headers=owner)).json()["state"] == "done"
+
+    rows, links, merged_used = await _merge_state(app, workspace)
+    assert [(row.id, row.name, row.is_placeholder, row.is_merged, row.merge_purpose, row.status, row.image_count)
+            for row in rows] == [(target["id"], name, False, False, None, "ready", 4)]
+    assert links == [] and merged_used == used
+    assert not any(path.exists() for path in gone)
+    summary = (await client.get(f"/api/projects/{pid}", headers=owner)).json()
+    assert summary["dataset_count"] == 1
+    (shown,) = summary["datasets"]
+    assert (shown["id"], shown["is_merged"], shown["merge_purpose"], shown["source_datasets"]) == (
+        target["id"], False, None, [])
+    assert {row["name"] for row in summary["classes"]} == {"cat", "dog"}
+    listing = (await client.get("/api/datasets", headers=owner)).json()
+    assert listing["total"] == 1 and listing["items"][0]["source_datasets"] == []
+    images = (await client.get(f"/api/datasets/{target['id']}/images", headers=owner)).json()
+    assert images["total"] == 4
+    async with app.state.session_factory() as session:
+        stored = list(await session.scalars(select(Image).where(Image.dataset_id == target["id"])))
+        assert len({image.stem for image in stored}) == 4
+        assert all((storage / image.file_path).is_file() and (storage / image.thumb_path).is_file() for image in stored)
+        assert await get_referenced_bytes(session, workspace) == merged_used
+    # 지우면 용량이 0 으로 돌아간다.
+    assert (await client.delete(f"/api/datasets/{target['id']}", headers=owner)).status_code == 204
+    assert (await _merge_state(app, workspace))[2] == 0
+
+
+async def test_discard_removes_the_reserved_merge_target(client, app, tmp_path):
+    pid = (await project(client))["id"]
+    name = f"test-one-{uuid4().hex}"
+
+    async def reserve():
+        ids = [await draft(client, pid) for _ in range(2)]
+        for dataset_id in ids:
+            await process(app, tmp_path, dataset_id)
+        response = await client.post(COMMIT, json={"dataset_ids": ids, "name": name})
+        return ids, response
+
+    ids, first = await reserve()
+    assert first.status_code == 200, first.text
+    taken = await reserve()
+    assert taken[1].status_code == 409 and taken[1].json()["detail"] == "이미 있는 이름입니다."
+    assert (await client.post(DISCARD, json={"dataset_ids": taken[0]})).status_code == 204
+    target = app.state.settings.storage_dir / "datasets" / str(first.json()["datasets"][0]["id"])
+    assert target.is_dir()
+    assert (await client.post(DISCARD, json={"dataset_ids": ids})).status_code == 204
+    assert not target.exists()
+    async with app.state.session_factory() as session:
+        assert await session.get(Dataset, first.json()["datasets"][0]["id"]) is None
+        assert await session.get(UploadJob, first.json()["job_id"]) is None
+        assert await get_bytes_used(session, 1) == 0
+    assert (await reserve())[1].status_code == 200
+
+
+async def test_classes_registered_by_an_upload_reach_every_dataset_of_the_project(client, app, tmp_path):
+    """모든 클래스는 프로젝트의 것이다 (2026-12-07 사용자) — 업로드로 새로 생긴 클래스도 다른 데이터셋에 보인다."""
+    pid = (await project(client))["id"]
+    older = (await client.post("/api/datasets", json={"project_id": pid, "name": f"test-older-{uuid4().hex}"})).json()["id"]
+
+    # 초안 업로드: 업로드 완료 전에는 다른 데이터셋에 보이지 않는다
+    waiting = await draft(client, pid)
+    await process(app, tmp_path, waiting, catalog="fire\nsmoke\n")
+    assert (await client.get(f"/api/datasets/{older}/classes")).json()["classes"] == []
+    committed = await client.post(COMMIT, json={"dataset_ids": [waiting]})
+    assert committed.status_code == 200, committed.text
+    expected = [{"class_id": 0, "name": "fire"}, {"class_id": 1, "name": "smoke"}]
+    for dataset_id in (waiting, older):
+        assert (await client.get(f"/api/datasets/{dataset_id}/classes")).json()["classes"] == expected
+    assert (await client.get(f"/api/datasets/{older}")).json()["class_count"] == 2
+
+    # 바로 공개되는 업로드(초안 아님)도 같다. 이미 그 번호를 가진 데이터셋의 이름은 건드리지 않는다
+    direct = (await client.post("/api/datasets", json={"project_id": pid, "name": f"test-direct-{uuid4().hex}"})).json()["id"]
+    (tmp_path / "direct").mkdir()
+    await process(app, tmp_path / "direct", direct, catalog="fire\nsmoke\nember\n")
+    expected.append({"class_id": 2, "name": "ember"})
+    for dataset_id in (direct, waiting, older):
+        assert (await client.get(f"/api/datasets/{dataset_id}/classes")).json()["classes"] == expected
+    assert (await client.get(f"/api/datasets/{older}")).json()["class_count"] == 3

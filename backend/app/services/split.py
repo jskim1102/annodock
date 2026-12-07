@@ -58,6 +58,7 @@ class ImageSnapshot:
     training_source_key: str = ""
     training_group_key: str = ""
     has_label_source: bool = True
+    thumb_path: Path | None = None
 
     @property
     def class_ids(self) -> tuple[int, ...]:
@@ -646,16 +647,17 @@ def allocate_splits(
 
 async def load_dataset_images(
     session: AsyncSession,
-    dataset_id: int,
+    dataset_id: int | Sequence[int],
     storage_dir: Path,
     *,
     exclude_unlabeled_images: bool = False,
 ) -> list[ImageSnapshot]:
     """Load immutable image and annotation values needed by a run."""
+    dataset_ids = [dataset_id] if isinstance(dataset_id, int) else list(dataset_id)
     statement = (
         select(Image, Annotation)
         .outerjoin(Annotation, Annotation.image_id == Image.id)
-        .where(Image.dataset_id == dataset_id)
+        .where(Image.dataset_id.in_(dataset_ids))
     )
     if exclude_unlabeled_images:
         statement = statement.where(
@@ -700,6 +702,10 @@ async def load_dataset_images(
             training_source_key=image.training_source_key,
             training_group_key=image.training_group_key,
             has_label_source=image.has_label_source,
+            thumb_path=(
+                contained_storage_path(storage_dir, image.thumb_path)
+                if image.thumb_path else None
+            ),
         )
         for image in images.values()
     ]
@@ -709,9 +715,9 @@ def persist_run_images(
     session: AsyncSession,
     run_id: int,
     assignments: Mapping[str, Sequence[ImageSnapshot]],
-) -> None:
+) -> list[RunImage]:
     """Persist run-local split membership without touching Image.split."""
-    session.add_all(
+    rows = [
         RunImage(
             run_id=run_id,
             image_id=image.id,
@@ -722,4 +728,6 @@ def persist_run_images(
         )
         for split, images in assignments.items()
         for image in images
-    )
+    ]
+    session.add_all(rows)
+    return rows

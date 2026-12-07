@@ -137,3 +137,35 @@ def test_rundir_does_not_hide_non_cross_device_link_errors(
             {0: "person"},
             split_mode="2way",
         )
+
+
+def test_rundir_archives_only_the_result_viewer_split(tmp_path: Path) -> None:
+    source_root = tmp_path / "source"
+    train = _image(source_root / "train.jpg", image_id=11, stem="train")
+    valid = _image(source_root / "valid.jpg", image_id=12, stem="valid")
+    test = _image(source_root / "test.jpg", image_id=13, stem="test")
+    thumb = source_root / "test-thumb.jpg"
+    thumb.write_bytes(b"thumb-13")
+    test = ImageSnapshot(**{**test.__dict__, "thumb_path": thumb})
+    valid = ImageSnapshot(**{**valid.__dict__, "thumb_path": source_root / "missing-thumb.jpg"})
+    assignments = {"train": (train,), "valid": (valid,), "test": (test,)}
+
+    build_run_directory(tmp_path / "plain", assignments, {0: "cat"}, split_mode="3way")
+    assert not (tmp_path / "plain" / "workdir" / "inference-images").exists()
+
+    build_run_directory(
+        tmp_path / "three", assignments, {0: "cat"}, split_mode="3way", archive_ids={13: 913},
+    )
+    archive = tmp_path / "three" / "workdir" / "inference-images"
+    assert sorted(path.name for path in archive.iterdir()) == ["913", "913.thumb"]
+    assert os.path.samefile(archive / "913", test.file_path)
+    assert os.path.samefile(archive / "913.thumb", thumb)
+
+    build_run_directory(
+        tmp_path / "two", {"train": (train,), "valid": (valid,)}, {0: "cat"},
+        split_mode="2way", archive_ids={12: 912},
+    )
+    archive = tmp_path / "two" / "workdir" / "inference-images"
+    # A missing thumbnail is skipped; the viewer image itself is required.
+    assert [path.name for path in archive.iterdir()] == ["912"]
+    assert os.path.samefile(archive / "912", valid.file_path)

@@ -8,7 +8,6 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
-from app.deps import CurrentUserDep
 from app.models import Dataset, Image, LabelingListing
 from app.services.storage import StorageBoundaryError, contained_storage_path
 
@@ -52,12 +51,12 @@ async def labeling_listing_rows(session: AsyncSession, *, admin=False, listing_i
 
 
 @router.get("/listings")
-async def labeling_listings(_user: CurrentUserDep, session: Session):
+async def labeling_listings(session: Session):
     return {"listings": await labeling_listing_rows(session)}
 
 
 @router.get("/listings/{listing_id}/preview/{n}")
-async def labeling_preview(listing_id: int, n: int, request: Request, _user: CurrentUserDep, session: Session):
+async def labeling_preview(listing_id: int, n: int, request: Request, session: Session):
     if not 0 <= n < 6 or not 0 < listing_id <= 2**31 - 1:
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     path = await session.scalar(select(Image.thumb_path).join(LabelingListing, LabelingListing.dataset_id == Image.dataset_id)

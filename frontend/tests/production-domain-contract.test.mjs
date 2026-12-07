@@ -213,6 +213,23 @@ test("the named tunnel is a user service and only publishes the approved app hos
   assert.doesNotMatch(cloudflaredConfig, /api\.annodock\.com|auth\.annodock\.com/);
 });
 
+test("the market address is one optional host name shared by Caddy, the tunnel and the build", deployOnly, async () => {
+  assert.match(envExample, /^MARKET_HOST=$/m);
+  assert.match(caddyfile, /host \{\$MARKET_HOST\} market\.invalid/);
+  assert.match(caddyfile, /not \{\s+method GET\s+path \/api\/market\/\* \/api\/labeling-market\/\*\s+\}/);
+  assert.match(caddyfile, /respond @market_closed 404/);
+  assert.ok(caddyfile.indexOf("respond @market_closed 404") < caddyfile.indexOf("reverse_proxy"),
+    "the market gate must run before any proxy");
+  assert.match(cloudflaredConfig, /hostname:\s+__MARKET_HOST__\n\s+service:\s+http:\/\/127\.0\.0\.1:__PROXY_PORT__/);
+  assert.doesNotMatch(cloudflaredConfig, /market\.annodock\.com/);
+  assert.match(tunnelRenderer, /__MARKET_HOST__/);
+  const viteConfig = await readProjectFile("frontend/vite.config.ts");
+  assert.match(viteConfig, /__MARKET_HOST__:\s*JSON\.stringify\(command === "build" \? env\.MARKET_HOST \?\? "" : ""\)/);
+  const sources = (await Promise.all(["navigation.ts", "main.tsx", "pages/MarketSite.tsx"]
+    .map(name => readProjectFile(`frontend/src/${name}`)))).join("\n");
+  assert.doesNotMatch(sources, /annodock\.com/, "the market address must come from the environment");
+});
+
 test("the user services recover the static proxy before reconnecting the tunnel", deployOnly, () => {
   assert.match(proxyService, /EnvironmentFile=.*\/\.env/);
   assert.match(proxyService, /ExecStartPre=.*npm.*--prefix frontend.*run build/);

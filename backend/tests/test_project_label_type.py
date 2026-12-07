@@ -233,7 +233,7 @@ async def test_project_merge_rejects_mixed_types_before_changes(client, app):
         assert all([await session.get(Project, p["id"]) for p in projects])
 
 
-async def test_polygon_dataset_merge_extract_split_and_project_merge_preserve_points(client, app):
+async def test_polygon_dataset_merge_split_and_project_merge_preserve_points(client, app):
     from app.services.split import load_dataset_images
     from tests.test_dataset_merge import create_ready_dataset
 
@@ -255,15 +255,14 @@ async def test_polygon_dataset_merge_extract_split_and_project_merge_preserve_po
     })
     assert merged_project.status_code == 201, merged_project.text
     assert merged_project.json()["label_type"] == "polygon"
-    for endpoint, extra in (("merge", {"purpose": "train"}), ("extract", {"class_ids": [0]})):
-        result = await client.post(f"/api/datasets/{endpoint}", json={"name": f"test-{endpoint}-{uuid4().hex}", "dataset_ids": sources, **extra})
-        assert result.status_code == 201, result.text
-        async with app.state.session_factory() as session:
-            snapshots = await load_dataset_images(session, result.json()["id"], app.state.settings.storage_dir)
-            assert len(snapshots) == 2
-            assert all(tuple(POINTS) == image.annotations[0].points for image in snapshots)
-            rows = (await session.scalars(select(Annotation).join(Image).where(Image.dataset_id == result.json()["id"]))).all()
-            assert all(row.points == POINTS and row.serialized_bytes == len(POLYGON_LINE.encode()) for row in rows)
+    result = await client.post("/api/datasets/merge", json={"name": f"test-merge-{uuid4().hex}", "dataset_ids": sources, "purpose": "train"})
+    assert result.status_code == 201, result.text
+    async with app.state.session_factory() as session:
+        snapshots = await load_dataset_images(session, result.json()["id"], app.state.settings.storage_dir)
+        assert len(snapshots) == 2
+        assert all(tuple(POINTS) == image.annotations[0].points for image in snapshots)
+        rows = (await session.scalars(select(Annotation).join(Image).where(Image.dataset_id == result.json()["id"]))).all()
+        assert all(row.points == POINTS and row.serialized_bytes == len(POLYGON_LINE.encode()) for row in rows)
 
 
 async def test_polygon_catalog_remap_updates_serialized_class_bytes_without_changing_points(client, app):

@@ -867,7 +867,7 @@ function MarketPreview({ kind, id, n = 0, className }: { kind: ListingKind; id: 
 }
 function MarketProgress({ job, folder = false }: { job: MarketImportJob; folder?: boolean }) {
   return <div className="admin-market-progress" role="status"><span>{job.kind === "labeling"
-    ? "라벨링 마켓으로 올리는 중" : job.phase === "classifying" ? "그림과 라벨을 확인하는 중" : folder ? "그림을 복사하는 중" : "데이터셋 마켓으로 불러오는 중"}
+    ? "라벨링 스튜디오로 올리는 중" : job.phase === "classifying" ? "그림과 라벨을 확인하는 중" : folder ? "그림을 복사하는 중" : "데이터셋 마켓으로 불러오는 중"}
     {job.progress ? <> <b className="mono">{marketNumber(job.progress.processed)} / {marketNumber(job.progress.total)}</b>장</> : null}</span>
     {job.progress ? <span className="bar"><i style={{ width: `${job.progress.total > 0 ? Math.min(100, Math.max(0, job.progress.processed / job.progress.total * 100)) : 0}%` }} /></span> : null}</div>;
 }
@@ -909,8 +909,8 @@ function LabelingImportDialog({ source, fixed, onClose, onConfirm }: { source: M
         const target = event.shiftKey ? buttons[0] : buttons.at(-1);
         if (document.activeElement === target) { event.preventDefault(); (event.shiftKey ? buttons.at(-1) : buttons[0])?.focus(); }
       }}>
-      <h2 className="dialog-title" id="amk-dialog-title">라벨링 마켓으로 올리기</h2>
-      <p><b className="admin-market-folder">{source.name}</b> 폴더에서 <b>라벨이 없는 그림만</b> 골라 라벨링 마켓 항목으로 올립니다.
+      <h2 className="dialog-title" id="amk-dialog-title">라벨링 스튜디오로 올리기</h2>
+      <p><b className="admin-market-folder">{source.name}</b> 폴더에서 <b>라벨이 없는 그림만</b> 골라 라벨링 스튜디오 항목으로 올립니다.
         {noLabel === undefined ? "" : noLabel > 0 ? ` 마지막 확인 때 라벨 없는 그림은 ${marketNumber(noLabel)}장이었습니다.` : " 마지막 확인 때는 라벨 없는 그림이 없었습니다 — 그 뒤 폴더에 넣은 그림만 올라갑니다."}
         {" "}새 항목은 초안으로 만들어져, 공개하기 전에는 손님에게 보이지 않습니다.</p>
       <div className="field"><span className="field-label">라벨 종류</span>{fixed ? <><div className="admin-market-locked"><MarketLock />{marketKind(fixed)} · 이미 정해짐</div>
@@ -1056,7 +1056,7 @@ function MarketAdminPanel() {
   const changeTab = (next: MarketTab) => guard(() => { closeSheet(); setTab(next); setFilter("all"); });
   const buttons = (source: MarketSource) => <>
     <button className="btn btn-secondary btn-sm" type="button" disabled={importActive(source) || starting.has(source.name)} onClick={event => { event.stopPropagation(); void start(source.name); }}>데이터셋 마켓으로 불러오기</button>
-    <button className="btn btn-secondary btn-sm" type="button" disabled={importActive(source) || starting.has(source.name)} onClick={event => { event.stopPropagation(); openDialog(source.name); }}>라벨링 마켓으로 올리기</button>
+    <button className="btn btn-secondary btn-sm" type="button" disabled={importActive(source) || starting.has(source.name)} onClick={event => { event.stopPropagation(); openDialog(source.name); }}>라벨링 스튜디오로 올리기</button>
   </>;
   const folderEntries = (name: string): { kind: ListingKind; item: MarketEntry }[] => [
     ...listings.filter(item => item.source_folder === name).map(item => ({ kind: "dataset" as const, item })),
@@ -1074,7 +1074,7 @@ function MarketAdminPanel() {
   const lengths = { sources: sources.length, dataset: listings.length, labeling: labelings.length };
   const empty = { sources: ["NAS 에 원본 폴더가 없습니다", "마켓 원본 폴더에 그림 폴더를 넣은 뒤 새로고침을 눌러 주세요."],
     dataset: ["아직 데이터셋 상품이 없습니다", "원본 폴더 탭에서 “데이터셋 마켓으로 불러오기”를 누르면 초안 상품이 생깁니다."],
-    labeling: ["아직 라벨링 항목이 없습니다", "원본 폴더 탭에서 “라벨링 마켓으로 올리기”를 누르면 초안 항목이 생깁니다."] };
+    labeling: ["아직 라벨링 항목이 없습니다", "원본 폴더 탭에서 “라벨링 스튜디오로 올리기”를 누르면 초안 항목이 생깁니다."] };
   return <>
     <AppShell active="admin-market" breadcrumb="마켓 관리" mainClassName="admin-market">
       <div className="page-heading-row"><div className="admin-market-title"><h1>마켓 관리</h1><p>NAS 원본 폴더로 마켓 상품을 만들고, 손님에게 보일지 정합니다.</p></div>
@@ -1091,7 +1091,7 @@ function MarketAdminPanel() {
         : lengths[tab] === 0 ? <div className="empty admin-market-empty"><b>{empty[tab][0]}</b><span>{empty[tab][1]}</span></div>
         : tab === "sources" ? <table className="table admin-market-table" aria-label="원본 폴더 목록">
           <colgroup>{[190, 200, 170, 130].map(width => <col key={width} style={{ width }} />)}<col /></colgroup>
-          <thead><tr><th>폴더</th><th>데이터셋 마켓 (지금)</th><th>라벨링 마켓 (지금)</th><th>마지막 불러오기</th><th style={{ textAlign: "right" }}>마켓으로 보내기</th></tr></thead>
+          <thead><tr><th>폴더</th><th>데이터셋 마켓 (지금)</th><th>라벨링 스튜디오 (지금)</th><th>마지막 불러오기</th><th style={{ textAlign: "right" }}>마켓으로 보내기</th></tr></thead>
           <tbody>{sources.map(source => {
             const entries = folderEntries(source.name), last = source.last_import ?? source.last_labeling_import;
             const run = jobActive(source.last_import) ? source.last_import : jobActive(source.last_labeling_import) ? source.last_labeling_import : null;
@@ -1136,7 +1136,7 @@ function MarketAdminPanel() {
           <div className="field"><span className="field-label">라벨 종류</span><div className="admin-market-locked"><MarketLock />{marketKind(editor.listing.label_type)} · {editor.kind === "dataset" ? "원본 라벨 그대로" : "올릴 때 정해짐"}</div></div>
           <div className="field is-wide"><label htmlFor="amk-description">설명</label><textarea className="input" id="amk-description" maxLength={20000} placeholder="손님이 카드 아래에서 읽는 소개 글" value={editor.description} disabled={saving} onChange={event => edit("description", event.currentTarget.value)} /></div>
         </form></section>
-        <section className="admin-market-section"><h3>손님에게 이렇게 보입니다 · {editor.kind === "dataset" ? "데이터셋 마켓" : "라벨링 마켓"}</h3><div className="admin-market-customer"><article className="card market-item">
+        <section className="admin-market-section"><h3>손님에게 이렇게 보입니다 · {editor.kind === "dataset" ? "데이터셋 마켓" : "라벨링 스튜디오"}</h3><div className="admin-market-customer"><article className="card market-item">
           {editor.listing.preview_count ? <MarketPreview kind={editor.kind} id={editor.listing.id} className="market-thumb" /> : <div className="market-thumb" aria-hidden="true" />}
           <div className="market-item-body"><h3>{editor.title || "제목 없음"}</h3><p className="market-item-meta"><span>{marketNumber(editor.listing.image_count)}장 · {marketKind(editor.listing.label_type)}</span>{editor.kind === "dataset" ? <b className="mono">{marketPrice(editor.price.trim() === "" ? null : Number(editor.price))}</b> : null}</p>
             <p className="market-seller">{editor.listing.seller_name}</p>{editor.kind === "labeling" && editor.description ? <p className="labeling-market-description">{editor.description}</p> : null}</div>

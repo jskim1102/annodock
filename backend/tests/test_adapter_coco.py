@@ -144,6 +144,64 @@ async def test_per_image_coco_documents_with_a_single_image_object_are_read(tmp_
     assert result.issues == ()
 
 
+async def test_bbox_project_boxes_every_valid_part_of_a_polygon_only_object(tmp_path: Path) -> None:
+    """박스 프로젝트는 bbox 없는 객체의 다각형 조각 전부를 감싸는 박스 하나로 받는다 (2026-12-07 사용자)."""
+    image = tmp_path / "frame.jpg"
+    PillowImage.new("RGB", (100, 50)).save(image, "JPEG")
+    document = tmp_path / "coco.json"
+    document.write_text(json.dumps({
+        "images": [{"id": 1, "file_name": "frame.jpg", "width": 100, "height": 50}],
+        "categories": [{"id": 7, "name": "object"}],
+        # 셋째 조각은 한 줄 위의 점(면적 0)이라 그 조각만 빠진다
+        "annotations": [{"id": 5, "image_id": 1, "category_id": 7,
+                         "segmentation": [[10, 5, 30, 5, 30, 20], [60, 30, 90, 30, 90, 45], [1, 1, 2, 2, 3, 3]]}],
+    }))
+
+    result = await adapt_coco(
+        [collected(image, "frame.jpg", "image"), collected(document, "coco.json", "other")],
+        coco_paths={"coco.json"},
+    )
+
+    box, = result.ir.images[0].boxes
+    assert box.points is None
+    assert (box.cx, box.cy, box.w, box.h) == pytest.approx((.5, .5, .8, .8))
+    assert result.issues == ()
+
+
+async def test_bbox_project_can_decline_polygon_conversion(tmp_path: Path) -> None:
+    """변환하지 않기로 하면 bbox 없는 다각형 객체만 빠지고 bbox 가 있는 라벨은 남는다 (2026-12-07 사용자)."""
+    image = tmp_path / "frame.jpg"
+    PillowImage.new("RGB", (100, 50)).save(image, "JPEG")
+    document = tmp_path / "coco.json"
+    document.write_text(json.dumps({
+        "images": [{"id": 1, "file_name": "frame.jpg", "width": 100, "height": 50}],
+        "categories": [{"id": 7, "name": "object"}],
+        "annotations": [
+            {"id": 5, "image_id": 1, "category_id": 7,
+             "segmentation": [[10, 5, 30, 5, 30, 20], [60, 30, 90, 30, 90, 45]]},
+            {"id": 6, "image_id": 1, "category_id": 7, "bbox": [10, 5, 80, 35],
+             "segmentation": [[10, 5, 90, 10, 40, 40]]},
+        ],
+    }))
+    items = [collected(image, "frame.jpg", "image"), collected(document, "coco.json", "other")]
+
+    converted = await adapt_coco(items, coco_paths={"coco.json"})
+    assert len(converted.ir.images[0].boxes) == 2 and converted.issues == ()
+    assert converted.polygon_counts == {"coco.json": 1}
+    # 객체 하나 = 조각 둘 (감싸는 박스는 조각 전부를 감싼다)
+    (parts,) = converted.polygon_samples["frame.jpg"]
+    assert [list(part) for part in parts] == [
+        pytest.approx([.1, .1, .3, .1, .3, .4]), pytest.approx([.6, .6, .9, .6, .9, .9]),
+    ]
+
+    declined = await adapt_coco(items, coco_paths={"coco.json"}, convert_polygons=False)
+    assert declined.polygon_counts == converted.polygon_counts
+    (box,) = declined.ir.images[0].boxes
+    assert (box.cx, box.cy, box.w, box.h) == pytest.approx((.5, .45, .8, .7))
+    assert [(issue.kind, issue.path) for issue in declined.issues] == [("label_type_mismatch", "coco.json")]
+    assert "라벨 1개를 제외했습니다 (박스로 변환하지 않음)" in declined.issues[0].detail
+
+
 async def test_coco_adapter_reports_missing_image_reference(
     tmp_path: Path,
 ) -> None:

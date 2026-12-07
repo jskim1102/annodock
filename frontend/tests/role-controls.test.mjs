@@ -15,7 +15,8 @@ for (const role of roles) {
     view.find((node) => node.props?.["aria-label"] === "도로 프로젝트 펼치기").props.onClick();
     await view.flush();
     assert.equal(Boolean(view.find((node) => node.type === "a" && node.props.href === "/upload?project_id=31")), upload);
-    for (const label of ["AI 학습", "병합", "분리"]) assert.equal(Boolean(view.button(label)), manage);
+    assert.equal(Boolean(view.button("AI 학습")), manage);
+    for (const label of ["병합", "분리"]) assert.equal(view.button(label), undefined);
     if (manage) {
       menu.props.onClick();
       for (const label of ["이름 변경", "클래스 수정", "삭제"]) {
@@ -59,22 +60,17 @@ for (const role of roles) {
     }
   });
 
-  test(`UploadPage direct access by ${role} separates upload from merge management`, async (t) => {
+  test(`UploadPage direct access by ${role} offers upload without any merge target choice`, async (t) => {
     const view = await harness(t, "UploadPage", role);
     assert.equal(Boolean(view.find((node) => node.type === "input" && node.props.type === "file")), upload);
     assert.equal(Boolean(view.button("업로드")), upload);
-    const mergeOption = view.find((node) => node.type === "input" && node.props.name === "upload-merge-target");
-    assert.equal(Boolean(mergeOption), manage);
+    assert.equal(Boolean(view.find((node) => node.type === "input" && node.props.type === "radio")), false);
+    assert.doesNotMatch(view.text(), /기존 병합 데이터셋에 포함/);
     if (upload) {
       assert.ok(view.find((node) => node.type === "input" && node.props.readOnly && node.props.value === "도로 프로젝트"));
       assert.equal(Boolean(view.button("파일 · zip") || view.button("폴더")), false);
       view.button("업로드").props.onClick();
       assert.ok(view.button("파일 · zip") && view.button("폴더"));
-      if (manage) {
-        const target = view.find((node) => node.type === "input" && node.props.name === "upload-merge-target" && node.props.value === 91);
-        target.props.onChange();
-        assert.equal(view.find((node) => node.type === "input" && node.props.value === 91).props.checked, true);
-      } else assert.doesNotMatch(view.text(), /기존 병합 데이터셋에 포함/);
     } else {
       assert.match(view.text(), /라벨러 이상만 업로드할 수 있어요/);
     }

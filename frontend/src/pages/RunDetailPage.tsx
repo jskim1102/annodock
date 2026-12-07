@@ -1,7 +1,7 @@
 import { useWorkspace } from "../store/workspace";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { ApiError, imageResourceUrl, invalidateStorageQuotaCache } from "../api/client";
+import { ApiError, invalidateStorageQuotaCache } from "../api/client";
 import {
   cancelRun,
   deleteRunArtifacts,
@@ -10,6 +10,7 @@ import {
   getRunLog,
   getRunMetrics,
   inferRunImage,
+  runInferenceThumbUrl,
   type InferenceImagePage,
   type RunDetail,
   type RunMetric,
@@ -641,7 +642,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
                   aria-label={`${item.filename} 추론`}
                   aria-current={selectedImage === index ? "true" : undefined}
                   onClick={() => setSelectedImage(index)}
-                ><AuthenticatedImage resourcePath={imageResourceUrl(item.image_id, "thumb")} alt="" /></button>
+                ><AuthenticatedImage resourcePath={runInferenceThumbUrl(runId, item.id)} alt="" /></button>
               ))}
             </div>
           </div>

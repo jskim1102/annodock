@@ -643,6 +643,43 @@ async def test_gapped_annotation_class_range_allows_normal_dataset(
     assert response.json()["warnings"] == []
 
 
+async def test_existing_extracted_dataset_trains_with_dense_class_ids(
+    client: httpx.AsyncClient,
+    app,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 분리 기능은 2026-12-07 없앰 — 이미 있는 분리 데이터셋(is_extracted)은 계속 학습된다.
+    _host_ready(monkeypatch)
+    dataset_id = await _dataset(client, app, class_ids=(2,))
+    async with app.state.session_factory() as session:
+        await session.execute(
+            update(Dataset).where(Dataset.id == dataset_id).values(is_extracted=True)
+        )
+        await session.commit()
+
+    response = await client.post(
+        f"/api/datasets/{dataset_id}/train",
+        json=_body(),
+    )
+
+    assert response.status_code == 201, response.text
+    async with app.state.session_factory() as session:
+        run = await session.get(TrainingRun, response.json()["run_id"])
+        assert run is not None
+        workdir = contained_storage_path(
+            app.state.settings.storage_dir,
+            run.out_dir,
+        ) / "workdir"
+    assert "0: class-2" in (workdir / "data.yaml").read_text(encoding="utf-8")
+    labels = sorted((workdir / "labels").rglob("*.txt"))
+    assert labels
+    assert all(
+        line.startswith("0 ")
+        for label in labels
+        for line in label.read_text(encoding="utf-8").splitlines()
+    )
+
+
 async def test_active_run_409_is_enforced_by_concurrent_database_inserts(
     app,
     monkeypatch: pytest.MonkeyPatch,
@@ -1303,3 +1340,184 @@ async def test_autobatch_floor_marks_run_failed_before_first_epoch(
     assert observed["epoch_started"] is False
     assert observed["failed"][0:3] == (11, 111, "postgresql://test")
     assert "batch 1" in observed["failed"][3]
+
+
+async def _same_project_datasets(client, app, **second) -> tuple[int, int]:
+    first = await _dataset(client, app, count=10)
+    other = await _dataset(client, app, count=10, **second)
+    async with app.state.session_factory() as session:
+        project_id = (await session.get(Dataset, first)).project_id
+        await session.execute(update(Dataset).where(Dataset.id == other).values(project_id=project_id))
+        # 결과 보기 썸네일까지 보관되는지 보려고 썸네일 파일을 만든다.
+        for image in await session.scalars(select(Image).where(Image.dataset_id.in_([first, other]))):
+            contained_storage_path(app.state.settings.storage_dir, image.thumb_path).write_bytes(b"thumb")
+        await session.commit()
+    return first, other
+
+
+async def test_training_several_datasets_rejects_bad_combinations(
+    client: httpx.AsyncClient,
+    app,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _host_ready(monkeypatch)
+    first = await _dataset(client, app, count=10)
+    foreign_project = await _dataset(client, app, count=10)
+    url = f"/api/datasets/{first}/train"
+
+    async def submit(extra):
+        return await client.post(url, json=_body(batch=2, extra_dataset_ids=extra))
+
+    for invalid in ([first], [0], [foreign_project, foreign_project], list(range(1000, 1200))):
+        assert (await submit(invalid)).status_code == 422
+    missing = await submit([2**31 - 1])
+    assert missing.status_code == 404 and missing.json()["detail"] == "데이터셋을 찾을 수 없습니다."
+    mixed = await submit([foreign_project])
+    assert mixed.status_code == 400
+    assert mixed.json()["detail"] == "같은 프로젝트의 데이터셋만 함께 학습할 수 있습니다."
+    recommendation = f"/api/datasets/{first}/training-recommendation"
+    params = {"weights": "yolo26s.pt"}
+    assert (await client.get(recommendation, params={**params, "extra_dataset_ids": [foreign_project]})).status_code == 400
+    assert (await client.get(recommendation, params={**params, "extra_dataset_ids": [2**31 - 1]})).status_code == 404
+
+    _, renamed = await _same_project_datasets(client, app)
+    async with app.state.session_factory() as session:
+        same_project = (await session.get(Dataset, renamed)).project_id
+        await session.execute(update(Dataset).where(Dataset.id == first).values(project_id=same_project))
+        await session.execute(update(DatasetClass).where(
+            DatasetClass.dataset_id == renamed, DatasetClass.class_id == 1,
+        ).values(name="another-name"))
+        await session.commit()
+    clash = await submit([renamed])
+    assert clash.status_code == 400
+    assert clash.json()["detail"] == "데이터셋마다 클래스 구성이 달라 함께 학습할 수 없습니다."
+    async with app.state.session_factory() as session:
+        assert await session.scalar(select(func.count(TrainingRun.id)).where(TrainingRun.dataset_id == first)) == 0
+
+
+@pytest.mark.parametrize("ending", ["done", "failed", "canceled"])
+async def test_training_several_datasets_stays_behind_the_scenes(
+    client: httpx.AsyncClient,
+    app,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+) -> None:
+    """(나) 학습용 데이터는 어떤 목록에도 없고 끝나면 치워진다. (다) 결과 보기 이미지는 학습 기록에 남는다."""
+    from app.services.cancel import cancel_training_run
+    from app.services.quota import get_bytes_used
+
+    _host_ready(monkeypatch)
+    first, other = await _same_project_datasets(client, app)
+    storage_dir = app.state.settings.storage_dir
+
+    async def visible() -> tuple:
+        async with app.state.session_factory() as session:
+            rows = await session.scalar(select(func.count(Dataset.id)))
+            project_id = (await session.get(Dataset, first)).project_id
+        project = (await client.get(f"/api/projects/{project_id}")).json()
+        listing = (await client.get("/api/datasets")).json()
+        return rows, project["dataset_count"], sorted(row["id"] for row in project["datasets"]), listing["total"]
+
+    before = await visible()
+    assert before[1:3] == (2, sorted([first, other]))
+    recommended = await client.get(
+        f"/api/datasets/{first}/training-recommendation",
+        params={"weights": "yolo26s.pt", "extra_dataset_ids": [other]},
+    )
+    assert recommended.status_code == 200
+    assert (recommended.json()["total_images"], recommended.json()["labeled_images"]) == (20, 20)
+    assert recommended.json()["total_instances"] == 40
+
+    response = await client.post(
+        f"/api/datasets/{first}/train",
+        json=_body(batch=2, extra_dataset_ids=[other]),
+    )
+    assert response.status_code == 201, response.text
+    run_id = response.json()["run_id"]
+    assert await visible() == before
+
+    async with app.state.session_factory() as session:
+        run = await session.get(TrainingRun, run_id)
+        first_name = (await session.get(Dataset, first)).name
+        assert run.dataset_id == first and run.dataset_name == f"{first_name} 외 1개"
+        members = (await session.execute(
+            select(RunImage, Image).join(Image, Image.id == RunImage.image_id).where(RunImage.run_id == run_id)
+        )).all()
+        assert sorted(image.dataset_id for _, image in members) == sorted([first] * 10 + [other] * 10)
+        valid = {row.id: image for row, image in members if row.split == "valid"}
+        run.pid = 999_999_999  # no such process: failure and cancel only clean up
+        await session.commit()
+    out_dir = storage_dir / "training-runs" / str(run_id)
+    workdir_archive = out_dir / "workdir" / "inference-images"
+    assert sorted(path.name for path in workdir_archive.iterdir()) == sorted(
+        name for run_image_id in valid for name in (str(run_image_id), f"{run_image_id}.thumb")
+    )
+    for run_image_id, image in valid.items():
+        assert os.path.samefile(workdir_archive / str(run_image_id), storage_dir / image.file_path)
+    assert len(list((out_dir / "workdir" / "images").rglob("*.jpg"))) == 20
+
+    # 학습 중에는 함께 고른 데이터셋 어느 것도 지울 수 없다.
+    for dataset_id in (first, other):
+        assert (await client.delete(f"/api/datasets/{dataset_id}")).status_code == 409
+
+    kept_archive = out_dir / "artifacts" / "inference-images"
+    if ending == "done":
+        weights = out_dir / "workdir" / "train" / "weights"
+        weights.mkdir(parents=True)
+        for path in (weights / "best.pt", weights / "last.pt", weights.parent / "results.csv"):
+            path.write_bytes(b"trained")
+        trainer = SimpleNamespace(best=weights / "best.pt", last=weights / "last.pt", csv=weights.parent / "results.csv")
+        assert await asyncio.to_thread(
+            train_worker.complete_run, run_id, 1,
+            app.state.settings.database_url.replace("+asyncpg", "", 1), out_dir, trainer, storage_dir=storage_dir,
+        )
+    elif ending == "failed":
+        async with app.state.session_factory() as session:
+            assert await training.mark_training_failed(
+                session, run_id, "test failure", workspace_id=1, storage_dir=storage_dir,
+            )
+    else:
+        await cancel_training_run(app.state.session_factory, run_id, 1, storage_dir=storage_dir)
+
+    # 끝나면 학습용 데이터(workdir)는 남지 않는다.
+    assert not (out_dir / "workdir").exists()
+    assert await visible() == before
+    listing = f"/api/runs/{run_id}/inference-images"
+    if ending != "done":
+        assert not kept_archive.exists()
+        assert (await client.get(listing)).status_code == 409
+        return
+
+    archived_bytes = sum(path.stat().st_size for path in kept_archive.iterdir())
+    assert len(list(kept_archive.iterdir())) == 2 * len(valid) and archived_bytes > 0
+    async with app.state.session_factory() as session:
+        run = await session.get(TrainingRun, run_id)
+        assert run.state == "done" and run.artifact_bytes == archived_bytes + 3 * len(b"trained")
+        assert await get_bytes_used(session, 1) == run.artifact_bytes
+
+    # 원본 데이터셋을 모두 지워도 테스트 이미지 결과 보기가 된다.
+    for dataset_id in (first, other):
+        assert (await client.delete(f"/api/datasets/{dataset_id}")).status_code == 204
+    observed: list[Path] = []
+
+    def fake_render(_model_path: Path, image_path: Path, _imgsz: int) -> bytes:
+        observed.append(image_path)
+        return b"rendered-png"
+
+    monkeypatch.setattr("app.routers.runs.render_prediction_file", fake_render)
+    page = (await client.get(listing)).json()
+    assert page["total"] == len(valid)
+    assert [(item["id"], item["image_id"]) for item in page["items"]] == [(key, None) for key in sorted(valid)]
+    shown = page["items"][0]["id"]
+    rendered = await client.post(f"{listing}/{shown}")
+    assert rendered.status_code == 200 and observed == [kept_archive / str(shown)]
+    assert (kept_archive / str(shown)).read_bytes().startswith(b"image-")
+    thumb = await client.get(f"{listing}/{shown}/thumb")
+    assert thumb.status_code == 200 and thumb.content == b"thumb"
+    assert (await client.get(f"/api/runs/{run_id}/artifacts/inference-images")).status_code == 404
+
+    # 학습 기록을 지우면 보관 이미지와 그 용량도 함께 사라진다.
+    assert (await client.delete(f"/api/runs/{run_id}?confirm=true")).status_code == 204
+    assert not out_dir.exists()
+    async with app.state.session_factory() as session:
+        assert await get_bytes_used(session, 1) == 0

@@ -181,3 +181,27 @@ def test_arbitrary_text_and_colon_names_are_not_class_sources(
         )
         == {}
     )
+
+
+def test_bbox_project_reports_polygons_and_can_exclude_the_file(tmp_path: Path) -> None:
+    """박스 프로젝트: 다각형은 감싸는 박스로 읽고 무엇을 바꿨는지 알려 준다. 변환하지 않기로 하면 라벨 파일 전체를 뺀다 (2026-12-07 사용자)."""
+    label = tmp_path / "frame.txt"
+    label.write_text("0 0.5 0.5 0.2 0.2\n1 0.1 0.1 0.9 0.2 0.4 0.8\n1 7 7 7 7 7 7\n", encoding="utf-8")
+
+    converted = parse_yolo_label(label, None, "frame.txt", label_type="bbox")
+    assert [(box.class_id, box.points) for box in converted.boxes] == [(0, None), (1, None)]
+    assert converted.polygons == ((0.1, 0.1, 0.9, 0.2, 0.4, 0.8),)
+    assert [issue.kind for issue in converted.issues] == ["broken_label"]
+
+    declined = parse_yolo_label(label, None, "frame.txt", label_type="bbox", convert_polygons=False)
+    assert declined.boxes == [] and declined.polygons == converted.polygons
+    assert [issue.kind for issue in declined.issues] == ["broken_label", "label_type_mismatch"]
+    assert declined.issues[-1].detail.startswith("2행: bbox 프로젝트에 polygon 라벨이 있어 라벨 파일 전체를 제외했습니다")
+
+    # 다각형이 없는 파일과 다각형 프로젝트는 그대로다
+    boxes_only = tmp_path / "boxes.txt"
+    boxes_only.write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+    kept = parse_yolo_label(boxes_only, None, "boxes.txt", label_type="bbox", convert_polygons=False)
+    assert len(kept.boxes) == 1 and not kept.issues and kept.polygons == ()
+    polygon_project = parse_yolo_label(label, None, "frame.txt", label_type="polygon", convert_polygons=False)
+    assert polygon_project.polygons == () and [issue.kind for issue in polygon_project.issues] == ["label_type_mismatch"]

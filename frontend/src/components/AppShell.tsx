@@ -26,7 +26,7 @@ import { ThemeToggle } from "./ThemeToggle";
 import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 
 interface AppShellProps extends PropsWithChildren {
-  active?: "projects" | "runs" | "members" | "market" | "labeling-market" | "admin" | "admin-market";
+  active?: "projects" | "runs" | "members" | "market" | "labeling-market" | "open-datasets" | "admin" | "admin-market";
   workspacePlaceholder?: "loading" | "error";
   breadcrumb?: ReactNode;
   mainClassName?: string;
@@ -231,19 +231,6 @@ export function AppShell({
               >
                 <Icon name="users" size={15} />
                 멤버
-              </a>
-              <a
-                className="sidebar-link"
-                onClick={followAppLink} href={appHref("/market")}
-                aria-current={active === "market" ? "page" : undefined}
-              >
-                <Icon name="store" size={15} />
-                데이터셋 마켓
-              </a>
-              <a className="sidebar-link" onClick={followAppLink} href={appHref("/labeling-market")}
-                aria-current={active === "labeling-market" ? "page" : undefined}>
-                <Icon name="polygon" size={15} />
-                라벨링 마켓
               </a>
             </>
           )}

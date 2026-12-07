@@ -115,7 +115,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
 test("labeling cards show Korean type, counts, description and authenticated previews without selling controls", async t => {
   const h = await harness(t);
   assert.equal(h.render().props.active, "labeling-market");
-  assert.equal(h.render().props.breadcrumb, "라벨링 마켓");
+  assert.equal(h.render().props.breadcrumb, "라벨링 스튜디오");
   assert.equal(h.cards().length, 9);
   assert.match(textOf(h.cards()[0]), /2,400장 · 다각형/);
   assert.match(textOf(h.cards()[1]), /5,840장 · 박스/);
@@ -148,13 +148,10 @@ test("labeling loading, error retry, empty catalog and no-preview item", async t
 });
 
 for (const [kind, role] of [["personal", "owner"], ["team", "viewer"], ["team", "editor"], ["team", "admin"], ["team", "owner"]]) {
-  test(`${kind} ${role} retains the labeling market after dataset market with its current icon`, async t => {
+  test(`${kind} ${role} has no market links in the app sidebar`, async t => {
     const h = await harness(t, { shell: true, kind, role });
     const links = h.find(node => node.props?.className === "sidebar-link");
-    assert.deepEqual(links.map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71", "/market?ws=71", "/labeling-market?ws=71"]);
-    assert.deepEqual(links.map(textOf), ["프로젝트", "AI 학습", "멤버", "데이터셋 마켓", "라벨링 마켓"]);
-    assert.deepEqual(links.filter(node => node.props["aria-current"] === "page").map(textOf), ["라벨링 마켓"]);
-    const icon = elements(links[4], node => node.props?.name === "polygon")[0];
-    assert.equal(icon.props.size, 15);
+    assert.deepEqual(links.map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71"]);
+    assert.deepEqual(links.map(textOf), ["프로젝트", "AI 학습", "멤버"]);
   });
 }

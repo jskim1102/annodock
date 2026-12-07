@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
@@ -28,6 +28,7 @@ from app.models import (
     ProjectClass,
     TrainingRun,
     UploadJob,
+    UploadSession,
 )
 from app.services.image_names import (
     PairKey,
@@ -181,7 +182,6 @@ def copy_source_images(
     occupied_keys: set[PairKey],
     reserved_keys: set[PairKey],
     created_files: list[Path] | None = None,
-    included_class_ids: frozenset[int] | None = None,
 ) -> _CopiedImages:
     copied_images: list[Image] = []
     annotation_count = 0
@@ -199,11 +199,6 @@ def copy_source_images(
                 target_class_id = class_remap[
                     (source.id, annotation.class_id)
                 ]
-                if (
-                    included_class_ids is not None
-                    and target_class_id not in included_class_ids
-                ):
-                    continue
                 annotations.append(
                     Annotation(
                         class_id=target_class_id,
@@ -218,8 +213,6 @@ def copy_source_images(
                         ),
                     )
                 )
-            if included_class_ids is not None and not annotations:
-                continue
 
             filename = _safe_filename(source_image.filename)
             key = (source_image.split, source_image.stem)
@@ -402,7 +395,11 @@ async def merge_datasets(
     workspace_id: int,
     purpose: MergePurpose = "merge",
     target_dataset_id: int | None = None,
+    absorb_sources: bool = False,
 ) -> DatasetMergeResult:
+    """``absorb_sources`` deletes the sources in the same transaction and leaves
+    an ordinary (not merged) dataset: several upload bundles become one dataset."""
+
     # Parent first: ingestion and catalog triggers can touch sibling datasets.
     references = (await session.execute(select(Dataset.id, Dataset.project_id).where(
         Dataset.id.in_(dataset_ids), Dataset.workspace_id == workspace_id,
@@ -761,6 +758,7 @@ async def merge_datasets(
         dataset.status = "processing"
         dataset.storage_path = ""
     storage_path: Path | None = None
+    staged_deletions: list = []
     try:
         await session.flush()
         if reserved_target is not None:
@@ -813,15 +811,51 @@ async def merge_datasets(
         dataset.annotation_count = copied.annotation_count
         dataset.class_count = len(project_class_rows)
         dataset.status = "ready" if copied.images else "failed"
-        await increase_bytes_used(session, workspace_id, copied.accounted_bytes)
+        quota_delta = copied.accounted_bytes
+        if absorb_sources:
+            if not copied.images:
+                raise DatasetMergeConflict("병합할 이미지가 없습니다.")
+            # Flush first: the release plan must see the surviving copies, or
+            # hardlinked media shared with the sources would be released whole.
+            await session.flush()
+            release_plan = await plan_dataset_storage_release(session, dataset_ids)
+            upload_ids = (await session.scalars(
+                select(UploadSession.id).where(UploadSession.dataset_id.in_(dataset_ids))
+                .order_by(UploadSession.id).with_for_update()
+            )).all()
+            staged_deletions = await stage_deletions_async(settings.storage_dir, [
+                *(source.storage_path for source in sources),
+                *(settings.storage_dir / "uploads" / str(upload_id) for upload_id in upload_ids),
+            ], session)
+            await session.execute(delete(DatasetMergeSource).where(
+                DatasetMergeSource.merged_dataset_id == dataset.id,
+            ))
+            for source in sources:
+                await session.delete(source)
+            await session.flush()
+            await apply_dataset_storage_release(session, release_plan)
+            dataset.is_merged = False
+            dataset.merge_purpose = None
+            project.updated_at = func.now()
+            quota_delta -= release_plan.released_bytes
+            sources = []
+        if quota_delta >= 0:
+            await increase_bytes_used(session, workspace_id, quota_delta)
+        else:
+            await decrease_bytes_used(session, workspace_id, -quota_delta)
         await session.commit()
-        await session.refresh(dataset)
-        return DatasetMergeResult(dataset=dataset, sources=sources)
-    except Exception:
+    except BaseException as error:
+        if not absorb_sources and not isinstance(error, Exception):
+            raise
+        if not restore_staged_deletions(reversed(staged_deletions)):
+            error.add_note("one or more absorbed dataset paths could not be restored")
         await session.rollback()
         if storage_path is not None and storage_path.is_dir():
             shutil.rmtree(storage_path)
         raise
+    await asyncio.to_thread(finalize_staged_deletions, staged_deletions)
+    await session.refresh(dataset)
+    return DatasetMergeResult(dataset=dataset, sources=sources)
 
 
 async def run_dataset_merge_job(
@@ -859,6 +893,9 @@ async def run_dataset_merge_job(
             target_dataset_id = target.id
             workspace_id = target.workspace_id
             name = target.name
+            # A hidden target is a multi-bundle upload: its drafts are absorbed.
+            absorb = target.is_placeholder
+            user_id = target.created_by
             purpose: MergePurpose = target.merge_purpose or "merge"
 
         await transition_job(
@@ -868,6 +905,15 @@ async def run_dataset_merge_job(
             state="running",
         )
         async with session_factory() as merge_session:
+            if absorb:
+                from app.services.upload_drafts import commit_uploads  # circular import
+
+                # The drafts and the target are published only inside this
+                # transaction: on failure everything stays an unpublished draft.
+                await commit_uploads(merge_session, workspace_id, user_id, dataset_ids, commit=False)
+                await merge_session.execute(
+                    update(Dataset).where(Dataset.id == target_dataset_id).values(is_placeholder=False)
+                )
             result = await merge_datasets(
                 settings,
                 merge_session,
@@ -876,6 +922,7 @@ async def run_dataset_merge_job(
                 workspace_id=workspace_id,
                 purpose=purpose,
                 target_dataset_id=target_dataset_id,
+                absorb_sources=absorb,
             )
         if result.dataset.status != "ready":
             raise DatasetMergeConflict("병합할 이미지가 없습니다.")

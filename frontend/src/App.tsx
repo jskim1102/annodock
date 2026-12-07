@@ -182,9 +182,11 @@ function matchRoute(path: string, search: URLSearchParams): AppRoute {
   if (datasetMatch) {
     const datasetId = Number(datasetMatch[1]);
     if (Number.isSafeInteger(datasetId) && datasetId > 0) {
-      return datasetMatch[2] === "viewer"
-        ? { section: "viewer", page: <ViewerPage key={datasetId} datasetId={datasetId} /> }
-        : { section: "projects", page: <TrainPage key={datasetId} datasetId={datasetId} /> };
+      if (datasetMatch[2] === "viewer") return { section: "viewer", page: <ViewerPage key={datasetId} datasetId={datasetId} /> };
+      // ?with=15,19 — 함께 학습할 나머지 데이터셋
+      const extra = [...new Set((search.get("with") ?? "").split(",").map(Number))]
+        .filter((id) => Number.isSafeInteger(id) && id > 0 && id !== datasetId);
+      return { section: "projects", page: <TrainPage key={`${datasetId}:${extra.join(",")}`} datasetId={datasetId} extraDatasetIds={extra} /> };
     }
   }
   if (path === "/runs") return { section: "runs", page: <RunsPage /> };

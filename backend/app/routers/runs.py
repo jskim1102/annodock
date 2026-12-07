@@ -28,12 +28,14 @@ from app.deps import (
     ViewerWorkspaceDep,
 )
 from app.models import Dataset, Image, RunImage, RunMetric, TrainingRun
+from app.routers.images import THUMB_CACHE_CONTROL
 from app.services.cleanup import (
     stage_run_artifacts_async,
     stage_training_run_deletion_async,
 )
 from app.services.inference import render_prediction_file
 from app.services.quota import decrease_bytes_used, path_tree_bytes
+from app.services.rundir import INFERENCE_ARCHIVE
 from app.services.storage import (
     StorageBoundaryError,
     contained_storage_path,
@@ -107,7 +109,7 @@ class MetricRow(BaseModel):
 
 class InferenceImageRow(BaseModel):
     id: int
-    image_id: int
+    image_id: int | None  # null once the dataset image is deleted
     filename: str
 
 
@@ -276,6 +278,50 @@ def _artifact_file_or_404(
     ):
         raise HTTPException(status_code=404, detail="산출물을 찾을 수 없습니다.")
     return resolved_candidate
+
+
+def _inference_archive(storage_dir: Path, run: TrainingRun) -> Path | None:
+    """The run's own copy of its result-viewer images; older runs have none."""
+    try:
+        artifacts = contained_storage_path(storage_dir, run.out_dir) / "artifacts"
+    except StorageBoundaryError:
+        return None
+    archive = artifacts / INFERENCE_ARCHIVE
+    if artifacts.is_symlink() or archive.is_symlink() or not archive.is_dir():
+        return None
+    return archive
+
+
+def _archived_file(archive: Path | None, name: str) -> Path | None:
+    if archive is None:
+        return None
+    candidate = archive / name
+    return candidate if candidate.is_file() and not candidate.is_symlink() else None
+
+
+def _dataset_file(storage_dir: Path, stored_path: str | None) -> Path | None:
+    if not stored_path:
+        return None
+    try:
+        path = contained_storage_path(storage_dir, stored_path)
+    except StorageBoundaryError:
+        return None
+    return path if path.is_file() else None
+
+
+async def _inference_run_image_or_404(
+    session: AsyncSession, run: TrainingRun, run_image_id: int,
+) -> RunImage:
+    split = _inference_split(run)
+    run_image = await session.scalar(select(RunImage).where(
+        RunImage.id == run_image_id, RunImage.run_id == run.id, RunImage.split == split,
+    ))
+    if run_image is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"이 run의 {split} 이미지를 찾을 수 없습니다.",
+        )
+    return run_image
 
 
 def _inference_split(run: TrainingRun) -> Literal["valid", "test"]:
@@ -579,6 +625,7 @@ async def list_run_inference_images(
     run_id: int,
     session: Session,
     current_workspace: CurrentWorkspaceDep,
+    request: Request,
     cursor: Annotated[int | None, Query(ge=1)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 48,
 ) -> InferenceImagePage:
@@ -586,30 +633,23 @@ async def list_run_inference_images(
     _ensure_run_can_infer(run)
     split = _inference_split(run)
 
-    filters = [
-        RunImage.run_id == run_id,
-        RunImage.split == split,
-        RunImage.image_id.is_not(None),
-    ]
-    if cursor is not None:
-        filters.append(RunImage.image_id > cursor)
+    listed = [RunImage.run_id == run_id, RunImage.split == split]
+    if _inference_archive(request.app.state.settings.storage_dir, run) is None:
+        # Older runs read the dataset's files: a deleted image cannot be shown.
+        listed.append(RunImage.image_id.is_not(None))
+    filters = [*listed, RunImage.id > cursor] if cursor is not None else listed
     rows = (
-        await session.execute(
-            select(RunImage, Image)
-            .join(Image, Image.id == RunImage.image_id)
+        await session.scalars(
+            select(RunImage)
             .where(*filters)
-            .order_by(RunImage.image_id.asc())
+            .order_by(RunImage.id.asc())
             .limit(limit + 1)
         )
     ).all()
     total = None
     if cursor is None:
         total = await session.scalar(
-            select(func.count(RunImage.id)).where(
-                RunImage.run_id == run_id,
-                RunImage.split == split,
-                RunImage.image_id.is_not(None),
-            )
+            select(func.count(RunImage.id)).where(*listed)
         )
     visible_rows = rows[:limit]
     return InferenceImagePage(
@@ -617,15 +657,41 @@ async def list_run_inference_images(
         items=[
             InferenceImageRow(
                 id=run_image.id,
-                image_id=image.id,
+                image_id=run_image.image_id,
                 filename=run_image.filename,
             )
-            for run_image, image in visible_rows
+            for run_image in visible_rows
         ],
         next_cursor=(
-            visible_rows[-1][0].image_id if len(rows) > limit else None
+            visible_rows[-1].id if len(rows) > limit else None
         ),
         total=(total or 0) if cursor is None else None,
+    )
+
+
+@router.get("/{run_id}/inference-images/{run_image_id}/thumb")
+async def get_run_inference_thumbnail(
+    run_id: int,
+    run_image_id: int,
+    request: Request,
+    session: Session,
+    current_workspace: CurrentWorkspaceDep,
+) -> FileResponse:
+    run = await _owned_run_or_404(session, run_id, current_workspace.id)
+    _ensure_run_can_infer(run)
+    run_image = await _inference_run_image_or_404(session, run, run_image_id)
+    storage_dir = request.app.state.settings.storage_dir
+    path = _archived_file(_inference_archive(storage_dir, run), f"{run_image.id}.thumb")
+    if path is None and run_image.image_id is not None:
+        path = _dataset_file(storage_dir, await session.scalar(
+            select(Image.thumb_path).where(Image.id == run_image.image_id)
+        ))
+    if path is None:
+        raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": THUMB_CACHE_CONTROL},
     )
 
 
@@ -642,37 +708,15 @@ async def infer_run_image(
 ) -> Response:
     run = await _owned_run_or_404(session, run_id, current_workspace.id)
     _ensure_run_can_infer(run)
-    split = _inference_split(run)
-
-    row = (
-        await session.execute(
-            select(RunImage, Image)
-            .join(Image, Image.id == RunImage.image_id)
-            .where(
-                RunImage.id == run_image_id,
-                RunImage.run_id == run_id,
-                RunImage.split == split,
-            )
-        )
-    ).one_or_none()
-    if row is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"이 run의 {split} 이미지를 찾을 수 없습니다.",
-        )
-    _run_image, image = row
-
-    try:
-        image_path = contained_storage_path(
-            request.app.state.settings.storage_dir,
-            image.display_path or image.file_path,
-        )
-    except StorageBoundaryError as error:
-        raise HTTPException(
-            status_code=410,
-            detail="원본 데이터셋 이미지가 삭제되었습니다.",
-        ) from error
-    if not image_path.is_file():
+    run_image = await _inference_run_image_or_404(session, run, run_image_id)
+    storage_dir = request.app.state.settings.storage_dir
+    # The run's own copy first; runs from before it existed read the dataset.
+    image_path = _archived_file(_inference_archive(storage_dir, run), str(run_image.id))
+    if image_path is None and run_image.image_id is not None:
+        image = await session.get(Image, run_image.image_id)
+        if image is not None:
+            image_path = _dataset_file(storage_dir, image.display_path or image.file_path)
+    if image_path is None:
         raise HTTPException(
             status_code=410,
             detail="원본 데이터셋 이미지가 삭제되었습니다.",
