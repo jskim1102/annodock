@@ -1,52 +1,28 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
-import { getMarketListings, getMarketPreview, type MarketListing } from "../api/client";
+import { getMarketListings, getMarketPreview, getStoreCatalog, type MarketCard, type MarketCatalog } from "../api/client";
 
 import { AppShell } from "../components/AppShell";
 import { Icon } from "../components/Icon";
+import { useMarketCatalog } from "../utils/useMarketCatalog";
 
 function fieldLabel(field: string) {
   return field.replace(/^\[\d+\]_/, "");
 }
 
-export function MarketPage({ Shell = AppShell }: { Shell?: typeof AppShell } = {}) {
-  const [fields, setFields] = useState<string[]>([]);
-  const [catalog, setCatalog] = useState<MarketListing[]>([]);
-  const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
-  const [error, setError] = useState("");
-  const [reload, setReload] = useState(0);
-  const [previews, setPreviews] = useState<Record<number, string>>({});
-  useEffect(() => {
-    let alive = true;
-    const controller = new AbortController();
-    const urls: string[] = [];
-    setPhase("loading");
-    setPreviews({});
-    void getMarketListings(controller.signal).then(({ listings, fields = [] }) => {
-      if (!alive) return;
-      setFields(fields);
-      setCatalog(listings);
-      setPhase("ready");
-      for (const listing of listings) {
-        if (listing.preview_count === 0) continue;
-        void getMarketPreview(listing.id, 0, controller.signal).then(blob => {
-          if (!alive) return;
-          const url = URL.createObjectURL(blob);
-          urls.push(url);
-          setPreviews(current => ({ ...current, [listing.id]: url }));
-        }).catch(() => { /* Keep the card usable when its preview is unavailable. */ });
-      }
-    }).catch((reason: unknown) => {
-      if (!alive) return;
-      setError(reason instanceof Error ? reason.message : "상품 목록을 불러오지 못했습니다.");
-      setPhase("error");
-    });
-    return () => {
-      alive = false;
-      controller.abort();
-      urls.forEach(url => URL.revokeObjectURL(url));
-    };
-  }, [reload]);
+function priceLabel(price: number | null) {
+  if (price == null) return "가격 미정";
+  if (price > 0 && price % 10000 === 0) return `${price / 10000}만 원`;
+  return `${price.toLocaleString("ko-KR")}원`;
+}
+
+export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
+  Shell?: typeof AppShell;
+  loadStore?: ((signal: AbortSignal) => Promise<MarketCatalog | null>) | null;
+} = {}) {
+  const { catalog, fields, previews, phase, error, retry } = useMarketCatalog<MarketCard>(
+    getMarketListings, loadStore, getMarketPreview, "데이터셋",
+  );
   const [field, setField] = useState("전체");
   const [search, setSearch] = useState("");
   const query = search.trim();
@@ -58,7 +34,7 @@ export function MarketPage({ Shell = AppShell }: { Shell?: typeof AppShell } = {
   const summary = query
     ? `‘${query}’ 검색 결과 ${datasets.length}개`
     : field === "전체"
-      ? `등록된 데이터셋 ${datasets.length}개`
+      ? `${catalog.some(item => item.status === "unlisted" || item.status === "draft") ? "데이터셋" : "등록된 데이터셋"} ${datasets.length}개`
       : `${fieldLabel(field)} 데이터셋 ${datasets.length}개`;
 
   return (
@@ -88,15 +64,20 @@ export function MarketPage({ Shell = AppShell }: { Shell?: typeof AppShell } = {
         ))}
       </div>
       {phase === "loading" ? <p role="status">데이터셋을 불러오는 중…</p> : null}
-      {phase === "error" ? <div role="alert" className="error-text">{error} <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReload(value => value + 1)}>다시 시도</button></div> : null}
+      {phase !== "loading" && error ? <div role="alert" className="error-text">{error} <button type="button" className="btn btn-ghost btn-sm" onClick={retry}>다시 시도</button></div> : null}
       <div className="market-grid" aria-label="데이터셋 목록">
-        {phase === "ready" ? datasets.map(dataset => (
-          <article className="card market-item" key={dataset.id}>
-            {!previews[dataset.id] ? <div className="market-thumb" aria-hidden={true} /> : null}
+        {phase === "ready" ? datasets.map(dataset => {
+          const preview = dataset.thumbnail ?? previews[dataset.id];
+          const published = (dataset.status ?? "published") === "published";
+          return <article className="card market-item" key={dataset.id}>
+            {published && <span className="market-published" role="img" aria-label="사용자에게 공개됨" title="사용자에게 공개됨">
+              <Icon name="check" size={16} />
+            </span>}
+            {!preview ? <div className="market-thumb" aria-hidden={true} /> : null}
             <img
               className="market-thumb"
-              src={previews[dataset.id]}
-              hidden={!previews[dataset.id]}
+              src={preview}
+              hidden={!preview}
               width={736}
               height={322}
               alt=""
@@ -105,13 +86,13 @@ export function MarketPage({ Shell = AppShell }: { Shell?: typeof AppShell } = {
             <div className="market-item-body">
               <h3>{dataset.title}</h3>
               <p className="market-item-meta">
-                <span>{dataset.image_count.toLocaleString("ko-KR")}장 · {dataset.label_type}</span>
-                <b className="mono">{dataset.price != null && dataset.price > 0 && dataset.price % 10000 === 0 ? `${dataset.price / 10000}만 원` : `${(dataset.price ?? 0).toLocaleString("ko-KR")}원`}</b>
+                <span>{dataset.image_count == null ? "NAS 원본" : `${dataset.image_count.toLocaleString("ko-KR")}장`}{dataset.label_type && ` · ${dataset.label_type}`}</span>
+                <b className="mono">{dataset.status === "unlisted" ? "미등록" : priceLabel(dataset.price)}</b>
               </p>
-              <p className="market-seller">{dataset.seller_name}</p>
+              {dataset.seller_name && <p className="market-seller">{dataset.seller_name}</p>}
             </div>
-          </article>
-        )) : null}
+          </article>;
+        }) : null}
       </div>
       <div className="empty market-empty" hidden={phase !== "ready" || datasets.length > 0}>{catalog.length === 0 ? "아직 등록된 데이터셋이 없습니다" : "검색 결과가 없어요"}</div>
     </Shell>

@@ -32,12 +32,12 @@ function textOf(tree) {
   return tree && typeof tree === "object" ? textOf(tree.props?.children) : "";
 }
 
-async function harness(t, { shell = false, admin = false, kind = "team", role = "editor", rows = fixtureRows, error = null, pending = false } = {}) {
+async function harness(t, { shell = false, admin = false, kind = "team", role = "editor", rows = fixtureRows, studioRows, error = null, pending = false } = {}) {
   const key = `__market${Math.random().toString(16).slice(2)}`;
   const slots = [], effects = [], cleanups = new Map();
   let index = 0;
   const context = {
-    calls: [], rows, error, pending,
+    calls: [], rows, studioRows, error, pending,
     workspace: { active: { id: 71, kind, role } },
     session: { accessToken: "access", refreshToken: "refresh", user: { id: 1 } },
     useState(initial) {
@@ -65,6 +65,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
     const h = globalThis[${JSON.stringify(key)}];
     export const { useState, useRef, useEffect } = h;
     export const subscribeAdminAccess = () => () => {}, useSyncExternalStore = (_, read) => read();
+    export const getLabelingStudioCatalog = async () => h.studioRows ? {listings:h.studioRows} : null;
     export const getLabelingMarketListings = async () => { h.calls.push("list"); if(h.pending) return new Promise(()=>{}); if(h.error) throw new Error(h.error); return {listings:h.rows}; };
     export const getLabelingMarketPreview = async (id,n) => { h.calls.push(["preview",id,n]); return new Blob(["preview"],{type:"image/webp"}); };
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx, Fragment = "fragment";
@@ -79,9 +80,11 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
   `);
   const path = shell ? "../src/components/AppShell.tsx" : "../src/pages/LabelingMarketPage.tsx";
   const source = await readFile(new URL(path, import.meta.url), "utf8");
-  const code = ts.transpileModule(source, { compilerOptions: {
-    module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
-  } }).outputText.replace(/from "[^"]+"/g, `from "${dependency}"`);
+  const options = { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } };
+  const hook = await readFile(new URL("../src/utils/useMarketCatalog.ts", import.meta.url), "utf8");
+  const hookUrl = moduleUrl(ts.transpileModule(hook, options).outputText.replace('from "react"', `from "${dependency}"`));
+  const code = ts.transpileModule(source, options).outputText.replace(/from "([^"]+)"/g, (_, name) =>
+    `from "${name.endsWith("/useMarketCatalog") ? hookUrl : dependency}"`);
   const loaded = await import(moduleUrl(code));
   const component = shell ? loaded.AppShell : loaded.LabelingMarketPage;
   const render = () => {
@@ -145,6 +148,19 @@ test("labeling loading, error retry, empty catalog and no-preview item", async t
       else { assert.equal(h.cards().length,1); assert.equal(h.context.calls.filter(Array.isArray).length,0); }
     });
   }
+});
+
+test("the studio mixes published, draft and raw media without requesting private previews publicly", async t => {
+  const raw = {id:"[5]_사람·행동/[2]_labeling/실내", title:"실내", status:"unlisted", media_type:"video",
+    description:"", seller_name:"", label_type:null, image_count:null, preview_count:0};
+  const draft = {...fixtureRows[1],status:"draft",thumbnail:"data:image/jpeg;base64,AA=="};
+  const h = await harness(t, { studioRows: [{...fixtureRows[0],status:"published"}, draft, raw] });
+  assert.equal(h.summary(), "라벨링 항목 3개");
+  assert.deepEqual(h.cards().map(card => elements(card, node => node.props?.["aria-label"] === "사용자에게 공개됨").length), [1,0,0]);
+  assert.deepEqual(h.context.calls, [["preview",fixtureRows[0].id,0]]);
+  h.search("영상");
+  assert.equal(h.cards().length, 1);
+  assert.match(textOf(h.cards()[0]), /NAS 영상 원본 · 미등록/);
 });
 
 for (const [kind, role] of [["personal", "owner"], ["team", "viewer"], ["team", "editor"], ["team", "admin"], ["team", "owner"]]) {

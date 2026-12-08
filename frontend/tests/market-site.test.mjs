@@ -88,7 +88,7 @@ test("market address: three public screens share the account header, other paths
     export const useEffect = effect => effect(), useSyncExternalStore = (_subscribe, read) => read();
     export const getLocationSnapshot = () => s.href, subscribeNavigation = () => () => {}, followAppLink = () => {}, appSiteUrl = () => "https://app.example.com/";
     export const navigateWithinApp = (href, replace) => { s.moves.push([href, replace]); return true; };
-    export const getMarketUser = () => s.user, subscribeMarketUser = () => () => {}, logoutMarketUser = () => {};
+    export const getMarketUser = () => s.user, subscribeMarketUser = () => () => {}, logoutMarketUser = () => {}, getMarketStoreCatalog = async () => null, getMarketLabelingCatalog = async () => null;
     export const getAccountPresentation = user => ({ label: user.username });
     export const AppShell = "AppShell", Brand = "Brand", Icon = "Icon", ThemeToggle = "ThemeToggle", ThemeProvider = "ThemeProvider";
     export const MarketPage = "MarketPage", LabelingMarketPage = "LabelingMarketPage", OpenDatasetsPage = "OpenDatasetsPage";
@@ -133,7 +133,8 @@ test("both market pages draw inside the frame they are given, AppShell by defaul
       export const jsx = (type, props) => ({ type, props }), jsxs = jsx, Fragment = "fragment";
       export const useState = initial => [typeof initial === "function" ? initial() : initial, () => {}], useEffect = () => {};
       export const AppShell = "AppShell", Icon = "Icon";
-      export const getMarketListings = 0, getMarketPreview = 0, getLabelingMarketListings = 0, getLabelingMarketPreview = 0;
+      export const useMarketCatalog = () => ({catalog:[],fields:[],previews:{},phase:"loading",error:""});
+      export const getStoreCatalog = 0, getMarketListings = 0, getMarketPreview = 0, getLabelingStudioCatalog = 0, getLabelingMarketListings = 0, getLabelingMarketPreview = 0;
     `);
     assert.equal(page[name]().type, "AppShell");
     assert.equal(page[name]({ Shell: "MarketShell" }).type, "MarketShell");

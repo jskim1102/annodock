@@ -820,8 +820,8 @@ export function invalidateStorageQuotaCache(): void {
   window.dispatchEvent(new Event(STORAGE_QUOTA_INVALIDATED_EVENT));
 }
 
-export function getAdminAccess(): Promise<{ admin: boolean }> {
-  return requestJson("/api/admin/access", { workspaceId: null });
+export function getAdminAccess(signal?: AbortSignal): Promise<{ admin: boolean }> {
+  return requestJson("/api/admin/access", { workspaceId: null, signal });
 }
 
 export function getAdminOverview(): Promise<AdminOverview> {
@@ -903,6 +903,14 @@ export interface MarketListing {
   class_names: string[];
   preview_count: number;
 }
+export type MarketCard = Omit<MarketListing, "id" | "label_type" | "image_count"> & {
+  id: number | string;
+  image_count: number | null;
+  label_type: MarketListing["label_type"] | null;
+  status?: "published" | "draft" | "unlisted";
+  thumbnail?: string | null;
+};
+export interface MarketCatalog { fields: string[]; listings: MarketCard[] }
 export interface AdminMarketListing extends MarketListing {
   field_from_source: boolean;
   dataset_id: number;
@@ -942,6 +950,17 @@ export interface MarketSource {
 }
 export type LabelingListing = Pick<MarketListing, "id" | "title" | "label_type" | "seller_name" | "description" | "image_count" | "preview_count">;
 export type AdminLabelingListing = LabelingListing & Pick<AdminMarketListing, "dataset_id" | "source_folder" | "status" | "updated_at">;
+export type NasLabelingSource = Omit<LabelingListing, "id" | "label_type" | "image_count"> & {
+  id: string;
+  status: "unlisted";
+  label_type: null;
+  image_count: null;
+  media_type: "image" | "video";
+  thumbnail?: string | null;
+};
+export type LabelingCard = (LabelingListing & {status?: AdminLabelingListing["status"]; thumbnail?: string | null}) | NasLabelingSource;
+export type AdminLabelingCard = (AdminLabelingListing & {thumbnail?: string | null}) | NasLabelingSource;
+export interface AdminLabelingCatalog { listings: AdminLabelingCard[]; nas_error?: string }
 export type LabelingListingUpdate = Pick<AdminLabelingListing, "title" | "description" | "status">;
 
 export function getLabelingMarketListings(signal?: AbortSignal): Promise<{ listings: LabelingListing[] }> {
@@ -958,8 +977,8 @@ export function startAdminLabelingImport(name: string, labelType: "bbox" | "poly
     ...jsonInit("POST", { label_type: labelType }), workspaceId: null,
   });
 }
-export function getAdminLabelingListings(): Promise<{ listings: AdminLabelingListing[] }> {
-  return requestJson("/api/admin/labeling-market/listings", { workspaceId: null });
+export function getAdminLabelingListings(signal?: AbortSignal): Promise<AdminLabelingCatalog> {
+  return requestJson("/api/admin/labeling-market/listings?include_nas=true", { workspaceId: null, signal });
 }
 export function updateAdminLabelingListing(id: number, body: LabelingListingUpdate): Promise<AdminLabelingListing> {
   return requestJson(`/api/admin/labeling-market/listings/${id}`, { ...jsonInit("PATCH", body), workspaceId: null });
@@ -968,6 +987,21 @@ export type MarketListingUpdate = Pick<AdminMarketListing, "title" | "price" | "
 
 export function getMarketListings(signal?: AbortSignal): Promise<{ fields: string[]; listings: MarketListing[] }> {
   return requestJson("/api/market/listings", { workspaceId: null, signal });
+}
+async function catalogForAdmin<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  try {
+    if (!(await getAdminAccess(signal)).admin) return null;
+    return await read();
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return null;
+    throw error;
+  }
+}
+export function getStoreCatalog(signal?: AbortSignal): Promise<MarketCatalog | null> {
+  return catalogForAdmin(() => requestJson<MarketCatalog>("/api/admin/market/store-catalog", { workspaceId: null, signal }), signal);
+}
+export function getLabelingStudioCatalog(signal?: AbortSignal): Promise<AdminLabelingCatalog | null> {
+  return catalogForAdmin(() => getAdminLabelingListings(signal), signal);
 }
 export function getMarketPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/market/listings/${id}/preview/${n}`, { workspaceId: null, signal });

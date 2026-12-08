@@ -65,3 +65,45 @@ test("the bridge reads locally and OAuth accepts a market return only from stora
   assert.match(initializer, /const stored = storedOAuthReturnPath\(\);/);
   assert.deepEqual([...initializer.matchAll(/marketReturnUrl\(([^)]*)\)/g)].map(match => match[1]), ["stored"]);
 });
+
+test("the store catalog travels only to the market parent for the same signed-in account", async () => {
+  const origin = "https://market.example.com";
+  let user = { id: 1 }, receive, finish, reads = 0, studioReads = 0;
+  const parent = {};
+  const window = { parent, addEventListener: (_, callback) => { receive = callback; } };
+  const deps = {
+    "./store/auth": { getAuthSnapshot: () => ({ user }), subscribeAuth() {} },
+    "./api/client": {
+      getStoreCatalog: () => { reads++; return new Promise(resolve => { finish = resolve; }); },
+      getLabelingStudioCatalog: async () => { studioReads++; return { listings: ["labeling"] }; },
+    },
+  };
+  const exports = {};
+  new Function("require", "exports", "window", code)(name => deps[name], exports, window);
+  exports.startSessionBridge(origin);
+  const replies = [];
+  const port = { postMessage: message => replies.push(message), close() {} };
+  const message = { origin, source: parent, ports: [port], data: { type: "annodock:store-catalog", userId: 1 } };
+  for (const override of [{ origin: "https://other.test" }, { source: {} }, { ports: [] }]) receive({ ...message, ...override });
+  assert.equal(reads, 0);
+  assert.deepEqual(replies, []);
+  receive(message);
+  finish({ listings: ["private"] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(replies.pop(), { catalog: { listings: ["private"] } });
+  receive(message);
+  user = { id: 2 };
+  finish({ listings: ["previous user"] });
+  await new Promise(resolve => setImmediate(resolve));
+  receive(message);
+  assert.deepEqual(replies, [{ catalog: null }, { catalog: null }]);
+  assert.equal(reads, 2);
+  const studio = { ...message, data: {type: "annodock:labeling-catalog", userId: 2} };
+  receive({...studio, origin:"https://other.test"});
+  assert.equal(studioReads, 0);
+  receive(studio);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(replies.at(-1), {catalog:{listings:["labeling"]}});
+  assert.equal(studioReads, 1);
+  assert.equal(reads, 2);
+});

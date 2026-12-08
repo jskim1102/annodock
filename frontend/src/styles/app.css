@@ -4679,7 +4679,9 @@ td.member-actions { display: table-cell; position: relative; text-align: right; 
 .market-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-6); }
 
 /* 카드 = .card 위에 얹는다 (바탕·테두리·radius·그림자·다크 대응은 .card 가 담당) */
-.market-item { padding: 0; overflow: hidden; transition: border-color var(--dur-fast) var(--ease); }
+.market-item { position: relative; padding: 0; overflow: hidden; transition: border-color var(--dur-fast) var(--ease); }
+.market-published { position: absolute; top: var(--space-5); left: var(--space-5); display: grid; place-items: center;
+  width: 26px; height: 26px; border: 1px solid white; border-radius: 50%; background: var(--color-ok); color: white; }
 .market-item:hover { border-color: var(--color-accent); }
 .market-thumb { display: block; width: 100%; max-width: 100%; height: auto; aspect-ratio: 16 / 7; background: var(--color-stage); }
 .market-item-body { display: grid; gap: var(--space-2); padding: var(--space-5) var(--space-6) var(--space-6); }
@@ -4695,6 +4697,7 @@ td.member-actions { display: table-cell; position: relative; text-align: right; 
 .market-seller { color: var(--color-muted); font-size: var(--text-xs); }
 .market-seller { margin: 0; }
 .market-thumb { object-fit: cover; }
+.market-media-placeholder { display: grid; place-items: center; color: var(--color-faint); }
 .market-thumb[hidden] { display: none; }
 
 .labeling-market-description { margin: 10px 0 0; font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }

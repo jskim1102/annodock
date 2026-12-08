@@ -32,12 +32,12 @@ function textOf(tree) {
   return tree && typeof tree === "object" ? textOf(tree.props?.children) : "";
 }
 
-async function harness(t, { shell = false, admin = false, kind = "team", role = "editor", rows = fixtureRows, error = null, pending = false } = {}) {
+async function harness(t, { shell = false, admin = false, kind = "team", role = "editor", rows = fixtureRows, storeRows, error = null, pending = false } = {}) {
   const key = `__market${Math.random().toString(16).slice(2)}`;
   const slots = [], effects = [], cleanups = new Map();
   let index = 0;
   const context = {
-    calls: [], rows, fields: fields.slice(1), error, pending,
+    calls: [], rows, storeRows, fields: fields.slice(1), error, pending,
     workspace: { active: { id: 71, kind, role } },
     session: { accessToken: "access", refreshToken: "refresh", user: { id: 1 } },
     useState(initial) {
@@ -65,6 +65,10 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
     const h = globalThis[${JSON.stringify(key)}];
     export const { useState, useRef, useEffect } = h;
     export const subscribeAdminAccess = () => () => {}, useSyncExternalStore = (_, read) => read();
+    export const getStoreCatalog = async () => {
+      if (h.storeRows instanceof Error) throw h.storeRows;
+      return h.storeRows ? {fields:h.fields,listings:h.storeRows} : null;
+    };
     export const getMarketListings = async () => { h.calls.push("list"); if(h.pending) return new Promise(()=>{}); if(h.error) throw new Error(h.error); return {fields:h.fields,listings:h.rows}; };
     export const getMarketPreview = async (id,n) => { h.calls.push(["preview",id,n]); return new Blob(["preview"],{type:"image/webp"}); };
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx, Fragment = "fragment";
@@ -79,9 +83,11 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
   `);
   const path = shell ? "../src/components/AppShell.tsx" : "../src/pages/MarketPage.tsx";
   const source = await readFile(new URL(path, import.meta.url), "utf8");
-  const code = ts.transpileModule(source, { compilerOptions: {
-    module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
-  } }).outputText.replace(/from "[^"]+"/g, `from "${dependency}"`);
+  const options = { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } };
+  const hook = await readFile(new URL("../src/utils/useMarketCatalog.ts", import.meta.url), "utf8");
+  const hookUrl = moduleUrl(ts.transpileModule(hook, options).outputText.replace('from "react"', `from "${dependency}"`));
+  const code = ts.transpileModule(source, options).outputText.replace(/from "([^"]+)"/g, (_, name) =>
+    `from "${name.endsWith("/useMarketCatalog") ? hookUrl : dependency}"`);
   const loaded = await import(moduleUrl(code));
   const component = shell ? loaded.AppShell : loaded.MarketPage;
   const render = () => {
@@ -151,6 +157,28 @@ test("NAS field chips keep one selection and calculate each category count", asy
     assert.equal(h.summary(), i === 0 ? "등록된 데이터셋 9개" : `${field} 데이터셋 ${h.cards().length}개`);
     assert.equal(chips().flatMap(node => elements(node, child => child.type === "b")).length, 0);
   }
+});
+
+test("only published store cards carry a check and private previews stay on the admin response", async t => {
+  const thumbnail = "data:image/jpeg;base64,dGVzdA==";
+  const h = await harness(t, { storeRows: [
+    { ...fixtureRows[0], status: "published" },
+    { ...fixtureRows[1], status: "draft", price: null, thumbnail },
+    { ...fixtureRows[2], status: "unlisted", id: "[2]_도로·교통/[1]_store/original", image_count: null, price: null, label_type: null, thumbnail },
+  ] });
+  const cards = h.cards();
+  assert.equal(h.summary(), "데이터셋 3개");
+  assert.deepEqual(cards.map(card => elements(card, node => node.props?.["aria-label"] === "사용자에게 공개됨").length), [1, 0, 0]);
+  assert.deepEqual(h.context.calls, [["preview", fixtureRows[0].id, 0]]);
+  assert.equal(elements(cards[1], node => node.type === "img")[0].props.src, thumbnail);
+  assert.match(textOf(cards[1]), /가격 미정/);
+  assert.match(textOf(cards[2]), /NAS 원본미등록/);
+});
+
+test("a NAS failure keeps public cards available and offers a retry", async t => {
+  const h = await harness(t, { storeRows: new Error("NAS offline"), rows: fixtureRows.slice(0, 1) });
+  assert.deepEqual(h.titles(), [titles[0]]);
+  assert.match(textOf(h.find(node => node.props?.role === "alert")[0]), /공개 데이터셋만 표시합니다.*다시 시도/);
 });
 
 for (const [query, expected] of [

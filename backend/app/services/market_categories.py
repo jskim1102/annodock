@@ -29,7 +29,7 @@ class MarketCategories:
         return next(iter(fields)) if len(fields) == 1 else None
 
 
-def scan_categories(configured: str) -> MarketCategories:
+def scan_categories(configured: str, aliases: dict[str, str] | None = None) -> MarketCategories:
     categories = MarketCategories()
     if not configured.strip():
         return categories
@@ -63,6 +63,9 @@ def scan_categories(configured: str) -> MarketCategories:
             for dataset in store.iterdir():
                 if not dataset.is_symlink() and dataset.is_dir():
                     categories.by_source[source_key(dataset.name)].add(label)
+                    alias = (aliases or {}).get(dataset.relative_to(root).as_posix())
+                    if alias:
+                        categories.by_source[source_key(alias)].add(label)
     except OSError:
         logging.getLogger(__name__).warning("Cannot read NAS market categories", exc_info=True)
         return MarketCategories()
@@ -70,4 +73,5 @@ def scan_categories(configured: str) -> MarketCategories:
 
 
 def market_categories(request: Request) -> MarketCategories:
-    return scan_categories(request.app.state.settings.market_source_root)
+    settings = request.app.state.settings
+    return scan_categories(settings.market_nas_root or settings.market_source_root, settings.market_source_aliases)

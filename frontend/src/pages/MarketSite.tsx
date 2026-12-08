@@ -3,7 +3,7 @@ import { useEffect, useSyncExternalStore, type ComponentProps } from "react";
 import { AppShell, Brand } from "../components/AppShell";
 import { Icon } from "../components/Icon";
 import { ThemeToggle } from "../components/ThemeToggle";
-import { getMarketUser, logoutMarketUser, subscribeMarketUser } from "../marketSession";
+import { getMarketLabelingCatalog, getMarketStoreCatalog, getMarketUser, logoutMarketUser, subscribeMarketUser } from "../marketSession";
 import { appSiteUrl, followAppLink, getLocationSnapshot, navigateWithinApp, subscribeNavigation } from "../navigation";
 import { ThemeProvider } from "../theme";
 import { getAccountPresentation } from "../utils/accountPresentation";
@@ -58,6 +58,7 @@ function MarketShell({ active, breadcrumb, mainClassName, children }: ComponentP
 /** 마켓 세 화면은 로그인 전에도 볼 수 있다. 그 밖의 경로는 /market 으로 바꾼다. */
 export function MarketSite() {
   const href = useSyncExternalStore(subscribeNavigation, getLocationSnapshot, getLocationSnapshot);
+  const user = useSyncExternalStore(subscribeMarketUser, getMarketUser, getMarketUser);
   const path = new URL(href, window.location.origin).pathname.replace(/\/+$/, "") || "/";
   const known = path === "/market" || path === "/labeling-market" || path === "/open-datasets";
   useEffect(() => {
@@ -65,8 +66,8 @@ export function MarketSite() {
   }, [known]);
   return (
     <ThemeProvider>
-      {path === "/market" ? <MarketPage Shell={MarketShell} />
-        : path === "/labeling-market" ? <LabelingMarketPage Shell={MarketShell} />
+      {path === "/market" ? <MarketPage key={user?.id ?? "public"} Shell={MarketShell} loadStore={user ? getMarketStoreCatalog : null} />
+        : path === "/labeling-market" ? <LabelingMarketPage key={user?.id ?? "public"} Shell={MarketShell} loadStudio={user ? getMarketLabelingCatalog : null} />
         : path === "/open-datasets" ? <OpenDatasetsPage Shell={MarketShell} /> : null}
     </ThemeProvider>
   );
