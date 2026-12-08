@@ -716,3 +716,5 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
     </main>
   );
 }
+
+export { fromDto as toEditorBox };

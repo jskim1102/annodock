@@ -5,9 +5,12 @@ import { getMarketListings, getMarketPreview, type MarketListing } from "../api/
 import { AppShell } from "../components/AppShell";
 import { Icon } from "../components/Icon";
 
-const FIELDS = ["전체", "건설·안전", "물류", "교통", "제조", "농업"] as const;
+function fieldLabel(field: string) {
+  return field.replace(/^\[\d+\]_/, "");
+}
 
 export function MarketPage({ Shell = AppShell }: { Shell?: typeof AppShell } = {}) {
+  const [fields, setFields] = useState<string[]>([]);
   const [catalog, setCatalog] = useState<MarketListing[]>([]);
   const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
   const [error, setError] = useState("");
@@ -19,8 +22,9 @@ export function MarketPage({ Shell = AppShell }: { Shell?: typeof AppShell } = {
     const urls: string[] = [];
     setPhase("loading");
     setPreviews({});
-    void getMarketListings(controller.signal).then(({ listings }) => {
+    void getMarketListings(controller.signal).then(({ listings, fields = [] }) => {
       if (!alive) return;
+      setFields(fields);
       setCatalog(listings);
       setPhase("ready");
       for (const listing of listings) {
@@ -43,7 +47,7 @@ export function MarketPage({ Shell = AppShell }: { Shell?: typeof AppShell } = {
       urls.forEach(url => URL.revokeObjectURL(url));
     };
   }, [reload]);
-  const [field, setField] = useState<(typeof FIELDS)[number]>("전체");
+  const [field, setField] = useState("전체");
   const [search, setSearch] = useState("");
   const query = search.trim();
   const normalizedQuery = query.toLowerCase();
@@ -55,7 +59,7 @@ export function MarketPage({ Shell = AppShell }: { Shell?: typeof AppShell } = {
     ? `‘${query}’ 검색 결과 ${datasets.length}개`
     : field === "전체"
       ? `등록된 데이터셋 ${datasets.length}개`
-      : `${field} 데이터셋 ${datasets.length}개`;
+      : `${fieldLabel(field)} 데이터셋 ${datasets.length}개`;
 
   return (
     <Shell active="market" breadcrumb="데이터셋 마켓" mainClassName="market-page">
@@ -77,9 +81,9 @@ export function MarketPage({ Shell = AppShell }: { Shell?: typeof AppShell } = {
         </label>
       </div>
       <div className="market-filter" role="group" aria-label="분야">
-        {FIELDS.map(item => (
+        {["전체", ...fields].map(item => (
           <button className="chip" type="button" key={item} aria-pressed={field === item} onClick={() => setField(item)}>
-            {item}
+            {fieldLabel(item)}
           </button>
         ))}
       </div>

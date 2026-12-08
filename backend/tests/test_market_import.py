@@ -67,7 +67,9 @@ async def test_classify_mixed_formats_empty_parent_and_duplicate_stems(tmp_path,
 async def market_admin(app, tmp_path):
     root = tmp_path / "nas"
     root.mkdir()
-    app.state.settings = app.state.settings.model_copy(update={"market_source_root": str(root)})
+    app.state.settings = app.state.settings.model_copy(update={
+        "market_source_root": str(root), "market_nas_root": "", "market_source_aliases": {},
+    })
     async with app.state.session_factory() as session:
         session.add(AdminUser(user_id=1))
         await session.commit()
@@ -137,6 +139,81 @@ async def test_admin_disabled_path_and_concurrency(client, app, market_admin, au
     assert len(sources) == 1 and sources[0]["last_import"]["state"] == "done"
     app.state.settings = app.state.settings.model_copy(update={"market_source_root": ""})
     assert (await client.get(path)).status_code == 503
+
+
+async def test_nas_columns_and_nested_import_identity(client, app, market_admin, auth_headers, tmp_path):
+    root = market_admin / "annodock"
+    legacy = root / "[2]_도로·교통"
+    name = "[1]_test-휴대폰매장(실내)"
+    people = root / "[5]_사람·행동"
+    for folder in (legacy / name, people / "[1]_store" / name, people / "[2]_labeling" / name):
+        picture(folder, "one.jpg")
+    label(people / "[1]_store" / name, "one.txt", "0 .5 .5 .2 .2\n")
+    (people / ".hidden").mkdir()
+    (people / "@eaDir").mkdir()
+    (people / "outside").symlink_to(tmp_path, target_is_directory=True)
+    app.state.settings = app.state.settings.model_copy(update={
+        "market_source_root": str(legacy), "market_nas_root": str(root),
+    })
+    api = "/api/admin/market/sources"
+
+    async def children(path):
+        response = await client.get(api, params={"path": path})
+        assert response.status_code == 200, response.text
+        assert response.json()["root"] == "annodock"
+        return response.json()["sources"]
+
+    assert [r["path"] for r in await children("")] == [legacy.name, people.name]
+    assert [r["path"].split("/")[-1] for r in await children(people.name)] == ["[1]_store", "[2]_labeling"]
+    assert (await children(legacy.name))[0]["name"] == name
+    store, = await children(f"{people.name}/[1]_store")
+    studio, = await children(f"{people.name}/[2]_labeling")
+    assert store["name"] != studio["name"]
+    assert await children(store["path"]) == []
+    for bad in ("../", "/outside", f"{people.name}/outside", f"{people.name}/outside/child", f"{people.name}/.hidden"):
+        assert (await client.get(api, params={"path": bad})).status_code == 400
+    assert (await client.get(api, params={"path": people.name}, headers=auth_headers(2))).status_code == 403
+
+    job = await start_import(client, app, store["name"])
+    assert job["source_folder"] == store["name"] and job["report"]["bbox"]["added"] == 1
+    assert (await children(f"{people.name}/[1]_store"))[0]["last_import"]["id"] == job["id"]
+    assert (await start_import(client, app, store["name"]))["report"]["bbox"]["added"] == 0
+    response = await client.post(f"{api}/{studio['name']}/labeling-import", json={"label_type": "bbox"})
+    assert response.status_code == 202
+    await run_market_import(app, response.json()["id"])
+    labeling, = await children(f"{people.name}/[2]_labeling")
+    assert labeling["last_labeling_import"]["state"] == "done" and labeling["labeling_label_type"] == "bbox"
+
+
+async def test_registered_folder_follows_verified_move_and_reimport(client, app, market_admin):
+    old = market_admin / "[2]_test-thermal"
+    picture(old, "frame.png")
+    label(old, "frame.txt", "0 .5 .5 .2 .2\n")
+    first = await start_import(client, app, old.name)
+    store = market_admin / "[2]_도로·교통" / "[1]_store"
+    store.mkdir(parents=True)
+    moved = store / "test-thermal_bbox"
+    old.rename(moved)
+    other = store / "[1]_test-thermal_bbox"
+    other.mkdir()
+    old.mkdir()
+    path = moved.relative_to(market_admin).as_posix()
+    app.state.settings = app.state.settings.model_copy(update={"market_source_aliases": {path: old.name}})
+    api = "/api/admin/market/sources"
+
+    async def entries(at):
+        response = await client.get(api, params={"path": at})
+        assert response.status_code == 200, response.text
+        return {row["path"]: row for row in response.json()["sources"]}
+
+    folders = await entries(store.relative_to(market_admin).as_posix())
+    assert folders[path]["name"] == old.name and folders[path]["registered"]
+    assert folders[path]["last_import"]["id"] == first["id"]
+    assert not folders[other.relative_to(market_admin).as_posix()]["registered"]
+    assert not (await entries(""))[old.name]["registered"]
+    second = await start_import(client, app, f"{market_admin.name}/{path}")
+    assert second["source_folder"] == old.name and second["report"]["bbox"]["added"] == 0
+    assert (await entries(store.relative_to(market_admin).as_posix()))[path]["last_import"]["id"] == second["id"]
 
 
 async def test_nested_symlink_rejected_without_reading_target(client, app, market_admin, tmp_path):
@@ -461,3 +538,60 @@ async def test_admin_dataset_previews_include_drafts_but_keep_guest_boundary(cli
     await start_import(client, app, folder.name)
     row = (await client.get('/api/admin/market/listings')).json()['listings'][0]
     await assert_admin_preview_boundary(client, app, auth_headers, row)
+
+
+async def test_nas_preview_browses_actual_labels_without_importing(client, app, market_admin, auth_headers):
+    from io import BytesIO
+    from app.models import MarketImportJob
+
+    folder = market_admin / "원본 #1"
+    mixed_source(folder)
+    picture(folder, "coco/photo.jpg")
+    label(folder, "coco/annotations.json", json.dumps({
+        "images": [{"id": 7, "file_name": "photo.jpg", "width": 100, "height": 80}],
+        "categories": [{"id": 1, "name": "smoke"}],
+        "annotations": [{"id": 1, "image_id": 7, "category_id": 1, "bbox": [10, 8, 20, 16]}],
+    }))
+    picture(folder, "@eaDir/hidden.jpg")
+    (folder / "linked.jpg").symlink_to(folder / "coco/photo.jpg")
+    url = "/api/admin/market/source-preview"
+    path = {"path": folder.name}
+    assert (await client.get(url, params=path, headers=auth_headers(2))).status_code == 403
+    assert (await client.get(url, params={"path": "../elsewhere"})).status_code == 400
+    overview = await client.get(url, params=path)
+    assert overview.headers["cache-control"] == "private, no-store"
+    opened = overview.json()
+    assert opened["total"] == 9
+    query = {**path, "snapshot": opened["snapshot"]}
+    rows = {}
+    for i in range(opened["total"]):
+        item = await client.get(f"{url}/{i}/labels", params=query)
+        assert item.status_code == 200, item.text
+        assert item.headers["cache-control"] == "private, no-store"
+        rows[item.json()["path"]] = item.json()
+    assert {s["name"] for s in rows["mixed/both.jpg"]["shapes"]} == {"fire"}
+    assert sorted(bool(s["points"]) for s in rows["lm/frame.jpg"]["shapes"]) == [False, True]
+    assert rows["poly/images/train/frame.jpg"]["shapes"][0]["points"] == [.1,.1,.8,.1,.8,.8]
+    assert rows["box/images/train/frame.jpg"]["shapes"][0]["points"] is None
+    assert rows["box/images/val/empty.jpg"]["state"] == "empty"
+    assert rows["broken/bad.jpg"]["state"] == "invalid"
+    assert rows["alone/no.jpg"]["state"] == "unlabeled"
+    assert rows["coco/photo.jpg"]["shapes"] == [{"name": "smoke", "source_id": 1, "cx": .2, "cy": .2, "w": .2, "h": .2, "points": None}]
+    for part in ("image", "thumb"):
+        response = await client.get(f"{url}/0/{part}", params=query)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "private, no-store"
+        with PillowImage.open(BytesIO(response.content)) as decoded:
+            assert decoded.size == (100, 80)
+        assert (await client.get(f"{url}/0/{part}", params=query, headers=auth_headers(2))).status_code == 403
+    assert (await client.get(url + "/9/labels", params=query)).status_code == 404
+    async with app.state.session_factory() as session:
+        assert not await session.scalar(select(func.count()).select_from(MarketImportJob))
+    first = folder / min(rows)
+    first.unlink()
+    first.symlink_to(folder / "coco/photo.jpg")
+    assert (await client.get(url + "/0/image", params=query)).status_code == 404
+    assert (await client.get(url + "/0/labels", params=query)).status_code == 404
+    folder_empty = market_admin / "empty"
+    folder_empty.mkdir()
+    assert (await client.get(url, params={"path": folder_empty.name})).json()["total"] == 0

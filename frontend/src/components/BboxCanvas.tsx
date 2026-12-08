@@ -15,12 +15,13 @@ import { Icon } from "./Icon";
 
 export interface EditorClass {
   id: number;
+  sourceId?: number | null;
   name: string;
   count: number;
   color: string;
 }
 
-interface BboxCanvasProps {
+interface CanvasContent {
   labelType?: "bbox" | "polygon" | null;
   readOnly?: boolean;
   canManageClasses?: boolean;
@@ -29,19 +30,28 @@ interface BboxCanvasProps {
   imageInspector?: ReactNode;
   completionAction?: ReactNode;
   imageSrc: string;
+  imageAlt?: string;
   imageWidth: number;
   imageHeight: number;
   boxes: EditorBox[];
   classes: EditorClass[];
+  onNavigate: (offset: -1 | 1) => void;
+}
+
+interface CanvasEditing {
   saveState: AnnotationSaveState;
   undoDepth: number;
   onChange: (boxes: EditorBox[]) => void;
   onUndo: () => void;
   onRetrySave: () => void;
-  onNavigate: (offset: -1 | 1) => void;
   onRenameClass: (classId: number, name: string) => Promise<void>;
   onChangeClassColor: (classId: number, color: string) => void;
 }
+
+type BboxCanvasProps = CanvasContent & (
+  | (CanvasEditing & { inspection?: false })
+  | (Partial<CanvasEditing> & { inspection: true; readOnly: true; canManageClasses: false })
+);
 
 type Tool = "select" | "draw";
 type HandleName = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
@@ -190,6 +200,8 @@ export function BboxCanvas({
   readOnly = false, canManageClasses = true, statusBadge, imageInspector, completionAction,
   catalogVersion,
   imageSrc,
+  imageAlt = "도로 장면 라벨링 이미지",
+  inspection = false,
   imageWidth,
   imageHeight,
   boxes,
@@ -261,7 +273,7 @@ export function BboxCanvas({
     const newBox = withPolygonPoints({
       id: nextBoxIdRef.current++, classId: selectedClass, x: 0, y: 0, width: 0, height: 0,
     }, points);
-    onChange([...boxes, newBox]);
+    onChange?.([...boxes, newBox]);
     updatePolygonDraft([]);
     setSelectedId(newBox.id);
     setTool("select");
@@ -335,6 +347,11 @@ export function BboxCanvas({
   };
 
   const beginBoxDrag = (event: ReactPointerEvent, box: EditorBox) => {
+    if (inspection && event.button === 0 && !spaceDownRef.current) {
+      setSelectedId(box.id);
+      setSelectedClass(box.classId);
+      return;
+    }
     if (readOnly || event.button !== 0 || tool !== "select") return;
     event.preventDefault();
     event.stopPropagation();
@@ -391,7 +408,7 @@ export function BboxCanvas({
     if (event.altKey) {
       if (box.points.length <= 6) return;
       const points = box.points.filter((_, index) => index < vertexIndex || index >= vertexIndex + 2);
-      onChange(boxes.map((item) => item.id === box.id ? withPolygonPoints(box, points) : item));
+      onChange?.(boxes.map((item) => item.id === box.id ? withPolygonPoints(box, points) : item));
       return;
     }
     const point = pointInImage(event.clientX, event.clientY);
@@ -406,7 +423,7 @@ export function BboxCanvas({
     if (readOnly || tool !== "select" || !box.points || spaceDownRef.current) return;
     const point = pointOnEdge(box.points, index, pointInImage(clientX, clientY));
     const points = [...box.points.slice(0, index + 2), point.x, point.y, ...box.points.slice(index + 2)];
-    onChange(boxes.map((item) => item.id === box.id ? withPolygonPoints(box, points) : item));
+    onChange?.(boxes.map((item) => item.id === box.id ? withPolygonPoints(box, points) : item));
   };
 
   const onStageDoubleClick = (event: ReactMouseEvent<HTMLElement>) => {
@@ -552,7 +569,7 @@ export function BboxCanvas({
           classId: drag.classId,
           ...nextDraft,
         };
-        onChange([...drag.boxes, newBox]);
+        onChange?.([...drag.boxes, newBox]);
         setSelectedId(newBox.id);
         setTool("select");
       }
@@ -562,26 +579,31 @@ export function BboxCanvas({
     const next = previewRef.current;
     previewRef.current = null;
     setPreviewBoxes(null);
-    if (commit && next && boxesChanged(drag.boxes, next)) onChange(next);
+    if (commit && next && boxesChanged(drag.boxes, next)) onChange?.(next);
   };
 
   const deleteSelected = useCallback(() => {
     if (readOnly || !selectedId) return;
     const next = boxes.filter((box) => box.id !== selectedId);
     if (next.length === boxes.length) return;
-    onChange(next);
+    onChange?.(next);
     setSelectedId(0);
   }, [boxes, onChange, readOnly, selectedId]);
 
   const chooseClass = useCallback((classId: number) => {
+    if (inspection) {
+      setSelectedId(boxes.find(box => box.classId === classId)?.id ?? 0);
+      setSelectedClass(classId);
+      return;
+    }
     if (readOnly) return;
     setSelectedClass(classId);
     if (tool === "draw") return;
     const selected = boxes.find((box) => box.id === selectedId);
     if (selected && selected.classId !== classId) {
-      onChange(boxes.map((box) => box.id === selectedId ? { ...box, classId } : box));
+      onChange?.(boxes.map((box) => box.id === selectedId ? { ...box, classId } : box));
     }
-  }, [boxes, onChange, readOnly, selectedId, tool]);
+  }, [boxes, inspection, onChange, readOnly, selectedId, tool]);
 
   const resetView = useCallback(() => {
     setZoom(FIT_ZOOM);
@@ -621,6 +643,7 @@ export function BboxCanvas({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (isTypingTarget(event.target)) return;
+      if (inspection && event.code === "Space" && event.target instanceof Element && event.target.closest("button, a, [role=button]")) return;
       if (event.code === "Space") {
         event.preventDefault();
         if (!spaceDownRef.current) {
@@ -644,7 +667,7 @@ export function BboxCanvas({
       if (event.key === "Delete" || event.key === "Backspace") {
         event.preventDefault();
         deleteSelected();
-      } else if (event.key === "Tab" && boxes.length > 0) {
+      } else if (event.key === "Tab" && !inspection && boxes.length > 0) {
         event.preventDefault();
         const index = boxes.findIndex((box) => box.id === selectedId);
         const next = boxes[(index + 1) % boxes.length];
@@ -677,7 +700,7 @@ export function BboxCanvas({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [boxes, chooseClass, classes, deleteSelected, finishPolygon, labelType, readOnly, resetView, selectedId, tool, updatePolygonDraft]);
+  }, [boxes, chooseClass, classes, deleteSelected, finishPolygon, inspection, labelType, readOnly, resetView, selectedId, tool, updatePolygonDraft]);
 
   const submitRename = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -690,7 +713,7 @@ export function BboxCanvas({
     setRenameBusy(true);
     setRenameError("");
     try {
-      await onRenameClass(rename.id, value);
+      await onRenameClass?.(rename.id, value);
       setRename(null);
     } catch (reason) {
       setRenameError(reason instanceof Error ? reason.message : "이름을 저장하지 못했습니다.");
@@ -704,14 +727,14 @@ export function BboxCanvas({
   return (
     <div className="viewer-body">
       <aside className="tool-rail" aria-label="라벨링 도구">
-        <button className="rail-button" type="button" disabled={readOnly} aria-label="선택·팬" title="선택·팬" aria-pressed={tool === "select"} onClick={() => { updatePolygonDraft([]); setTool("select"); }}><Icon name="mouse" size={17} /></button>
+        <button className="rail-button" type="button" disabled={readOnly && !inspection} aria-label="선택·팬" title="선택·팬" aria-pressed={tool === "select"} onClick={() => { updatePolygonDraft([]); setTool("select"); }}><Icon name="mouse" size={17} /></button>
         {labelType !== null ? <button className="rail-button" type="button" disabled={readOnly} aria-label={creationLabel} title={creationLabel} aria-pressed={tool === "draw"} onClick={() => { setSelectedId(0); setTool("draw"); }}><Icon name={labelType === "polygon" ? "polygon" : "box"} size={17} /></button> : null}
       </aside>
 
       <section
         ref={stageRef}
         className={`viewer-stage${tool === "draw" ? " is-drawing" : ""}${spaceDown ? " is-pan-ready" : ""}${isPanning ? " is-panning" : ""}`}
-        aria-label="라벨 편집 캔버스"
+        aria-label={inspection ? "이미지와 라벨" : "라벨 편집 캔버스"}
         tabIndex={0}
         onPointerDown={onStagePointerDown}
         onPointerMove={onStagePointerMove}
@@ -729,7 +752,7 @@ export function BboxCanvas({
             transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${visualScale})`,
           }}
         >
-          <img src={imageSrc} alt="도로 장면 라벨링 이미지" draggable="false" />
+          <img src={imageSrc} alt={imageAlt} draggable="false" />
           {renderedBoxes.map((box) => {
             const editorClass = classes.find((item) => item.id === box.classId) ?? classes[0];
             const selected = box.id === selectedId;
@@ -843,7 +866,7 @@ export function BboxCanvas({
                     event.stopPropagation();
                     setColorClassId((current) => current === item.id ? null : item.id);
                   }}
-                >{item.id}</button> : <span className="class-index" style={{ background: item.color }}>{item.id}</span>}
+                >{item.id}</button> : <span className="class-index" style={{ background: item.color }}>{inspection ? item.sourceId : item.id}</span>}
                 <span>{item.name}</span>
                 {canManageClasses ? <button
                   className="class-rename-trigger"
@@ -861,7 +884,7 @@ export function BboxCanvas({
                     className={item.name}
                     color={item.color}
                     top={36}
-                    onChange={(color) => onChangeClassColor(item.id, color)}
+                    onChange={(color) => onChangeClassColor?.(item.id, color)}
                     onClose={() => setColorClassId(null)}
                   />
                 ) : null}
@@ -885,13 +908,13 @@ export function BboxCanvas({
               <div><dt>꼭짓점 삭제</dt><dd><kbd>Alt</kbd>+클릭</dd></div>
             </> : null}
             <div><dt>이전·다음 이미지</dt><dd><kbd>←</kbd><kbd>→</kbd></dd></div>
-            <div><dt>{labelType === "polygon" ? "다음 다각형" : "다음 박스"}</dt><dd><kbd>Tab</kbd></dd></div>
+            {!inspection && <><div><dt>{labelType === "polygon" ? "다음 다각형" : "다음 박스"}</dt><dd><kbd>Tab</kbd></dd></div>
             <div><dt>클래스</dt><dd><kbd>0–9</kbd></dd></div>
             <div><dt>삭제</dt><dd><kbd>Del</kbd></dd></div>
-            <div><dt>실행취소 50단계</dt><dd><kbd>Ctrl</kbd>+<kbd>Z</kbd></dd></div>
+            <div><dt>실행취소 50단계</dt><dd><kbd>Ctrl</kbd>+<kbd>Z</kbd></dd></div></>}
           </dl>
         </section>
-        <footer className="inspector-footer">
+        {!inspection && <footer className="inspector-footer">
           <button
             className={`${saveState === "saved" ? "save-ok" : "save-pending"}${saveState === "error" || saveState === "rejected" ? " save-error" : ""}`}
             type="button"
@@ -900,7 +923,7 @@ export function BboxCanvas({
           ><span />{saveLabel}</button>
           <button className="btn btn-ghost btn-sm" type="button" disabled={readOnly || undoDepth === 0} onClick={onUndo}><Icon name="undo" size={13} />실행취소</button>
           {completionAction ? <div className="viewer-completion-action">{completionAction}</div> : null}
-        </footer>
+        </footer>}
       </aside>
     </div>
   );

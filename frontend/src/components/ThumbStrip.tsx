@@ -8,10 +8,11 @@ interface ThumbStripProps {
   statusLabel?: (image: ImageRow) => string;
   total: number;
   currentIndex: number;
-  items: Map<number, ImageRow>;
+  items?: Map<number, ImageRow>;
+  thumbnailAt?: (index: number) => string;
   onSelect: (index: number) => void;
   onNavigate: (offset: -1 | 1) => void;
-  onRangeRequest: (from: number, to: number) => void;
+  onRangeRequest?: (from: number, to: number) => void;
 }
 
 // 썸네일 한 칸의 기준 폭 (기본 86px + gap 6px) — 실제 폭은 목록을 채우도록 늘어난다
@@ -28,6 +29,7 @@ export function ThumbStrip({
   total,
   currentIndex,
   items,
+  thumbnailAt,
   onSelect,
   onNavigate,
   onRangeRequest,
@@ -72,7 +74,7 @@ export function ThumbStrip({
   const visible = Array.from({ length: Math.min(visibleCount, total) }, (_, offset) => start + offset);
 
   useEffect(() => {
-    onRangeRequest(start, Math.min(total, start + visibleCount));
+    onRangeRequest?.(start, Math.min(total, start + visibleCount));
   }, [onRangeRequest, start, total, visibleCount]);
 
   const onWheel = (event: WheelEvent<HTMLElement>) => {
@@ -108,7 +110,8 @@ export function ThumbStrip({
         />
       <div className="thumb-list" ref={listRef}>
         {visible.map((index) => {
-          const image = items.get(index);
+          const image = items?.get(index);
+          const thumbnail = thumbnailAt?.(index) ?? (image && imageResourceUrl(image.id, "thumb"));
           return (
           <button
             className={`viewer-thumb${currentIndex === index ? " is-current" : ""}`}
@@ -118,7 +121,7 @@ export function ThumbStrip({
             aria-current={currentIndex === index ? "true" : undefined}
             onClick={() => onSelect(index)}
           >
-            {image ? <AuthenticatedImage resourcePath={imageResourceUrl(image.id, "thumb")} alt="" draggable="false" /> : null}
+            {thumbnail ? <AuthenticatedImage resourcePath={thumbnail} alt="" draggable="false" /> : null}
             {image && statusLabel ? <span className="thumb-status">{statusLabel(image)}</span> : null}
             {image?.is_modified ? <span className="thumb-warning">●</span> : null}
           </button>

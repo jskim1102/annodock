@@ -134,7 +134,8 @@ async function harness(t, options = {}) {
           : `export const ${name}=(...args)=>c.call(${JSON.stringify(name)},args);`).join("\n")}`);
       } else if (dependency.endsWith("/AppShell")) {
         dependencyUrl = moduleUrl("export const AppShell=props=>({type:'app-shell',props});");
-      } else if (dependency.endsWith("/Icon")) dependencyUrl = moduleUrl("export const Icon=()=>null;");
+      } else if (dependency.endsWith("/MarketSourceViewer")) dependencyUrl = moduleUrl("export const MarketSourceViewer=props=>({type:'source-viewer',props});");
+      else if (dependency.endsWith("/Icon")) dependencyUrl = moduleUrl("export const Icon=()=>null;");
       else {
         assert.ok(dependency.startsWith("."), `unmapped dependency ${dependency}`);
         dependencyUrl = await compile(new URL(`${dependency}.ts`, file));

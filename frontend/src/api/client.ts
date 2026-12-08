@@ -891,11 +891,10 @@ export function reclaimDatasetAssignments(id: number, userId: number, workspaceI
   return requestJson(`/api/datasets/${id}/assignments/reclaim`, { ...jsonInit("POST", { user_id: userId }), workspaceId });
 }
 
-export type MarketField = "건설·안전" | "물류" | "교통" | "제조" | "농업";
 export interface MarketListing {
   id: number;
   title: string;
-  field: MarketField | null;
+  field: string | null;
   price: number | null;
   label_type: "bbox" | "polygon";
   seller_name: string;
@@ -905,6 +904,7 @@ export interface MarketListing {
   preview_count: number;
 }
 export interface AdminMarketListing extends MarketListing {
+  field_from_source: boolean;
   dataset_id: number;
   source_folder: string;
   status: "draft" | "published";
@@ -932,6 +932,8 @@ export interface MarketImportJob {
   progress: { processed: number; total: number } | null;
 }
 export interface MarketSource {
+  /** Relative NAS path, separate from the stable import key in name. */
+  path: string;
   name: string;
   registered: boolean;
   last_import: MarketImportJob | null;
@@ -948,8 +950,11 @@ export function getLabelingMarketListings(signal?: AbortSignal): Promise<{ listi
 export function getLabelingMarketPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/labeling-market/listings/${id}/preview/${n}`, { workspaceId: null, signal });
 }
+function marketSourceUrl(name: string) {
+  return `/api/admin/market/sources/${name.split("/").map(encodeURIComponent).join("/")}`;
+}
 export function startAdminLabelingImport(name: string, labelType: "bbox" | "polygon"): Promise<MarketImportJob> {
-  return requestJson(`/api/admin/market/sources/${encodeURIComponent(name)}/labeling-import`, {
+  return requestJson(`${marketSourceUrl(name)}/labeling-import`, {
     ...jsonInit("POST", { label_type: labelType }), workspaceId: null,
   });
 }
@@ -959,24 +964,44 @@ export function getAdminLabelingListings(): Promise<{ listings: AdminLabelingLis
 export function updateAdminLabelingListing(id: number, body: LabelingListingUpdate): Promise<AdminLabelingListing> {
   return requestJson(`/api/admin/labeling-market/listings/${id}`, { ...jsonInit("PATCH", body), workspaceId: null });
 }
-export type MarketListingUpdate = Pick<AdminMarketListing, "title" | "field" | "price" | "description" | "status">;
+export type MarketListingUpdate = Pick<AdminMarketListing, "title" | "price" | "description" | "status"> & { field?: string | null };
 
-export function getMarketListings(signal?: AbortSignal): Promise<{ listings: MarketListing[] }> {
+export function getMarketListings(signal?: AbortSignal): Promise<{ fields: string[]; listings: MarketListing[] }> {
   return requestJson("/api/market/listings", { workspaceId: null, signal });
 }
 export function getMarketPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/market/listings/${id}/preview/${n}`, { workspaceId: null, signal });
 }
-export function getAdminMarketSources(): Promise<{ sources: MarketSource[] }> {
-  return requestJson("/api/admin/market/sources", { workspaceId: null });
+export function getAdminMarketSources(path = "", signal?: AbortSignal): Promise<{ root: string; sources: MarketSource[] }> {
+  return requestJson(`/api/admin/market/sources?${new URLSearchParams({ path })}`, { workspaceId: null, signal });
+}
+export interface SourcePreview {
+  snapshot: string;
+  total: number;
+}
+export interface SourcePreviewImage {
+  path: string;
+  width: number;
+  height: number;
+  state: "labeled" | "unlabeled" | "empty" | "invalid";
+  shapes: {name: string; source_id: number | null; cx: number; cy: number; w: number; h: number; points: number[] | null}[];
+}
+export function getSourcePreview(path: string, signal: AbortSignal): Promise<SourcePreview> {
+  return requestJson(`/api/admin/market/source-preview?${new URLSearchParams({ path })}`, { workspaceId: null, signal });
+}
+export function sourcePreviewUrl(path: string, snapshot: string, position: number, part: "labels" | "image" | "thumb") {
+  return `/api/admin/market/source-preview/${position}/${part}?${new URLSearchParams({ path, snapshot })}`;
+}
+export function getSourcePreviewImage(path: string, snapshot: string, position: number, signal: AbortSignal): Promise<SourcePreviewImage> {
+  return requestJson(sourcePreviewUrl(path, snapshot, position, "labels"), { workspaceId: null, signal });
 }
 export function startAdminMarketImport(name: string): Promise<MarketImportJob> {
-  return requestJson(`/api/admin/market/sources/${encodeURIComponent(name)}/import`, { ...jsonInit("POST"), workspaceId: null });
+  return requestJson(`${marketSourceUrl(name)}/import`, { ...jsonInit("POST"), workspaceId: null });
 }
 export function getAdminMarketImport(id: number): Promise<MarketImportJob> {
   return requestJson(`/api/admin/market/imports/${id}`, { workspaceId: null });
 }
-export function getAdminMarketListings(): Promise<{ listings: AdminMarketListing[] }> {
+export function getAdminMarketListings(): Promise<{ fields: string[]; listings: AdminMarketListing[] }> {
   return requestJson("/api/admin/market/listings", { workspaceId: null });
 }
 export function getAdminMarketPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {

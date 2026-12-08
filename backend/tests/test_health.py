@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -6,6 +7,21 @@ from pydantic import ValidationError
 
 from app.config import BACKEND_ROOT, Settings
 from app.main import create_app
+
+
+@pytest.mark.asyncio
+async def test_standalone_market_worker_recovers_only_market_imports(test_settings, test_jwks_verifier, monkeypatch):
+    recover = AsyncMock()
+    monkeypatch.setattr("app.main.recover_market_imports", recover)
+    cleanup = AsyncMock(side_effect=AssertionError("shared jobs belong to the app worker"))
+    monkeypatch.setattr("app.main.recover_dataset_deletions", cleanup)
+    monkeypatch.setattr("app.main.recover_upload_jobs", cleanup)
+    application = create_app(test_settings.model_copy(update={"market_import_worker_only": True}),
+                             jwks_verifier=test_jwks_verifier)
+    async with application.router.lifespan_context(application):
+        recover.assert_awaited_once_with(application)
+        assert application.state.reaper_task is None
+    await application.state.engine.dispose()
 
 
 REQUIRED_ENV = {
