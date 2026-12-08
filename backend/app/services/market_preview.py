@@ -142,6 +142,13 @@ def _annotations(folder: Path, index: PreviewIndex, relative: str, file: Path):
     return {"path": relative, "width": width, "height": height, "state": state, "shapes": shapes}
 
 
+def source_thumbnail(file: Path, size: tuple[int, int]) -> bytes:
+    with _decoded_rgb(file, file.suffix[1:].lower()) as image, BytesIO() as output:
+        image.thumbnail(size)
+        image.save(output, format="JPEG", quality=82)
+        return output.getvalue()
+
+
 def preview_item(settings, path: str, snapshot: str, position: int, part: str):
     visit, signature = snapshot.split(".")
     folder, index = _index(settings, path, visit)
@@ -155,6 +162,8 @@ def preview_item(settings, path: str, snapshot: str, position: int, part: str):
         if part == "labels":
             return _annotations(folder, index, relative, file)
         headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+        if part == "thumb":
+            return Response(source_thumbnail(file, (240, 160)), media_type="image/jpeg", headers=headers)
         ext = file.suffix[1:].lower()
         if part == "image" and ext in WEB_SAFE_EXTENSIONS:
             with file.open("rb") as source, PillowImage.open(source) as original:
@@ -162,9 +171,7 @@ def preview_item(settings, path: str, snapshot: str, position: int, part: str):
                     source.seek(0)
                     return Response(source.read(), media_type=PillowImage.MIME[original.format], headers=headers)
         with _decoded_rgb(file, ext) as image, BytesIO() as output:
-            if part == "thumb":
-                image.thumbnail((240, 160))
-            image.save(output, format="JPEG", quality=82 if part == "thumb" else 94)
+            image.save(output, format="JPEG", quality=94)
             return Response(output.getvalue(), media_type="image/jpeg", headers=headers)
     except (ImageDecodeError, PillowImage.DecompressionBombError, OSError) as error:
         raise HTTPException(422, "원본 이미지를 읽을 수 없습니다.") from error

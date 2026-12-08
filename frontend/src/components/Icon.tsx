@@ -14,6 +14,7 @@ export type IconName =
   | "download"
   | "expand"
   | "filter"
+  | "film"
   | "folder"
   | "folder-solid"
   | "folder-up"
@@ -58,6 +59,7 @@ export function Icon({ name, size = 16, ...props }: IconProps) {
   };
 
   const paths: Record<IconName, ReactNode> = {
+    film: <><rect x="2" y="4" width="20" height="16" rx="2" /><path d="M7 4v16m10-16v16M2 9h5m-5 6h5m10-6h5m-5 6h5" /></>,
     polygon: <><path d="m5 5 14 2 1 12-12 2-5-9Z" /><path d="M4 4h2v2H4zM18 6h2v2h-2zM19 18h2v2h-2zM7 20h2v2H7zM2 11h2v2H2z" /></>,
     archive: <><rect x="3" y="4" width="18" height="5" rx="1" /><path d="M5 9v11h14V9M10 13h4" /></>,
     box: <><rect x="4" y="4" width="16" height="16" rx="1" /><path d="M9 4v2M15 4v2M9 18v2M15 18v2M4 9h2M4 15h2M18 9h2M18 15h2" /></>,

@@ -222,6 +222,25 @@ function open(h,kind='dataset'){tab(h,kind==='dataset'?'데이터셋 마켓':'�
 function input(h,id,value){const n=h.find(n=>n.props?.id===id);assert.ok(n,id);n.props.onChange({currentTarget:{value}});h.render();}
 function sheet(h){return h.find(n=>n.type==='aside'&&n.props.className==='admin-market-sheet');}
 
+test('unlisted labeling rows open their NAS folder and keep the registered editor separate', async t => {
+  const category = '[5]_사람·행동', section = category + '/[2]_labeling', path = section + '/실내영상';
+  const sourceAt = path => ({...source, name:'annodock/'+path, path, registered:false, last_import:null});
+  const tree = {'':[sourceAt(category)], [category]:[sourceAt(section)], [section]:[sourceAt(path)], [path]:[]};
+  const raw = {id:path,title:'실내영상',status:'unlisted',media_type:'video',image_count:null,preview_count:0};
+  const h = await market(t, {
+    getAdminMarketSources: path => ({root:'annodock', sources:tree[path]}),
+    getAdminLabelingListings: () => ({listings:[labeling,raw]}),
+  });
+  tab(h,'라벨링 스튜디오');
+  h.button('미등록 1').props.onClick(); h.render();
+  assert.ok(row(h,raw.title));
+  assert.equal(row(h,labeling.title),undefined);
+  row(h,raw.title).props.onClick(); await h.flush();
+  assert.ok(h.text().includes('annodock/'+path));
+  assert.equal(sheet(h),undefined);
+  assert.equal(h.context.calls.some(([name])=>name.startsWith('startAdmin')),false);
+});
+
 test('four tabs show current counts and the selected folder links to the NAS viewer',async t=>{
  const h=await market(t);assert.deepEqual(elements(h.render()).filter(n=>n.props?.role==='tab').map(textOf),['원본 폴더 1','데이터셋 마켓 1','라벨링 스튜디오 1','오픈 데이터셋 0']);
  assert.match(h.text(),/불러올 폴더를 선택하세요/);assert.equal(sheet(h),undefined);

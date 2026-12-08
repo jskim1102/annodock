@@ -106,6 +106,60 @@ async def test_listing_auth_and_blank_title(client, app, market_admin, auth_head
     assert (await client.patch(path, json={"price": 9})).status_code == 401
 
 
+async def test_store_catalog_is_admin_only_and_skips_nested_data(client, app, market_admin, auth_headers):
+    old = market_admin / "[2]_test-drone"
+    picture(old, "frame.jpg")
+    label(old, "frame.txt", "0 .5 .5 .2 .2\n")
+    await start_import(client, app, old.name)
+    drone, = (await client.get("/api/admin/market/listings")).json()["listings"]
+    store = market_admin / "[2]_도로·교통" / "[1]_store"
+    store.mkdir(parents=True)
+    moved = store / "drone_bbox"
+    old.rename(moved)
+    app.state.settings = app.state.settings.model_copy(update={
+        "market_nas_root": str(market_admin), "market_source_root": str(store.parent),
+        "market_source_aliases": {moved.relative_to(market_admin).as_posix(): old.name},
+    })
+    edit = f"/api/admin/market/listings/{drone['id']}"
+    assert (await client.patch(edit, json={"title": "드론", "price": 10000, "status": "published"})).status_code == 200
+    phone = market_admin / "[5]_사람·행동" / "[1]_store" / "[1]_test-휴대폰매장"
+    picture(phone, "one.jpg")
+    label(phone, "one.txt", "0 .5 .5 .2 .2\n")
+    await start_import(client, app, f"{market_admin.name}/{phone.relative_to(market_admin).as_posix()}")
+    mixed = store / "[3]_직접 이미지"
+    picture(mixed, "one.PNG")
+    picture(mixed / "nested", "two.jpg")
+    container = store / "횡단보도_얼굴인식"
+    picture(container / "nested", "one.jpg")
+    for folder in (phone.parents[1] / "[2]_labeling" / "studio", phone.parents[1] / "[3]_open" / "open",
+                   store / ".hidden", store / "@eaDir", market_admin / "임시" / "[1]_store" / "기타"):
+        picture(folder, "ignored.jpg")
+    (store / "folder-link").symlink_to(phone, target_is_directory=True)
+    (container / "image-link.jpg").symlink_to(phone / "one.jpg")
+    api = "/api/admin/market/store-catalog"
+    response = await client.get(api)
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "private, no-store"
+    cards = response.json()["listings"]
+    assert len(cards) == 3
+    public, = [row for row in cards if row["status"] == "published"]
+    assert public["id"] == drone["id"] and public["field"] == store.parent.name
+    draft, = [row for row in cards if row["status"] == "draft"]
+    assert "휴대폰매장" in draft["title"] and draft["price"] is None and draft["image_count"] == 1
+    raw, = [row for row in cards if row["status"] == "unlisted"]
+    assert raw["title"] == "직접 이미지" and raw["field"] == store.parent.name
+    assert all(row["thumbnail"].startswith("data:image/jpeg;base64,") for row in (raw, draft))
+    (mixed / "one.PNG").unlink()
+    assert len((await client.get(api)).json()["listings"]) == 2
+    for headers in (auth_headers(2), {}):
+        async with httpx.AsyncClient(transport=client._transport, base_url="http://test", headers=headers) as visitor:
+            assert (await visitor.get(api)).status_code == (403 if headers else 401)
+            listings = (await visitor.get("/api/market/listings")).json()["listings"]
+            assert [row["id"] for row in listings] == [drone["id"]]
+            assert listings[0]["field"] == store.parent.name
+            assert (await visitor.get(f"/api/market/listings/{draft['id']}/preview/0")).status_code == 404
+
+
 async def test_nas_fields_follow_folder_order_and_skip_ambiguous_sources(tmp_path):
     root = tmp_path / "annodock"
     for name in ("[10]_새 분야", "[2]_도로·교통"):

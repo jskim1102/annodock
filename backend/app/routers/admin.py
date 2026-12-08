@@ -72,6 +72,7 @@ from app.services.market_import import (
     enqueue_market_import, job_payload, resolve_market_source, source_folders,
 )
 from app.services.market_preview import open_preview, preview_item
+from app.services.market_store import store_cards
 from app.routers.market import Categories, ListingUpdate, listing_rows
 from app.routers.labeling_market import LabelingListingUpdate, labeling_listing_rows
 
@@ -528,6 +529,15 @@ async def admin_market_listings(_admin: MarketAdminDep, categories: Categories,
     return {"fields": categories.fields, "listings": await listing_rows(session, categories, admin=True)}
 
 
+@router.get("/market/store-catalog")
+async def admin_store_catalog(request: Request, response: Response, _admin: MarketAdminDep, categories: Categories,
+                             session: Annotated[AsyncSession, Depends(get_session)]):
+    response.headers["Cache-Control"] = "private, no-store"
+    rows = await listing_rows(session, categories, admin=True)
+    cards = await asyncio.to_thread(store_cards, request.app.state.settings, rows)
+    return {"fields": categories.fields, "listings": cards}
+
+
 @router.patch("/market/listings/{listing_id}")
 async def admin_market_listing_update(listing_id: int, body: ListingUpdate, _admin: MarketAdminDep, categories: Categories,
                                      session: Annotated[AsyncSession, Depends(get_session)]):
@@ -650,9 +660,16 @@ async def labeling_import_start(name: str, body: LabelingImportStart, request: R
 
 
 @router.get("/labeling-market/listings")
-async def admin_labeling_listings(_admin: MarketAdminDep,
-                                  session: Annotated[AsyncSession, Depends(get_session)]):
-    return {"listings": await labeling_listing_rows(session, admin=True)}
+async def admin_labeling_listings(request: Request, response: Response, _admin: MarketAdminDep,
+                                session: Annotated[AsyncSession, Depends(get_session)], include_nas: bool = False):
+    response.headers["Cache-Control"] = "private, no-store"
+    rows = await labeling_listing_rows(session, admin=True)
+    if include_nas:
+        try:
+            rows = await asyncio.to_thread(store_cards, request.app.state.settings, rows, labeling=True)
+        except HTTPException as error:
+            return {"listings": rows, "nas_error": error.detail}
+    return {"listings": rows}
 
 
 @router.patch("/labeling-market/listings/{listing_id}")

@@ -130,6 +130,44 @@ async def test_public_catalog_is_thumbnail_only_and_preserves_private_dataset_bo
     assert (await client.get(f"/api/datasets/{row['dataset_id']}")).status_code == 401
 
 
+async def test_admin_labeling_nas_images_and_videos_are_visible_without_registration(client, app, market_admin, auth_headers):
+    category = market_admin / "[5]_사람·행동"
+    section = category / "[2]_labeling"
+    draft = section / "[1]_test-phone"
+    picture(draft, "phone.jpg")
+    picture(section / "[2]_사무실", "one.PNG")
+    video = section / "[3]_영상"
+    label(video, "camera.AVI", "fixture")
+    for folder in (section / "보류" / "하위", section / ".hidden", section / "@eaDir",
+                   category / "[1]_store" / "store", category / "[3]_open" / "open"):
+        picture(folder, "skip.jpg")
+    (section / "링크").symlink_to(draft, target_is_directory=True)
+    (section / "보류" / "link.jpg").symlink_to(draft / "phone.jpg")
+    await labeling_import(client, app, f"{market_admin.name}/{draft.relative_to(market_admin).as_posix()}")
+    registered, = (await client.get(ADMIN)).json()["listings"]
+    url = ADMIN + "?include_nas=true"
+    response = await client.get(url)
+    assert response.status_code == 200 and response.headers["cache-control"] == "private, no-store"
+    cards = response.json()["listings"]
+    assert len(cards) == 3
+    assert [(c["id"], c["status"]) for c in cards if c["status"] != "unlisted"] == [(registered["id"], "draft")]
+    raw = {c["media_type"]: c for c in cards if c["status"] == "unlisted"}
+    assert raw["image"]["title"] == "사무실" and raw["image"]["thumbnail"].startswith("data:image/jpeg;base64,")
+    assert raw["video"]["id"] == video.relative_to(market_admin).as_posix() and not raw["video"].get("thumbnail")
+    assert (await client.get(ADMIN)).json()["listings"] == [registered]
+    assert (await client.get(PUBLIC + "?include_nas=true")).json()["listings"] == []
+    assert (await client.get(url, headers=auth_headers(2))).status_code == 403
+    async with httpx.AsyncClient(transport=client._transport, base_url="http://test") as guest:
+        assert (await guest.get(url)).status_code == 401
+        assert (await guest.get(PUBLIC + "?include_nas=true")).json()["listings"] == []
+    assert (await client.patch(f"{ADMIN}/{registered['id']}", json={"status": "published"})).status_code == 200
+    assert [r["id"] for r in (await client.get(PUBLIC)).json()["listings"]] == [registered["id"]]
+    assert len((await client.get(url)).json()["listings"]) == 3
+    app.state.settings = app.state.settings.model_copy(update={"market_nas_root": str(market_admin / "offline")})
+    offline = (await client.get(url)).json()
+    assert offline["nas_error"] and [r["id"] for r in offline["listings"]] == [registered["id"]]
+
+
 @pytest.mark.parametrize("body", [{"label_type": "line"}, {}, {"label_type": None}, {"label_type": "bbox", "price": 5}])
 async def test_labeling_import_body_validation(client, market_admin, body):
     (market_admin / "test-input").mkdir()
