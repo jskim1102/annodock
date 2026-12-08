@@ -172,7 +172,7 @@ function matchRoute(path: string, search: URLSearchParams): AppRoute {
   if (path === "/projects/new") return { section: "projects", page: <ProjectsPage key="new" initialDialogOpen /> };
   if (path === "/upload") return { section: "projects", page: <UploadPage key={search.get("project_id")} /> };
   if (path === "/admin") return { section: "admin", page: <AdminPage /> };
-  if (path === "/admin/market") return { section: "admin-market", page: <AdminMarketPage /> };
+  if (path === "/admin/market") return { section: "admin-market", page: <AdminMarketPage inspectPath={search.get("inspect")} /> };
   if (path === "/members") return { section: "members", page: <MembersPage /> };
   if (path === "/market") return { section: "market", page: <MarketPage /> };
   if (path === "/labeling-market") return { section: "labeling-market", page: <LabelingMarketPage /> };

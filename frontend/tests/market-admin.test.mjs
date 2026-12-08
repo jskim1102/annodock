@@ -55,7 +55,8 @@ async function harness(t, options = {}) {
     if (name === "invalidateStorageQuotaCache") return;
     if (["getAdminMarketPreview", "getAdminLabelingPreview"].includes(name)) return new Blob(["preview"], {type:"image/webp"});
     if (name === "getAdminMarketSources") return {sources: []};
-    if (name === "getAdminMarketListings" || name === "getAdminLabelingListings") return {listings: []};
+    if (name === "getAdminMarketListings") return {fields: [], listings: []};
+    if (name === "getAdminLabelingListings") return {listings: []};
     if (name === "updateAdminWorkspaceQuota") {
       const [id, limit] = args;
       for (const row of [...context.workspaces, ...context.users.flatMap(user => user.workspaces)]) {
@@ -137,7 +138,8 @@ async function harness(t, options = {}) {
           : `export const ${name}=(...args)=>c.call(${JSON.stringify(name)},args);`).join("\n")}`);
       } else if (dependency.endsWith("/AppShell")) {
         dependencyUrl = moduleUrl("export const AppShell=props=>({type:'app-shell',props});");
-      } else if (dependency.endsWith("/Icon")) dependencyUrl = moduleUrl("export const Icon=()=>null;");
+      } else if (dependency.endsWith("/MarketSourceViewer")) dependencyUrl = moduleUrl("export const MarketSourceViewer=props=>({type:'source-viewer',props});");
+      else if (dependency.endsWith("/Icon")) dependencyUrl = moduleUrl("export const Icon=()=>null;");
       else {
         assert.ok(dependency.startsWith("."), `unmapped dependency ${dependency}`);
         dependencyUrl = await compile(new URL(`${dependency}.ts`, file));
@@ -206,21 +208,82 @@ function deletionConfirmation() {
 const listing={id:1,dataset_id:11,source_folder:'[1]_fire',title:'fire · 박스',field:null,price:null,description:'',status:'draft',seller_name:'AnnoDock',label_type:'bbox',image_count:6602,class_names:['fire'],preview_count:6,updated_at:'2026-11-03T10:00:00Z'};
 const labeling={id:1,dataset_id:12,source_folder:'[1]_fire',title:'fire · 라벨링',description:'라벨링 설명',status:'draft',seller_name:'AnnoDock',label_type:'polygon',image_count:1195,preview_count:6,updated_at:listing.updated_at};
 const report={bbox:{images:6600,annotations:9802,empty:140,added:100},polygon:{images:277,annotations:742,empty:2,added:20},excluded:Array.from({length:65},(_,i)=>({path:`alone/${i}.jpg`,reason:'no_label'})),issues:[]};
-const source={name:'[1]_fire',registered:true,labeling_label_type:null,last_import:{id:5,kind:'dataset',state:'done',phase:'done',created_at:'2026-11-03T10:00:00Z',report},last_labeling_import:null};
-async function market(t,api={}){const h=await harness(t,{api:{getAdminMarketSources:()=>({sources:[source]}),getAdminMarketListings:()=>({listings:[listing]}),getAdminLabelingListings:()=>({listings:[labeling]}),...api}});await h.flush();return h;}
+const source={name:'[1]_fire',path:'[1]_fire',registered:true,labeling_label_type:null,last_import:{id:5,kind:'dataset',state:'done',phase:'done',created_at:'2026-11-03T10:00:00Z',report},last_labeling_import:null};
+async function market(t,api={}){const h=await harness(t,{api:{getAdminMarketSources:path=>({root:'annodock',sources:path?[]:[source]}),getAdminMarketListings:()=>({fields:["[2]_도로·교통"],listings:[listing]}),getAdminLabelingListings:()=>({listings:[labeling]}),...api}});await h.flush();return h;}
+function selectSource(h, name = '[1]_fire') {
+  const button = h.find(n => n.type === 'button' && n.props.className === 'nas-folder' && textOf(n) === name);
+  assert.ok(button, name);
+  button.props.onClick();
+  h.render();
+}
 function tab(h,name){const el=h.find(n=>n.props?.role==='tab'&&textOf(n).startsWith(name));assert.ok(el,name);el.props.onClick();h.render();}
 function row(h,title){return h.find(n=>n.type==='tr'&&n.props?.tabIndex===0&&textOf(n).includes(title));}
 function open(h,kind='dataset'){tab(h,kind==='dataset'?'데이터셋 마켓':'라벨링 스튜디오');row(h,kind==='dataset'?listing.title:labeling.title).props.onClick();h.render();}
 function input(h,id,value){const n=h.find(n=>n.props?.id===id);assert.ok(n,id);n.props.onChange({currentTarget:{value}});h.render();}
 function sheet(h){return h.find(n=>n.type==='aside'&&n.props.className==='admin-market-sheet');}
 
-test('four tabs show counts and current folder figures, not the previous added count',async t=>{
+test('four tabs show current counts and the selected folder links to the NAS viewer',async t=>{
  const h=await market(t);assert.deepEqual(elements(h.render()).filter(n=>n.props?.role==='tab').map(textOf),['원본 폴더 1','데이터셋 마켓 1','라벨링 스튜디오 1','오픈 데이터셋 0']);
- assert.match(h.text(),/6,602/);assert.doesNotMatch(h.text(),/새로 추가/);assert.equal(sheet(h),undefined);
- row(h,'[1]_fire').props.onClick();h.render();assert.match(textOf(sheet(h)),/그때 새로 추가120장/);assert.match(textOf(sheet(h)),/외 5장/);
- assert.match(textOf(sheet(h)),/277장 · 다각형 742개 · 빈 라벨 2장/);
+ assert.match(h.text(),/불러올 폴더를 선택하세요/);assert.equal(sheet(h),undefined);
+ selectSource(h);
+ const link=h.find(n=>n.type==='a' && textOf(n)==='데이터 확인');
+ assert.equal(new URL(link.props.href, 'https://annodock.test').searchParams.get('inspect'),source.path);
+ assert.doesNotMatch(h.text(),/불러오기 내역/);
  assert.equal(h.context.calls.some(([name])=>['getAdminOverview','getAdminUsers','getAdminWorkspaces'].includes(name)),false);
 });
+test('NAS folders show a registration check for each actual market destination', async t => {
+  let studio = null;
+  const h = await market(t, {getAdminMarketSources: () => ({root:'annodock', sources: [
+    {...source, name:'old-key', path:'상품'},
+    {...source, name:'작업', path:'작업', registered:false, labeling_label_type:'polygon'},
+    {...source, name:'양쪽', path:'양쪽', labeling_label_type:'bbox'},
+    {...source, name:'빈 폴더', path:'빈 폴더', registered:false, labeling_label_type:studio},
+  ]})});
+  const mark = name => {
+    const button = h.find(n => n.props?.className === 'nas-folder' && n.props.title === name);
+    return elements(button).find(n => n.props?.className === 'nas-folder-check')?.props;
+  };
+  assert.equal(mark('상품')['aria-label'], '데이터셋 마켓 등록됨');
+  assert.equal(mark('작업').title, '라벨링 스튜디오 등록됨');
+  assert.equal(mark('양쪽').title, '데이터셋 마켓 · 라벨링 스튜디오 등록됨');
+  assert.equal(mark('빈 폴더'), undefined);
+  studio = 'bbox';
+  h.button('새로고침').props.onClick();
+  await h.flush();
+  assert.equal(mark('빈 폴더').title, '라벨링 스튜디오 등록됨');
+});
+
+test('NAS selection opens one column at a time and imports only the chosen path', async t => {
+  const people = '[5]_사람·행동', branch = '[2]_labeling', leaf = '[1]_휴대폰매장(실내)';
+  const dataset = [people, branch, leaf].join('/');
+  const folder = path => ({ ...source, name: 'annodock/' + path, path, last_import: null });
+  const pending = deferred();
+  const tree = { '': [folder(people), folder('다른 분야')], [people]: [folder(people + '/' + branch)],
+    [people + '/' + branch]: [folder(dataset)], [dataset]: [] };
+  const h = await market(t, {
+    getAdminMarketSources: path => path === '다른 분야' ? pending.promise : {root: 'annodock', sources: tree[path]},
+    startAdminMarketImport: name => ({id: 9, kind: 'dataset', source_folder: name, state: 'done'}),
+  });
+  selectSource(h, '다른 분야');
+  selectSource(h, people);
+  await h.flush();
+  pending.resolve({root:'annodock', sources:[folder('다른 분야/늦은 응답')]});
+  await h.flush();
+  assert.doesNotMatch(h.text(), /늦은 응답/);
+  for (const name of [branch, leaf]) { selectSource(h, name); await h.flush(); }
+  assert.match(h.text(), /하위 폴더 없음/);
+  assert.ok(h.text().includes('annodock/' + dataset));
+  const inspection=h.find(n=>n.type==='a' && textOf(n)==='데이터 확인');
+  assert.equal(new URL(inspection.props.href,'https://annodock.test').searchParams.get('inspect'),dataset);
+  assert.equal(h.context.calls.some(([name]) => name.startsWith('startAdmin')), false);
+  h.button('데이터셋 마켓으로 불러오기').props.onClick({ stopPropagation() {} });
+  await h.flush();
+  assert.deepEqual(h.context.calls.find(([name]) => name === 'startAdminMarketImport').slice(1), ['annodock/' + dataset]);
+  h.button('annodock').props.onClick(); h.render();
+  assert.match(h.text(), /불러올 폴더를 선택하세요/);
+  assert.doesNotMatch(h.text(), /휴대폰매장/);
+});
+
 test('the open datasets tab is an empty shell and the arrow keys reach it',async t=>{
  const h=await market(t);const tabs=()=>elements(h.render()).filter(n=>n.props?.role==='tab');const selected=()=>tabs().filter(n=>String(n.props['aria-selected'])==='true').map(textOf);
  tab(h,'오픈 데이터셋');assert.match(h.text(),/아직 오픈 데이터셋이 없습니다/);assert.equal(h.find(n=>n.type==='table'),undefined);
@@ -236,43 +299,45 @@ test('late access verdict never updates an unmounted page',async t=>{const d=def
 test('access errors retain the market management breadcrumb',async t=>{const h=await market(t,{probeAdminAccess:()=>{throw {unavailable:true};}});assert.match(h.text(),/마켓 관리 정보를 불러오지 못했습니다/);assert.equal(h.find(n=>n.type==='app-shell').props.breadcrumb,'마켓 관리');});
 test('each tab handles loading, failed fetch and an empty list independently',async t=>{
  const d=deferred();const h=await market(t,{getAdminMarketSources:()=>d.promise,getAdminMarketListings:()=>{throw Error('상품 오류');},getAdminLabelingListings:()=>({listings:[]})});
- assert.equal(String(h.find(n=>n.type==='table').props['aria-busy']),'true');d.resolve({sources:[]});await h.flush();assert.match(h.text(),/NAS 에 원본 폴더가 없습니다/);
+ assert.equal(String(h.find(n=>n.props?.className==='nas-column').props['aria-busy']),'true');d.resolve({sources:[]});await h.flush();assert.match(h.text(),/NAS에 원본 폴더가 없습니다/);
  tab(h,'데이터셋 마켓');assert.match(h.text(),/상품 오류/);assert.ok(h.button('다시 시도'));tab(h,'라벨링 스튜디오');assert.match(h.text(),/아직 라벨링 항목이 없습니다/);
 });
 test('dataset import starts directly, replaces buttons with progress, and persists after refresh',async t=>{
  const job={id:7,kind:'dataset',state:'running',phase:'classifying',report:null,progress:{processed:4,total:10}};
- const h=await market(t,{startAdminMarketImport:()=>job,getAdminMarketImport:()=>job});h.button('데이터셋 마켓으로 불러오기').props.onClick({stopPropagation(){}});await h.flush();
+ const h=await market(t,{startAdminMarketImport:()=>job,getAdminMarketImport:()=>job});selectSource(h);h.button('데이터셋 마켓으로 불러오기').props.onClick({stopPropagation(){}});await h.flush();
  assert.match(h.text(),/그림과 라벨을 확인하는 중/);assert.match(h.text(),/4 \/ 10/);assert.equal(sheet(h),undefined);
  assert.equal(h.context.calls.filter(c=>c[0]==='startAdminMarketImport').length,1);
 });
 test('terminal job refreshes all three lists before polling stops',async t=>{
- let reads=0;const h=await market(t,{getAdminMarketSources:()=>({sources:[reads?source:{...source,last_import:{id:7,kind:'dataset',state:'running'}}]}),getAdminMarketListings:()=>{reads++;return {listings:[listing]};},getAdminMarketImport:()=>({id:7,kind:'dataset',state:'done',report})});
+ let reads=0;const h=await market(t,{getAdminMarketSources:()=>({sources:[reads?source:{...source,last_import:{id:7,kind:'dataset',state:'running'}}]}),getAdminMarketListings:()=>{reads++;return {fields:[],listings:[listing]};},getAdminMarketImport:()=>({id:7,kind:'dataset',state:'done',report})});
  await h.flush();assert.ok(h.context.calls.filter(c=>c[0]==='getAdminMarketSources').length>=2);assert.ok(h.context.calls.filter(c=>c[0]==='getAdminLabelingListings').length>=2);
 });
-test('folder progress explains copying and renders a safe zero-total bar',async t=>{
+test('folder progress and the inspection link both remain available with a zero-total copy',async t=>{
  const job={...source.last_import,state:'running',phase:'copying',report:null,progress:{processed:0,total:0}};
  const h=await market(t,{getAdminMarketSources:()=>({sources:[{...source,last_import:job}]}),getAdminMarketImport:()=>job});
- row(h,'[1]_fire').props.onClick();h.render();assert.match(textOf(sheet(h)),/그림을 복사하는 중/);
- assert.ok(elements(sheet(h)).some(n=>n.props?.className==='dot dot-pulse'));
- const bar=elements(sheet(h)).find(n=>n.props?.className==='bar');assert.ok(bar);
+ selectSource(h);assert.match(h.text(),/데이터셋 마켓으로 불러오는 중/);
+ assert.ok(h.find(n=>n.type==='a' && textOf(n)==='데이터 확인'));
+ const bar=h.find(n=>n.props?.className==='bar');assert.ok(bar);
  assert.equal(elements(bar).find(n=>n.type==='i').props.style.width,'0%');
 });
 test('labeling dialog chooses polygon, explains historical unlabeled count and confirms once',async t=>{
  const job={id:8,kind:'labeling',label_type:'polygon',state:'running',phase:'classifying'};
  const h=await market(t,{getAdminLabelingListings:()=>({listings:[]}),startAdminLabelingImport:(name,type)=>{assert.equal(type,'polygon');return job;},getAdminMarketImport:()=>job});
- h.button('라벨링 스튜디오로 올리기').props.onClick({stopPropagation(){}});h.render();assert.match(h.text(),/마지막 확인 때 라벨 없는 그림은 65장/);
- h.button('다각형').props.onClick();h.render();h.button('올리기').props.onClick();await h.flush();assert.match(h.text(),/라벨링 스튜디오로 올리는 중/);assert.equal(h.find(n=>n.props?.role==='dialog'),undefined);
+ selectSource(h);h.button('라벨링 스튜디오로 불러오기').props.onClick({stopPropagation(){}});h.render();
+ assert.equal(textOf(h.find(n=>n.props?.id==='amk-dialog-title')),'라벨링 스튜디오로 불러오기');
+ assert.match(h.text(),/마지막 확인 때 라벨 없는 그림은 65장/);
+ h.button('다각형').props.onClick();h.render();h.button('불러오기').props.onClick();await h.flush();assert.match(h.text(),/라벨링 스튜디오로 불러오는 중/);assert.equal(h.find(n=>n.props?.role==='dialog'),undefined);
 });
 test('existing labeling kind is locked and reimport submits its original type',async t=>{
  const h=await market(t,{startAdminLabelingImport:(name,type)=>{assert.equal(type,'polygon');return {id:9,kind:'labeling',state:'queued',label_type:type};},getAdminMarketImport:()=>({id:9,kind:'labeling',state:'running'})});
- h.button('라벨링 스튜디오로 올리기').props.onClick({stopPropagation(){}});h.render();assert.match(h.text(),/다각형 · 이미 정해짐/);h.button('새 그림 올리기').props.onClick();await h.flush();
+ selectSource(h);h.button('라벨링 스튜디오로 불러오기').props.onClick({stopPropagation(){}});h.render();assert.match(h.text(),/다각형 · 이미 정해짐/);h.button('새 그림 불러오기').props.onClick();await h.flush();
  assert.equal(h.context.calls.filter(c=>c[0]==='startAdminLabelingImport').length,1);
 });
-test('labeling confirmation can be cancelled without starting a job',async t=>{const h=await market(t);h.button('라벨링 스튜디오로 올리기').props.onClick({stopPropagation(){}});h.render();h.button('취소').props.onClick();assert.equal(h.find(n=>n.props?.role==='dialog'),undefined);assert.equal(h.context.calls.some(c=>c[0]==='startAdminLabelingImport'),false);});
-test('source failure still permits editing and source job failure is visible in the folder sheet',async t=>{
+test('labeling confirmation can be cancelled without starting a job',async t=>{const h=await market(t);selectSource(h);h.button('라벨링 스튜디오로 불러오기').props.onClick({stopPropagation(){}});h.render();h.button('취소').props.onClick();assert.equal(h.find(n=>n.props?.role==='dialog'),undefined);assert.equal(h.context.calls.some(c=>c[0]==='startAdminLabelingImport'),false);});
+test('source failure still permits listing edits',async t=>{
  const h=await market(t,{getAdminMarketSources:()=>{throw new Error('원본 설정 없음');}});assert.match(h.text(),/원본 설정 없음/);open(h);assert.ok(sheet(h));
 });
-test('failed import shows its detail in the folder sheet',async t=>{const h=await market(t,{getAdminMarketSources:()=>({sources:[{...source,last_import:{...source.last_import,state:'failed',error:'가져오기 실패'}}]})});row(h,'[1]_fire').props.onClick();assert.match(h.text(),/가져오기 실패/);});
+test('failed import shows its detail on the selected folder',async t=>{const h=await market(t,{getAdminMarketSources:()=>({sources:[{...source,last_import:{...source.last_import,state:'failed',error:'가져오기 실패'}}]})});selectSource(h);assert.match(h.text(),/가져오기 실패/);});
 test('status filters count all rows and can show an empty filtered state',async t=>{const h=await market(t);tab(h,'데이터셋 마켓');h.button('공개 0').props.onClick();h.render();assert.match(h.text(),/이 상태의 상품이 없습니다/);h.button('전체 1').props.onClick();assert.ok(row(h,listing.title));});
 test('admin draft previews fetch all six positions from the admin API',async t=>{const h=await market(t);open(h);await h.flush();const calls=h.context.calls.filter(c=>c[0]==='getAdminMarketPreview');assert.deepEqual([...new Set(calls.map(c=>c[2]))].sort(),[0,1,2,3,4,5]);assert.equal(h.context.calls.some(c=>c[0]==='getMarketPreview'),false);});
 test('dataset edits update the customer preview, save and publish then unpublish as draft',async t=>{
@@ -293,4 +358,4 @@ test('dirty close and tab switching require a choice and resume the requested ac
 });
 test('failed save preserves edits and successful save keeps the sheet open',async t=>{let fail=true;const h=await market(t,{updateAdminMarketListing:(id,body)=>{if(fail)throw Error('저장 실패');return {...listing,...body};}});open(h);input(h,'amk-title','보존');h.button('저장').props.onClick();await h.flush();assert.match(h.text(),/저장 실패/);assert.equal(h.find(n=>n.props?.id==='amk-title').props.value,'보존');fail=false;h.button('저장').props.onClick();await h.flush();assert.match(h.text(),/저장했습니다/);assert.ok(sheet(h));});
 test('polling does not overwrite an unsaved editor',async t=>{const h=await market(t);open(h);input(h,'amk-title','미저장');h.button('새로고침').props.onClick();await h.flush();assert.equal(h.find(n=>n.props?.id==='amk-title').props.value,'미저장');});
-test('keyboard row activation ignores nested controls and opens the focused row',async t=>{const h=await market(t);const r=row(h,'[1]_fire');const tr={};r.props.onKeyDown({key:'Enter',target:{},currentTarget:tr,preventDefault(){}});assert.equal(sheet(h),undefined);r.props.onKeyDown({key:' ',target:tr,currentTarget:tr,preventDefault(){}});assert.ok(sheet(h));});
+test('keyboard row activation ignores nested controls and opens the focused row',async t=>{const h=await market(t);tab(h,'데이터셋 마켓');const r=row(h,listing.title);const tr={};r.props.onKeyDown({key:'Enter',target:{},currentTarget:tr,preventDefault(){}});assert.equal(sheet(h),undefined);r.props.onKeyDown({key:' ',target:tr,currentTarget:tr,preventDefault(){}});assert.ok(sheet(h));});

@@ -51,7 +51,9 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         reaper_task = None
-        if application.state.auto_start_jobs:
+        if application.state.auto_start_jobs and runtime.market_import_worker_only:
+            await recover_market_imports(application)
+        elif application.state.auto_start_jobs:
             await recover_dataset_deletions(runtime.storage_dir, application.state.session_factory)
             await recover_upload_jobs(application)
             await recover_market_imports(application)

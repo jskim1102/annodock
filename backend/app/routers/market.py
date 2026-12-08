@@ -9,17 +9,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
 from app.models import Dataset, DatasetClass, Image, MarketListing
+from app.services.market_categories import MarketCategories, market_categories
 from app.services.storage import StorageBoundaryError, contained_storage_path
 
 router = APIRouter(prefix="/api/market", tags=["market"])
 Session = Annotated[AsyncSession, Depends(get_session)]
-MarketField = Literal["건설·안전", "물류", "교통", "제조", "농업"]
+Categories = Annotated[MarketCategories, Depends(market_categories)]
 
 
 class ListingUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str = Field(default="", max_length=255)
-    field: MarketField | None = None
+    field: str | None = Field(default=None, max_length=255)
     price: int | None = Field(default=None, ge=0, le=2**53 - 1, strict=True)
     description: str = Field(default="", max_length=20000)
     status: Literal["draft", "published"] = "draft"
@@ -30,7 +31,7 @@ class ListingUpdate(BaseModel):
         return value.strip()
 
 
-async def listing_rows(session: AsyncSession, *, admin=False, listing_id=None):
+async def listing_rows(session: AsyncSession, categories: MarketCategories, *, admin=False, listing_id=None):
     query = select(MarketListing).join(Dataset).where(Dataset.is_placeholder.is_(False)).order_by(MarketListing.id.desc())
     if not admin:
         query = query.where(MarketListing.status == "published")
@@ -48,20 +49,21 @@ async def listing_rows(session: AsyncSession, *, admin=False, listing_id=None):
     result = []
     for row in listings:
         count = counts.get(row.dataset_id, 0)
-        payload = {"id": row.id, "title": row.title, "field": row.field, "price": row.price,
+        source_field = categories.for_source(row.source_folder)
+        payload = {"id": row.id, "title": row.title, "field": source_field or row.field, "price": row.price,
                    "label_type": row.label_type, "seller_name": row.seller_name,
                    "description": row.description, "image_count": count,
                    "class_names": classes.get(row.dataset_id, []), "preview_count": min(6, count)}
         if admin:
-            payload.update(dataset_id=row.dataset_id, source_folder=row.source_folder, status=row.status,
+            payload.update(field_from_source=source_field is not None, dataset_id=row.dataset_id, source_folder=row.source_folder, status=row.status,
                            updated_at=row.updated_at.isoformat())
         result.append(payload)
     return result
 
 
 @router.get("/listings")
-async def market_listings(session: Session):
-    return {"listings": await listing_rows(session)}
+async def market_listings(session: Session, categories: Categories):
+    return {"fields": categories.fields, "listings": await listing_rows(session, categories)}
 
 
 @router.get("/listings/{listing_id}/preview/{n}")

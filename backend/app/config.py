@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     storage_dir: Path
     # Blank disables NAS imports. The source is always read-only.
     market_source_root: str = ""
+    market_nas_root: str = ""
+    market_source_aliases: dict[str, str] = Field(default_factory=dict)
+    # The separately served market API shares storage and the DB with the app.
+    market_import_worker_only: bool = False
     cors_origins: Annotated[tuple[str, ...], NoDecode]
     max_zip_bytes: int = Field(gt=0)
     max_extracted_bytes: int = Field(gt=0)
@@ -56,6 +60,19 @@ class Settings(BaseSettings):
     upload_gc_resolution_ttl_days: int = Field(default=7, gt=0)
     ingest_batch_size: int = Field(default=2_000, ge=1, le=10_000)
     dataset_max_images: int = Field(default=5_000, ge=1, le=100_000)
+
+    @field_validator("market_source_aliases")
+    @classmethod
+    def validate_market_source_aliases(cls, aliases: dict[str, str]) -> dict[str, str]:
+        if len(aliases) != len(set(aliases.values())):
+            raise ValueError("Each legacy market source must identify a single NAS folder")
+        for path, source in aliases.items():
+            parts = [*path.split("/"), source]
+            if "/" in source or len(source) > 255 or any(
+                not part or part.startswith(".") or "\\" in part or "\x00" in part for part in parts
+            ):
+                raise ValueError("Expected a relative NAS folder path and a legacy source folder name")
+        return aliases
 
     @field_validator("auth_database_url", mode="after")
     @classmethod

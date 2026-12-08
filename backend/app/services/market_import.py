@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import re
 import tempfile
 from collections import Counter, defaultdict
@@ -38,6 +39,7 @@ class NamedShape:
     name: str
     coordinates: tuple[float, ...]
     label_type: str
+    source_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -54,25 +56,88 @@ class ClassifiedSource:
     issues: list[dict] = field(default_factory=list)
 
 
-def source_root(settings) -> Path:
-    if not settings.market_source_root.strip():
+def _readable_root(configured: str) -> Path:
+    if not configured.strip():
         raise HTTPException(503, "마켓 데이터 원본 폴더가 설정되지 않았습니다.")
-    root = Path(settings.market_source_root)
+    root = Path(configured)
     if root.is_symlink() or not root.is_dir():
         raise HTTPException(503, "마켓 데이터 원본 폴더를 읽을 수 없습니다.")
     return root.resolve()
 
 
-def source_folder(settings, name: str) -> Path:
-    root = source_root(settings)
-    if not name or name in {".", ".."} or len(name) > 255 or any(c in name for c in "/\\\x00"):
-        raise HTTPException(400, "루트 바로 아래 폴더 이름만 사용할 수 있습니다.")
-    folder = root / name
-    if folder.is_symlink() or folder.resolve().parent != root:
-        raise HTTPException(400, "심볼릭 링크나 루트 밖 폴더는 사용할 수 없습니다.")
-    if not folder.is_dir():
-        raise HTTPException(404, "원본 폴더를 찾을 수 없습니다.")
+def _source_roots(settings) -> tuple[Path, Path]:
+    legacy = _readable_root(settings.market_source_root)
+    root = _readable_root(settings.market_nas_root) if settings.market_nas_root else legacy
+    if not legacy.is_relative_to(root):
+        raise HTTPException(503, "마켓 원본 폴더가 NAS 탐색 경로 안에 있어야 합니다.")
+    return root, legacy
+
+
+def _visible_folder(name: str) -> bool:
+    return bool(name) and not name.startswith(".") and name not in {"@eaDir", "#recycle", "#snapshot"}
+
+
+def _directory(root: Path, path: str) -> Path:
+    folder = root
+    for part in path.split("/"):
+        if not _visible_folder(part) or "\\" in part or "\x00" in part:
+            raise HTTPException(400, "NAS 안의 폴더 경로를 선택해 주세요.")
+        folder = folder / part
+        if folder.is_symlink():
+            raise HTTPException(400, "심볼릭 링크는 사용할 수 없습니다.")
+        if not folder.is_dir():
+            raise HTTPException(404, "원본 폴더를 찾을 수 없습니다.")
     return folder
+
+
+def _source_key(folder: Path, root: Path, legacy: Path, aliases: dict[str, str]) -> str:
+    # Keep the identifiers used by existing listings, import locks and queued jobs.
+    path = folder.relative_to(root).as_posix()
+    if path in aliases:
+        return aliases[path]
+    if folder.parent == legacy and folder.name not in aliases.values():
+        return folder.name
+    return f"{root.name}/{path}"
+
+
+def source_folders(settings, path: str | None):
+    root, legacy = _source_roots(settings)
+    parent = root if path is not None else legacy
+    if path:
+        parent = _directory(root, path)
+    folders = []
+    try:
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if _visible_folder(entry.name) and entry.is_dir(follow_symlinks=False):
+                    folder = parent / entry.name
+                    folders.append((folder.relative_to(root).as_posix(), _source_key(folder, root, legacy, settings.market_source_aliases)))
+    except OSError as error:
+        raise HTTPException(503, "NAS 폴더를 읽을 수 없습니다.") from error
+
+    def order(item):
+        name = item[0].rsplit("/", 1)[-1]
+        number = re.match(r"^\[(\d+)\]_", name)
+        return (0, int(number[1]), name.casefold()) if number else (1, 0, name.casefold())
+    return root.name, sorted(folders, key=order)
+
+
+def resolve_market_source(settings, name: str) -> tuple[str, Path]:
+    root, legacy = _source_roots(settings)
+    aliases = settings.market_source_aliases
+    if len(name) > 255:
+        raise HTTPException(422, "불러올 원본 경로는 255자까지 저장할 수 있습니다.")
+    if "/" not in name:
+        moved = next((path for path, key in aliases.items() if key == name), None)
+        return name, _directory(root, moved) if moved is not None else _directory(legacy, name)
+    prefix, path = name.split("/", 1)
+    if prefix != root.name:
+        raise HTTPException(400, "NAS 탐색기에서 폴더를 선택해 주세요.")
+    folder = _directory(root, path)
+    key = _source_key(folder, root, legacy, aliases)
+    if key != name and path not in aliases:
+        raise HTTPException(400, "NAS 탐색기에서 폴더를 다시 선택해 주세요.")
+    return key, folder
 
 
 def _pair_key(path: str):
@@ -86,11 +151,11 @@ def _pair_key(path: str):
     return tuple(parts), p.stem
 
 
-def _shape(box, classes) -> NamedShape:
+def _shape(box, classes, source_id: int | None = None) -> NamedShape:
     points = box.points
     return NamedShape(classes.get(box.class_id, str(box.class_id)),
                       tuple(points) if points is not None else (box.cx, box.cy, box.w, box.h),
-                      "polygon" if points is not None else "bbox")
+                      "polygon" if points is not None else "bbox", source_id)
 
 
 class _CocoImageIndex:
@@ -201,7 +266,8 @@ async def _coco_candidates(item, index, result, decoded_images, invalid_images):
         polygon = row.get("iscrowd") != 1 and isinstance(segmentation, list) and any(
             isinstance(part, list) and len(part) >= 6 and len(part) % 2 == 0 for part in segmentation)
         try:
-            class_id = class_ids[int(row["category_id"])]
+            source_id = int(row["category_id"])
+            class_id = class_ids[source_id]
             if polygon:
                 converted = []
                 for part in segmentation:
@@ -221,7 +287,7 @@ async def _coco_candidates(item, index, result, decoded_images, invalid_images):
             # An invalid polygon object cannot silently become its bbox envelope.
             issue(f"annotation {row.get('id')!r} skipped: {error}")
             continue
-        shapes[path].extend(_shape(box, classes) for box in converted)
+        shapes[path].extend(_shape(box, classes, source_id) for box in converted)
     if polygon_skips:
         issue("COCO polygon entries skipped: " + "; ".join(
             f"{reason}: {count}" for reason, count in sorted(polygon_skips.items())))
@@ -236,7 +302,10 @@ async def classify_market_source(folder: Path, settings) -> ClassifiedSource:
 
 
 async def _classify_market_source(folder: Path, settings) -> ClassifiedSource:
-    items = collect_directory(folder, settings.allowed_image_exts)
+    return await classify_market_items(collect_directory(folder, settings.allowed_image_exts))
+
+
+async def classify_market_items(items: list[CollectedFile]) -> ClassifiedSource:
     detection = await detect_formats(items)
     by_path = {item.rel_path: item for item in items}
     images = {item.rel_path: item for item in items if item.kind == "image"}
@@ -279,7 +348,7 @@ async def _classify_market_source(folder: Path, settings) -> ClassifiedSource:
             classes = classes_for(item.rel_path)
             try:
                 parsed = parse_yolo_label(item.abs_path, classes, item.rel_path)
-                shapes = tuple(_shape(box, classes or {}) for box in parsed.boxes)
+                shapes = tuple(_shape(box, classes or {}, box.class_id) for box in parsed.boxes)
                 candidates[path] = (item.rel_path, shapes, not parsed.issues and not shapes)
                 result.issues.extend(vars(issue) for issue in parsed.issues)
             except (OSError, UnicodeError, ValueError) as error:
@@ -418,7 +487,8 @@ async def _listing_dataset(factory, settings, job_id, kind, *, labeling=False):
         if listing is not None and listing.label_type != kind:
             raise ValueError("existing labeling type cannot change")
         if listing is None:
-            base = re.sub(r"^\[\d+\]_", "", job.source_folder).strip() or job.source_folder
+            leaf = PurePosixPath(job.source_folder).name
+            base = re.sub(r"^\[\d+\]_", "", leaf).strip() or leaf
             caption = "라벨링" if labeling else ("박스" if kind == "bbox" else "다각형")
             name = f"{base[:240]} · {caption}"
             # A distinct folder with the same display name must not absorb data.
@@ -479,7 +549,7 @@ async def _import_locked(application, job_id):
             if interrupted is not None and interrupted.state in {"queued", "running"}:
                 await fail_job(factory, interrupted_upload_id, "마켓 불러오기를 재개합니다. 저장된 이미지는 유지됩니다.")
     await _update_job(factory, job_id, state="running", phase="classifying", error=None)
-    folder = source_folder(settings, name)
+    _, folder = await asyncio.to_thread(resolve_market_source, settings, name)
     classified = await classify_market_source(folder, settings)
     report = {kind: {"images": 0, "annotations": 0, "empty": 0, "added": 0} for kind in KINDS}
     targets = classified.images

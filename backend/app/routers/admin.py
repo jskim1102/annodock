@@ -69,9 +69,10 @@ from app.services.workspaces import (
     revoke_created_workspace_invites,
 )
 from app.services.market_import import (
-    enqueue_market_import, job_payload, source_folder, source_root,
+    enqueue_market_import, job_payload, resolve_market_source, source_folders,
 )
-from app.routers.market import ListingUpdate, listing_rows
+from app.services.market_preview import open_preview, preview_item
+from app.routers.market import Categories, ListingUpdate, listing_rows
 from app.routers.labeling_market import LabelingListingUpdate, labeling_listing_rows
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -522,51 +523,80 @@ async def admin_labeling_preview(listing_id: int, n: int, request: Request, _adm
 
 
 @router.get("/market/listings")
-async def admin_market_listings(_admin: MarketAdminDep,
+async def admin_market_listings(_admin: MarketAdminDep, categories: Categories,
                                session: Annotated[AsyncSession, Depends(get_session)]):
-    return {"listings": await listing_rows(session, admin=True)}
+    return {"fields": categories.fields, "listings": await listing_rows(session, categories, admin=True)}
 
 
 @router.patch("/market/listings/{listing_id}")
-async def admin_market_listing_update(listing_id: int, body: ListingUpdate, _admin: MarketAdminDep,
+async def admin_market_listing_update(listing_id: int, body: ListingUpdate, _admin: MarketAdminDep, categories: Categories,
                                      session: Annotated[AsyncSession, Depends(get_session)]):
     if not 0 < listing_id <= 2**31 - 1:
         raise HTTPException(404, "상품을 찾을 수 없습니다.")
     listing = await session.scalar(select(MarketListing).where(MarketListing.id == listing_id).with_for_update())
     if listing is None:
         raise HTTPException(404, "상품을 찾을 수 없습니다.")
-    for key, value in body.model_dump(exclude_unset=True).items():
+    changes = body.model_dump(exclude_unset=True)
+    if "field" in changes:
+        source_field = categories.for_source(listing.source_folder)
+        if source_field:
+            if body.field != source_field and body.field != listing.field:
+                raise HTTPException(422, "원본 폴더가 정한 분야입니다.")
+            changes.pop("field")
+        elif body.field is not None and body.field != listing.field:
+            if body.field not in categories.fields or len(body.field) > 32:
+                raise HTTPException(422, "NAS 분류 목록에서 분야를 선택해 주세요.")
+    for key, value in changes.items():
         setattr(listing, key, value)
     if listing.status == "published" and (not listing.title.strip() or listing.price is None):
         raise HTTPException(422, "제목과 가격을 입력한 뒤 공개해 주세요.")
     await session.commit()
-    return (await listing_rows(session, admin=True, listing_id=listing_id))[0]
+    return (await listing_rows(session, categories, admin=True, listing_id=listing_id))[0]
+
+
+@router.get("/market/source-preview")
+def market_source_preview(request: Request, response: Response, _admin: MarketAdminDep, path: str):
+    response.headers["Cache-Control"] = "private, no-store"
+    return open_preview(request.app.state.settings, path)
+
+
+@router.get("/market/source-preview/{position}/{part}")
+def market_source_preview_item(request: Request, response: Response, _admin: MarketAdminDep, path: str, position: int,
+                               part: Literal["labels", "image", "thumb"],
+                               snapshot: Annotated[str, Query(pattern=r"^[0-9a-f]{32}\.[0-9a-f]{24}$")]):
+    response.headers["Cache-Control"] = "private, no-store"
+    return preview_item(request.app.state.settings, path, snapshot, position, part)
 
 
 @router.get("/market/sources")
 async def market_sources(request: Request, _admin: MarketAdminDep,
-                         session: Annotated[AsyncSession, Depends(get_session)]):
-    root = source_root(request.app.state.settings)
-    folders = await asyncio.to_thread(lambda: sorted(p.name for p in root.iterdir() if not p.is_symlink() and p.is_dir()))
+                         session: Annotated[AsyncSession, Depends(get_session)], path: str | None = None):
+    root, folders = await asyncio.to_thread(source_folders, request.app.state.settings, path)
+    keys = [name for _, name in folders]
+    if not keys:
+        return {"root": root, "sources": []}
     jobs = (await session.scalars(select(MarketImportJob).where(
+        MarketImportJob.source_folder.in_(keys),
         ~MarketImportJob.id.in_(select(LabelingImport.job_id))).distinct(MarketImportJob.source_folder)
         .order_by(MarketImportJob.source_folder, MarketImportJob.id.desc()))).all()
     latest = {job.source_folder: job_payload(job) for job in jobs}
     labeling_jobs = (await session.execute(select(MarketImportJob, LabelingImport).join(
-        LabelingImport, LabelingImport.job_id == MarketImportJob.id).distinct(MarketImportJob.source_folder)
+        LabelingImport, LabelingImport.job_id == MarketImportJob.id).where(MarketImportJob.source_folder.in_(keys)).distinct(MarketImportJob.source_folder)
         .order_by(MarketImportJob.source_folder, MarketImportJob.id.desc()))).all()
     latest_labeling = {job.source_folder: job_payload(job, labeling=detail) for job, detail in labeling_jobs}
-    labeling_types = dict((await session.execute(select(LabelingListing.source_folder, LabelingListing.label_type))).all())
-    registered = set(await session.scalars(select(MarketListing.source_folder).distinct()))
-    return {"sources": [{"name": name, "registered": name in registered, "last_import": latest.get(name),
+    labeling_types = dict((await session.execute(select(LabelingListing.source_folder, LabelingListing.label_type).join(Dataset)
+        .where(LabelingListing.source_folder.in_(keys), Dataset.is_placeholder.is_(False)))).all())
+    registered = set(await session.scalars(select(MarketListing.source_folder).join(Dataset)
+        .where(MarketListing.source_folder.in_(keys), Dataset.is_placeholder.is_(False)).distinct()))
+    return {"root": root, "sources": [{"name": name, "path": relative, "registered": name in registered, "last_import": latest.get(name),
                          "last_labeling_import": latest_labeling.get(name),
-                         "labeling_label_type": labeling_types.get(name)} for name in folders]}
+                         "labeling_label_type": labeling_types.get(name)} for relative, name in folders]}
 
 
 @router.post("/market/sources/{name:path}/import", status_code=202)
 async def market_import_start(name: str, request: Request, admin: MarketAdminDep,
                               session: Annotated[AsyncSession, Depends(get_session)]):
-    source_folder(request.app.state.settings, name)
+    name, _ = await asyncio.to_thread(resolve_market_source, request.app.state.settings, name)
     job = MarketImportJob(source_folder=name, created_by=admin.id)
     session.add(job)
     try:
@@ -598,7 +628,7 @@ class LabelingImportStart(BaseModel):
 @router.post("/market/sources/{name:path}/labeling-import", status_code=202)
 async def labeling_import_start(name: str, body: LabelingImportStart, request: Request, admin: MarketAdminDep,
                                 session: Annotated[AsyncSession, Depends(get_session)]):
-    source_folder(request.app.state.settings, name)
+    name, _ = await asyncio.to_thread(resolve_market_source, request.app.state.settings, name)
     job = MarketImportJob(source_folder=name, created_by=admin.id)
     session.add(job)
     try:

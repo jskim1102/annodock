@@ -54,7 +54,9 @@
 | `PUBLIC_APP_URL` | 필수 | 서비스 공개 주소 (OAuth 콜백 · 메일 링크 기준) |
 | `NAVER_*` · `KAKAO_*` · `GOOGLE_*` | 개발&nbsp;서버&nbsp;필수 | OAuth 앱 키 6개 |
 | `AUTH_DATABASE_URL` | 선택 | 관리자 화면의 계정 목록 · 계정 삭제용 auth DB 주소 |
-| `MARKET_SOURCE_ROOT` | 선택 | 마켓 자동 등록용 NAS 폴더 (비우면 꺼짐) |
+| `MARKET_SOURCE_ROOT` | 선택 | 마켓 자동 등록용 NAS 폴더. 데이터셋 마켓은 `annodock/[번호]_분야`의 분야명만 번호순으로 표시하고 각 분야의 `[1]_store`에서 상품 원본 이름을 찾음 (비우면 NAS 연동 꺼짐) |
+| `MARKET_NAS_ROOT` | 선택 | 마켓 관리에서 탐색할 NAS 최상위 폴더(예: `/mnt/nas-weave/annodock`). 기존 `MARKET_SOURCE_ROOT`를 포함해야 하며, 생략하면 기존 경로부터 탐색 |
+| `MARKET_SOURCE_ALIASES` | 선택 | 이동한 기존 상품의 NAS 상대 경로를 원래 등록 폴더명에 연결하는 JSON 객체. 예: `{"분야/[1]_store/새이름_bbox":"[1]_옛이름"}`. 불러오기 내역과 재등록에 같은 식별자를 사용 |
 | `QUOTA_BYTES_PER_USER` | 선택 | 워크스페이스 저장 한도 |
 
 * `DATABASE_URL` 은 docker 망 이름(`harness-shared-postgres:5432`)으로 입력 — 개발 서버는 `localhost:5435` 로 바꿔 사용.

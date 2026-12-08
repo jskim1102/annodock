@@ -4,14 +4,14 @@ import test from "node:test";
 import ts from "typescript";
 
 const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
-const fields = ["전체", "건설·안전", "물류", "교통", "제조", "농업"];
+const fields = ["전체", "[1]_산업·안전", "[2]_도로·교통", "[3]_해양·조선", "[5]_사람·행동", "[10]_빈 분류"];
 const titles = [
   "공장 화재·연기 감지", "물류센터 지게차·작업자", "야간 교차로 차량·보행자",
   "금속 부품 표면 결함", "온실 토마토 익은 정도", "택배 허브 상자·송장",
   "야간 공사장 차량·작업자", "하역장 적재칸·팔레트 영역", "도심 도로 차량 통행량",
 ];
 const fixtureRows = titles.map((title, i) => ({ id: i + 1, title,
-  field: ["건설·안전", "물류", "교통", "제조", "농업", "물류", "건설·안전", "물류", "교통"][i],
+  field: ["[1]_산업·안전", "[3]_해양·조선", "[2]_도로·교통", "[3]_해양·조선", "[5]_사람·행동", "[3]_해양·조선", "[1]_산업·안전", "[3]_해양·조선", "[2]_도로·교통"][i],
   image_count: [2400, 5840, 7200, 2600, 3400, 2900, 2100, 1800, 4300][i],
   label_type: ["polygon", "bbox", "bbox", "polygon", "polygon", "bbox", "bbox", "polygon", "bbox"][i],
   price: [89, 129, 149, 109, 119, 59, 49, 69, 89][i] * 10000,
@@ -37,7 +37,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
   const slots = [], effects = [], cleanups = new Map();
   let index = 0;
   const context = {
-    calls: [], rows, error, pending,
+    calls: [], rows, fields: fields.slice(1), error, pending,
     workspace: { active: { id: 71, kind, role } },
     session: { accessToken: "access", refreshToken: "refresh", user: { id: 1 } },
     useState(initial) {
@@ -65,7 +65,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
     const h = globalThis[${JSON.stringify(key)}];
     export const { useState, useRef, useEffect } = h;
     export const subscribeAdminAccess = () => () => {}, useSyncExternalStore = (_, read) => read();
-    export const getMarketListings = async () => { h.calls.push("list"); if(h.pending) return new Promise(()=>{}); if(h.error) throw new Error(h.error); return {listings:h.rows}; };
+    export const getMarketListings = async () => { h.calls.push("list"); if(h.pending) return new Promise(()=>{}); if(h.error) throw new Error(h.error); return {fields:h.fields,listings:h.rows}; };
     export const getMarketPreview = async (id,n) => { h.calls.push(["preview",id,n]); return new Blob(["preview"],{type:"image/webp"}); };
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx, Fragment = "fragment";
     export const AppShell = () => {}, Icon = () => {}, ThemeToggle = () => {}, WorkspaceSwitcher = () => {};
@@ -139,14 +139,15 @@ test("API cards keep counts, labels, prices and authenticated thumbnails", async
   }
 });
 
-test("six field chips keep one selection and calculate each category count", async t => {
+test("NAS field chips keep one selection and calculate each category count", async t => {
   const h = await harness(t);
   const chips = () => h.find(node => node.type === "button" && node.props.className === "chip");
-  assert.deepEqual(chips().map(textOf), fields);
-  for (const [i, field] of fields.entries()) {
+  const labels = ["전체", "산업·안전", "도로·교통", "해양·조선", "사람·행동", "빈 분류"];
+  assert.deepEqual(chips().map(textOf), labels);
+  for (const [i, field] of labels.entries()) {
     h.select(field);
     assert.deepEqual(chips().filter(node => node.props["aria-pressed"]).map(textOf), [field]);
-    assert.equal(h.cards().length, [9, 2, 3, 2, 1, 1][i]);
+    assert.equal(h.cards().length, [9, 2, 2, 4, 1, 0][i]);
     assert.equal(h.summary(), i === 0 ? "등록된 데이터셋 9개" : `${field} 데이터셋 ${h.cards().length}개`);
     assert.equal(chips().flatMap(node => elements(node, child => child.type === "b")).length, 0);
   }
@@ -154,7 +155,7 @@ test("six field chips keep one selection and calculate each category count", asy
 
 for (const [query, expected] of [
   ["지게차", [titles[1]]], ["FLAME", [titles[0]]], ["PaLlEt", [titles[1], titles[7]]],
-  ["건설·안전", [titles[0], titles[6]]], ["AnnoDock", titles],
+  ["[1]_산업·안전", [titles[0], titles[6]]], ["AnnoDock", titles],
 ]) {
   test(`search immediately matches title, class, field or team: ${query}`, async t => {
     const h = await harness(t);
@@ -168,16 +169,16 @@ test("search and field selection intersect, with search summary taking priority 
   const h = await harness(t);
   h.search("person");
   assert.equal(h.cards().length, 4);
-  h.select("교통");
+  h.select("도로·교통");
   assert.deepEqual(h.titles(), [titles[2], titles[8]]);
   assert.equal(h.summary(), "‘person’ 검색 결과 2개");
   h.search("  bus  ");
   assert.deepEqual(h.titles(), [titles[2]]);
   assert.equal(h.summary(), "‘bus’ 검색 결과 1개");
   h.search("");
-  assert.equal(h.summary(), "교통 데이터셋 2개");
+  assert.equal(h.summary(), "도로·교통 데이터셋 2개");
   h.search("   ");
-  assert.equal(h.summary(), "교통 데이터셋 2개");
+  assert.equal(h.summary(), "도로·교통 데이터셋 2개");
   h.select("전체");
   assert.equal(h.summary(), "등록된 데이터셋 9개");
 });
@@ -185,7 +186,7 @@ test("search and field selection intersect, with search summary taking priority 
 test("empty intersections retain the empty grid and recover when the search is cleared", async t => {
   const h = await harness(t);
   const empty = () => h.find(node => node.props?.className === "empty market-empty")[0];
-  h.select("농업");
+  h.select("사람·행동");
   h.search("forklift");
   assert.deepEqual(h.cards(), []);
   assert.equal(h.find(node => node.props?.className === "market-grid").length, 1);
