@@ -135,7 +135,7 @@ test("both market pages draw inside the frame they are given, AppShell by defaul
       export const useRef = current => ({ current });
       export const AppShell = "AppShell", Icon = "Icon", MarketPreviewDialog = "MarketPreviewDialog";
       export const useMarketCatalog = () => ({catalog:[],fields:[],previews:{},phase:"loading",error:""});
-      export const getStoreCatalog = 0, getMarketListings = 0, getMarketPreview = 0, getLabelingStudioCatalog = 0, getLabelingMarketListings = 0, getLabelingMarketPreview = 0;
+      export const getStoreCatalog = 0, getMarketListings = 0, getMarketPreview = 0, getMarketCover = 0, getLabelingStudioCatalog = 0, getLabelingMarketListings = 0, getLabelingMarketPreview = 0;
     `);
     assert.equal(page[name]().type, "AppShell");
     assert.equal(page[name]({ Shell: "MarketShell" }).type, "MarketShell");

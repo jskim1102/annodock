@@ -75,7 +75,7 @@ from app.services.market_import import (
 from app.services.market_preview import open_preview, preview_item
 from app.services.market_store import store_cards
 from app.routers.market import (
-    Categories, Folder, ListingUpdate, Offset, browse_page, image_thumb, listing_rows, preview_labels,
+    Categories, Folder, ListingUpdate, browse_page, image_thumb, listing_rows, preview_labels,
 )
 from app.routers.labeling_market import LabelingListingUpdate, labeling_listing_rows
 
@@ -539,14 +539,14 @@ async def admin_market_preview_labels(listing_id: int, _admin: MarketAdminDep,
 
 @router.get("/market/listings/{listing_id}/browse")
 async def admin_market_browse(listing_id: int, _admin: MarketAdminDep,
-                              session: Annotated[AsyncSession, Depends(get_session)], folder: Folder = None, offset: Offset = 0):
-    return await browse_page(session, await _admin_listing_dataset(session, listing_id), folder, offset)
+                              session: Annotated[AsyncSession, Depends(get_session)], folder: Folder = None):
+    return await browse_page(session, await _admin_listing_dataset(session, listing_id), folder)
 
 
 @router.get("/market/listings/{listing_id}/images/{image_id}")
 async def admin_market_image(listing_id: int, image_id: int, request: Request, _admin: MarketAdminDep,
                              session: Annotated[AsyncSession, Depends(get_session)]):
-    return await image_thumb(request, session, await _admin_listing_dataset(session, listing_id), image_id)
+    return await image_thumb(request, session, await _admin_listing_dataset(session, listing_id), image_id, preview_only=False)
 
 
 @router.get("/labeling-market/listings/{listing_id}/preview/{n}")
@@ -565,7 +565,7 @@ async def admin_market_listings(_admin: MarketAdminDep, categories: Categories,
 async def admin_store_catalog(request: Request, response: Response, _admin: MarketAdminDep, categories: Categories,
                              session: Annotated[AsyncSession, Depends(get_session)]):
     response.headers["Cache-Control"] = "private, no-store"
-    rows = await listing_rows(session, categories, admin=True)
+    rows = await listing_rows(session, categories, admin=True, storage_dir=request.app.state.settings.storage_dir)
     cards = await asyncio.to_thread(store_cards, request.app.state.settings, rows)
     return {"fields": categories.fields, "listings": cards}
 

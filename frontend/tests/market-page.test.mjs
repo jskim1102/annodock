@@ -71,6 +71,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
     };
     export const getMarketListings = async () => { h.calls.push("list"); if(h.pending) return new Promise(()=>{}); if(h.error) throw new Error(h.error); return {fields:h.fields,listings:h.rows}; };
     export const getMarketPreview = async (id,n) => { h.calls.push(["preview",id,n]); return new Blob(["preview"],{type:"image/webp"}); };
+    export const getMarketCover = async id => { h.calls.push(["cover",id]); return new Blob(["cover"],{type:"image/jpeg"}); };
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx, Fragment = "fragment";
     export const AppShell = () => {}, Icon = () => {}, ThemeToggle = () => {}, WorkspaceSwitcher = () => {};
     export const MarketPreviewDialog = props => ({ type: "market-preview-dialog", props });
@@ -158,6 +159,13 @@ test("NAS field chips keep one selection and calculate each category count", asy
     assert.equal(h.summary(), i === 0 ? "등록된 데이터셋 9개" : `${field} 데이터셋 ${h.cards().length}개`);
     assert.equal(chips().flatMap(node => elements(node, child => child.type === "b")).length, 0);
   }
+});
+
+test("a card with its own cover shows the cover instead of its first photo", async t => {
+  const h = await harness(t, { rows: [{ ...fixtureRows[0], has_cover: true }, { ...fixtureRows[1], has_cover: false }] });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(h.context.calls.filter(call => Array.isArray(call)),
+    [["cover", fixtureRows[0].id], ["preview", fixtureRows[1].id, 0]]);
 });
 
 test("only published store cards carry a check and private previews stay on the admin response", async t => {

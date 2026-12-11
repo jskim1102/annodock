@@ -125,7 +125,7 @@ async def test_preview_labels_follow_preview_order_with_class_colors(client, app
     assert (await client.get("/api/admin/market/listings/999999/preview-labels")).status_code == 404
 
 
-async def test_browse_pages_every_image_by_source_folder(client, app, market_admin, auth_headers):
+async def test_browse_shows_the_first_twelve_of_each_source_folder(client, app, market_admin, auth_headers):
     folder = market_admin / "[3]_test-classes"
     for n in range(14):
         picture(folder, f"[1]_good/a{n:02}.jpg")
@@ -140,34 +140,60 @@ async def test_browse_pages_every_image_by_source_folder(client, app, market_adm
 
     first = (await client.get(f"{admin}/browse")).json()
     assert first["folders"] == [{"name": "[1]_good", "count": 14}, {"name": "[2]_bad", "count": 3}]
-    assert (first["folder"], first["offset"], first["total"], len(first["images"])) == ("[1]_good", 0, 14, 12)
+    assert (first["folder"], first["total"], len(first["images"])) == ("[1]_good", 14, 12)
     ids = {item["name"]: item["id"] for item in first["classes"]}
     assert set(ids) == {"part", "dent"}
     assert {shape["class_id"] for image in first["images"] for shape in image["shapes"]} == {ids["part"]}
-    second = (await client.get(f"{admin}/browse", params={"folder": "[1]_good", "offset": 12})).json()
-    assert len(second["images"]) == 2
-    assert not {image["id"] for image in first["images"]} & {image["id"] for image in second["images"]}
+    # There is no paging: an offset is ignored and the same first twelve come back.
+    assert (await client.get(f"{admin}/browse", params={"offset": 12})).json() == first
     bad = (await client.get(f"{admin}/browse", params={"folder": "[2]_bad"})).json()
     assert (bad["total"], len(bad["images"])) == (3, 3)
     assert [shape["class_id"] for image in bad["images"] for shape in image["shapes"]] == [ids["dent"]] * 3
     assert (await client.get(f"{admin}/browse", params={"folder": "[9]_none"})).status_code == 404
-    assert (await client.get(f"{admin}/browse", params={"offset": -1})).status_code == 422
     assert (await client.get(f"{admin}/browse", headers=auth_headers(2))).status_code == 403
-    image_id = bad["images"][0]["id"]
-    thumb = await client.get(f"{admin}/images/{image_id}")
+    async with app.state.session_factory() as session:
+        every = set(await session.scalars(select(Image.id).where(Image.dataset_id == row["dataset_id"])))
+    hidden = sorted(every - {image["id"] for image in first["images"] + bad["images"]})
+    assert len(hidden) == 2
+    shown = bad["images"][0]["id"]
+    thumb = await client.get(f"{admin}/images/{shown}")
     assert thumb.status_code == 200 and thumb.content
+    assert (await client.get(f"{admin}/images/{hidden[0]}")).status_code == 200
     assert (await client.get(f"{admin}/images/999999999")).status_code == 404
 
-    # Customers browse the same pages without logging in, once the listing is published.
+    # Customers see the same twelve per folder without logging in, once published — never the rest.
     public = f"/api/market/listings/{row['id']}"
     assert (await client.get(f"{public}/browse")).status_code == 404
-    assert (await client.get(f"{public}/images/{image_id}")).status_code == 404
+    assert (await client.get(f"{public}/images/{shown}")).status_code == 404
     published = await client.patch(admin, json={"price": 9, "status": "published"})
     assert published.status_code == 200, published.text
     client.headers.pop("Authorization")
     assert (await client.get(f"{public}/browse", params={"folder": "[2]_bad"})).json() == bad
-    assert (await client.get(f"{public}/images/{image_id}")).content == thumb.content
+    assert (await client.get(f"{public}/images/{shown}")).content == thumb.content
+    for image_id in hidden:
+        assert (await client.get(f"{public}/images/{image_id}")).status_code == 404
     assert (await client.get(f"{public}/preview-labels")).status_code == 401
+
+
+async def test_cover_is_served_for_published_listings_only(client, app, market_admin):
+    row = await catalog(client, app, market_admin)
+    cover = app.state.settings.storage_dir / "market_covers" / f"{row['id']}.jpg"
+    cover.parent.mkdir(parents=True, exist_ok=True)
+    cover.write_bytes(b"cover-bytes")
+    path = f"/api/market/listings/{row['id']}/cover"
+    assert (await client.get(path)).status_code == 404  # still a draft
+    published = await client.patch(f"/api/admin/market/listings/{row['id']}", json={"price": 9, "status": "published"})
+    assert published.status_code == 200, published.text
+    store = (await client.get("/api/admin/market/store-catalog")).json()["listings"]
+    assert [item["has_cover"] for item in store if item.get("id") == row["id"]] == [True]
+    client.headers.pop("Authorization")
+    listings = (await client.get("/api/market/listings")).json()["listings"]
+    assert [(item["id"], item["has_cover"]) for item in listings] == [(row["id"], True)]
+    response = await client.get(path)
+    assert (response.status_code, response.content) == (200, b"cover-bytes")
+    cover.unlink()
+    assert (await client.get(path)).status_code == 404
+    assert [item["has_cover"] for item in (await client.get("/api/market/listings")).json()["listings"]] == [False]
 
 
 async def test_listing_delete_removes_dataset_and_images(client, app, market_admin, auth_headers):

@@ -14,11 +14,11 @@ from app.auth.jwks import JWKSVerificationError, JWKSVerifier
 from app.deps import CurrentUser
 
 
-# The market catalog is readable without login: only these six GET paths.
+# The market catalog is readable without login: only these seven GET paths.
 # Anything else added under /api/market stays protected by default.
 _PUBLIC_MARKET_READ = re.compile(
     r"/api/(?:labeling-)?market/listings(?:/[0-9]+/preview/[0-9]+)?"
-    r"|/api/market/listings/[0-9]+/(?:browse|images/[0-9]+)"
+    r"|/api/market/listings/[0-9]+/(?:browse|cover|images/[0-9]+)"
 )
 
 

@@ -17,12 +17,12 @@ function textOf(tree) {
 const classes = [{ id: 0, name: "person", color: "#EF4444" }];
 const folders = [{ name: "[1]_정상", count: 14 }, { name: "[4]_밀림", count: 3 }];
 const photo = id => ({ id, width: 640, height: 512, shapes: [{ class_id: 0, cx: 0.5, cy: 0.5, w: 0.1, h: 0.2, points: null }] });
-// A fake server: 14 photos in 정상 and 3 in 밀림, twelve per page.
-function browse(folder, offset) {
+// A fake server: 14 photos in 정상 and 3 in 밀림; it shows the first twelve of a folder.
+function browse(folder) {
   const name = folder ?? folders[0].name, total = folders.find(item => item.name === name).count;
   const first = name === "[1]_정상" ? 100 : 200;
-  const images = Array.from({ length: Math.max(0, Math.min(12, total - offset)) }, (_, i) => photo(first + offset + i));
-  return { folders, folder: name, offset, limit: 12, total, classes, images };
+  const images = Array.from({ length: Math.min(12, total) }, (_, i) => photo(first + i));
+  return { folders, folder: name, total, classes, images };
 }
 
 // Renders the real dialog with hooks, the API and its children replaced at the boundary.
@@ -47,7 +47,7 @@ async function harness(t, target, { pages = browse, fail = false } = {}) {
     read(name, args) {
       const plain = args.filter(arg => !(arg instanceof AbortSignal));
       context.calls.push([name, ...plain]);
-      if (name.endsWith("Browse")) return fail ? Promise.reject(new Error("down")) : Promise.resolve(pages(plain[1], plain[2]));
+      if (name.endsWith("Browse")) return fail ? Promise.reject(new Error("down")) : Promise.resolve(pages(plain[1]));
       return Promise.resolve(new Blob(["photo"], { type: "image/webp" }));
     },
   };
@@ -82,7 +82,7 @@ async function harness(t, target, { pages = browse, fail = false } = {}) {
 
 test("a published listing opens on its first folder with labeled photos and folder tabs", async t => {
   const h = await harness(t, { id: 7, title: "볼트 부품", meta: "4,053장 · bbox · 3만 원", published: true });
-  assert.deepEqual(h.context.calls[0], ["getMarketBrowse", 7, null, 0]);
+  assert.deepEqual(h.context.calls[0], ["getMarketBrowse", 7, null]);
   assert.equal(h.context.calls.filter(([name]) => name === "getMarketImage").length, 12);
   const tabs = h.find(node => node.type === "button" && node.props.className === "chip");
   assert.deepEqual(tabs.map(textOf), ["정상 14", "밀림 3"]);
@@ -92,26 +92,20 @@ test("a published listing opens on its first folder with labeled photos and fold
   const overlay = elements(photos[0], node => node.type?.name === "PreviewLabels")[0];
   assert.equal(overlay.props.image.id, 100);
   assert.equal(overlay.props.classes, classes);
-  assert.match(textOf(h.find(node => node.props?.className === "market-preview-pager")[0]), /1–12 \/ 14장/);
+  assert.equal(textOf(h.find(node => node.props?.className === "market-preview-note")[0]), "14장 중 12장 미리보기");
+  assert.equal(h.button("다음"), undefined, "the preview never pages");
 });
 
-test("next and previous page through a folder, and a tab switches folders from the start", async t => {
+test("a tab switches to the first twelve of another folder", async t => {
   const h = await harness(t, { id: 7, title: "볼트 부품", meta: "", published: true });
-  assert.equal(h.button("이전").props.disabled, true);
-  h.button("다음").props.onClick(); await h.settle();
-  assert.deepEqual(h.context.calls.filter(([name]) => name === "getMarketBrowse").at(-1), ["getMarketBrowse", 7, "[1]_정상", 12]);
-  assert.equal(h.find(node => node.props?.className === "preview-labeled").length, 2);
-  assert.equal(h.button("다음").props.disabled, true);
-  h.button("이전").props.onClick(); await h.settle();
-  assert.deepEqual(h.context.calls.filter(([name]) => name === "getMarketBrowse").at(-1), ["getMarketBrowse", 7, "[1]_정상", 0]);
   h.button("밀림").props.onClick(); await h.settle();
-  assert.deepEqual(h.context.calls.filter(([name]) => name === "getMarketBrowse").at(-1), ["getMarketBrowse", 7, "[4]_밀림", 0]);
+  assert.deepEqual(h.context.calls.filter(([name]) => name === "getMarketBrowse").at(-1), ["getMarketBrowse", 7, "[4]_밀림"]);
   assert.equal(h.find(node => node.props?.className === "preview-labeled").length, 3);
-  assert.equal(h.find(node => node.props?.className === "market-preview-pager").length, 0, "one page needs no pager");
+  assert.equal(h.find(node => node.props?.className === "market-preview-note").length, 0, "a folder shown in full needs no note");
 });
 
-test("a draft opened by an admin reads the admin pages; a single folder shows no tabs", async t => {
-  const single = (folder, offset) => ({ folders: [{ name: "", count: 2 }], folder: "", offset, limit: 12, total: 2, classes, images: [photo(1), photo(2)] });
+test("a draft opened by an admin reads the admin preview; a single folder shows no tabs", async t => {
+  const single = () => ({ folders: [{ name: "", count: 2 }], folder: "", total: 2, classes, images: [photo(1), photo(2)] });
   const h = await harness(t, { id: 9, title: "드론", meta: "", published: false }, { pages: single });
   assert.deepEqual(h.context.calls.map(([name]) => name), ["getAdminMarketBrowse", "getAdminMarketImage", "getAdminMarketImage"]);
   assert.equal(h.find(node => node.props?.className === "market-preview-folders").length, 0);

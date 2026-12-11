@@ -138,6 +138,9 @@ async def test_health_and_market_reads_are_the_only_unprotected_api_paths(protec
         ("GET", "/api/labeling-market/listings/7/preview/5", False),
         ("GET", "/api/market/listings/7/browse", False),
         ("GET", "/api/market/listings/7/images/9", False),
+        ("GET", "/api/market/listings/7/cover", False),
+        ("GET", "/api/market/listings/7/cover/x", True),
+        ("POST", "/api/market/listings/7/cover", True),
         ("GET", "/api/labeling-market/listings/7/browse", True),
         ("GET", "/api/market/listings/7/browse/x", True),
         ("GET", "/api/market/listings/7/images/x", True),
@@ -161,7 +164,7 @@ async def test_health_and_market_reads_are_the_only_unprotected_api_paths(protec
     ]:
         assert _is_protected_api_path(path, method) is protected, (method, path)
 
-    # Every registered route: only health and the six market reads are open.
+    # Every registered route: only health and the seven market reads are open.
     is_open = set()
     for route in client._transport.app.routes:
         for method in getattr(route, "methods", None) or ():
@@ -174,6 +177,7 @@ async def test_health_and_market_reads_are_the_only_unprotected_api_paths(protec
         ("GET", "/api/market/listings/{listing_id}/preview/{n}"),
         ("GET", "/api/market/listings/{listing_id}/browse"),
         ("GET", "/api/market/listings/{listing_id}/images/{image_id}"),
+        ("GET", "/api/market/listings/{listing_id}/cover"),
         ("GET", "/api/labeling-market/listings"),
         ("GET", "/api/labeling-market/listings/{listing_id}/preview/{n}"),
     }
