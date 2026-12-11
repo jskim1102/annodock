@@ -1,10 +1,10 @@
 """Public catalog with a strictly bounded thumbnail-only preview."""
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
@@ -73,10 +73,14 @@ async def market_preview(listing_id: int, n: int, request: Request, session: Ses
     path = await session.scalar(select(Image.thumb_path).join(MarketListing, MarketListing.dataset_id == Image.dataset_id)
         .join(Dataset, Dataset.id == Image.dataset_id)
         .where(MarketListing.id == listing_id, MarketListing.status == "published", Dataset.is_placeholder.is_(False)).order_by(Image.id).offset(n).limit(1))
+    return thumb_response(request.app.state.settings, path)
+
+
+def thumb_response(settings, path: str | None) -> FileResponse:
     if path is None:
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     try:
-        stored = contained_storage_path(request.app.state.settings.storage_dir, path)
+        stored = contained_storage_path(settings.storage_dir, path)
     except (StorageBoundaryError, ValueError):
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.") from None
     if not stored.is_file():
@@ -84,27 +88,79 @@ async def market_preview(listing_id: int, n: int, request: Request, session: Ses
     return FileResponse(stored, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
+async def _shapes(session: AsyncSession, image_ids: list[int]) -> dict[int, list[dict]]:
+    shapes: dict[int, list[dict]] = {image_id: [] for image_id in image_ids}
+    for row in await session.scalars(select(Annotation).where(Annotation.image_id.in_(image_ids))
+                                     .order_by(Annotation.image_id, Annotation.id)):
+        shapes[row.image_id].append({"class_id": row.class_id, "cx": row.cx, "cy": row.cy, "w": row.w, "h": row.h,
+                                     "points": row.points})
+    return shapes
+
+
+async def _classes(session: AsyncSession, dataset: Dataset) -> list[dict]:
+    rows = (await session.execute(select(ProjectClass.class_id, ProjectClass.name, ProjectClass.color)
+        .where(ProjectClass.project_id == dataset.project_id).order_by(ProjectClass.class_id))).all()
+    return [{"id": row.class_id, "name": row.name, "color": row.color} for row in rows]
+
+
 async def preview_labels(session: AsyncSession, dataset: Dataset) -> dict:
     """Labels for the six preview photos, in the same Image.id order as preview/{n}."""
     images = (await session.execute(select(Image.id, Image.width, Image.height)
         .where(Image.dataset_id == dataset.id).order_by(Image.id).limit(6))).all()
-    shapes: dict[int, list[dict]] = {image.id: [] for image in images}
-    for row in await session.scalars(select(Annotation).where(Annotation.image_id.in_(list(shapes)))
-                                     .order_by(Annotation.image_id, Annotation.id)):
-        shapes[row.image_id].append({"class_id": row.class_id, "cx": row.cx, "cy": row.cy, "w": row.w, "h": row.h,
-                                     "points": row.points})
-    classes = (await session.execute(select(ProjectClass.class_id, ProjectClass.name, ProjectClass.color)
-        .where(ProjectClass.project_id == dataset.project_id).order_by(ProjectClass.class_id))).all()
-    return {"classes": [{"id": item.class_id, "name": item.name, "color": item.color} for item in classes],
+    shapes = await _shapes(session, [image.id for image in images])
+    return {"classes": await _classes(session, dataset),
             "images": [{"width": image.width, "height": image.height, "shapes": shapes[image.id]} for image in images]}
 
 
-@router.get("/listings/{listing_id}/preview-labels")
-async def market_preview_labels(listing_id: int, session: Session):
+BROWSE_PAGE = 12
+# The top folder an image was imported from ("[4]_밀림/x.jpg" → "[4]_밀림"); "" for files at the root.
+_FOLDER = case((Image.rel_path.contains("/"), func.split_part(Image.rel_path, "/", 1)), else_="")
+Folder = Annotated[str | None, Query(max_length=1024)]
+Offset = Annotated[int, Query(ge=0, le=2**31 - 1)]
+
+
+async def browse_page(session: AsyncSession, dataset: Dataset, folder: str | None, offset: int) -> dict:
+    """One page of a listing's images, grouped by the source folder they were imported from."""
+    counts = (await session.execute(select(_FOLDER.label("name"), func.count().label("count"))
+        .where(Image.dataset_id == dataset.id).group_by(_FOLDER).order_by(_FOLDER))).all()
+    folders = [{"name": row.name, "count": row.count} for row in counts]
+    totals = {item["name"]: item["count"] for item in folders}
+    if folder is None:
+        folder = folders[0]["name"] if folders else ""
+    elif folder not in totals:
+        raise HTTPException(404, "폴더를 찾을 수 없습니다.")
+    images = (await session.execute(select(Image.id, Image.width, Image.height)
+        .where(Image.dataset_id == dataset.id, _FOLDER == folder)
+        .order_by(Image.rel_path, Image.id).offset(offset).limit(BROWSE_PAGE))).all()
+    shapes = await _shapes(session, [image.id for image in images])
+    return {"folders": folders, "folder": folder, "offset": offset, "limit": BROWSE_PAGE, "total": totals.get(folder, 0),
+            "classes": await _classes(session, dataset),
+            "images": [{"id": image.id, "width": image.width, "height": image.height, "shapes": shapes[image.id]}
+                       for image in images]}
+
+
+async def image_thumb(request: Request, session: AsyncSession, dataset: Dataset, image_id: int) -> FileResponse:
+    if not 0 < image_id <= 2**31 - 1:
+        raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
+    path = await session.scalar(select(Image.thumb_path).where(Image.id == image_id, Image.dataset_id == dataset.id))
+    return thumb_response(request.app.state.settings, path)
+
+
+async def _published_dataset(session: AsyncSession, listing_id: int) -> Dataset:
     if not 0 < listing_id <= 2**31 - 1:
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     dataset = await session.scalar(select(Dataset).join(MarketListing, MarketListing.dataset_id == Dataset.id)
         .where(MarketListing.id == listing_id, MarketListing.status == "published", Dataset.is_placeholder.is_(False)))
     if dataset is None:
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
-    return await preview_labels(session, dataset)
+    return dataset
+
+
+@router.get("/listings/{listing_id}/browse")
+async def market_browse(listing_id: int, session: Session, folder: Folder = None, offset: Offset = 0):
+    return await browse_page(session, await _published_dataset(session, listing_id), folder, offset)
+
+
+@router.get("/listings/{listing_id}/images/{image_id}")
+async def market_image(listing_id: int, image_id: int, request: Request, session: Session):
+    return await image_thumb(request, session, await _published_dataset(session, listing_id), image_id)

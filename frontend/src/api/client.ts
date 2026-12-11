@@ -1007,8 +1007,30 @@ export function getLabelingStudioCatalog(signal?: AbortSignal): Promise<AdminLab
 export function getMarketPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/market/listings/${id}/preview/${n}`, { workspaceId: null, signal });
 }
-export function getMarketPreviewLabels(id: number, signal?: AbortSignal): Promise<MarketPreviewLabels> {
-  return requestJson(`/api/market/listings/${id}/preview-labels`, { workspaceId: null, signal });
+/** One page of a listing's photos with labels, grouped by the source folder they were imported from. */
+export type MarketBrowsePage = {
+  folders: { name: string; count: number }[];
+  folder: string;
+  offset: number;
+  limit: number;
+  total: number;
+  classes: MarketPreviewLabels["classes"];
+  images: (MarketPreviewImage & { id: number })[];
+};
+function browseQuery(folder: string | null, offset: number) {
+  return new URLSearchParams({ ...(folder === null ? {} : { folder }), offset: String(offset) });
+}
+export function getMarketBrowse(id: number, folder: string | null, offset: number, signal?: AbortSignal): Promise<MarketBrowsePage> {
+  return requestJson(`/api/market/listings/${id}/browse?${browseQuery(folder, offset)}`, { workspaceId: null, signal });
+}
+export function getAdminMarketBrowse(id: number, folder: string | null, offset: number, signal?: AbortSignal): Promise<MarketBrowsePage> {
+  return requestJson(`/api/admin/market/listings/${id}/browse?${browseQuery(folder, offset)}`, { workspaceId: null, signal });
+}
+export function getMarketImage(id: number, imageId: number, signal?: AbortSignal): Promise<Blob> {
+  return downloadResponse(`/api/market/listings/${id}/images/${imageId}`, { workspaceId: null, signal });
+}
+export function getAdminMarketImage(id: number, imageId: number, signal?: AbortSignal): Promise<Blob> {
+  return downloadResponse(`/api/admin/market/listings/${id}/images/${imageId}`, { workspaceId: null, signal });
 }
 export function getAdminMarketSources(path = "", signal?: AbortSignal): Promise<{ root: string; sources: MarketSource[] }> {
   return requestJson(`/api/admin/market/sources?${new URLSearchParams({ path })}`, { workspaceId: null, signal });
