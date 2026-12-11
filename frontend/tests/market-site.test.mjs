@@ -76,7 +76,7 @@ function elements(tree, predicate) {
   return [...(predicate(tree) ? [tree] : []), ...elements(tree.props?.children, predicate)];
 }
 
-test("market address: three public screens share the account header, other paths become /market", async t => {
+test("market address: two public screens share the account header, other paths (open datasets too) become /market", async t => {
   const key = `__marketSite${Math.random().toString(16).slice(2)}`;
   const state = globalThis[key] = { href: "/", moves: [], user: null };
   const previousWindow = globalThis.window;
@@ -91,21 +91,21 @@ test("market address: three public screens share the account header, other paths
     export const getMarketUser = () => s.user, subscribeMarketUser = () => () => {}, logoutMarketUser = () => {}, getMarketStoreCatalog = async () => null, getMarketLabelingCatalog = async () => null;
     export const getAccountPresentation = user => ({ label: user.username });
     export const AppShell = "AppShell", Brand = "Brand", Icon = "Icon", ThemeToggle = "ThemeToggle", ThemeProvider = "ThemeProvider";
-    export const MarketPage = "MarketPage", LabelingMarketPage = "LabelingMarketPage", OpenDatasetsPage = "OpenDatasetsPage";
+    export const MarketPage = "MarketPage", LabelingMarketPage = "LabelingMarketPage";
   `);
   const screenAt = href => { state.href = href; state.moves.length = 0; return site.MarketSite().props.children; };
 
-  for (const href of ["/", "/login?next=%2Fmarket", "/projects?ws=3", "/admin/market", "/signup"]) {
+  for (const href of ["/", "/login?next=%2Fmarket", "/projects?ws=3", "/admin/market", "/signup", "/open-datasets"]) {
     assert.equal(screenAt(href), null, href);
     assert.deepEqual(state.moves, [["/market", true]], href);
   }
-  for (const [href, page] of [["/market", "MarketPage"], ["/market/?ws=3", "MarketPage"], ["/labeling-market", "LabelingMarketPage"], ["/open-datasets", "OpenDatasetsPage"]]) {
+  for (const [href, page] of [["/market", "MarketPage"], ["/market/?ws=3", "MarketPage"], ["/labeling-market", "LabelingMarketPage"]]) {
     const screen = screenAt(href);
     assert.equal(screen.type, page);
     assert.deepEqual(state.moves, [], href);
     const frame = screen.props.Shell({ active: "market", breadcrumb: "데이터셋 마켓", children: "body" });
     assert.deepEqual(elements(frame, node => node.type === "a").map(node => node.props.href), [
-      "/market", "/market", "/labeling-market", "/open-datasets", "https://app.example.com/",
+      "/market", "/market", "/labeling-market", "https://app.example.com/",
       `https://app.example.com/login?next=${encodeURIComponent(window.location.href)}`,
     ]);
     assert.equal(elements(frame, node => node.type === "main")[0].props.children, "body");

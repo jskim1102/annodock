@@ -26,7 +26,7 @@ import { ThemeToggle } from "./ThemeToggle";
 import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 
 interface AppShellProps extends PropsWithChildren {
-  active?: "projects" | "runs" | "members" | "market" | "labeling-market" | "open-datasets" | "admin" | "admin-market";
+  active?: "projects" | "runs" | "members" | "market" | "labeling-market" | "admin" | "admin-market";
   workspacePlaceholder?: "loading" | "error";
   breadcrumb?: ReactNode;
   mainClassName?: string;

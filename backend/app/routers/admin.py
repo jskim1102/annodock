@@ -74,7 +74,9 @@ from app.services.market_import import (
 )
 from app.services.market_preview import open_preview, preview_item
 from app.services.market_store import store_cards
-from app.routers.market import Categories, ListingUpdate, listing_rows, preview_labels
+from app.routers.market import (
+    Categories, Folder, ListingUpdate, Offset, browse_page, image_thumb, listing_rows, preview_labels,
+)
 from app.routers.labeling_market import LabelingListingUpdate, labeling_listing_rows
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -518,17 +520,33 @@ async def admin_market_preview(listing_id: int, n: int, request: Request, _admin
     return await _admin_listing_preview(MarketListing, listing_id, n, request, session)
 
 
-@router.get("/market/listings/{listing_id}/preview-labels")
-async def admin_market_preview_labels(listing_id: int, _admin: MarketAdminDep,
-                                     session: Annotated[AsyncSession, Depends(get_session)]):
-    # Labels for the six preview photos, in the same Image.id order as preview/{n}.
+async def _admin_listing_dataset(session: AsyncSession, listing_id: int) -> Dataset:
+    # Any listing, draft included: admins preview before publishing.
     if not 0 < listing_id <= 2**31 - 1:
         raise HTTPException(404, "상품을 찾을 수 없습니다.")
     dataset = await session.scalar(select(Dataset).join(MarketListing, MarketListing.dataset_id == Dataset.id)
         .where(MarketListing.id == listing_id))
     if dataset is None:
         raise HTTPException(404, "상품을 찾을 수 없습니다.")
-    return await preview_labels(session, dataset)
+    return dataset
+
+
+@router.get("/market/listings/{listing_id}/preview-labels")
+async def admin_market_preview_labels(listing_id: int, _admin: MarketAdminDep,
+                                     session: Annotated[AsyncSession, Depends(get_session)]):
+    return await preview_labels(session, await _admin_listing_dataset(session, listing_id))
+
+
+@router.get("/market/listings/{listing_id}/browse")
+async def admin_market_browse(listing_id: int, _admin: MarketAdminDep,
+                              session: Annotated[AsyncSession, Depends(get_session)], folder: Folder = None, offset: Offset = 0):
+    return await browse_page(session, await _admin_listing_dataset(session, listing_id), folder, offset)
+
+
+@router.get("/market/listings/{listing_id}/images/{image_id}")
+async def admin_market_image(listing_id: int, image_id: int, request: Request, _admin: MarketAdminDep,
+                             session: Annotated[AsyncSession, Depends(get_session)]):
+    return await image_thumb(request, session, await _admin_listing_dataset(session, listing_id), image_id)
 
 
 @router.get("/labeling-market/listings/{listing_id}/preview/{n}")

@@ -233,8 +233,8 @@ test('labeling tab lists only registered items with the same filters as the data
   assert.doesNotMatch(h.text(), /미등록/);
 });
 
-test('four tabs show current counts and the selected folder links to the NAS viewer',async t=>{
- const h=await market(t);assert.deepEqual(elements(h.render()).filter(n=>n.props?.role==='tab').map(textOf),['원본 폴더 1','데이터셋 마켓 1','라벨링 스튜디오 1','오픈 데이터셋 0']);
+test('three tabs show current counts and the selected folder links to the NAS viewer',async t=>{
+ const h=await market(t);assert.deepEqual(elements(h.render()).filter(n=>n.props?.role==='tab').map(textOf),['원본 폴더 1','데이터셋 마켓 1','라벨링 스튜디오 1']);
  assert.match(h.text(),/불러올 폴더를 선택하세요/);assert.equal(sheet(h),undefined);
  selectSource(h);
  const link=h.find(n=>n.type==='a' && textOf(n)==='데이터 확인');
@@ -295,12 +295,12 @@ test('NAS selection opens one column at a time and imports only the chosen path'
   assert.doesNotMatch(h.text(), /휴대폰매장/);
 });
 
-test('the open datasets tab is an empty shell and the arrow keys reach it',async t=>{
+test('there is no open datasets tab and the arrow keys wrap across the three tabs',async t=>{
  const h=await market(t);const tabs=()=>elements(h.render()).filter(n=>n.props?.role==='tab');const selected=()=>tabs().filter(n=>String(n.props['aria-selected'])==='true').map(textOf);
- tab(h,'오픈 데이터셋');assert.match(h.text(),/아직 오픈 데이터셋이 없습니다/);assert.equal(h.find(n=>n.type==='table'),undefined);
+ assert.doesNotMatch(h.text(),/오픈 데이터셋/);tab(h,'라벨링 스튜디오');
  const key=(index,name)=>{tabs()[index].props.onKeyDown({key:name,preventDefault(){}});h.render();};
- key(3,'ArrowRight');assert.deepEqual(selected(),['원본 폴더 1']);key(0,'ArrowLeft');assert.deepEqual(selected(),['오픈 데이터셋 0']);
- key(3,'Home');assert.deepEqual(selected(),['원본 폴더 1']);key(0,'End');assert.deepEqual(selected(),['오픈 데이터셋 0']);
+ key(2,'ArrowRight');assert.deepEqual(selected(),['원본 폴더 1']);key(0,'ArrowLeft');assert.deepEqual(selected(),['라벨링 스튜디오 1']);
+ key(2,'Home');assert.deepEqual(selected(),['원본 폴더 1']);key(0,'End');assert.deepEqual(selected(),['라벨링 스튜디오 1']);
 });
 test('a false admin verdict hides the market and performs no catalog calls',async t=>{
  const h=await market(t,{probeAdminAccess:()=>false});
@@ -360,7 +360,7 @@ test('dataset preview photos draw boxes and polygons over the photo; labeling pr
  const svgs=elements(h.render()).filter(n=>n.type==='svg'&&n.props.className==='preview-labels');
  assert.equal(svgs.length,2);assert.equal(svgs[0].props.viewBox,'0 0 640 512');assert.equal(svgs[0].props.preserveAspectRatio,'xMidYMid slice');
  const rect=elements(svgs[0]).find(n=>n.type==='rect'&&n.props.stroke==='#EF4444');assert.ok(near([rect.props.x,rect.props.y,rect.props.width,rect.props.height],[256,153.6,128,204.8]));
- assert.equal(rect.props.fill,'#EF4444');assert.ok(rect.props.fillOpacity>0&&rect.props.fillOpacity<1);assert.ok(rect.props.strokeWidth>=3);
+ assert.equal(rect.props.fill,'#EF4444');assert.ok(rect.props.fillOpacity>0&&rect.props.fillOpacity<1);assert.ok(rect.props.strokeWidth>0&&rect.props.strokeWidth<=2,'a thin line over the fill');
  assert.equal(elements(svgs[0]).filter(n=>n.type==='rect').length,2,'a dark halo sits under each colored box');
  const polygon=elements(svgs[1]).find(n=>n.type==='polygon'&&n.props.stroke==='#f59e0b');assert.ok(near(polygon.props.points.split(/[ ,]/).map(Number),[64,51.2,192,51.2,128,153.6]));
  assert.equal(polygon.props.fill,'#f59e0b');assert.ok(polygon.props.fillOpacity>0&&polygon.props.fillOpacity<1);

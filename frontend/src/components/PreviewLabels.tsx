@@ -11,8 +11,8 @@ export function PreviewLabels({ image, classes }: { image: MarketPreviewImage; c
   return <svg className="preview-labels" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="xMidYMid slice" aria-hidden="true">
     {image.shapes.map((shape, i) => {
       const stroke = color(shape.class_id);
-      const halo = { fill: "none", stroke: "rgba(0, 0, 0, 0.65)", strokeWidth: 5, vectorEffect: "non-scaling-stroke" } as const;
-      const line = { fill: stroke, fillOpacity: 0.28, stroke, strokeWidth: 3, strokeLinejoin: "round", vectorEffect: "non-scaling-stroke" } as const;
+      const halo = { fill: "none", stroke: "rgba(0, 0, 0, 0.55)", strokeWidth: 3, vectorEffect: "non-scaling-stroke" } as const;
+      const line = { fill: stroke, fillOpacity: 0.28, stroke, strokeWidth: 1.5, strokeLinejoin: "round", vectorEffect: "non-scaling-stroke" } as const;
       if (shape.points && shape.points.length >= 6) {
         const pairs = [];
         for (let k = 0; k + 1 < shape.points.length; k += 2) pairs.push(`${shape.points[k] * width},${shape.points[k + 1] * height}`);

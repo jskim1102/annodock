@@ -244,7 +244,7 @@ test("a published card opens its labeled preview; the card holds no inner contro
   assert.equal(dialog(), undefined);
   const focused = [];
   h.cards()[2].props.onClick({ currentTarget: { focus: () => focused.push("card") } });
-  assert.deepEqual(dialog().props.target, { id: 3, title: titles[2], published: true, count: 6, meta: "7,200장 · bbox · 149만 원" });
+  assert.deepEqual(dialog().props.target, { id: 3, title: titles[2], published: true, meta: "7,200장 · bbox · 149만 원" });
   dialog().props.onClose();
   assert.equal(dialog(), undefined);
   assert.deepEqual(focused, ["card"]);

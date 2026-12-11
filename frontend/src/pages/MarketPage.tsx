@@ -78,7 +78,7 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
           const open = (element: HTMLElement) => {
             if (id === null) return;
             opener.current = element;
-            setOpened({ id, title: dataset.title, published, count: Math.min(6, dataset.preview_count),
+            setOpened({ id, title: dataset.title, published,
               meta: `${(dataset.image_count ?? 0).toLocaleString("ko-KR")}장 · ${dataset.label_type} · ${priceLabel(dataset.price)}` });
           };
           const openKey = (event: ReactKeyboardEvent<HTMLElement>) => {
