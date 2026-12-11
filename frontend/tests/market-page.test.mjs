@@ -73,6 +73,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
     export const getMarketPreview = async (id,n) => { h.calls.push(["preview",id,n]); return new Blob(["preview"],{type:"image/webp"}); };
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx, Fragment = "fragment";
     export const AppShell = () => {}, Icon = () => {}, ThemeToggle = () => {}, WorkspaceSwitcher = () => {};
+    export const MarketPreviewDialog = props => ({ type: "market-preview-dialog", props });
     export const useAuthSession = () => h.session, useWorkspace = () => h.workspace, getActiveWorkspaceId = () => h.workspace.active?.id ?? null;
     export const appHref = path => path + "?ws=" + h.workspace.active.id;
     export const canLeave = () => true, followAppLink = () => {}, getCachedStorageQuota = () => null, cachedAdminAccess = () => ${admin};
@@ -173,6 +174,12 @@ test("only published store cards carry a check and private previews stay on the 
   assert.equal(elements(cards[1], node => node.type === "img")[0].props.src, thumbnail);
   assert.match(textOf(cards[1]), /가격 미정/);
   assert.match(textOf(cards[2]), /NAS 원본미등록/);
+  // An admin can open registered cards (a draft uses the admin preview), never the unregistered NAS folder.
+  assert.deepEqual(cards.map(card => card.props.role ?? null), ["button", "button", null]);
+  assert.equal(cards[2].props.onClick, undefined);
+  assert.equal(cards[2].props.tabIndex, undefined);
+  cards[1].props.onClick({ currentTarget: { focus() {} } });
+  assert.equal(h.find(node => node.type?.name === "MarketPreviewDialog")[0].props.target.published, false);
 });
 
 test("a NAS failure keeps public cards available and offers a retry", async t => {
@@ -226,13 +233,25 @@ test("empty intersections retain the empty grid and recover when the search is c
   assert.ok(!empty() || empty().props.hidden);
 });
 
-test("cards stay noninteractive without seller or class listings", async t => {
+test("a published card opens its labeled preview; the card holds no inner controls or seller", async t => {
   const h = await harness(t);
+  const dialog = () => h.find(node => node.type?.name === "MarketPreviewDialog")[0];
   for (const card of h.cards()) {
-    assert.equal(card.props.onClick, undefined);
-    assert.equal(card.props.tabIndex, undefined);
-    assert.equal(elements(card, node => ["a", "button"].includes(node.type) || node.props?.onClick).length, 0);
+    assert.equal(card.props.role, "button");
+    assert.equal(card.props.tabIndex, 0);
+    assert.equal(elements(card.props.children, node => ["a", "button"].includes(node.type) || node.props?.onClick).length, 0);
   }
+  assert.equal(dialog(), undefined);
+  const focused = [];
+  h.cards()[2].props.onClick({ currentTarget: { focus: () => focused.push("card") } });
+  assert.deepEqual(dialog().props.target, { id: 3, title: titles[2], published: true, count: 6, meta: "7,200장 · bbox · 149만 원" });
+  dialog().props.onClose();
+  assert.equal(dialog(), undefined);
+  assert.deepEqual(focused, ["card"]);
+  let prevented = false;
+  h.cards()[0].props.onKeyDown({ key: "Enter", preventDefault: () => { prevented = true; }, currentTarget: { focus() {} } });
+  assert.equal(prevented, true);
+  assert.equal(dialog().props.target.id, 1);
   assert.doesNotMatch(textOf(h.render()), /flame|forklift|truck_bed/);
   assert.doesNotMatch(textOf(h.render()), /AnnoDock/);
 });

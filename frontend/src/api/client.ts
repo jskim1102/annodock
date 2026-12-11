@@ -1007,6 +1007,9 @@ export function getLabelingStudioCatalog(signal?: AbortSignal): Promise<AdminLab
 export function getMarketPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/market/listings/${id}/preview/${n}`, { workspaceId: null, signal });
 }
+export function getMarketPreviewLabels(id: number, signal?: AbortSignal): Promise<MarketPreviewLabels> {
+  return requestJson(`/api/market/listings/${id}/preview-labels`, { workspaceId: null, signal });
+}
 export function getAdminMarketSources(path = "", signal?: AbortSignal): Promise<{ root: string; sources: MarketSource[] }> {
   return requestJson(`/api/admin/market/sources?${new URLSearchParams({ path })}`, { workspaceId: null, signal });
 }
