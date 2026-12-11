@@ -222,23 +222,15 @@ function open(h,kind='dataset'){tab(h,kind==='dataset'?'데이터셋 마켓':'�
 function input(h,id,value){const n=h.find(n=>n.props?.id===id);assert.ok(n,id);n.props.onChange({currentTarget:{value}});h.render();}
 function sheet(h){return h.find(n=>n.type==='aside'&&n.props.className==='admin-market-sheet');}
 
-test('unlisted labeling rows open their NAS folder and keep the registered editor separate', async t => {
-  const category = '[5]_사람·행동', section = category + '/[2]_labeling', path = section + '/실내영상';
-  const sourceAt = path => ({...source, name:'annodock/'+path, path, registered:false, last_import:null});
-  const tree = {'':[sourceAt(category)], [category]:[sourceAt(section)], [section]:[sourceAt(path)], [path]:[]};
-  const raw = {id:path,title:'실내영상',status:'unlisted',media_type:'video',image_count:null,preview_count:0};
-  const h = await market(t, {
-    getAdminMarketSources: path => ({root:'annodock', sources:tree[path]}),
-    getAdminLabelingListings: () => ({listings:[labeling,raw]}),
-  });
+test('labeling tab lists only registered items with the same filters as the dataset tab', async t => {
+  const h = await market(t);
+  const chips = () => elements(h.render()).filter(n => n.type === 'button' && n.props.className === 'chip').map(textOf);
+  tab(h,'데이터셋 마켓'); const dataset = chips();
   tab(h,'라벨링 스튜디오');
-  h.button('미등록 1').props.onClick(); h.render();
-  assert.ok(row(h,raw.title));
-  assert.equal(row(h,labeling.title),undefined);
-  row(h,raw.title).props.onClick(); await h.flush();
-  assert.ok(h.text().includes('annodock/'+path));
-  assert.equal(sheet(h),undefined);
-  assert.equal(h.context.calls.some(([name])=>name.startsWith('startAdmin')),false);
+  assert.deepEqual(chips(), ['전체 1','초안 1','공개 0']);
+  assert.deepEqual(chips(), dataset);
+  assert.match(h.text(), /초안은 손님에게 보이지 않습니다/);
+  assert.doesNotMatch(h.text(), /미등록/);
 });
 
 test('four tabs show current counts and the selected folder links to the NAS viewer',async t=>{
@@ -366,6 +358,20 @@ test('dataset edits update the customer preview, save and publish then unpublish
  h.button('저장하고 공개').props.onClick();await h.flush();assert.equal(calls[0].status,'published');assert.equal(calls[0].price,890000);assert.match(h.text(),/공개했습니다/);
  h.button('비공개로 전환').props.onClick();await h.flush();assert.equal(calls[1].status,'draft');assert.ok(sheet(h));
 });
+test('deleting a dataset listing asks first, then removes it and closes the sheet',async t=>{
+ const ids=[];let gone=false;const h=await market(t,{deleteAdminMarketListing:id=>{ids.push(id);gone=true;},getAdminMarketListings:()=>({fields:[],listings:gone?[]:[listing]})});open(h);
+ const confirmRow=()=>h.find(n=>n.props?.className==='admin-market-discard');
+ h.button('삭제').props.onClick();h.render();assert.match(textOf(confirmRow()),/6,602장을 삭제합니다/);assert.deepEqual(ids,[]);
+ h.button('취소',confirmRow()).props.onClick();h.render();assert.equal(confirmRow(),undefined);assert.deepEqual(ids,[]);
+ h.button('삭제').props.onClick();h.render();h.button('삭제',confirmRow()).props.onClick();await h.flush();
+ assert.deepEqual(ids,[listing.id]);assert.equal(sheet(h),undefined);assert.equal(row(h,listing.title),undefined);
+});
+test('failed delete keeps the listing and shows the error',async t=>{
+ const h=await market(t,{deleteAdminMarketListing:()=>{throw Error('삭제 실패');}});open(h);
+ h.button('삭제').props.onClick();h.render();h.button('삭제',h.find(n=>n.props?.className==='admin-market-discard')).props.onClick();await h.flush();
+ assert.ok(sheet(h));assert.match(h.text(),/삭제 실패/);assert.equal(h.find(n=>n.props?.className==='admin-market-discard'),undefined);
+});
+test('labeling items have no delete button',async t=>{const h=await market(t);open(h,'labeling');assert.equal(elements(h.render()).some(n=>n.type==='button'&&textOf(n).trim()==='삭제'),false);});
 for(const [value,message] of [['','제목과 가격'],['-1','가격은 0 이상의 정수'],['1.5','가격은 0 이상의 정수']])test(`invalid dataset price '${value}' prevents publication`,async t=>{const h=await market(t);open(h);input(h,'amk-price',value);h.button('저장하고 공개').props.onClick();await h.flush();assert.match(h.text(),new RegExp(message));assert.equal(h.context.calls.some(c=>c[0]==='updateAdminMarketListing'),false);});
 test('labeling editor excludes price and field, publishes title and description only',async t=>{
  const calls=[];const h=await market(t,{updateAdminLabelingListing:(id,body)=>{calls.push(body);return {...labeling,...body};}});open(h,'labeling');await h.flush();assert.equal(h.find(n=>n.props?.id==='amk-price'),undefined);assert.equal(h.find(n=>n.props?.id==='amk-field'),undefined);
