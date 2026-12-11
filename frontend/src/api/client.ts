@@ -978,7 +978,7 @@ export function startAdminLabelingImport(name: string, labelType: "bbox" | "poly
   });
 }
 export function getAdminLabelingListings(signal?: AbortSignal): Promise<AdminLabelingCatalog> {
-  return requestJson("/api/admin/labeling-market/listings?include_nas=true", { workspaceId: null, signal });
+  return requestJson("/api/admin/labeling-market/listings", { workspaceId: null, signal });
 }
 export function updateAdminLabelingListing(id: number, body: LabelingListingUpdate): Promise<AdminLabelingListing> {
   return requestJson(`/api/admin/labeling-market/listings/${id}`, { ...jsonInit("PATCH", body), workspaceId: null });
@@ -1001,7 +1001,8 @@ export function getStoreCatalog(signal?: AbortSignal): Promise<MarketCatalog | n
   return catalogForAdmin(() => requestJson<MarketCatalog>("/api/admin/market/store-catalog", { workspaceId: null, signal }), signal);
 }
 export function getLabelingStudioCatalog(signal?: AbortSignal): Promise<AdminLabelingCatalog | null> {
-  return catalogForAdmin(() => getAdminLabelingListings(signal), signal);
+  // The studio page shows an admin the unregistered NAS folders too; the admin tab does not.
+  return catalogForAdmin(() => requestJson<AdminLabelingCatalog>("/api/admin/labeling-market/listings?include_nas=true", { workspaceId: null, signal }), signal);
 }
 export function getMarketPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/market/listings/${id}/preview/${n}`, { workspaceId: null, signal });
@@ -1046,4 +1047,7 @@ export function getAdminLabelingPreview(id: number, n: number, signal?: AbortSig
 }
 export function updateAdminMarketListing(id: number, body: MarketListingUpdate): Promise<AdminMarketListing> {
   return requestJson(`/api/admin/market/listings/${id}`, { ...jsonInit("PATCH", body), workspaceId: null });
+}
+export function deleteAdminMarketListing(id: number): Promise<void> {
+  return requestJson(`/api/admin/market/listings/${id}`, { ...jsonInit("DELETE"), workspaceId: null });
 }

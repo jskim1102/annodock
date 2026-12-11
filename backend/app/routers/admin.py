@@ -68,6 +68,7 @@ from app.services.workspaces import (
     remove_workspace_member,
     revoke_created_workspace_invites,
 )
+from app.services.dataset_deletion import delete_locked_datasets
 from app.services.market_import import (
     enqueue_market_import, job_payload, resolve_market_source, source_folders,
 )
@@ -562,6 +563,28 @@ async def admin_market_listing_update(listing_id: int, body: ListingUpdate, _adm
         raise HTTPException(422, "제목과 가격을 입력한 뒤 공개해 주세요.")
     await session.commit()
     return (await listing_rows(session, categories, admin=True, listing_id=listing_id))[0]
+
+
+@router.delete("/market/listings/{listing_id}", status_code=204)
+async def admin_market_listing_delete(listing_id: int, request: Request, _admin: MarketAdminDep,
+                                     session: Annotated[AsyncSession, Depends(get_session)]):
+    if not 0 < listing_id <= 2**31 - 1:
+        raise HTTPException(404, "상품을 찾을 수 없습니다.")
+    # The listing is deleted with its dataset (ON DELETE CASCADE); the shared helper
+    # also removes the stored images and releases the workspace quota.
+    dataset = await session.scalar(select(Dataset).join(MarketListing, MarketListing.dataset_id == Dataset.id)
+        .where(MarketListing.id == listing_id).with_for_update(of=Dataset))
+    if dataset is None:
+        raise HTTPException(404, "상품을 찾을 수 없습니다.")
+    project_id = dataset.project_id
+    await delete_locked_datasets(session, request.app.state.settings.storage_dir, [dataset])
+    # Each import creates its own project; an empty one left behind would make the
+    # next import of the same folder take a hashed name.
+    project = await session.scalar(select(Project).where(Project.id == project_id).with_for_update())
+    if project is not None and await session.scalar(select(Dataset.id).where(Dataset.project_id == project_id).limit(1)) is None:
+        await session.delete(project)
+        await session.commit()
+    return Response(status_code=204)
 
 
 @router.get("/market/source-preview")

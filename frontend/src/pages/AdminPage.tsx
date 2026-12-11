@@ -17,6 +17,7 @@ import {
   getAdminMarketImport,
   startAdminMarketImport,
   updateAdminMarketListing,
+  deleteAdminMarketListing,
   type AdminMarketListing,
   type MarketSource,
   getAdminMarketPreview,
@@ -917,7 +918,6 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   const [fields, setFields] = useState<string[]>([]);
   const [listings, setListings] = useState<AdminMarketListing[]>([]);
   const [labelings, setLabelings] = useState<AdminLabelingCard[]>([]);
-  const [labelingNasError, setLabelingNasError] = useState("");
   const [loading, setLoading] = useState(true);
   const [errors, setErrors] = useState<Record<MarketTab, string>>({ sources: "", dataset: "", labeling: "", open: "" });
   const [actionError, setActionError] = useState("");
@@ -930,13 +930,14 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState("");
   const [saveError, setSaveError] = useState("");
+  const [deleteId, setDeleteId] = useState<number | null>(null);
   const [starting, setStarting] = useState<Set<string>>(new Set());
   const startingRef = useRef(new Set<string>()), savingRef = useRef(false), mounted = useRef(true);
   const returnFocus = useRef<HTMLElement | null>(null), dialogFocus = useRef<HTMLElement | null>(null);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const initial = editor ? marketEdit(editor.kind, editor.listing) : null;
   const dirty = !!editor && !!initial && (["title", "description", "price", "field"] as const).some(key => editor[key] !== initial[key]);
-  const closeSheet = () => { setEditor(null); setPending(null); returnFocus.current?.focus(); };
+  const closeSheet = () => { setEditor(null); setPending(null); setDeleteId(null); returnFocus.current?.focus(); };
   const guard = (next: () => void) => { if (savingRef.current) return; if (dirty) setPending(() => next); else next(); };
   const closeDialog = () => { setDialogName(null); dialogFocus.current?.focus(); };
   useEffect(() => {
@@ -988,10 +989,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
       setFields(dataset.value.fields ?? []);
       setListings(dataset.value.listings);
     }
-    if (labeling.status === "fulfilled") {
-      setLabelings(labeling.value.listings);
-      setLabelingNasError(labeling.value.nas_error ?? "");
-    }
+    if (labeling.status === "fulfilled") setLabelings(labeling.value.listings);
     setErrors({ sources: "",
       dataset: dataset.status === "rejected" ? actionErrorMessage(dataset.reason, "데이터셋 상품을 불러오지 못했습니다.") : "",
       labeling: labeling.status === "rejected" ? actionErrorMessage(labeling.reason, "라벨링 항목을 불러오지 못했습니다.") : "", open: "" });
@@ -1065,6 +1063,16 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
     } catch (error) { if (mounted.current) setSaveError(actionErrorMessage(error, "상품을 저장하지 못했습니다.")); }
     finally { savingRef.current = false; if (mounted.current) setSaving(false); }
   };
+  const remove = async () => {
+    if (!editor || editor.kind !== "dataset" || savingRef.current) return;
+    const id = editor.listing.id;
+    savingRef.current = true; setSaving(true); setSaveError("");
+    try {
+      await deleteAdminMarketListing(id);
+      if (mounted.current) { setListings(current => current.filter(item => item.id !== id)); closeSheet(); setReload(value => value + 1); }
+    } catch (error) { if (mounted.current) { setDeleteId(null); setSaveError(actionErrorMessage(error, "상품을 삭제하지 못했습니다.")); } }
+    finally { savingRef.current = false; if (mounted.current) setSaving(false); }
+  };
   const edit = (key: "title" | "description" | "price" | "field", value: string) => {
     setEditor(current => current ? { ...current, [key]: value } : current); setSaveMessage(""); setSaveError("");
   };
@@ -1089,7 +1097,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   const dialog = sources.find(source => source.name === dialogName);
   const rows: (MarketEntry | NasLabelingSource)[] = tab === "dataset" ? listings : labelings;
   const filtered = rows.filter(item => filter === "all" || item.status === filter);
-  const filters: (typeof filter)[] = tab === "labeling" ? ["all", "unlisted", "draft", "published"] : ["all", "draft", "published"];
+  const filters: (typeof filter)[] = ["all", "draft", "published"];
   // 오픈 데이터셋은 아직 올리는 기능이 없다 — 탭만 있고 늘 비어 있다.
   const lengths = { sources: columns[""]?.sources.length ?? 0, dataset: listings.length, labeling: labelings.length, open: 0 };
   const empty = { dataset: ["아직 데이터셋 상품이 없습니다", "원본 폴더 탭에서 “데이터셋 마켓으로 불러오기”를 누르면 초안 상품이 생깁니다."],
@@ -1107,8 +1115,6 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
           if (next !== null) { event.preventDefault(); guard(() => { closeSheet(); setTab(MARKET_TABS[next].id); setFilter("all"); document.getElementById?.(`amk-tab-${MARKET_TABS[next].id}`)?.focus(); }); }
         }}>{item.title} <span className="admin-market-count">{(item.id === "sources" ? !columns[""] || columns[""].revision !== reload || columns[""].error : loading || errors[item.id]) ? "–" : lengths[item.id]}</span></button>)}</div>
       {actionError ? <div className="banner-danger" role="alert">{actionError}</div> : null}
-      {tab === "labeling" && !loading && !errors.labeling && labelingNasError &&
-        <div className="banner-danger" role="alert">{labelingNasError} <button className="btn btn-ghost btn-sm" type="button" onClick={() => setReload(value => value + 1)}>다시 시도</button></div>}
       <section role="tabpanel" id="amk-panel" aria-labelledby={`amk-tab-${tab}`}>
         {tab === "sources" ? <div className="nas-browser" aria-label="NAS 원본 폴더 탐색기">
           <nav className="nas-breadcrumb" aria-label="NAS 경로">
@@ -1174,7 +1180,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
         : errors[tab] ? <div className="banner-danger" role="alert">{errors[tab]} <button className="btn btn-ghost btn-sm" type="button" onClick={() => setReload(value => value + 1)}>다시 시도</button></div>
         : tab === "open" || lengths[tab] === 0 ? <div className="empty admin-market-empty"><b>{empty[tab][0]}</b><span>{empty[tab][1]}</span></div>
         : <><div className="admin-market-toolbar" role="group" aria-label="상태">{filters.map(value => <button className="chip" type="button" key={value} aria-pressed={filter === value} onClick={() => guard(() => { closeSheet(); setFilter(value); })}>
-          {{all: "전체", unlisted: "미등록", draft: "초안", published: "공개"}[value]} <span className="mono">{value === "all" ? rows.length : rows.filter(item => item.status === value).length}</span></button>)}<p className="hint">{tab === "labeling" ? "미등록 항목을 누르면 NAS 원본 폴더가 열립니다." : "초안은 손님에게 보이지 않습니다. 줄을 눌러 다듬고 공개하세요."}</p></div>
+          {{all: "전체", unlisted: "미등록", draft: "초안", published: "공개"}[value]} <span className="mono">{value === "all" ? rows.length : rows.filter(item => item.status === value).length}</span></button>)}<p className="hint">초안은 손님에게 보이지 않습니다. 줄을 눌러 다듬고 공개하세요.</p></div>
           <table className="table admin-market-table" aria-label={`${tab === "dataset" ? "데이터셋 상품" : "라벨링 항목"} 목록`}>
             <colgroup><col />{[90, 110, ...(tab === "dataset" ? [110] : []), 96, 150, 100].map((width, i) => <col key={i} style={{ width }} />)}</colgroup>
             <thead><tr><th>{tab === "dataset" ? "상품" : "항목"}</th><th>종류</th><th className="num">장수</th>{tab === "dataset" ? <th className="num">가격</th> : null}<th>상태</th><th>출처 폴더</th><th className="num">수정</th></tr></thead>
@@ -1214,11 +1220,15 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
             <p className="market-seller">{editor.listing.seller_name}</p>{editor.kind === "labeling" && editor.description ? <p className="labeling-market-description">{editor.description}</p> : null}</div>
         </article></div></section>
       </div>
-      <footer className="admin-market-sheet-foot" hidden={!!pending}>
+      <footer className="admin-market-sheet-foot" hidden={!!pending || deleteId === editor.listing.id}>
         <p className={saveError ? "error-text" : `hint ${dirty ? "save-pending" : saveMessage ? "save-ok" : ""}`} role={saveError ? "alert" : undefined}>{saveError || (dirty ? "저장하지 않은 변경이 있습니다" : saveMessage || (editor.listing.status === "published" ? "공개 중 — 저장하면 손님 화면에 바로 반영됩니다." : "초안 — 저장해도 손님에게는 보이지 않습니다."))}</p>
+        {editor.kind === "dataset" ? <button className="btn btn-ghost btn-sm" type="button" disabled={saving} onClick={() => setDeleteId(editor.listing.id)}>삭제</button> : null}
         {editor.listing.status === "published" ? <><button className="btn btn-ghost btn-sm" type="button" disabled={saving} onClick={() => void save("draft")}>비공개로 전환</button><button className="btn btn-primary btn-sm" type="button" disabled={saving || !dirty} onClick={() => void save("published")}>저장</button></>
           : <><button className="btn btn-secondary btn-sm" type="button" disabled={saving || !dirty} onClick={() => void save("draft")}>저장</button><button className="btn btn-primary btn-sm" type="button" disabled={saving} onClick={() => void save("published")}>저장하고 공개</button></>}
       </footer>
+      {editor.kind === "dataset" && deleteId === editor.listing.id ? <div className="admin-market-discard" role="alert"><span>이 상품과 불러온 이미지 {marketNumber(editor.listing.image_count)}장을 삭제합니다. NAS 원본 폴더는 그대로예요.</span>
+        <button className="btn btn-ghost btn-sm" type="button" disabled={saving} onClick={() => setDeleteId(null)}>취소</button>
+        <button className="btn btn-danger btn-sm" type="button" disabled={saving} onClick={() => void remove()}>{saving ? "삭제 중…" : "삭제"}</button></div> : null}
       {pending ? <div className="admin-market-discard" role="alert"><span>저장하지 않은 변경이 있습니다.</span><button className="btn btn-ghost btn-sm" type="button" onClick={() => setPending(null)}>계속 편집</button><button className="btn btn-secondary btn-sm" type="button" onClick={() => { setPending(null); pending(); }}>버리고 닫기</button></div> : null}
     </aside> : null}
     {dialog ? <LabelingImportDialog key={dialog.name} source={dialog} fixed={dialog.labeling_label_type ?? labelings.find(item => item.status !== "unlisted" && item.source_folder === dialog.name)?.label_type ?? null} onClose={closeDialog} onConfirm={kind => { closeDialog(); void start(dialog.name, kind); }} /> : null}

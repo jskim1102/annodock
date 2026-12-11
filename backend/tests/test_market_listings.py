@@ -1,8 +1,8 @@
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from app.models import Image, MarketListing
+from app.models import Dataset, Image, MarketListing, Project
 from app.services.market_categories import scan_categories
 from tests.test_market_import import market_admin, picture, label, start_import
 
@@ -104,6 +104,33 @@ async def test_listing_auth_and_blank_title(client, app, market_admin, auth_head
     assert (await client.get("/api/market/listings")).status_code == 200
     assert (await client.get("/api/admin/market/listings")).status_code == 401
     assert (await client.patch(path, json={"price": 9})).status_code == 401
+
+
+async def test_listing_delete_removes_dataset_and_images(client, app, market_admin, auth_headers):
+    row = await catalog(client, app, market_admin)
+    path = f"/api/admin/market/listings/{row['id']}"
+
+    async def images():
+        async with app.state.session_factory() as session:
+            return await session.scalar(select(func.count()).select_from(Image).where(Image.dataset_id == row["dataset_id"]))
+
+    async with app.state.session_factory() as session:
+        project_id = await session.scalar(select(Dataset.project_id).where(Dataset.id == row["dataset_id"]))
+    assert await images() == 8
+    assert (await client.delete(path, headers=auth_headers(2))).status_code == 403
+    assert (await client.delete("/api/admin/market/listings/999999")).status_code == 404
+    assert await images() == 8
+    assert (await client.delete(path)).status_code == 204
+    assert (await client.get("/api/admin/market/listings")).json()["listings"] == []
+    assert await images() == 0
+    async with app.state.session_factory() as session:
+        assert await session.get(Project, project_id) is None
+    assert (await client.delete(path)).status_code == 404
+    # The same folder imports again under its plain name, not a hashed one.
+    await start_import(client, app, "[2]_test-catalog")
+    assert [item["title"] for item in (await client.get("/api/admin/market/listings")).json()["listings"]] == [row["title"]]
+    client.headers.pop("Authorization")
+    assert (await client.delete(path)).status_code == 401
 
 
 async def test_store_catalog_is_admin_only_and_skips_nested_data(client, app, market_admin, auth_headers):
