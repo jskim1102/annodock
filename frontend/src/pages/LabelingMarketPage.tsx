@@ -22,7 +22,7 @@ export function LabelingMarketPage({ Shell = AppShell, loadStudio = getLabelingS
   const query = search.trim();
   const normalizedQuery = query.toLowerCase();
   const datasets = catalog.filter(dataset => (
-    `${dataset.title} ${dataset.description} ${dataset.seller_name} ${kindLabel(dataset)}`.toLowerCase().includes(normalizedQuery)
+    `${dataset.title} ${dataset.description} ${kindLabel(dataset)}`.toLowerCase().includes(normalizedQuery)
   ));
   const summary = query
     ? `‘${query}’ 검색 결과 ${datasets.length}개`
@@ -72,7 +72,6 @@ export function LabelingMarketPage({ Shell = AppShell, loadStudio = getLabelingS
               <p className="market-item-meta">
                 <span>{unlisted ? `NAS ${kindLabel(dataset)} 원본 · 미등록` : `${dataset.image_count.toLocaleString("ko-KR")}장 · ${kindLabel(dataset)}`}</span>
               </p>
-              {dataset.seller_name && <p className="market-seller">{dataset.seller_name}</p>}
               {dataset.description ? <p className="labeling-market-description">{dataset.description}</p> : null}
             </div>
           </article>;

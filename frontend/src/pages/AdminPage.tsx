@@ -21,6 +21,9 @@ import {
   type AdminMarketListing,
   type MarketSource,
   getAdminMarketPreview,
+  getAdminMarketPreviewLabels,
+  type MarketPreviewImage,
+  type MarketPreviewLabels,
   getAdminLabelingPreview,
   getAdminLabelingListings,
   startAdminLabelingImport,
@@ -35,6 +38,7 @@ import { MarketSourceViewer } from "./MarketSourceViewer";
 import { Icon } from "../components/Icon";
 import { appHref, followAppLink } from "../navigation";
 import { cachedAdminAccess, probeAdminAccess } from "../utils/adminAccess";
+import { PreviewLabels } from "../components/PreviewLabels";
 import { formatBytes } from "../utils/formatBytes";
 import { quotaBytesFromGiB, quotaGiBFromBytes } from "../utils/quotaLimit";
 import { WORKSPACE_ROLE_LABELS } from "../store/workspace";
@@ -848,7 +852,8 @@ function MarketLock() {
   // The lock glyph from the approved screen, without extending the shared icon set.
   return <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>;
 }
-function MarketPreview({ kind, id, n = 0, className }: { kind: ListingKind; id: number; n?: number; className?: string }) {
+function MarketPreview({ kind, id, n = 0, className, labels }: { kind: ListingKind; id: number; n?: number; className?: string;
+  labels?: { image: MarketPreviewImage; classes: MarketPreviewLabels["classes"] } }) {
   const [url, setUrl] = useState("");
   useEffect(() => {
     let alive = true, created = "";
@@ -861,6 +866,8 @@ function MarketPreview({ kind, id, n = 0, className }: { kind: ListingKind; id: 
     }).catch(() => { /* A missing thumbnail leaves the same sized placeholder. */ });
     return () => { alive = false; controller.abort(); if (created) URL.revokeObjectURL(created); };
   }, [kind, id, n]);
+  if (url && labels) return <div className={className ? `${className} preview-labeled` : "preview-labeled"} aria-hidden="true">
+    <img src={url} alt="" /><PreviewLabels image={labels.image} classes={labels.classes} /></div>;
   return url ? <img className={className} src={url} alt="" aria-hidden="true" /> : <div className={className} aria-hidden="true" />;
 }
 function MarketProgress({ job }: { job: MarketImportJob }) {
@@ -931,6 +938,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   const [saveMessage, setSaveMessage] = useState("");
   const [saveError, setSaveError] = useState("");
   const [deleteId, setDeleteId] = useState<number | null>(null);
+  const [previewLabels, setPreviewLabels] = useState<{ id: number; labels: MarketPreviewLabels } | null>(null);
   const [starting, setStarting] = useState<Set<string>>(new Set());
   const startingRef = useRef(new Set<string>()), savingRef = useRef(false), mounted = useRef(true);
   const returnFocus = useRef<HTMLElement | null>(null), dialogFocus = useRef<HTMLElement | null>(null);
@@ -940,6 +948,16 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   const closeSheet = () => { setEditor(null); setPending(null); setDeleteId(null); returnFocus.current?.focus(); };
   const guard = (next: () => void) => { if (savingRef.current) return; if (dirty) setPending(() => next); else next(); };
   const closeDialog = () => { setDialogName(null); dialogFocus.current?.focus(); };
+  const labelsFor = editor?.kind === "dataset" ? editor.listing.id : null;
+  useEffect(() => {
+    if (labelsFor === null) return;
+    const controller = new AbortController();
+    void getAdminMarketPreviewLabels(labelsFor, controller.signal).then(result => {
+      if (!controller.signal.aborted) setPreviewLabels({ id: labelsFor, labels: result });
+    }).catch(() => { /* Previews stay visible without labels. */ });
+    return () => controller.abort();
+  }, [labelsFor]);
+  const labels = previewLabels && previewLabels.id === labelsFor ? previewLabels.labels : null;
   useEffect(() => {
     const escape = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape") return;
@@ -1196,7 +1214,8 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
     {editor ? <aside className="admin-market-sheet" aria-labelledby="amk-sheet-title">
       <MarketSheetHead tag={<MarketTag status={editor.listing.status} />} title={editor.listing.title || "제목 없음"} sub={`${editor.kind === "dataset" ? "데이터셋 상품" : "라벨링 항목"} · ${editor.listing.source_folder} · ${marketKind(editor.listing.label_type)} · ${marketNumber(editor.listing.image_count)}장`} onClose={() => guard(closeSheet)} />
       <div className="admin-market-sheet-body"><section className="admin-market-section"><h3>미리보기 사진 {editor.listing.preview_count}장</h3><div className="admin-market-previews">
-        {editor.listing.preview_count ? Array.from({ length: Math.min(6, editor.listing.preview_count) }, (_, n) => <MarketPreview key={`${editor.kind}:${editor.listing.id}:${n}`} kind={editor.kind} id={editor.listing.id} n={n} />) : <div className="admin-market-previews-none">미리볼 그림이 없습니다</div>}
+        {editor.listing.preview_count ? Array.from({ length: Math.min(6, editor.listing.preview_count) }, (_, n) => <MarketPreview key={`${editor.kind}:${editor.listing.id}:${n}`} kind={editor.kind} id={editor.listing.id} n={n}
+          labels={labels?.images[n] && { image: labels.images[n], classes: labels.classes }} />) : <div className="admin-market-previews-none">미리볼 그림이 없습니다</div>}
       </div></section><section className="admin-market-section"><h3>{editor.kind === "dataset" ? "상품 정보" : "항목 정보"}</h3>
         <form className="admin-market-form" noValidate onSubmit={event => { event.preventDefault(); if (dirty) void save(editor.listing.status); }}>
           <div className="field is-wide"><label htmlFor="amk-title">제목</label><input id="amk-title" className="input" maxLength={255} value={editor.title} disabled={saving} onChange={event => edit("title", event.currentTarget.value)} /></div>
@@ -1211,13 +1230,12 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
             </select>
           </div>
             <div className="field"><label htmlFor="amk-price">가격 (원)</label><input className="input mono" id="amk-price" inputMode="numeric" placeholder="공개하려면 필요" value={editor.price} disabled={saving} onChange={event => edit("price", event.currentTarget.value)} /></div></> : null}
-          <div className="field"><span className="field-label">라벨 종류</span><div className="admin-market-locked"><MarketLock />{marketKind(editor.listing.label_type)} · {editor.kind === "dataset" ? "원본 라벨 그대로" : "처음 불러올 때 정해짐"}</div></div>
-          <div className="field is-wide"><label htmlFor="amk-description">설명</label><textarea className="input" id="amk-description" maxLength={20000} placeholder="손님이 카드 아래에서 읽는 소개 글" value={editor.description} disabled={saving} onChange={event => edit("description", event.currentTarget.value)} /></div>
+          {editor.kind === "labeling" ? <div className="field is-wide"><label htmlFor="amk-description">설명</label><textarea className="input" id="amk-description" maxLength={20000} placeholder="손님이 카드 아래에서 읽는 소개 글" value={editor.description} disabled={saving} onChange={event => edit("description", event.currentTarget.value)} /></div> : null}
         </form></section>
         <section className="admin-market-section"><h3>손님에게 이렇게 보입니다 · {editor.kind === "dataset" ? "데이터셋 마켓" : "라벨링 스튜디오"}</h3><div className="admin-market-customer"><article className="card market-item">
           {editor.listing.preview_count ? <MarketPreview kind={editor.kind} id={editor.listing.id} className="market-thumb" /> : <div className="market-thumb" aria-hidden="true" />}
           <div className="market-item-body"><h3>{editor.title || "제목 없음"}</h3><p className="market-item-meta"><span>{marketNumber(editor.listing.image_count)}장 · {marketKind(editor.listing.label_type)}</span>{editor.kind === "dataset" ? <b className="mono">{marketPrice(editor.price.trim() === "" ? null : Number(editor.price))}</b> : null}</p>
-            <p className="market-seller">{editor.listing.seller_name}</p>{editor.kind === "labeling" && editor.description ? <p className="labeling-market-description">{editor.description}</p> : null}</div>
+            {editor.kind === "labeling" && editor.description ? <p className="labeling-market-description">{editor.description}</p> : null}</div>
         </article></div></section>
       </div>
       <footer className="admin-market-sheet-foot" hidden={!!pending || deleteId === editor.listing.id}>

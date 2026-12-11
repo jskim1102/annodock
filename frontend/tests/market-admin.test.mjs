@@ -142,7 +142,7 @@ async function harness(t, options = {}) {
       else if (dependency.endsWith("/Icon")) dependencyUrl = moduleUrl("export const Icon=()=>null;");
       else {
         assert.ok(dependency.startsWith("."), `unmapped dependency ${dependency}`);
-        dependencyUrl = await compile(new URL(`${dependency}.ts`, file));
+        dependencyUrl = await compile(new URL(`${dependency}.ts`, file)).catch(() => compile(new URL(`${dependency}.tsx`, file)));
       }
       javascript = javascript.replace(statement, statement.replace(`"${dependency}"`, `"${dependencyUrl}"`));
     }
@@ -351,9 +351,27 @@ test('source failure still permits listing edits',async t=>{
 test('failed import shows its detail on the selected folder',async t=>{const h=await market(t,{getAdminMarketSources:()=>({sources:[{...source,last_import:{...source.last_import,state:'failed',error:'가져오기 실패'}}]})});selectSource(h);assert.match(h.text(),/가져오기 실패/);});
 test('status filters count all rows and can show an empty filtered state',async t=>{const h=await market(t);tab(h,'데이터셋 마켓');h.button('공개 0').props.onClick();h.render();assert.match(h.text(),/이 상태의 상품이 없습니다/);h.button('전체 1').props.onClick();assert.ok(row(h,listing.title));});
 test('admin draft previews fetch all six positions from the admin API',async t=>{const h=await market(t);open(h);await h.flush();const calls=h.context.calls.filter(c=>c[0]==='getAdminMarketPreview');assert.deepEqual([...new Set(calls.map(c=>c[2]))].sort(),[0,1,2,3,4,5]);assert.equal(h.context.calls.some(c=>c[0]==='getMarketPreview'),false);});
+test('dataset preview photos draw boxes and polygons over the photo; labeling previews draw none',async t=>{
+ const labels={classes:[{id:0,name:'fire',color:'#EF4444'}],images:[
+  {width:640,height:512,shapes:[{class_id:0,cx:.5,cy:.5,w:.2,h:.4,points:null}]},
+  {width:640,height:512,shapes:[{class_id:1,cx:.2,cy:.2,w:.2,h:.2,points:[.1,.1,.3,.1,.2,.3]}]}]};
+ const asked=[];const h=await market(t,{getAdminMarketPreviewLabels:id=>{asked.push(id);return labels;}});open(h);await h.flush();
+ const near=(a,b)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<1e-6);
+ const svgs=elements(h.render()).filter(n=>n.type==='svg'&&n.props.className==='preview-labels');
+ assert.equal(svgs.length,2);assert.equal(svgs[0].props.viewBox,'0 0 640 512');assert.equal(svgs[0].props.preserveAspectRatio,'xMidYMid slice');
+ const rect=elements(svgs[0]).find(n=>n.type==='rect'&&n.props.stroke==='#EF4444');assert.ok(near([rect.props.x,rect.props.y,rect.props.width,rect.props.height],[256,153.6,128,204.8]));
+ assert.equal(rect.props.fill,'#EF4444');assert.ok(rect.props.fillOpacity>0&&rect.props.fillOpacity<1);assert.ok(rect.props.strokeWidth>=3);
+ assert.equal(elements(svgs[0]).filter(n=>n.type==='rect').length,2,'a dark halo sits under each colored box');
+ const polygon=elements(svgs[1]).find(n=>n.type==='polygon'&&n.props.stroke==='#f59e0b');assert.ok(near(polygon.props.points.split(/[ ,]/).map(Number),[64,51.2,192,51.2,128,153.6]));
+ assert.equal(polygon.props.fill,'#f59e0b');assert.ok(polygon.props.fillOpacity>0&&polygon.props.fillOpacity<1);
+ assert.deepEqual(asked,[listing.id]);
+ h.button('닫기').props.onClick();h.render();open(h,'labeling');await h.flush();
+ assert.equal(elements(h.render()).some(n=>n.type==='svg'&&n.props.className==='preview-labels'),false);assert.deepEqual(asked,[listing.id]);
+});
 test('dataset edits update the customer preview, save and publish then unpublish as draft',async t=>{
  const calls=[];const h=await market(t,{updateAdminMarketListing:(id,body)=>{calls.push(body);return {...listing,...body,updated_at:String(calls.length)};}});open(h);
- assert.ok(h.button('저장').props.disabled);input(h,'amk-title','수정 제목');input(h,'amk-price','890000');input(h,'amk-description','설명');
+ assert.ok(h.button('저장').props.disabled);input(h,'amk-title','수정 제목');input(h,'amk-price','890000');
+ assert.equal(h.find(n=>n.props?.id==='amk-description'),undefined);assert.doesNotMatch(textOf(sheet(h)),/라벨 종류|원본 라벨 그대로/);
  assert.match(textOf(h.find(n=>n.props?.className==='admin-market-customer')),/수정 제목.*89만 원/);
  h.button('저장하고 공개').props.onClick();await h.flush();assert.equal(calls[0].status,'published');assert.equal(calls[0].price,890000);assert.match(h.text(),/공개했습니다/);
  h.button('비공개로 전환').props.onClick();await h.flush();assert.equal(calls[1].status,'draft');assert.ok(sheet(h));

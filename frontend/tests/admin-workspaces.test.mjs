@@ -138,7 +138,7 @@ async function harness(t, options = {}) {
       else if (dependency.endsWith("/Icon")) dependencyUrl = moduleUrl("export const Icon=()=>null;");
       else {
         assert.ok(dependency.startsWith("."), `unmapped dependency ${dependency}`);
-        dependencyUrl = await compile(new URL(`${dependency}.ts`, file));
+        dependencyUrl = await compile(new URL(`${dependency}.ts`, file)).catch(() => compile(new URL(`${dependency}.tsx`, file)));
       }
       javascript = javascript.replace(statement, statement.replace(`"${dependency}"`, `"${dependencyUrl}"`));
     }

@@ -27,7 +27,9 @@ from app.deps import (
 )
 from app.models import (
     AdminUser,
+    Annotation,
     Image,
+    ProjectClass,
     LabelingImport,
     LabelingListing,
     MarketImportJob,
@@ -516,6 +518,29 @@ async def _admin_listing_preview(model, listing_id, n, request, session):
 async def admin_market_preview(listing_id: int, n: int, request: Request, _admin: MarketAdminDep,
                                session: Annotated[AsyncSession, Depends(get_session)]):
     return await _admin_listing_preview(MarketListing, listing_id, n, request, session)
+
+
+@router.get("/market/listings/{listing_id}/preview-labels")
+async def admin_market_preview_labels(listing_id: int, _admin: MarketAdminDep,
+                                     session: Annotated[AsyncSession, Depends(get_session)]):
+    # Labels for the six preview photos, in the same Image.id order as preview/{n}.
+    if not 0 < listing_id <= 2**31 - 1:
+        raise HTTPException(404, "상품을 찾을 수 없습니다.")
+    dataset = await session.scalar(select(Dataset).join(MarketListing, MarketListing.dataset_id == Dataset.id)
+        .where(MarketListing.id == listing_id))
+    if dataset is None:
+        raise HTTPException(404, "상품을 찾을 수 없습니다.")
+    images = (await session.execute(select(Image.id, Image.width, Image.height)
+        .where(Image.dataset_id == dataset.id).order_by(Image.id).limit(6))).all()
+    shapes: dict[int, list[dict]] = {image.id: [] for image in images}
+    for row in await session.scalars(select(Annotation).where(Annotation.image_id.in_(list(shapes)))
+                                     .order_by(Annotation.image_id, Annotation.id)):
+        shapes[row.image_id].append({"class_id": row.class_id, "cx": row.cx, "cy": row.cy, "w": row.w, "h": row.h,
+                                     "points": row.points})
+    classes = (await session.execute(select(ProjectClass.class_id, ProjectClass.name, ProjectClass.color)
+        .where(ProjectClass.project_id == dataset.project_id).order_by(ProjectClass.class_id))).all()
+    return {"classes": [{"id": item.class_id, "name": item.name, "color": item.color} for item in classes],
+            "images": [{"width": image.width, "height": image.height, "shapes": shapes[image.id]} for image in images]}
 
 
 @router.get("/labeling-market/listings/{listing_id}/preview/{n}")

@@ -106,6 +106,25 @@ async def test_listing_auth_and_blank_title(client, app, market_admin, auth_head
     assert (await client.patch(path, json={"price": 9})).status_code == 401
 
 
+async def test_preview_labels_follow_preview_order_with_class_colors(client, app, market_admin, auth_headers):
+    row = await catalog(client, app, market_admin)
+    path = f"/api/admin/market/listings/{row['id']}/preview-labels"
+    response = await client.get(path)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [(item["id"], item["name"]) for item in body["classes"]] == [(0, "fire")]
+    assert body["classes"][0]["color"].startswith("#")
+    assert len(body["images"]) == 6
+    async with app.state.session_factory() as session:
+        first = await session.scalar(select(Image).where(Image.dataset_id == row["dataset_id"]).order_by(Image.id).limit(1))
+    assert (body["images"][0]["width"], body["images"][0]["height"]) == (first.width, first.height)
+    shape = body["images"][0]["shapes"][0]
+    assert (shape["class_id"], shape["points"]) == (0, None)
+    assert [round(shape[key], 3) for key in ("cx", "cy", "w", "h")] == [0.5, 0.5, 0.4, 0.4]
+    assert (await client.get(path, headers=auth_headers(2))).status_code == 403
+    assert (await client.get("/api/admin/market/listings/999999/preview-labels")).status_code == 404
+
+
 async def test_listing_delete_removes_dataset_and_images(client, app, market_admin, auth_headers):
     row = await catalog(client, app, market_admin)
     path = f"/api/admin/market/listings/{row['id']}"
