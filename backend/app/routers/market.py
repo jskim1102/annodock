@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
-from app.models import Dataset, DatasetClass, Image, MarketListing
+from app.models import Annotation, Dataset, DatasetClass, Image, MarketListing, ProjectClass
 from app.services.market_categories import MarketCategories, market_categories
 from app.services.storage import StorageBoundaryError, contained_storage_path
 
@@ -82,3 +82,29 @@ async def market_preview(listing_id: int, n: int, request: Request, session: Ses
     if not stored.is_file():
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     return FileResponse(stored, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
+async def preview_labels(session: AsyncSession, dataset: Dataset) -> dict:
+    """Labels for the six preview photos, in the same Image.id order as preview/{n}."""
+    images = (await session.execute(select(Image.id, Image.width, Image.height)
+        .where(Image.dataset_id == dataset.id).order_by(Image.id).limit(6))).all()
+    shapes: dict[int, list[dict]] = {image.id: [] for image in images}
+    for row in await session.scalars(select(Annotation).where(Annotation.image_id.in_(list(shapes)))
+                                     .order_by(Annotation.image_id, Annotation.id)):
+        shapes[row.image_id].append({"class_id": row.class_id, "cx": row.cx, "cy": row.cy, "w": row.w, "h": row.h,
+                                     "points": row.points})
+    classes = (await session.execute(select(ProjectClass.class_id, ProjectClass.name, ProjectClass.color)
+        .where(ProjectClass.project_id == dataset.project_id).order_by(ProjectClass.class_id))).all()
+    return {"classes": [{"id": item.class_id, "name": item.name, "color": item.color} for item in classes],
+            "images": [{"width": image.width, "height": image.height, "shapes": shapes[image.id]} for image in images]}
+
+
+@router.get("/listings/{listing_id}/preview-labels")
+async def market_preview_labels(listing_id: int, session: Session):
+    if not 0 < listing_id <= 2**31 - 1:
+        raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
+    dataset = await session.scalar(select(Dataset).join(MarketListing, MarketListing.dataset_id == Dataset.id)
+        .where(MarketListing.id == listing_id, MarketListing.status == "published", Dataset.is_placeholder.is_(False)))
+    if dataset is None:
+        raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
+    return await preview_labels(session, dataset)

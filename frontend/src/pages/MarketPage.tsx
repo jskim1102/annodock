@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { getMarketListings, getMarketPreview, getStoreCatalog, type MarketCard, type MarketCatalog } from "../api/client";
 
 import { AppShell } from "../components/AppShell";
 import { Icon } from "../components/Icon";
+import { MarketPreviewDialog, type MarketPreviewTarget } from "../components/MarketPreviewDialog";
 import { useMarketCatalog } from "../utils/useMarketCatalog";
 
 function fieldLabel(field: string) {
@@ -25,6 +26,9 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
   );
   const [field, setField] = useState("전체");
   const [search, setSearch] = useState("");
+  const [opened, setOpened] = useState<MarketPreviewTarget | null>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  const closePreview = () => { setOpened(null); opener.current?.focus(); };
   const query = search.trim();
   const normalizedQuery = query.toLowerCase();
   const datasets = catalog.filter(dataset => (
@@ -69,7 +73,22 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
         {phase === "ready" ? datasets.map(dataset => {
           const preview = dataset.thumbnail ?? previews[dataset.id];
           const published = (dataset.status ?? "published") === "published";
-          return <article className="card market-item" key={dataset.id}>
+          // Only registered listings open a preview; an admin's unregistered NAS folders stay plain cards.
+          const id = typeof dataset.id === "number" && dataset.status !== "unlisted" ? dataset.id : null;
+          const open = (element: HTMLElement) => {
+            if (id === null) return;
+            opener.current = element;
+            setOpened({ id, title: dataset.title, published, count: Math.min(6, dataset.preview_count),
+              meta: `${(dataset.image_count ?? 0).toLocaleString("ko-KR")}장 · ${dataset.label_type} · ${priceLabel(dataset.price)}` });
+          };
+          const openKey = (event: ReactKeyboardEvent<HTMLElement>) => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            event.preventDefault(); open(event.currentTarget);
+          };
+          const clickable = id !== null;
+          return <article className={clickable ? "card market-item is-clickable" : "card market-item"} key={dataset.id}
+            role={clickable ? "button" : undefined} tabIndex={clickable ? 0 : undefined} aria-haspopup={clickable ? "dialog" : undefined}
+            onClick={clickable ? event => open(event.currentTarget) : undefined} onKeyDown={clickable ? openKey : undefined}>
             {published && <span className="market-published" role="img" aria-label="사용자에게 공개됨" title="사용자에게 공개됨">
               <Icon name="check" size={16} />
             </span>}
@@ -94,6 +113,7 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
         }) : null}
       </div>
       <div className="empty market-empty" hidden={phase !== "ready" || datasets.length > 0}>{catalog.length === 0 ? "아직 등록된 데이터셋이 없습니다" : "검색 결과가 없어요"}</div>
+      {opened ? <MarketPreviewDialog target={opened} onClose={closePreview} /> : null}
     </Shell>
   );
 }

@@ -27,9 +27,7 @@ from app.deps import (
 )
 from app.models import (
     AdminUser,
-    Annotation,
     Image,
-    ProjectClass,
     LabelingImport,
     LabelingListing,
     MarketImportJob,
@@ -76,7 +74,7 @@ from app.services.market_import import (
 )
 from app.services.market_preview import open_preview, preview_item
 from app.services.market_store import store_cards
-from app.routers.market import Categories, ListingUpdate, listing_rows
+from app.routers.market import Categories, ListingUpdate, listing_rows, preview_labels
 from app.routers.labeling_market import LabelingListingUpdate, labeling_listing_rows
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -530,17 +528,7 @@ async def admin_market_preview_labels(listing_id: int, _admin: MarketAdminDep,
         .where(MarketListing.id == listing_id))
     if dataset is None:
         raise HTTPException(404, "상품을 찾을 수 없습니다.")
-    images = (await session.execute(select(Image.id, Image.width, Image.height)
-        .where(Image.dataset_id == dataset.id).order_by(Image.id).limit(6))).all()
-    shapes: dict[int, list[dict]] = {image.id: [] for image in images}
-    for row in await session.scalars(select(Annotation).where(Annotation.image_id.in_(list(shapes)))
-                                     .order_by(Annotation.image_id, Annotation.id)):
-        shapes[row.image_id].append({"class_id": row.class_id, "cx": row.cx, "cy": row.cy, "w": row.w, "h": row.h,
-                                     "points": row.points})
-    classes = (await session.execute(select(ProjectClass.class_id, ProjectClass.name, ProjectClass.color)
-        .where(ProjectClass.project_id == dataset.project_id).order_by(ProjectClass.class_id))).all()
-    return {"classes": [{"id": item.class_id, "name": item.name, "color": item.color} for item in classes],
-            "images": [{"width": image.width, "height": image.height, "shapes": shapes[image.id]} for image in images]}
+    return await preview_labels(session, dataset)
 
 
 @router.get("/labeling-market/listings/{listing_id}/preview/{n}")

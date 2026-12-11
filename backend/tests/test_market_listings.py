@@ -124,6 +124,16 @@ async def test_preview_labels_follow_preview_order_with_class_colors(client, app
     assert (await client.get(path, headers=auth_headers(2))).status_code == 403
     assert (await client.get("/api/admin/market/listings/999999/preview-labels")).status_code == 404
 
+    # Customers see the same labels, but only once the listing is published.
+    public = f"/api/market/listings/{row['id']}/preview-labels"
+    assert (await client.get(public)).status_code == 404
+    published = await client.patch(f"/api/admin/market/listings/{row['id']}", json={"price": 9, "status": "published"})
+    assert published.status_code == 200, published.text
+    client.headers.pop("Authorization")
+    response = await client.get(public)
+    assert response.status_code == 200, response.text
+    assert response.json() == body
+
 
 async def test_listing_delete_removes_dataset_and_images(client, app, market_admin, auth_headers):
     row = await catalog(client, app, market_admin)
