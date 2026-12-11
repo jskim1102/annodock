@@ -359,8 +359,11 @@ test('dataset preview photos draw boxes and polygons over the photo; labeling pr
  const near=(a,b)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<1e-6);
  const svgs=elements(h.render()).filter(n=>n.type==='svg'&&n.props.className==='preview-labels');
  assert.equal(svgs.length,2);assert.equal(svgs[0].props.viewBox,'0 0 640 512');assert.equal(svgs[0].props.preserveAspectRatio,'xMidYMid slice');
- const rect=elements(svgs[0]).find(n=>n.type==='rect');assert.ok(near([rect.props.x,rect.props.y,rect.props.width,rect.props.height],[256,153.6,128,204.8]));assert.equal(rect.props.stroke,'#EF4444');
- const polygon=elements(svgs[1]).find(n=>n.type==='polygon');assert.ok(near(polygon.props.points.split(/[ ,]/).map(Number),[64,51.2,192,51.2,128,153.6]));assert.equal(polygon.props.stroke,'#f59e0b');
+ const rect=elements(svgs[0]).find(n=>n.type==='rect'&&n.props.stroke==='#EF4444');assert.ok(near([rect.props.x,rect.props.y,rect.props.width,rect.props.height],[256,153.6,128,204.8]));
+ assert.equal(rect.props.fill,'#EF4444');assert.ok(rect.props.fillOpacity>0&&rect.props.fillOpacity<1);assert.ok(rect.props.strokeWidth>=3);
+ assert.equal(elements(svgs[0]).filter(n=>n.type==='rect').length,2,'a dark halo sits under each colored box');
+ const polygon=elements(svgs[1]).find(n=>n.type==='polygon'&&n.props.stroke==='#f59e0b');assert.ok(near(polygon.props.points.split(/[ ,]/).map(Number),[64,51.2,192,51.2,128,153.6]));
+ assert.equal(polygon.props.fill,'#f59e0b');assert.ok(polygon.props.fillOpacity>0&&polygon.props.fillOpacity<1);
  assert.deepEqual(asked,[listing.id]);
  h.button('닫기').props.onClick();h.render();open(h,'labeling');await h.flush();
  assert.equal(elements(h.render()).some(n=>n.type==='svg'&&n.props.className==='preview-labels'),false);assert.deepEqual(asked,[listing.id]);
