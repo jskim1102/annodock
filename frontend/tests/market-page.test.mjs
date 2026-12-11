@@ -183,9 +183,9 @@ test("a NAS failure keeps public cards available and offers a retry", async t =>
 
 for (const [query, expected] of [
   ["지게차", [titles[1]]], ["FLAME", [titles[0]]], ["PaLlEt", [titles[1], titles[7]]],
-  ["[1]_산업·안전", [titles[0], titles[6]]], ["AnnoDock", titles],
+  ["[1]_산업·안전", [titles[0], titles[6]]], ["AnnoDock", []],
 ]) {
-  test(`search immediately matches title, class, field or team: ${query}`, async t => {
+  test(`search immediately matches title, class or field, not the hidden seller: ${query}`, async t => {
     const h = await harness(t);
     h.search(query);
     assert.deepEqual(h.titles(), expected);
@@ -226,7 +226,7 @@ test("empty intersections retain the empty grid and recover when the search is c
   assert.ok(!empty() || empty().props.hidden);
 });
 
-test("cards stay noninteractive and show seller without class listings", async t => {
+test("cards stay noninteractive without seller or class listings", async t => {
   const h = await harness(t);
   for (const card of h.cards()) {
     assert.equal(card.props.onClick, undefined);
@@ -234,7 +234,7 @@ test("cards stay noninteractive and show seller without class listings", async t
     assert.equal(elements(card, node => ["a", "button"].includes(node.type) || node.props?.onClick).length, 0);
   }
   assert.doesNotMatch(textOf(h.render()), /flame|forklift|truck_bed/);
-  assert.match(textOf(h.render()), /AnnoDock/);
+  assert.doesNotMatch(textOf(h.render()), /AnnoDock/);
 });
 
 test("search, filter group and grid expose their accessible names", async t => {

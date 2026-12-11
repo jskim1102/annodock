@@ -1042,6 +1042,13 @@ export function getAdminMarketListings(): Promise<{ fields: string[]; listings: 
 export function getAdminMarketPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/admin/market/listings/${id}/preview/${n}`, { workspaceId: null, signal });
 }
+/** Normalized (0–1) label geometry; points is a flat x,y list for polygons. */
+export type MarketPreviewShape = { class_id: number; cx: number; cy: number; w: number; h: number; points: number[] | null };
+export type MarketPreviewImage = { width: number; height: number; shapes: MarketPreviewShape[] };
+export type MarketPreviewLabels = { classes: { id: number; name: string; color: string }[]; images: MarketPreviewImage[] };
+export function getAdminMarketPreviewLabels(id: number, signal?: AbortSignal): Promise<MarketPreviewLabels> {
+  return requestJson(`/api/admin/market/listings/${id}/preview-labels`, { workspaceId: null, signal });
+}
 export function getAdminLabelingPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/admin/labeling-market/listings/${id}/preview/${n}`, { workspaceId: null, signal });
 }

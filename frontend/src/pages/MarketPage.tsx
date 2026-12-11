@@ -29,7 +29,7 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
   const normalizedQuery = query.toLowerCase();
   const datasets = catalog.filter(dataset => (
     (field === "전체" || dataset.field === field)
-    && `${dataset.title} ${dataset.class_names.join(" ")} ${dataset.field} ${dataset.seller_name}`.toLowerCase().includes(normalizedQuery)
+    && `${dataset.title} ${dataset.class_names.join(" ")} ${dataset.field}`.toLowerCase().includes(normalizedQuery)
   ));
   const summary = query
     ? `‘${query}’ 검색 결과 ${datasets.length}개`
@@ -89,7 +89,6 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
                 <span>{dataset.image_count == null ? "NAS 원본" : `${dataset.image_count.toLocaleString("ko-KR")}장`}{dataset.label_type && ` · ${dataset.label_type}`}</span>
                 <b className="mono">{dataset.status === "unlisted" ? "미등록" : priceLabel(dataset.price)}</b>
               </p>
-              {dataset.seller_name && <p className="market-seller">{dataset.seller_name}</p>}
             </div>
           </article>;
         }) : null}

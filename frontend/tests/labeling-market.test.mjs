@@ -122,7 +122,8 @@ test("labeling cards show Korean type, counts, description and authenticated pre
   assert.equal(h.cards().length, 9);
   assert.match(textOf(h.cards()[0]), /2,400장 · 다각형/);
   assert.match(textOf(h.cards()[1]), /5,840장 · 박스/);
-  assert.match(textOf(h.cards()[0]), /AnnoDock.*라벨링할 원본 그림/);
+  assert.match(textOf(h.cards()[0]), /라벨링할 원본 그림/);
+  assert.doesNotMatch(textOf(h.render()), /AnnoDock/);
   assert.equal(h.find(n => n.type === "button" || n.props?.className === "chip").length, 0);
   assert.equal(h.find(n => n.type === "b").length, 0);
   assert.match(h.find(n => n.type === "img")[0].props.src, /^blob:/);
