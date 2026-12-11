@@ -1,6 +1,6 @@
 import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
-import { getMarketListings, getMarketPreview, getStoreCatalog, type MarketCard, type MarketCatalog } from "../api/client";
+import { getMarketCover, getMarketListings, getMarketPreview, getStoreCatalog, type MarketCard, type MarketCatalog } from "../api/client";
 
 import { AppShell } from "../components/AppShell";
 import { Icon } from "../components/Icon";
@@ -17,12 +17,17 @@ function priceLabel(price: number | null) {
   return `${price.toLocaleString("ko-KR")}원`;
 }
 
+// A card shows its own cover when an admin placed one, otherwise its first photo.
+function readCardImage(id: number, n: number, signal: AbortSignal, card: MarketCard) {
+  return card.has_cover ? getMarketCover(id, signal) : getMarketPreview(id, n, signal);
+}
+
 export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
   Shell?: typeof AppShell;
   loadStore?: ((signal: AbortSignal) => Promise<MarketCatalog | null>) | null;
 } = {}) {
   const { catalog, fields, previews, phase, error, retry } = useMarketCatalog<MarketCard>(
-    getMarketListings, loadStore, getMarketPreview, "데이터셋",
+    getMarketListings, loadStore, readCardImage, "데이터셋",
   );
   const [field, setField] = useState("전체");
   const [search, setSearch] = useState("");

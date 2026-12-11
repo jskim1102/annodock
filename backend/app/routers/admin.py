@@ -565,7 +565,7 @@ async def admin_market_listings(_admin: MarketAdminDep, categories: Categories,
 async def admin_store_catalog(request: Request, response: Response, _admin: MarketAdminDep, categories: Categories,
                              session: Annotated[AsyncSession, Depends(get_session)]):
     response.headers["Cache-Control"] = "private, no-store"
-    rows = await listing_rows(session, categories, admin=True)
+    rows = await listing_rows(session, categories, admin=True, storage_dir=request.app.state.settings.storage_dir)
     cards = await asyncio.to_thread(store_cards, request.app.state.settings, rows)
     return {"fields": categories.fields, "listings": cards}
 

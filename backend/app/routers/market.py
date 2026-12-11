@@ -1,4 +1,5 @@
 """Public catalog with a strictly bounded thumbnail-only preview."""
+from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -31,7 +32,13 @@ class ListingUpdate(BaseModel):
         return value.strip()
 
 
-async def listing_rows(session: AsyncSession, categories: MarketCategories, *, admin=False, listing_id=None):
+def cover_path(storage_dir: Path, listing_id: int) -> Path:
+    """A published listing's card image (16:7), placed by an admin; the card falls back to preview 0 without one."""
+    return Path(storage_dir) / "market_covers" / f"{listing_id}.jpg"
+
+
+async def listing_rows(session: AsyncSession, categories: MarketCategories, *, admin=False, listing_id=None,
+                       storage_dir: Path | None = None):
     query = select(MarketListing).join(Dataset).where(Dataset.is_placeholder.is_(False)).order_by(MarketListing.id.desc())
     if not admin:
         query = query.where(MarketListing.status == "published")
@@ -54,6 +61,8 @@ async def listing_rows(session: AsyncSession, categories: MarketCategories, *, a
                    "label_type": row.label_type, "seller_name": row.seller_name,
                    "description": row.description, "image_count": count,
                    "class_names": classes.get(row.dataset_id, []), "preview_count": min(6, count)}
+        if storage_dir is not None:
+            payload["has_cover"] = row.status == "published" and cover_path(storage_dir, row.id).is_file()
         if admin:
             payload.update(field_from_source=source_field is not None, dataset_id=row.dataset_id, source_folder=row.source_folder, status=row.status,
                            updated_at=row.updated_at.isoformat())
@@ -62,8 +71,9 @@ async def listing_rows(session: AsyncSession, categories: MarketCategories, *, a
 
 
 @router.get("/listings")
-async def market_listings(session: Session, categories: Categories):
-    return {"fields": categories.fields, "listings": await listing_rows(session, categories)}
+async def market_listings(request: Request, session: Session, categories: Categories):
+    rows = await listing_rows(session, categories, storage_dir=request.app.state.settings.storage_dir)
+    return {"fields": categories.fields, "listings": rows}
 
 
 @router.get("/listings/{listing_id}/preview/{n}")
@@ -168,6 +178,15 @@ async def _published_dataset(session: AsyncSession, listing_id: int) -> Dataset:
 @router.get("/listings/{listing_id}/browse")
 async def market_browse(listing_id: int, session: Session, folder: Folder = None):
     return await browse_page(session, await _published_dataset(session, listing_id), folder)
+
+
+@router.get("/listings/{listing_id}/cover")
+async def market_cover(listing_id: int, request: Request, session: Session):
+    await _published_dataset(session, listing_id)
+    path = cover_path(request.app.state.settings.storage_dir, listing_id)
+    if not path.is_file():
+        raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
+    return FileResponse(path, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.get("/listings/{listing_id}/images/{image_id}")

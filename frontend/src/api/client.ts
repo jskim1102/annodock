@@ -902,6 +902,8 @@ export interface MarketListing {
   image_count: number;
   class_names: string[];
   preview_count: number;
+  /** A published listing has its own card image (16:7) when an admin placed one. */
+  has_cover?: boolean;
 }
 export type MarketCard = Omit<MarketListing, "id" | "label_type" | "image_count"> & {
   id: number | string;
@@ -1006,6 +1008,9 @@ export function getLabelingStudioCatalog(signal?: AbortSignal): Promise<AdminLab
 }
 export function getMarketPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/market/listings/${id}/preview/${n}`, { workspaceId: null, signal });
+}
+export function getMarketCover(id: number, signal?: AbortSignal): Promise<Blob> {
+  return downloadResponse(`/api/market/listings/${id}/cover`, { workspaceId: null, signal });
 }
 /** A listing's folder tabs and the first twelve labeled photos of one folder (the preview never pages further). */
 export type MarketBrowsePage = {

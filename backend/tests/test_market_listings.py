@@ -175,6 +175,27 @@ async def test_browse_shows_the_first_twelve_of_each_source_folder(client, app, 
     assert (await client.get(f"{public}/preview-labels")).status_code == 401
 
 
+async def test_cover_is_served_for_published_listings_only(client, app, market_admin):
+    row = await catalog(client, app, market_admin)
+    cover = app.state.settings.storage_dir / "market_covers" / f"{row['id']}.jpg"
+    cover.parent.mkdir(parents=True, exist_ok=True)
+    cover.write_bytes(b"cover-bytes")
+    path = f"/api/market/listings/{row['id']}/cover"
+    assert (await client.get(path)).status_code == 404  # still a draft
+    published = await client.patch(f"/api/admin/market/listings/{row['id']}", json={"price": 9, "status": "published"})
+    assert published.status_code == 200, published.text
+    store = (await client.get("/api/admin/market/store-catalog")).json()["listings"]
+    assert [item["has_cover"] for item in store if item.get("id") == row["id"]] == [True]
+    client.headers.pop("Authorization")
+    listings = (await client.get("/api/market/listings")).json()["listings"]
+    assert [(item["id"], item["has_cover"]) for item in listings] == [(row["id"], True)]
+    response = await client.get(path)
+    assert (response.status_code, response.content) == (200, b"cover-bytes")
+    cover.unlink()
+    assert (await client.get(path)).status_code == 404
+    assert [item["has_cover"] for item in (await client.get("/api/market/listings")).json()["listings"]] == [False]
+
+
 async def test_listing_delete_removes_dataset_and_images(client, app, market_admin, auth_headers):
     row = await catalog(client, app, market_admin)
     path = f"/api/admin/market/listings/{row['id']}"

@@ -6,7 +6,7 @@ interface PreviewCard { id: string | number; preview_count: number; status?: "dr
 export function useMarketCatalog<T extends PreviewCard>(
   readPublic: (signal: AbortSignal) => Promise<Catalog<T>>,
   readAdmin: ((signal: AbortSignal) => Promise<Catalog<T> | null>) | null,
-  readPreview: (id: number, n: number, signal: AbortSignal) => Promise<Blob>,
+  readPreview: (id: number, n: number, signal: AbortSignal, item: T) => Promise<Blob>,
   noun: string,
 ) {
   const [result, setResult] = useState<Catalog<T>>({ listings: [] });
@@ -38,7 +38,7 @@ export function useMarketCatalog<T extends PreviewCard>(
       setPhase("ready");
       for (const item of catalog.listings) {
         if (!item.preview_count || typeof item.id !== "number" || (item.status && item.status !== "published")) continue;
-        void readPreview(item.id, 0, signal).then(blob => {
+        void readPreview(item.id, 0, signal, item).then(blob => {
           if (signal.aborted) return;
           const url = URL.createObjectURL(blob);
           urls.push(url);
