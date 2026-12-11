@@ -112,15 +112,20 @@ async def preview_labels(session: AsyncSession, dataset: Dataset) -> dict:
             "images": [{"width": image.width, "height": image.height, "shapes": shapes[image.id]} for image in images]}
 
 
-BROWSE_PAGE = 12
+PREVIEW_PER_FOLDER = 12
 # The top folder an image was imported from ("[4]_밀림/x.jpg" → "[4]_밀림"); "" for files at the root.
 _FOLDER = case((Image.rel_path.contains("/"), func.split_part(Image.rel_path, "/", 1)), else_="")
 Folder = Annotated[str | None, Query(max_length=1024)]
-Offset = Annotated[int, Query(ge=0, le=2**31 - 1)]
 
 
-async def browse_page(session: AsyncSession, dataset: Dataset, folder: str | None, offset: int) -> dict:
-    """One page of a listing's images, grouped by the source folder they were imported from."""
+def _folder_preview(dataset: Dataset, folder: str):
+    """The preview set of one folder: its first PREVIEW_PER_FOLDER images by source path."""
+    return (select(Image.id, Image.width, Image.height).where(Image.dataset_id == dataset.id, _FOLDER == folder)
+            .order_by(Image.rel_path, Image.id).limit(PREVIEW_PER_FOLDER))
+
+
+async def browse_page(session: AsyncSession, dataset: Dataset, folder: str | None) -> dict:
+    """A listing's folder tabs and the labeled preview images of one folder."""
     counts = (await session.execute(select(_FOLDER.label("name"), func.count().label("count"))
         .where(Image.dataset_id == dataset.id).group_by(_FOLDER).order_by(_FOLDER))).all()
     folders = [{"name": row.name, "count": row.count} for row in counts]
@@ -129,20 +134,24 @@ async def browse_page(session: AsyncSession, dataset: Dataset, folder: str | Non
         folder = folders[0]["name"] if folders else ""
     elif folder not in totals:
         raise HTTPException(404, "폴더를 찾을 수 없습니다.")
-    images = (await session.execute(select(Image.id, Image.width, Image.height)
-        .where(Image.dataset_id == dataset.id, _FOLDER == folder)
-        .order_by(Image.rel_path, Image.id).offset(offset).limit(BROWSE_PAGE))).all()
+    images = (await session.execute(_folder_preview(dataset, folder))).all()
     shapes = await _shapes(session, [image.id for image in images])
-    return {"folders": folders, "folder": folder, "offset": offset, "limit": BROWSE_PAGE, "total": totals.get(folder, 0),
+    return {"folders": folders, "folder": folder, "total": totals.get(folder, 0),
             "classes": await _classes(session, dataset),
             "images": [{"id": image.id, "width": image.width, "height": image.height, "shapes": shapes[image.id]}
                        for image in images]}
 
 
-async def image_thumb(request: Request, session: AsyncSession, dataset: Dataset, image_id: int) -> FileResponse:
+async def image_thumb(request: Request, session: AsyncSession, dataset: Dataset, image_id: int,
+                      *, preview_only: bool) -> FileResponse:
     if not 0 < image_id <= 2**31 - 1:
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     path = await session.scalar(select(Image.thumb_path).where(Image.id == image_id, Image.dataset_id == dataset.id))
+    if path is not None and preview_only:
+        # Customers get only the images browse_page shows, never the rest of a paid dataset.
+        folder = await session.scalar(select(_FOLDER).where(Image.id == image_id))
+        if image_id not in set(await session.scalars(_folder_preview(dataset, folder).with_only_columns(Image.id))):
+            path = None
     return thumb_response(request.app.state.settings, path)
 
 
@@ -157,10 +166,10 @@ async def _published_dataset(session: AsyncSession, listing_id: int) -> Dataset:
 
 
 @router.get("/listings/{listing_id}/browse")
-async def market_browse(listing_id: int, session: Session, folder: Folder = None, offset: Offset = 0):
-    return await browse_page(session, await _published_dataset(session, listing_id), folder, offset)
+async def market_browse(listing_id: int, session: Session, folder: Folder = None):
+    return await browse_page(session, await _published_dataset(session, listing_id), folder)
 
 
 @router.get("/listings/{listing_id}/images/{image_id}")
 async def market_image(listing_id: int, image_id: int, request: Request, session: Session):
-    return await image_thumb(request, session, await _published_dataset(session, listing_id), image_id)
+    return await image_thumb(request, session, await _published_dataset(session, listing_id), image_id, preview_only=True)

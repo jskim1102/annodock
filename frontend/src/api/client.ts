@@ -1007,24 +1007,20 @@ export function getLabelingStudioCatalog(signal?: AbortSignal): Promise<AdminLab
 export function getMarketPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/market/listings/${id}/preview/${n}`, { workspaceId: null, signal });
 }
-/** One page of a listing's photos with labels, grouped by the source folder they were imported from. */
+/** A listing's folder tabs and the first twelve labeled photos of one folder (the preview never pages further). */
 export type MarketBrowsePage = {
   folders: { name: string; count: number }[];
   folder: string;
-  offset: number;
-  limit: number;
   total: number;
   classes: MarketPreviewLabels["classes"];
   images: (MarketPreviewImage & { id: number })[];
 };
-function browseQuery(folder: string | null, offset: number) {
-  return new URLSearchParams({ ...(folder === null ? {} : { folder }), offset: String(offset) });
+const browseQuery = (folder: string | null) => folder === null ? "" : `?${new URLSearchParams({ folder })}`;
+export function getMarketBrowse(id: number, folder: string | null, signal?: AbortSignal): Promise<MarketBrowsePage> {
+  return requestJson(`/api/market/listings/${id}/browse${browseQuery(folder)}`, { workspaceId: null, signal });
 }
-export function getMarketBrowse(id: number, folder: string | null, offset: number, signal?: AbortSignal): Promise<MarketBrowsePage> {
-  return requestJson(`/api/market/listings/${id}/browse?${browseQuery(folder, offset)}`, { workspaceId: null, signal });
-}
-export function getAdminMarketBrowse(id: number, folder: string | null, offset: number, signal?: AbortSignal): Promise<MarketBrowsePage> {
-  return requestJson(`/api/admin/market/listings/${id}/browse?${browseQuery(folder, offset)}`, { workspaceId: null, signal });
+export function getAdminMarketBrowse(id: number, folder: string | null, signal?: AbortSignal): Promise<MarketBrowsePage> {
+  return requestJson(`/api/admin/market/listings/${id}/browse${browseQuery(folder)}`, { workspaceId: null, signal });
 }
 export function getMarketImage(id: number, imageId: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/market/listings/${id}/images/${imageId}`, { workspaceId: null, signal });
