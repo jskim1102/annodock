@@ -27,7 +27,7 @@ async function harness(t, respond = () => json(annotations)) {
   const originals = { window: globalThis.window, fetch: globalThis.fetch };
   const h = {
     workspaceId: 22, calls: [], refreshCalls: [],
-    snapshot: { accessToken: "access-old", refreshToken: "refresh-token", user: { id: 3 } },
+    snapshot: { accessToken: "access-old", user: { id: 3 } },
   };
   h.refresh = async (staleAccessToken) => {
     h.refreshCalls.push(staleAccessToken);

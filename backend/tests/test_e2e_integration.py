@@ -85,8 +85,8 @@ async def main():
             )
             assert login.status_code == 200, login.text
             body = login.json()
-            assert body["access_token"] and body["refresh_token"]
-            assert login.cookies.get("refresh_token") == body["refresh_token"]
+            assert body["access_token"]
+            assert login.cookies.get("refresh_token")
             assert "httponly" in login.headers.get("set-cookie", "").lower()
             claims = verify_access(body["access_token"])
             assert claims["sub"] == str(signup.json()["id"])
@@ -147,7 +147,6 @@ class _AuthServiceContract:
                 200,
                 json={
                     "access_token": self._issuer.token(account.user_id),
-                    "refresh_token": f"test-refresh-{account.user_id}",
                 },
             )
         return httpx.Response(404)
@@ -171,7 +170,6 @@ async def _signup_and_login(
         json={"identifier": username, "password": password},
     )
     assert login.status_code == 200, login.text
-    assert login.json()["refresh_token"]
     return int(signup.json()["id"]), str(login.json()["access_token"])
 
 

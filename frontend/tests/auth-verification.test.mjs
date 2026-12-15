@@ -178,7 +178,7 @@ for (const result of ["verified", "refresh rejected", "second 401"]) {
       if (url === verify) return new Headers(init.headers).get("Authorization") === "Bearer access" || result === "second 401"
         ? unauthorized() : noContent();
       if (url === refresh) return result === "refresh rejected"
-        ? response({ detail: "invalid refresh token" }, 401) : response({ access_token: "renewed", refresh_token: "rotated" });
+        ? response({ detail: "invalid refresh token" }, 401) : response({ access_token: "renewed" });
     });
     h.store.setAuthSession(tokens, user);
     h.mount("VerifyEmailPage");

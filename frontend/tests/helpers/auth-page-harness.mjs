@@ -7,7 +7,7 @@ export const response = (body, status = 200) => new Response(body === null ? nul
   status, headers: { "Content-Type": "application/json" },
 });
 export const member = { id: 5, email: "member@example.test", username: "member" };
-export const tokens = { access_token: "access", refresh_token: "refresh" };
+export const tokens = { access_token: "access" };
 
 export function find(element, predicate) {
   if (!element || typeof element !== "object") return null;
@@ -42,13 +42,14 @@ function loadAuthPages(boundaries) {
     navigation: load(new URL("navigation.ts", source)),
     workspace: load(new URL("store/workspace.ts", source)),
     client: load(new URL("api/client.ts", source)),
+    auth: load(new URL("api/auth.ts", source)),
   };
 }
 
 export async function harness(t, path, handle) {
   const originals = Object.fromEntries(["window", "fetch", "FormData"].map((key) => [key, globalThis[key]]));
-  const h = { destinations: [], requests: [], session: new Map(), storageReads: [] };
   const local = new Map();
+  const h = { destinations: [], requests: [], session: new Map(), local, storageReads: [] };
   h.visit = (destination) => {
     const url = new URL(destination, "https://annodock.test");
     window.location = {
@@ -112,11 +113,11 @@ export async function harness(t, path, handle) {
     },
   };
   const jsx = (type, props, key) => ({ type, props, key });
-  const { pages, store, navigation, workspace, client } = loadAuthPages({
+  const { pages, store, navigation, workspace, client, auth } = loadAuthPages({
     react: hooks, "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" },
     "../theme": { useTheme: () => ({ theme: "light" }) }, "../components/AppShell": { Brand: () => null },
   });
-  Object.assign(h, { store, navigation, workspace, client });
+  Object.assign(h, { store, navigation, workspace, client, auth });
   h.unmount = () => {
     for (const slots of frames.values()) slots.forEach((slot) => slot?.cleanup?.());
     frames.clear();

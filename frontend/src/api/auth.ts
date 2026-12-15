@@ -88,12 +88,10 @@ function jsonPost(body: unknown, headers: Record<string, string> = {}): RequestI
   };
 }
 
-function assertTokenPair(value: AuthTokens): AuthTokens {
+function assertTokens(value: AuthTokens): AuthTokens {
   if (typeof value.access_token !== "string"
-    || value.access_token.length === 0
-    || typeof value.refresh_token !== "string"
-    || value.refresh_token.length === 0) {
-    throw new Error("인증 서버가 올바른 토큰쌍을 반환하지 않았습니다.");
+    || value.access_token.length === 0) {
+    throw new Error("인증 서버가 올바른 토큰을 반환하지 않았습니다.");
   }
   return value;
 }
@@ -118,14 +116,14 @@ export async function login(
   identifier: string,
   password: string,
 ): Promise<AuthTokens> {
-  return assertTokenPair(await authJson<AuthTokens>(
+  return assertTokens(await authJson<AuthTokens>(
     "/auth/login",
     jsonPost({ identifier, password }),
   ));
 }
 
 export async function refreshTokens(signal?: AbortSignal): Promise<AuthTokens> {
-  return assertTokenPair(await authJson<AuthTokens>(
+  return assertTokens(await authJson<AuthTokens>(
     "/auth/token/refresh",
     { method: "POST", signal },
   ));
@@ -139,7 +137,7 @@ export async function getCurrentUser(accessToken: string): Promise<AuthUser> {
 }
 
 export async function establishAuthSession(tokens: AuthTokens): Promise<AuthUser> {
-  const validTokens = assertTokenPair(tokens);
+  const validTokens = assertTokens(tokens);
   const user = await getCurrentUser(validTokens.access_token);
   setAuthSession(validTokens, user);
   return user;
@@ -202,7 +200,7 @@ export function refreshAuthSession(staleAccessToken?: string | null): Promise<st
     : staleAccessToken;
 
   // A storage event can replace the account while a tab waits for the lock
-  // or the refresh response. Only the same account may adopt a rotated pair.
+  // or the refresh response. Only the same account may adopt a renewed token.
   const readSession = () => {
     const current = syncAuthSessionFromStorage(true);
     if (!initial.user && initial.accessToken && current.accessToken === initial.accessToken) return current;
@@ -221,13 +219,12 @@ export function refreshAuthSession(staleAccessToken?: string | null): Promise<st
 
       let tokens: AuthTokens;
       try {
-        // The auth service owns refresh rotation in an httpOnly cookie. Keeping
-        // that cookie as the one presented credential prevents stale tabs from
-        // replaying an older JavaScript copy and burning the rotation chain.
+        // The auth service owns refresh rotation in an httpOnly cookie, so no
+        // JavaScript copy exists that a stale tab could replay.
         tokens = await refreshTokens(signal);
       } catch (error: unknown) {
         // A different tab may have completed rotation while this request was in
-        // flight. Adopt that pair before treating the refresh as a real failure.
+        // flight. Adopt that token before treating the refresh as a real failure.
         signal.throwIfAborted();
         const latest = readSession();
         if (latest.accessToken && latest.accessToken !== observedAccessToken) {
@@ -264,9 +261,8 @@ export function refreshAuthSession(staleAccessToken?: string | null): Promise<st
 }
 
 export async function logoutCurrentSession(): Promise<void> {
-  const refreshToken = getAuthSnapshot().refreshToken;
   try {
-    await authRequest("/auth/logout", jsonPost({ refresh_token: refreshToken }), 204);
+    await authRequest("/auth/logout", { method: "POST" }, 204);
   } finally {
     clearAuthSession();
   }
@@ -303,7 +299,7 @@ export function exchangeOAuthCodeOnce(code: string): Promise<AuthUser> {
   const flight = authJson<AuthTokens>(
     "/auth/oauth/exchange",
     jsonPost({ code }),
-  ).then(assertTokenPair).then(establishAuthSession);
+  ).then(assertTokens).then(establishAuthSession);
   // Keep the promise for this page lifetime: React StrictMode remounts effects in
   // development, while an OAuth code is intentionally consumable only once.
   oauthExchangeFlights.set(code, flight);

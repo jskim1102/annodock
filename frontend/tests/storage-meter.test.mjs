@@ -45,10 +45,10 @@ test("the shell fetches once and shares the result with both meter variants", ()
   assert.match(appShell, /<StorageMeter compact quota=\{storageQuota\} \/>/);
 });
 
-test("quota loads with a token pair and a known workspace", () => {
+test("quota loads with an access token and a known workspace", () => {
   assert.match(
     appShell,
-    /const storageTokenKey = session\.accessToken && session\.refreshToken[\s\S]*?\? session\.accessToken[\s\S]*?: null/,
+    /const storageTokenKey = session\.accessToken;/,
   );
   assert.match(appShell, /getStorageQuota\(storageTokenKey, workspaceId\)/);
   assert.match(appShell, /if \(workspaceId === null\) return/);

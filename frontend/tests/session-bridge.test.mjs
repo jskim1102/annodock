@@ -11,7 +11,7 @@ const code = ts.transpileModule(source, { compilerOptions: {
 test("only the market parent can request the user, receive updates, or log out", async () => {
   const market = "https://market.example.com";
   const user = { id: 1, username: "kim", email: null, identities: [] };
-  const snapshot = { accessToken: "private-access", refreshToken: "private-refresh", user };
+  const snapshot = { accessToken: "private-access", user };
   const messages = [];
   const parent = { postMessage: (data, target) => messages.push([data, target]) };
   let receive, notify;
@@ -49,9 +49,7 @@ test("only the market parent can request the user, receive updates, or log out",
   const send = type => receive({ origin: market, source: parent, data: { type } });
   send("annodock:whoami");
   assert.deepEqual(messages, [[{ type: "annodock:session", user }, market]]);
-  for (const token of [snapshot.accessToken, snapshot.refreshToken]) {
-    assert.equal(JSON.stringify(messages).includes(token), false);
-  }
+  assert.equal(JSON.stringify(messages).includes(snapshot.accessToken), false);
   await send("annodock:logout");
   assert.equal(logouts, 1);
   assert.deepEqual(messages[1], [{ type: "annodock:session", user: null }, market]);

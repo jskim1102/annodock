@@ -293,7 +293,7 @@ test("the catalog API sends a new null class ID with the existing revision and I
   };
   t.after(() => { globalThis.window = previousWindow; globalThis.fetch = previousFetch; });
   const dependencies = moduleUrl(`
-    export const getAuthSnapshot=()=>({accessToken:"classes-token",refreshToken:"refresh"});
+    export const getAuthSnapshot=()=>({accessToken:"classes-token"});
     export const getActiveWorkspaceId=()=>71;
     export const refreshAuthSession=async()=>{throw new Error("unexpected refresh");};
   `);

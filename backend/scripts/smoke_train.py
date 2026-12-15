@@ -234,10 +234,11 @@ def _create_smoke_auth(
             login = client.post("/auth/login", json=login_payload)
         tokens = _json_body(_expect(login, 200))
         access_token = tokens.get("access_token")
-        refresh_token = tokens.get("refresh_token")
+        # The refresh token is delivered only as an httpOnly cookie.
+        refresh_token = login.cookies.get("refresh_token")
         if not isinstance(access_token, str) or not access_token:
             raise AssertionError("auth login did not return an access token")
-        if not isinstance(refresh_token, str) or not refresh_token:
+        if not refresh_token:
             raise AssertionError("auth login did not return a refresh token")
         me = _json_body(
             _expect(

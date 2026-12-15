@@ -9,7 +9,6 @@ import { clearAuthenticatedResourceCache } from "../utils/authenticatedResourceC
 
 export interface AuthTokens {
   access_token: string;
-  refresh_token: string;
 }
 
 export interface AuthUser {
@@ -21,14 +20,12 @@ export interface AuthUser {
 
 export interface AuthSnapshot {
   accessToken: string | null;
-  refreshToken: string | null;
   user: AuthUser | null;
 }
 
 const SESSION_KEY = "auth:session";
 const EMPTY_SNAPSHOT: AuthSnapshot = {
   accessToken: null,
-  refreshToken: null,
   user: null,
 };
 
@@ -47,14 +44,11 @@ function loadSnapshot(): AuthSnapshot {
   if (!stored || typeof stored !== "object") return EMPTY_SNAPSHOT;
   const candidate = stored as Partial<AuthSnapshot>;
   if (typeof candidate.accessToken !== "string"
-    || candidate.accessToken.length === 0
-    || typeof candidate.refreshToken !== "string"
-    || candidate.refreshToken.length === 0) {
+    || candidate.accessToken.length === 0) {
     return EMPTY_SNAPSHOT;
   }
   return {
     accessToken: candidate.accessToken,
-    refreshToken: candidate.refreshToken,
     user: isAuthUser(candidate.user) ? candidate.user : null,
   };
 }
@@ -79,20 +73,22 @@ function sameUser(left: AuthUser | null, right: AuthUser | null): boolean {
 
 function sameSnapshot(left: AuthSnapshot, right: AuthSnapshot): boolean {
   return left.accessToken === right.accessToken
-    && left.refreshToken === right.refreshToken
     && sameUser(left.user, right.user);
 }
 
 function persist(next: AuthSnapshot) {
-  // One JSON record keeps a rotated access/refresh pair from being restored
+  // One JSON record keeps the access token and its user from being restored
   // half-updated after a reload.
   if (!writeStoredJson(SESSION_KEY, next)) {
-    // Never leave an older refresh token restorable after the server has rotated
-    // it. The current tab can continue with the in-memory session.
+    // Never leave an older session restorable. The current tab can continue with
+    // the in-memory session.
     removeStoredValue(SESSION_KEY);
   }
   publish(next);
 }
+
+// Releases up to v1.12.1 also stored the refresh token; drop that copy.
+if (snapshot.accessToken !== null) persist(snapshot);
 
 export function getAuthSnapshot(): AuthSnapshot {
   return snapshot;
@@ -105,9 +101,7 @@ export function syncAuthSessionFromStorage(
   if (
     preserveCurrentWhenEmpty
     && stored.accessToken === null
-    && stored.refreshToken === null
     && snapshot.accessToken !== null
-    && snapshot.refreshToken !== null
   ) return snapshot;
   if (sameSnapshot(snapshot, stored)) return snapshot;
   if (snapshot.user?.id !== stored.user?.id || stored.accessToken === null) {
@@ -118,26 +112,24 @@ export function syncAuthSessionFromStorage(
 }
 
 export function setAuthTokens(tokens: AuthTokens): void {
-  if (!tokens.access_token || !tokens.refresh_token) {
-    throw new Error("인증 서버가 올바른 토큰쌍을 반환하지 않았습니다.");
+  if (!tokens.access_token) {
+    throw new Error("인증 서버가 올바른 토큰을 반환하지 않았습니다.");
   }
   persist({
     accessToken: tokens.access_token,
-    refreshToken: tokens.refresh_token,
     user: snapshot.user,
   });
 }
 
 export function setAuthSession(tokens: AuthTokens, user: AuthUser): void {
-  if (!tokens.access_token || !tokens.refresh_token) {
-    throw new Error("인증 서버가 올바른 토큰쌍을 반환하지 않았습니다.");
+  if (!tokens.access_token) {
+    throw new Error("인증 서버가 올바른 토큰을 반환하지 않았습니다.");
   }
   if (snapshot.user?.id !== undefined && snapshot.user.id !== user.id) {
     clearAuthenticatedResourceCache();
   }
   persist({
     accessToken: tokens.access_token,
-    refreshToken: tokens.refresh_token,
     user,
   });
 }

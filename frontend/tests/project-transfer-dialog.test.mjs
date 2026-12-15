@@ -47,7 +47,7 @@ async function harness(t, { page = false, role = "owner", items, quota, transfer
   const active = { ...sourceWorkspace, role };
   const context = {
     workspace: { active, items: items ?? [active, targetWorkspace, personalWorkspace, ...restrictedWorkspaces] },
-    session: { accessToken: "transfer-token", refreshToken: "refresh", user: { id: 1 } },
+    session: { accessToken: "transfer-token", user: { id: 1 } },
     calls: [], closed: 0, transferred: [], navigated: [],
   };
   class ApiError extends Error {
@@ -322,7 +322,7 @@ test("transfer client pins the source header while target quota uses its own wor
   };
   t.after(() => { globalThis.window = originalWindow; globalThis.fetch = originalFetch; });
   const dependencies = moduleUrl(`
-    export const getAuthSnapshot=()=>({accessToken:"transfer-token",refreshToken:"refresh"});
+    export const getAuthSnapshot=()=>({accessToken:"transfer-token"});
     export const getActiveWorkspaceId=()=>999;
     export const refreshAuthSession=async()=>{throw new Error("unexpected refresh");};
   `);
