@@ -259,30 +259,6 @@ async def run_accounted_bytes(storage_dir: Path, run: TrainingRun) -> int:
     return await asyncio.to_thread(path_tree_bytes, run_root / "artifacts")
 
 
-async def dataset_accounted_bytes(
-    session: AsyncSession,
-    dataset_id: int,
-) -> int:
-    image_bytes = await session.scalar(
-        select(
-            func.coalesce(
-                func.sum(
-                    Image.original_bytes
-                    + Image.display_bytes
-                    + Image.thumb_bytes
-                ),
-                0,
-            )
-        ).where(Image.dataset_id == dataset_id)
-    )
-    export_bytes = await session.scalar(
-        select(func.coalesce(func.sum(ExportArtifact.archive_bytes), 0)).where(
-            ExportArtifact.dataset_id == dataset_id
-        )
-    )
-    return int(image_bytes or 0) + int(export_bytes or 0)
-
-
 async def plan_dataset_storage_release(
     session: AsyncSession,
     dataset_ids: list[int],

@@ -193,16 +193,16 @@ test("manifest upload creation, sessions, chunks, completion and polling retain 
   const jobId = await h.upload.completeUploadBatch(operation);
   await h.upload.pollUploadJob(jobId, () => {}, captured);
   assert.equal(operation.workspaceId, captured);
-  assert.equal(batch.workspaceId, captured);
+  assert.equal(batch.operation.workspaceId, captured);
   assert.equal(h.calls.length, 6);
   assert.ok(h.calls.every((call) => call.headers.get("X-Workspace-Id") === "11"));
 });
 
-test("legacy preparation captures before preflight and keeps that scope through completion", async (t) => {
+test("manifest preparation captures before the initial PUT and keeps that scope through completion", async (t) => {
   const h = await harness(t, (call, state) => {
-    if (call.path.endsWith("/preflight")) {
+    if (call.init.method === "PUT") {
       state.workspaceId = 22;
-      return new Response(null, { status: 204 });
+      return json({ batch_id: call.path.split("/").at(-1), job_id: null });
     }
     if (call.path.endsWith("/uploads/batch")) return json({ uploads: [{
       upload_id: 502, chunk_size: 2, received: [], size: 2, state: "open",
@@ -211,10 +211,12 @@ test("legacy preparation captures before preflight and keeps that scope through 
     if (call.path.endsWith("/complete")) return json({ job_id: 72 });
     throw new Error(`unexpected request ${call.path}`);
   });
-  const batch = await h.upload.prepareUploadBatch(52, [file()]);
-  const transferred = await h.upload.transferUploadBatch(batch, () => {});
-  await h.upload.completeUploadBatches(batch, transferred.openUploads);
-  assert.equal(batch.workspaceId, 11);
+  const files = [file()];
+  const operation = await h.upload.beginUploadBatch(52, files);
+  const batch = await h.upload.prepareUploadBatch(52, files, operation);
+  await h.upload.transferUploadBatch(batch, () => {});
+  await h.upload.completeUploadBatch(operation);
+  assert.equal(batch.operation.workspaceId, 11);
   assert.equal(h.calls.length, 4);
   assert.ok(h.calls.every((call) => call.headers.get("X-Workspace-Id") === "11"));
 });

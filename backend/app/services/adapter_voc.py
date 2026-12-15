@@ -10,16 +10,16 @@ from xml.etree import ElementTree
 from app.services.annotations_ir import (
     AnnotationIR,
     IRBox,
-    IRImage,
     ImageReferenceIndex,
     SourceClass,
-    load_decoded_dimensions,
+    IssueData,
+    build_annotation_ir,
+    checked_image_dimensions,
     normalize_source_classes,
     safe_image_reference,
 )
 from app.services.collect import CollectedFile
 from app.services.format_detect import load_xml_document
-from app.services.labels import IssueData
 
 
 @dataclass(frozen=True)
@@ -28,10 +28,6 @@ class VocAdapterResult:
     issues: tuple[IssueData, ...]
     source_by_image: dict[str, str]
     documents: tuple[str, ...]
-
-
-def _issue(kind: str, path: str, detail: str) -> IssueData:
-    return IssueData(kind=kind, path=path, detail=detail)
 
 
 def _number(node: ElementTree.Element, name: str) -> float:
@@ -101,7 +97,7 @@ async def adapt_voc(
         root = await load_xml_document(item_by_path[path].abs_path)
         if root is None or root.tag != "annotation":
             issues.append(
-                _issue("broken_label", path, "VOC 문서를 읽지 못했습니다.")
+                IssueData("broken_label", path, "VOC 문서를 읽지 못했습니다.")
             )
             continue
         roots.append((path, root))
@@ -135,7 +131,7 @@ async def adapt_voc(
         )
         if matched is None:
             issues.append(
-                _issue(
+                IssueData(
                     "label_without_image",
                     source_path,
                     (
@@ -152,30 +148,9 @@ async def adapt_voc(
         root_by_image[matched.rel_path] = (source_path, root)
         metadata_dimensions[matched.rel_path] = _declared_dimensions(root)
 
-    dimensions, dimension_failures = await load_decoded_dimensions(
-        list(matched_images.values())
+    dimensions = await checked_image_dimensions(
+        matched_images, metadata_dimensions, source_by_image, issues,
     )
-    for rel_path, detail in dimension_failures.items():
-        issues.append(
-            _issue(
-                "broken_label",
-                source_by_image[rel_path],
-                f"{rel_path}: 이미지 크기를 읽지 못했습니다: {detail}",
-            )
-        )
-    for rel_path, actual in dimensions.items():
-        declared = metadata_dimensions.get(rel_path)
-        if declared != actual:
-            issues.append(
-                _issue(
-                    "broken_label",
-                    source_by_image[rel_path],
-                    (
-                        f"{rel_path}: 메타데이터의 크기 {declared!r}와 실제 크기 {actual!r}가 달라 "
-                        "실제 이미지 크기를 사용했습니다."
-                    ),
-                )
-            )
 
     boxes_by_image: dict[str, list[IRBox]] = defaultdict(list)
     for rel_path, (source_path, root) in root_by_image.items():
@@ -187,7 +162,7 @@ async def adapt_voc(
             bndbox = obj.find("bndbox")
             if not name or bndbox is None:
                 issues.append(
-                    _issue(
+                    IssueData(
                         "broken_label",
                         source_path,
                         f"{object_index}번째 객체에 name 또는 bndbox가 없어 제외했습니다.",
@@ -203,7 +178,7 @@ async def adapt_voc(
                 )
             except (KeyError, TypeError, ValueError) as error:
                 issues.append(
-                    _issue(
+                    IssueData(
                         "broken_label",
                         source_path,
                         f"{object_index}번째 객체를 제외했습니다: {error}",
@@ -212,22 +187,8 @@ async def adapt_voc(
                 continue
             boxes_by_image[rel_path].append(box)
 
-    ir_images = tuple(
-        IRImage(
-            rel_path=rel_path,
-            width=dimensions[rel_path][0],
-            height=dimensions[rel_path][1],
-            boxes=tuple(boxes_by_image.get(rel_path, [])),
-        )
-        for rel_path in sorted(source_by_image)
-        if rel_path in dimensions
-    )
     return VocAdapterResult(
-        ir=AnnotationIR(
-            images=ir_images,
-            classes=normalized.classes,
-            class_mappings=normalized.mappings,
-        ),
+        ir=build_annotation_ir(normalized, dimensions, boxes_by_image),
         issues=tuple(issues),
         source_by_image=source_by_image,
         documents=documents,

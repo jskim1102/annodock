@@ -6,7 +6,7 @@ import { ClassColorPicker } from "./ClassColorPicker";
 import { Icon } from "./Icon";
 
 interface EditProjectClassesDialogProps {
-  project: ProjectRow;
+  project: Pick<ProjectRow, "id" | "updated_at" | "classes">;
   onClose: () => void;
   onSaved: () => void;
 }
@@ -36,17 +36,12 @@ export function EditProjectClassesDialog({
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [busy, onClose]);
 
-  const findOriginal = (classId: number) =>
-    project.classes.find((item) => item.class_id === classId);
-  const changedRows = rows.filter((row) => {
-    const original = findOriginal(row.class_id);
-    if (!original) return true;
-    return original.name !== row.name.trim() || original.color !== row.color;
+  const hasChanges = rows.length !== project.classes.length || rows.some((row, index) => {
+    const original = project.classes[index];
+    return original.class_id !== row.class_id
+      || original.name !== row.name.trim()
+      || original.color !== row.color;
   });
-  const orderChanged = rows.some(
-    (row, index) => project.classes[index]?.class_id !== row.class_id,
-  );
-  const hasChanges = orderChanged || changedRows.length > 0;
   const hasBlankName = rows.some((row) => row.name.trim().length === 0);
   const hasDuplicateName = new Set(rows.map((row) => row.name.trim())).size !== rows.length;
 

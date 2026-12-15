@@ -10,10 +10,11 @@ from typing import Any
 from app.services.annotations_ir import (
     AnnotationIR,
     IRBox,
-    IRImage,
     ImageReferenceIndex,
     SourceClass,
-    load_decoded_dimensions,
+    IssueData,
+    build_annotation_ir,
+    checked_image_dimensions,
     normalize_source_classes,
     normalize_pixel_points,
     polygon_bounds,
@@ -21,7 +22,6 @@ from app.services.annotations_ir import (
 )
 from app.services.collect import CollectedFile
 from app.services.format_detect import load_json_document
-from app.services.labels import IssueData
 
 
 POLYGON_SAMPLE_LIMIT = 3
@@ -37,10 +37,6 @@ class CocoAdapterResult:
     # first few images' polygons (image -> objects -> parts -> points) for the preview.
     polygon_counts: dict[str, int] = field(default_factory=dict)
     polygon_samples: dict[str, tuple] = field(default_factory=dict)
-
-
-def _issue(kind: str, path: str, detail: str) -> IssueData:
-    return IssueData(kind=kind, path=path, detail=detail)
 
 
 def _as_number(value: Any) -> float:
@@ -92,7 +88,7 @@ async def adapt_coco(
         payload = await load_json_document(item_by_path[path].abs_path)
         if not isinstance(payload, dict):
             issues.append(
-                _issue("broken_label", path, "COCO 문서를 읽지 못했습니다.")
+                IssueData("broken_label", path, "COCO 문서를 읽지 못했습니다.")
             )
             continue
         if label_type == "polygon" and not any(
@@ -102,7 +98,7 @@ async def adapt_coco(
                     for part in annotation["segmentation"])
             for annotation in payload.get("annotations", [])
         ):
-            issues.append(_issue("label_type_mismatch", path,
+            issues.append(IssueData("label_type_mismatch", path,
                 "COCO 문서에 지원하는 다각형이 없어 라벨 파일 전체를 제외했습니다. bbox만 있는 라벨, RLE 및 iscrowd는 다각형 프로젝트에서 지원하지 않습니다."))
             continue
         payloads.append((path, payload))
@@ -112,7 +108,7 @@ async def adapt_coco(
         for category in payload.get("categories", []):
             if not isinstance(category, dict):
                 issues.append(
-                    _issue("broken_label", path, "COCO 클래스 항목의 형식이 올바르지 않습니다.")
+                    IssueData("broken_label", path, "COCO 클래스 항목의 형식이 올바르지 않습니다.")
                 )
                 continue
             try:
@@ -120,12 +116,12 @@ async def adapt_coco(
                 name = str(category["name"]).strip()
             except (KeyError, TypeError, ValueError):
                 issues.append(
-                    _issue("broken_label", path, "COCO 클래스 항목의 형식이 올바르지 않습니다.")
+                    IssueData("broken_label", path, "COCO 클래스 항목의 형식이 올바르지 않습니다.")
                 )
                 continue
             if not name:
                 issues.append(
-                    _issue("broken_label", path, "COCO 클래스 이름이 비어 있습니다.")
+                    IssueData("broken_label", path, "COCO 클래스 이름이 비어 있습니다.")
                 )
                 continue
             source_classes.append(SourceClass(source_id=source_id, name=name))
@@ -145,7 +141,7 @@ async def adapt_coco(
         for metadata in payload.get("images", []):
             if not isinstance(metadata, dict) or "id" not in metadata:
                 issues.append(
-                    _issue("broken_label", source_path, "COCO 이미지 항목의 형식이 올바르지 않습니다.")
+                    IssueData("broken_label", source_path, "COCO 이미지 항목의 형식이 올바르지 않습니다.")
                 )
                 continue
             reference = safe_image_reference(metadata.get("file_name"))
@@ -158,7 +154,7 @@ async def adapt_coco(
             )
             if matched is None:
                 issues.append(
-                    _issue(
+                    IssueData(
                         "label_without_image",
                         source_path,
                         (
@@ -181,30 +177,9 @@ async def adapt_coco(
                 metadata.get("height"),
             )
 
-    dimensions, dimension_failures = await load_decoded_dimensions(
-        list(matched_images.values())
+    dimensions = await checked_image_dimensions(
+        matched_images, metadata_dimensions, source_by_image, issues,
     )
-    for rel_path, detail in dimension_failures.items():
-        issues.append(
-            _issue(
-                "broken_label",
-                source_by_image[rel_path],
-                f"{rel_path}: 이미지 크기를 읽지 못했습니다: {detail}",
-            )
-        )
-    for rel_path, actual in dimensions.items():
-        declared = metadata_dimensions.get(rel_path)
-        if declared != actual:
-            issues.append(
-                _issue(
-                    "broken_label",
-                    source_by_image[rel_path],
-                    (
-                        f"{rel_path}: 메타데이터의 크기 {declared!r}와 실제 크기 {actual!r}가 달라 "
-                        "실제 이미지 크기를 사용했습니다."
-                    ),
-                )
-            )
 
     boxes_by_image: dict[str, list[IRBox]] = defaultdict(list)
     polygon_counts: Counter[str] = Counter()
@@ -214,7 +189,7 @@ async def adapt_coco(
         for annotation in payload.get("annotations", []):
             if not isinstance(annotation, dict):
                 issues.append(
-                    _issue("broken_label", source_path, "COCO 라벨의 형식이 올바르지 않습니다.")
+                    IssueData("broken_label", source_path, "COCO 라벨의 형식이 올바르지 않습니다.")
                 )
                 continue
             metadata_entry = metadata_by_source_id.get(
@@ -271,7 +246,7 @@ async def adapt_coco(
                         if segmentation
                         else "bbox가 없는 라벨을 제외했습니다."
                     )
-                    issues.append(_issue("broken_label", source_path, detail))
+                    issues.append(IssueData("broken_label", source_path, detail))
                     continue
                 try:
                     class_id = class_id_by_source[int(annotation["category_id"])]
@@ -291,7 +266,7 @@ async def adapt_coco(
                     top, bottom = min(cy - h / 2 for _, cy, _, h in bounds), max(cy + h / 2 for _, cy, _, h in bounds)
                     box = IRBox(class_id, (left + right) / 2, (top + bottom) / 2, right - left, bottom - top)
                 except (KeyError, TypeError, ValueError, OverflowError) as error:
-                    issues.append(_issue("broken_label", source_path,
+                    issues.append(IssueData("broken_label", source_path,
                                          f"라벨 ID {annotation.get('id')!r} 항목을 제외했습니다: {error}"))
                     continue
                 polygon_counts[source_path] += 1
@@ -311,7 +286,7 @@ async def adapt_coco(
                 )
             except (KeyError, TypeError, ValueError) as error:
                 issues.append(
-                    _issue(
+                    IssueData(
                         "broken_label",
                         source_path,
                         (
@@ -323,30 +298,16 @@ async def adapt_coco(
                 continue
             boxes_by_image[image_item.rel_path].append(box)
         if polygon_skips:
-            issues.append(_issue("broken_label", source_path, "제외한 COCO 다각형 라벨: " + "; ".join(
+            issues.append(IssueData("broken_label", source_path, "제외한 COCO 다각형 라벨: " + "; ".join(
                 f"{reason}: {count}" for reason, count in sorted(polygon_skips.items())
             )))
         if polygon_counts[source_path] and not convert_polygons:
             # 박스로 변환하지 않기로 한 업로드 (2026-12-07 사용자 — 변환할지 묻는다): bbox 가 있는 라벨만 남긴다.
-            issues.append(_issue("label_type_mismatch", source_path,
+            issues.append(IssueData("label_type_mismatch", source_path,
                                  f"bbox 없이 다각형만 있는 라벨 {polygon_counts[source_path]}개를 제외했습니다 (박스로 변환하지 않음)."))
 
-    ir_images = tuple(
-        IRImage(
-            rel_path=rel_path,
-            width=dimensions[rel_path][0],
-            height=dimensions[rel_path][1],
-            boxes=tuple(boxes_by_image.get(rel_path, [])),
-        )
-        for rel_path in sorted(source_by_image)
-        if rel_path in dimensions
-    )
     return CocoAdapterResult(
-        ir=AnnotationIR(
-            images=ir_images,
-            classes=normalized.classes,
-            class_mappings=normalized.mappings,
-        ),
+        ir=build_annotation_ir(normalized, dimensions, boxes_by_image),
         issues=tuple(issues),
         source_by_image=source_by_image,
         documents=documents,

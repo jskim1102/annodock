@@ -2,18 +2,11 @@ import { Fragment, useEffect, useLayoutEffect, useState, useSyncExternalStore, t
 
 import { AppShell, Brand, useAdminNavigation } from "./components/AppShell";
 import { LoginPage, OAuthCallbackPage, PasswordResetPage, SignupPage, VerifyEmailPage } from "./pages/AuthPages";
-import { ProjectsPage } from "./pages/ProjectsPage";
-import { RunDetailPage } from "./pages/RunDetailPage";
-import { RunsPage } from "./pages/RunsPage";
-import { TrainPage } from "./pages/TrainPage";
-import { UploadPage } from "./pages/UploadPage";
-import { ViewerPage } from "./pages/Viewer";
-import { InviteAcceptPage } from "./pages/InviteAcceptPage";
-import { MembersPage } from "./pages/MembersPage";
-import { MarketPage } from "./pages/MarketPage";
-import { LabelingMarketPage } from "./pages/LabelingMarketPage";
+import {
+  AdminMarketPage, AdminPage, InviteAcceptPage, LabelingMarketPage, MarketPage,
+  MembersPage, ProjectsPage, RunDetailPage, RunsPage, TrainPage, UploadPage, ViewerPage,
+} from "./pages/lazyPages";
 import { appHref, followAppLink, getLocationSnapshot, navigateWithinApp, subscribeNavigation } from "./navigation";
-import { AdminMarketPage, AdminPage } from "./pages/AdminPage";
 import { AuthApiError, getCurrentUser, refreshAuthSession } from "./api/auth";
 import { getAuthSnapshot, setAuthSession, useAuthSession } from "./store/auth";
 import { dismissWorkspaceMessage, getWorkspaceSnapshot, initializeWorkspaces, resetWorkspaces, selectKnownWorkspace, useWorkspace } from "./store/workspace";

@@ -111,6 +111,54 @@ async def test_manifest_session_creation_and_completion_are_idempotent(
     assert [row.state for row in rows] == ["complete", "complete"]
 
 
+async def test_legacy_completion_cannot_split_a_manifest(client, app):
+    dataset_id = await create_dataset(client)
+    batch_id = str(uuid4())
+    batches = f"/api/datasets/{dataset_id}/upload-batches"
+    assert (await client.put(f"{batches}/{batch_id}", json=manifest_body())).status_code == 200
+    created = await client.post(
+        f"/api/datasets/{dataset_id}/uploads/batch",
+        json=session_body(batch_id, ["a.jpg", "b.jpg"]),
+    )
+    ids = [item["upload_id"] for item in created.json()["uploads"]]
+    assert (await client.post(f"/api/uploads/{ids[0]}/complete")).status_code == 409
+    assert (await client.post(f"{batches}/complete", json={"upload_ids": ids})).status_code == 409
+
+    complete = await client.post(f"{batches}/{batch_id}/complete")
+    assert complete.status_code == 202
+    async with app.state.session_factory() as session:
+        job = (await session.scalars(select(UploadJob).where(UploadJob.dataset_id == dataset_id))).one()
+        assert job.upload_ids == ids and job.upload_batch_id == UUID(batch_id)
+
+
+async def test_manifest_completion_validates_late_chunks_before_sealing(client, app):
+    dataset_id = await create_dataset(client)
+    batch_id = str(uuid4())
+    url = f"/api/datasets/{dataset_id}/upload-batches/{batch_id}"
+    assert (await client.put(url, json=manifest_body(file_count=1001, total_size=1))).status_code == 200
+    page = f"/api/datasets/{dataset_id}/uploads/batch"
+    first = await client.post(page, json=session_body(batch_id, [f"{i}.jpg" for i in range(1000)]))
+    assert first.status_code == 201
+    body = session_body(batch_id, ["last.zip"])
+    body["files"][0].update(size=1, kind="zip")
+    last = await client.post(page, json=body)
+    last_id = last.json()["uploads"][0]["upload_id"]
+    rejected = await client.post(f"{url}/complete")
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"]["missing"] == [0]
+    assert rejected.json()["detail"]["upload_id"] == last_id
+    assert (await client.put(f"/api/uploads/{last_id}/chunks/0", content=b"x")).status_code == 204
+    completed = await client.post(f"{url}/complete")
+    assert completed.status_code == 202
+    async with app.state.session_factory() as session:
+        job = await session.get(UploadJob, completed.json()["job_id"])
+        assert job.kind == "zip"
+        assert job.upload_ids == [r["upload_id"] for r in first.json()["uploads"]] + [last_id]
+        assert await session.scalar(select(func.count()).select_from(UploadSession).where(
+            UploadSession.upload_batch_id == UUID(batch_id), UploadSession.state == "complete",
+        )) == 1001
+
+
 async def test_manifest_completion_rejects_partial_session_creation_atomically(
     client: httpx.AsyncClient,
     app,

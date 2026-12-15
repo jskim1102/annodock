@@ -15,9 +15,10 @@ from typing import BinaryIO
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import Integer, any_, bindparam, select
+from sqlalchemy import Integer, any_, bindparam, func, select, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.config import Settings
 from app.models import Dataset, UploadBatch, UploadJob, UploadSession
@@ -445,7 +446,7 @@ def _assemble_chunks(
             for chunk_number in range(chunk_count):
                 chunk_path = chunk_directory / f"{chunk_number}.part"
                 with chunk_path.open("rb") as source:
-                    shutil_copyfileobj(source, output)
+                    shutil.copyfileobj(source, output, length=1024 * 1024)
         if temporary.stat().st_size != upload.size:
             raise HTTPException(status_code=409, detail="조립된 파일 크기가 다릅니다.")
         os.replace(temporary, target)
@@ -469,14 +470,8 @@ async def assemble_uploads(
     await asyncio.to_thread(assemble_batch)
 
 
-def shutil_copyfileobj(source, destination, length: int = 1024 * 1024) -> None:
-    while chunk := source.read(length):
-        destination.write(chunk)
-
-
 async def complete_upload(
     session: AsyncSession,
-    settings: Settings,
     upload_id: int,
 ) -> UploadJob:
     upload = await session.get(UploadSession, upload_id)
@@ -484,7 +479,6 @@ async def complete_upload(
         raise HTTPException(status_code=404, detail="업로드 세션을 찾을 수 없습니다.")
     return await complete_upload_batch(
         session,
-        settings,
         upload.dataset_id,
         [upload_id],
     )
@@ -492,7 +486,6 @@ async def complete_upload(
 
 async def complete_upload_batch(
     session: AsyncSession,
-    settings: Settings,
     dataset_id: int,
     upload_ids: list[int],
 ) -> UploadJob:
@@ -502,6 +495,8 @@ async def complete_upload_batch(
             detail="업로드 세션 목록이 비어 있거나 중복되었습니다.",
         )
     uploads = await locked_uploads(session, upload_ids)
+    if any(upload.upload_batch_id is not None for upload in uploads):
+        raise HTTPException(status_code=409, detail="매니페스트에 속한 파일은 배치 전체를 완료해야 합니다.")
     completed_states = {upload.state for upload in uploads}
     if completed_states == {"complete"}:
         jobs = list(
@@ -534,51 +529,39 @@ async def complete_upload_batch(
                 status_code=409,
                 detail="서로 다른 데이터셋의 업로드는 한 배치로 묶을 수 없습니다.",
             )
-        require_open(upload)
-        expected = set(range(expected_chunk_count(upload)))
-        missing = sorted(expected - set(upload.received_chunks))
-        if missing:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "message": "누락된 청크가 있습니다.",
-                    "upload_id": upload.id,
-                    "missing": missing,
-                },
-            )
+        _validate_complete_upload(upload)
 
-    dataset = await session.get(Dataset, dataset_id)
-    if dataset is None:
-        raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
-    job = UploadJob(
-        dataset_id=dataset_id,
-        kind=(
-            "zip"
-            if any(upload.kind == "zip" for upload in uploads)
-            else "folder"
-            if len(uploads) > 1
-            else uploads[0].kind
-        ),
-        state="queued",
-        phase="uploading",
-        total=0,
-        processed=0,
-        failed=0,
-        upload_ids=[upload.id for upload in uploads],
-    )
-    session.add(job)
+    kind = "zip" if any(upload.kind == "zip" for upload in uploads) else uploads[0].kind
     for upload in uploads:
         upload.state = "complete"
-    if dataset.status == "pending":
-        dataset.status = "processing"
-    await session.commit()
-    await session.refresh(job)
-    return job
+    return await _queue_upload_job(session, dataset_id, [upload.id for upload in uploads], kind)
+
+
+def _validate_complete_upload(upload: UploadSession) -> None:
+    require_open(upload)
+    received = set(upload.received_chunks)
+    missing = [index for index in range(expected_chunk_count(upload)) if index not in received]
+    if missing:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "누락된 청크가 있습니다.",
+                "upload_id": upload.id,
+                "missing": missing,
+            },
+        )
+
+
+async def manifest_totals(session: AsyncSession, batch_id: UUID) -> tuple[int, int]:
+    count, size = (await session.execute(
+        select(func.count(), func.coalesce(func.sum(UploadSession.size), 0))
+        .where(UploadSession.upload_batch_id == batch_id)
+    )).one()
+    return count, int(size)
 
 
 async def complete_upload_manifest(
     session: AsyncSession,
-    settings: Settings,
     dataset_id: int,
     upload_batch_id: UUID,
 ) -> UploadJob:
@@ -612,18 +595,7 @@ async def complete_upload_manifest(
     if upload_batch.state != "open":
         raise HTTPException(status_code=409, detail="이미 봉인된 업로드 배치입니다.")
 
-    uploads = list(
-        (
-            await session.scalars(
-                select(UploadSession)
-                .where(UploadSession.upload_batch_id == upload_batch.id)
-                .order_by(UploadSession.id)
-                .with_for_update()
-            )
-        ).all()
-    )
-    actual_file_count = len(uploads)
-    actual_total_size = sum(upload.size for upload in uploads)
+    actual_file_count, actual_total_size = await manifest_totals(session, upload_batch.id)
     if (
         actual_file_count != upload_batch.expected_file_count
         or actual_total_size != upload_batch.expected_total_size
@@ -637,24 +609,49 @@ async def complete_upload_manifest(
             ),
         )
 
-    for upload in uploads:
-        require_open(upload)
-        expected = set(range(expected_chunk_count(upload)))
-        missing = sorted(expected - set(upload.received_chunks))
-        if missing:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "message": "누락된 청크가 있습니다.",
-                    "upload_id": upload.id,
-                    "missing": missing,
-                },
-            )
+    # The batch lock excludes new session pages. Lock and check each file
+    # in ID order, keeping only the IDs needed to resume this job.
+    member = UploadSession.upload_batch_id == upload_batch.id
+    rows = await session.stream_scalars(
+        select(UploadSession)
+        .options(load_only(
+            UploadSession.id, UploadSession.state, UploadSession.kind,
+            UploadSession.size, UploadSession.chunk_size, UploadSession.received_chunks,
+        ))
+        .where(member)
+        .order_by(UploadSession.id)
+        .with_for_update()
+        .execution_options(yield_per=1000)
+    )
+    upload_ids = []
+    kind = "file"
+    async for upload in rows:
+        _validate_complete_upload(upload)
+        upload_ids.append(upload.id)
+        if len(upload_ids) == 1 or upload.kind == "zip":
+            kind = upload.kind
+    if len(upload_ids) != actual_file_count:
+        raise HTTPException(status_code=409, detail="업로드 세션 목록이 변경되었습니다.")
 
+    await session.execute(
+        update(UploadSession).where(member).values(state="complete")
+        .execution_options(synchronize_session=False)
+    )
+    upload_batch.state = "sealed"
+    return await _queue_upload_job(session, dataset_id, upload_ids, kind, upload_batch.id)
+
+
+async def _queue_upload_job(
+    session: AsyncSession,
+    dataset_id: int,
+    upload_ids: list[int],
+    kind: str,
+    batch_id: UUID | None = None,
+) -> UploadJob:
     dataset = await session.get(Dataset, dataset_id)
     if dataset is None:
         raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
-    if dataset.upload_group_id is not None:
+    if batch_id is not None and dataset.upload_group_id is not None:
         raise HTTPException(
             status_code=409,
             detail="자동 분할된 데이터셋에는 새 업로드를 추가할 수 없습니다.",
@@ -662,27 +659,17 @@ async def complete_upload_manifest(
 
     job = UploadJob(
         dataset_id=dataset_id,
-        upload_batch_id=upload_batch.id,
-        kind=(
-            "zip"
-            if any(upload.kind == "zip" for upload in uploads)
-            else "folder"
-            if len(uploads) > 1
-            else uploads[0].kind
-        ),
+        upload_batch_id=batch_id,
+        kind="folder" if len(upload_ids) > 1 and kind != "zip" else kind,
         state="queued",
         phase="uploading",
         total=0,
         processed=0,
         failed=0,
-        upload_ids=[upload.id for upload in uploads],
+        upload_ids=upload_ids,
     )
     session.add(job)
-    upload_batch.state = "sealed"
-    for upload in uploads:
-        upload.state = "complete"
     if dataset.status == "pending":
         dataset.status = "processing"
     await session.commit()
-    await session.refresh(job)
     return job

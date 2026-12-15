@@ -192,7 +192,6 @@ test("new project dialog has no class input — classes come from the first data
 test("project classes can be reordered by drag or keyboard and save atomically", () => {
   assert.match(client, /export function updateProjectClasses/);
   assert.match(client, /expected_updated_at: expectedUpdatedAt/);
-  assert.match(classesDialog, /const orderChanged = rows\.some/);
   assert.match(classesDialog, /draggable=\{!busy\}/);
   assert.match(classesDialog, /onDragStart=/);
   assert.match(classesDialog, /onDragOver=/);

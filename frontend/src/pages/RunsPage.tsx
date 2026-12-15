@@ -11,6 +11,7 @@ import {
   type RunSummary,
 } from "../api/training";
 import { AppShell } from "../components/AppShell";
+import { useDialog } from "../hooks/useDialog";
 import { Icon } from "../components/Icon";
 import { appHref, followAppLink } from "../navigation";
 
@@ -49,25 +50,13 @@ function DeleteRunsDialog({
 }: DeleteRunsDialogProps) {
   const cancelRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    cancelRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [busy, onClose]);
+  const onBackdrop = useDialog(cancelRef, busy, onClose);
 
   return (
     <div
       className="dialog-backdrop"
       role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
-      }}
+      onMouseDown={onBackdrop}
     >
       <section
         className="dialog project-action-dialog"

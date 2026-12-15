@@ -53,3 +53,39 @@ test("after partial deletion and a failed refresh, retry targets only the remain
   await view.flush();
   assert.deepEqual(deleted, [9, 10, 10]);
 });
+
+test("run deletion ignores Escape and backdrop clicks while the request is pending", async t => {
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const view = await harness(t, "RunsPage", "owner", {}, {
+    getRuns: group => group === "running"
+      ? { total: 0, other_total: 1, items: [] }
+      : { total: 1, other_total: 0, items: [row(9)] },
+    deleteRun: () => blocked,
+  });
+  view.button("종료 1").props.onClick();
+  await view.flush();
+  select(view, 9);
+  view.button("선택한 run 삭제").props.onClick();
+  const backdrop = () => view.find(node => node.props?.className === "dialog-backdrop");
+  const clickOutside = () => {
+    const element = backdrop();
+    element.props.onMouseDown({ target: element, currentTarget: element });
+  };
+  backdrop().props.onMouseDown({ target: {}, currentTarget: {} });
+  assert.ok(backdrop());
+  window.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(backdrop(), undefined);
+  view.button("선택한 run 삭제").props.onClick();
+  clickOutside();
+  assert.equal(backdrop(), undefined);
+  view.button("선택한 run 삭제").props.onClick();
+  view.button("run 삭제").props.onClick();
+  await view.flush();
+  clickOutside();
+  window.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.ok(backdrop());
+  release();
+  await view.flush();
+  assert.equal(backdrop(), undefined);
+});

@@ -2,89 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import ts from "typescript";
-
-
-function moduleUrl(source) {
-  return `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
-}
-
-
-async function loadUploadApi(overrides = {}) {
-  const source = await readFile(
-    new URL("../src/api/upload.ts", import.meta.url),
-    "utf8",
-  );
-  const harnessKey = `__annodockManifestHarness${Math.random().toString(16).slice(2)}`;
-  const storage = overrides.storage ?? new Map();
-  const calls = [];
-  const harness = {
-    apiFetch: overrides.apiFetch ?? (async () => ({})),
-    requestJson: async (path, options) => {
-      calls.push({ path, options });
-      return overrides.requestJson?.(path, options);
-    },
-    responseOrThrow: overrides.responseOrThrow ?? (async (response) => response),
-    readStoredJson: (key) => structuredClone(storage.get(key) ?? null),
-    writeStoredJson: (key, value) => {
-      storage.set(key, structuredClone(value));
-      return true;
-    },
-    removeStoredValue: (key) => storage.delete(key),
-  };
-  globalThis[harnessKey] = harness;
-  if (globalThis.window === undefined) globalThis.window = { setTimeout };
-  const clientModule = moduleUrl(`
-    const harness = globalThis[${JSON.stringify(harnessKey)}];
-    export const captureWorkspaceId = () => 1;
-    export const apiFetch = (...args) => harness.apiFetch(...args);
-    export const requestJson = (...args) => harness.requestJson(...args);
-    export const responseOrThrow = (...args) => harness.responseOrThrow(...args);
-  `);
-  const storageModule = moduleUrl(`
-    const harness = globalThis[${JSON.stringify(harnessKey)}];
-    export const readStoredJson = (...args) => harness.readStoredJson(...args);
-    export const writeStoredJson = (...args) => harness.writeStoredJson(...args);
-    export const removeStoredValue = (...args) => harness.removeStoredValue(...args);
-  `);
-  const javascript = ts.transpileModule(source, {
-    compilerOptions: {
-      module: ts.ModuleKind.ESNext,
-      target: ts.ScriptTarget.ES2022,
-    },
-  }).outputText
-    .replace('from "./client"', `from "${clientModule}"`)
-    .replace('from "../store/workspace"', `from "${moduleUrl("export const getWorkspaceKind = () => 'personal';")}"`)
-    .replace('from "../utils/storage"', `from "${storageModule}"`);
-  const api = await import(`${moduleUrl(javascript)}#${Math.random()}`);
-  return { api, calls, storage };
-}
-
-async function loadUploadGrouping() {
-  const source = await readFile(
-    new URL("../src/utils/uploadGrouping.ts", import.meta.url),
-    "utf8",
-  );
-  return import(moduleUrl(ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-  }).outputText));
-}
-
-
-function item(index, kind = "image", size = 1) {
-  const content = new Blob([new Uint8Array(size)]);
-  return {
-    relPath: `${kind === "label" ? "labels" : "images"}/sample-${index}.${kind === "label" ? "txt" : "jpg"}`,
-    kind,
-    file: {
-      name: `sample-${index}`,
-      size,
-      lastModified: 1_000 + index,
-      slice: (start, end) => content.slice(start, end),
-    },
-  };
-}
-
+import { harness, textOf } from "./helpers/page-harness.mjs";
+import { item, loadUploadApi, loadUploadGrouping } from "./helpers/upload-api.mjs";
 
 function metadataOnlyItem(index) {
   return {
@@ -224,14 +143,14 @@ test("multi-source resume survives a completed source changing the generated nam
     name,
     files: [item(index)],
   }));
-  const original = grouping.createUploadPlan(sources, "combined", []);
+  const original = grouping.createUploadPlan(grouping.groupUploadSources(sources), "combined", []);
   const first = await loadUploadApi();
   first.api.rememberUploadDatasetTarget(9, original[0].name, 123, sources[0].files);
 
   // Only storage survives the reload. The completed A now appears in the
   // canonical project list, so the same selected source is proposed as A (2).
   const reloaded = await loadUploadApi({ storage: first.storage });
-  const resumed = grouping.createUploadPlan(sources, "combined", ["A"]);
+  const resumed = grouping.createUploadPlan(grouping.groupUploadSources(sources), "combined", ["A"]);
   assert.equal(resumed[0].name, "A (2)");
   assert.equal(reloaded.api.resumeUploadDatasetTarget(9, null, sources[0].files), 123);
   assert.equal(reloaded.api.resumeUploadDatasetTarget(10, null, sources[0].files), null);
@@ -244,12 +163,12 @@ test("multi-source resume survives a completed source changing the generated nam
 });
 
 test("selecting the same ZIP twice never assigns one resumed dataset to both merge sources", async () => {
-  const { createUploadPlan } = await loadUploadGrouping();
+  const { createUploadPlan, groupUploadSources } = await loadUploadGrouping();
   const files = [item(1, "zip")];
-  const plan = createUploadPlan([
+  const plan = createUploadPlan(groupUploadSources([
     { key: "zip:1", name: "archive", kind: "zip", files },
     { key: "zip:2", name: "archive", kind: "zip", files },
-  ], "combined", []);
+  ]), "combined", []);
   let nextId = 124;
   const { api, calls } = await loadUploadApi({
     requestJson: async (path, options) => {
@@ -398,8 +317,8 @@ test("an expired session page restarts preparation under the new manifest", asyn
   const files = [item(1), item(2)];
 
   const prepared = await api.withUploadBatchRestart(() => 51, async () => {
-    await api.beginUploadBatch(51, files);
-    return api.prepareUploadBatch(51, files);
+    const operation = await api.beginUploadBatch(51, files);
+    return api.prepareUploadBatch(51, files, operation);
   }, () => {});
 
   assert.equal(batchIds.length, 2);
@@ -431,8 +350,8 @@ for (const secondStage of ["manifest", "session"]) {
     const files = [item(1)];
 
     await assert.rejects(api.withUploadBatchRestart(() => 51, async () => {
-      await api.beginUploadBatch(51, files);
-      return api.prepareUploadBatch(51, files);
+      const operation = await api.beginUploadBatch(51, files);
+      return api.prepareUploadBatch(51, files, operation);
     }, () => { restarts += 1; }), (error) => error === secondFailure);
 
     assert.equal(manifestAttempts, 2);
@@ -504,82 +423,49 @@ test("resume guidance is limited to transient upload failures", async () => {
 });
 
 
-async function loadUploadHandler(api, unit) {
-  const source = await readFile(new URL("../src/pages/UploadPage.tsx", import.meta.url), "utf8");
-  const permissionsStart = source.indexOf("const canManage =");
-  const permissionsEnd = source.indexOf("const requestedProjectId =", permissionsStart);
-  const start = source.indexOf("const startUpload = async () => {");
-  const end = source.indexOf("const continueUploadAfterClassResolution", start);
-  assert.ok(permissionsStart > 0 && permissionsEnd > permissionsStart);
-  assert.ok(start > 0 && end > start);
-  const states = {
-    progress: { processed: 0, total: 0, current: "" },
-    liveProgress: {},
-    error: null,
-    completedBatchCounts: {},
-  };
+async function loadUploadPage(t, api, unit) {
+  const view = await harness(t, "UploadPage", "owner", {}, {
+    ...api,
+    getProject: () => ({ id: 9, datasets: [] }),
+    createDatasetForUpload: () => ({ id: 51, name: unit.name }),
+    getAllIssues: () => [],
+  }, {
+    // Exercise a page boundary without manufacturing 200,001 browser Files.
+    "../utils/uploadGrouping": { groupUploadSources: sources => sources.length ? [unit] : [] },
+  });
   const progressLabels = [];
   const batchCounts = [];
-  const harness = {
-    ...api,
-    active: { id: 1, kind: "personal", role: "owner" },
-    lifetime: { current: new AbortController() },
-    captureWorkspaceId: () => 1,
-    project: { id: 9, datasets: [] },
-    uploadPlan: [unit],
-    sources: [],
-    datasetName: unit.name,
-    targetsRef: { current: { [unit.key]: 51 } },
-    uploadDatasetResults: {},
-    completedBatchCounts: {},
-    selectionLockedRef: { current: false },
-    uploadingRef: { current: false },
-    discardedRef: { current: false },
-    finishingRef: { current: false },
-    failedUnitKey: null,
-    uploadWorkspaceRef: { current: undefined },
-    unitTransfersRef: { current: {} },
-    progressEstimateRef: { current: null },
-    classResolutionPreferencesRef: { current: {} },
-    EMPTY_LIVE_PROGRESS: {},
-    JOB_PHASE_LABELS: { done: "처리 완료" },
-    uploadableBytes: (files) => files.reduce((sum, file) => sum + file.file.size, 0),
-    updateProgressEstimate: () => ({ state: {}, remainingSeconds: null }),
-    uploadJobProcessingRatio: () => 1,
-    ApiError: class extends Error {},
-    getAllIssues: async () => [],
-    invalidateStorageQuotaCache: () => {},
+  const states = {};
+  view.context.onStateChange = value => {
+    if (value && typeof value.current === "string" && "processed" in value) {
+      progressLabels.push(value.current);
+      states.progress = value;
+    }
+    if (Number.isInteger(value?.unit) && value.unit <= unit.batches.length) batchCounts.push(value);
+    if (value?.stage) states.liveProgress = value;
   };
-  for (const [, setter] of source.matchAll(/\b(set[A-Z]\w*)\(/g)) {
-    const key = setter[3].toLowerCase() + setter.slice(4);
-    harness[setter] = (value) => {
-      states[key] = typeof value === "function" ? value(states[key]) : value;
-      if (Object.hasOwn(harness, key)) harness[key] = states[key];
-      if (key === "progress") progressLabels.push(states[key].current);
-      if (key === "completedBatchCounts") batchCounts.push({ ...states[key] });
-    };
+  // Retry transport failures without waiting for real backoff timers.
+  window.setTimeout = callback => queueMicrotask(callback);
+  let started = false;
+  async function run() {
+    if (started) {
+      (view.button("이어 올리기") ?? view.button("다시 시도")).props.onClick();
+    } else {
+      started = true;
+      view.find(node => node.type === "input" && node.props.type === "file")
+        .props.onChange({ target: { files: [new File(["x"], "dataset.jpg")] } });
+    }
+    await view.flush();
+    const alert = view.find(node => node.props?.role === "alert");
+    states.error = alert ? textOf(alert) : null;
+    states.done = !!view.button("업로드 완료");
+    states.canResume = !!view.button("이어 올리기");
   }
-  const handlerSource = `export function bind(harness) {
-    const { ${Object.keys(harness).join(", ")} } = harness;
-    ${source.slice(permissionsStart, permissionsEnd)}
-    ${source.slice(start, end)}
-    return startUpload;
-  }`;
-  const javascript = ts.transpileModule(handlerSource, {
-    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  const { bind } = await import(moduleUrl(javascript));
-  return {
-    run: () => bind(harness)(),
-    states,
-    progressLabels,
-    batchCounts,
-    transferStates: harness.unitTransfersRef,
-  };
+  return { run, states, progressLabels, batchCounts };
 }
 
 
-test("the page restarts all unit files after a later transfer batch expires", async () => {
+test("the page restarts all unit files after a later transfer batch expires", async t => {
   const files = Array.from({ length: 1_002 }, (_, index) => item(index));
   const unit = { key: "unit", name: "dataset", batches: [files.slice(0, 1_001), files.slice(1_001)] };
   const manifests = [];
@@ -624,7 +510,7 @@ test("the page restarts all unit files after a later transfer batch expires", as
       throw new Error(`unexpected request: ${path}`);
     },
   });
-  const handler = await loadUploadHandler(api, unit);
+  const handler = await loadUploadPage(t, api, unit);
   await handler.run();
 
   assert.equal(handler.states.error, null);
@@ -639,24 +525,24 @@ test("the page restarts all unit files after a later transfer batch expires", as
 });
 
 
-test("the page only promises resumability for a transient failure", async () => {
-  for (const [failure, expected] of [
-    [new TypeError("Failed to fetch"), "업로드 일시 중지 · 이어 올리기 가능"],
-    [uploadFailure(409, "upload_batch_aborted"), "업로드 중단 · 오류를 확인해 주세요"],
-    [uploadFailure(422), "업로드 중단 · 오류를 확인해 주세요"],
-  ]) {
+for (const [failure, expected] of [
+  [new TypeError("Failed to fetch"), "업로드 일시 중지 · 이어 올리기 가능"],
+  [uploadFailure(409, "upload_batch_aborted"), "업로드 중단 · 오류를 확인해 주세요"],
+  [uploadFailure(422), "업로드 중단 · 오류를 확인해 주세요"],
+]) {
+  test(`the page reports resumability after ${failure.message}`, async t => {
     const { api } = await loadUploadApi({ requestJson: async () => { throw failure; } });
-    const handler = await loadUploadHandler(api, { key: "unit", name: "dataset", batches: [[item(1)]] });
+    const handler = await loadUploadPage(t, api, { key: "unit", name: "dataset", batches: [[item(1)]] });
     await handler.run();
     assert.equal(handler.states.progress.current, expected);
     assert.equal(handler.states.error, failure.message);
     assert.equal(handler.states.liveProgress.stage, "idle");
     assert.equal(handler.states.liveProgress.etaSeconds, null);
-  }
-});
+  });
+}
 
 
-async function interruptedUpload(stage, { repeatExpired = false } = {}) {
+async function interruptedUpload(t, stage, { repeatExpired = false } = {}) {
   const files = [item(1, "image", stage === "single_chunk" ? 8 * 1024 * 1024 : 1)];
   const unit = { key: "unit", name: "dataset", batches: [files] };
   const calls = [];
@@ -683,7 +569,7 @@ async function interruptedUpload(stage, { repeatExpired = false } = {}) {
         const batchId = path.split("/").at(-1);
         record("manifest", batchId);
         batchIds.push(batchId);
-        targetAtManifest.push(api.resumeUploadDatasetTarget(9, "dataset", files));
+        targetAtManifest.push(api.resumeUploadDatasetTarget(9, "dataset", files, [], 71));
         return { batch_id: batchId, state: "open", job_id: null };
       }
       if (path.endsWith("/uploads/batch")) {
@@ -728,8 +614,8 @@ async function interruptedUpload(stage, { repeatExpired = false } = {}) {
       return {};
     },
   });
-  api.rememberUploadDatasetTarget(9, unit.name, 51, files);
-  const handler = await loadUploadHandler({
+  api.rememberUploadDatasetTarget(9, unit.name, 51, files, 71);
+  const handler = await loadUploadPage(t, {
     ...api,
     withUploadBatchRestart: async (...args) => {
       try {
@@ -751,13 +637,13 @@ async function interruptedUpload(stage, { repeatExpired = false } = {}) {
 
 
 for (const stage of ["single_chunk", "batch_chunk", "page", "complete"]) {
-  test(`same-tab retry recovers an expired ${stage} without an initial manifest PUT`, async () => {
-    const fixture = await interruptedUpload(stage);
+  test(`same-tab retry recovers an expired ${stage} without an initial manifest PUT`, async t => {
+    const fixture = await interruptedUpload(t, stage);
     await fixture.handler.run();
     assert.match(fixture.handler.states.error, /temporary interruption/);
     assert.equal(fixture.handler.states.canResume, true);
     assert.equal(fixture.batchIds.length, 1);
-    assert.ok(fixture.handler.transferStates.current.unit);
+    assert.equal(fixture.storage.get("upload:51:resume").batchId, fixture.batchIds[0]);
     const resumeStart = fixture.calls.length;
 
     fixture.expire();
@@ -777,8 +663,8 @@ for (const stage of ["single_chunk", "batch_chunk", "page", "complete"]) {
 
 
 for (const stage of ["batch_chunk", "complete"]) {
-  test(`same-tab ${stage} expiration only restarts once and preserves the second error`, async () => {
-    const fixture = await interruptedUpload(stage, { repeatExpired: true });
+  test(`same-tab ${stage} expiration only restarts once and preserves the second error`, async t => {
+    const fixture = await interruptedUpload(t, stage, { repeatExpired: true });
     await fixture.handler.run();
     fixture.expire();
     await fixture.handler.run();
@@ -796,15 +682,15 @@ for (const stage of ["batch_chunk", "complete"]) {
 }
 
 
-test("polling remains outside expiration recovery and reuses the known completed job", async () => {
-  const fixture = await interruptedUpload("complete");
+test("polling remains outside expiration recovery and reuses the known completed job", async t => {
+  const fixture = await interruptedUpload(t, "complete");
   fixture.resumeNormally();
   fixture.failPolling(fixture.expiredFailure);
   await fixture.handler.run();
 
   assert.equal(fixture.handler.states.error, fixture.expiredFailure.message);
   assert.equal(fixture.batchIds.length, 1);
-  assert.equal(fixture.handler.transferStates.current.unit.knownJobId, 71);
+  assert.equal(fixture.calls.at(-1).stage, "poll");
   assert.equal(fixture.handler.progressLabels.includes("이전 업로드 기록이 만료되어 새로 시작합니다"), false);
   const resumeStart = fixture.calls.length;
 

@@ -35,6 +35,7 @@ import {
 } from "../api/client";
 import { AppShell } from "../components/AppShell";
 import { MarketSourceViewer } from "./MarketSourceViewer";
+import { useDialog } from "../hooks/useDialog";
 import { Icon } from "../components/Icon";
 import { appHref, followAppLink } from "../navigation";
 import { cachedAdminAccess, probeAdminAccess } from "../utils/adminAccess";
@@ -583,17 +584,8 @@ export function AdminPage() {
 
 function TeamOwnerDeleteDialog({ target, onClose }: { target: TeamOwnershipBlock; onClose: () => void }) {
   const confirmRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => { confirmRef.current?.focus(); }, []);
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [onClose]);
-  return <div className="dialog-backdrop" role="presentation" onMouseDown={(event) => {
-    if (event.target === event.currentTarget) onClose();
-  }}>
+  const onBackdrop = useDialog(confirmRef, false, onClose);
+  return <div className="dialog-backdrop" role="presentation" onMouseDown={onBackdrop}>
     <section className="dialog project-action-dialog" role="dialog" aria-modal="true" aria-labelledby="admin-owner-block-title">
       <h2 className="dialog-title" id="admin-owner-block-title">삭제할 수 없어요</h2>
       <p>{displayName(target.user)} 님은 아래 팀의 소유자예요. 먼저 소유권을 다른 멤버에게 넘겨야 삭제할 수 있어요.</p>
@@ -623,26 +615,13 @@ function QuotaLimitDialog({
   const limitBytes = quotaBytesFromGiB(value);
   const belowCurrentUsage = limitBytes !== null && user.bytes_used != null && limitBytes < user.bytes_used;
 
-  useEffect(() => {
-    inputRef.current?.focus();
-    inputRef.current?.select();
-  }, []);
-
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [busy, onClose]);
+  const onBackdrop = useDialog(inputRef, busy, onClose);
 
   return (
     <div
       className="dialog-backdrop"
       role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
-      }}
+      onMouseDown={onBackdrop}
     >
       <section
         className="dialog project-action-dialog quota-limit-dialog"
@@ -749,25 +728,13 @@ function DeleteUsersDialog({
     { projectCount: 0, datasetCount: 0, bytesUsed: 0 },
   );
 
-  useEffect(() => {
-    cancelRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [busy, onClose]);
+  const onBackdrop = useDialog(cancelRef, busy, onClose);
 
   return (
     <div
       className="dialog-backdrop"
       role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
-      }}
+      onMouseDown={onBackdrop}
     >
       <section
         className="dialog project-action-dialog"

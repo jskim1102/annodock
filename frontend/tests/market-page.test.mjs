@@ -303,7 +303,8 @@ test("the scoped market route resolves to the new page", async () => {
   const module = await import(moduleUrl(`const MarketPage = "market", NotFound = "not-found";\n${code}`
     .replace(/from "react\/jsx-runtime"/, `from "${runtime}"`)));
   assert.equal(module.matchRoute("/market", new URLSearchParams()).page.type, "market");
-  assert.match(source, /import\s*\{\s*MarketPage\s*\}\s*from\s*["']\.\/pages\/MarketPage["']/);
+  const pages = await readFile(new URL("../src/pages/lazyPages.ts", import.meta.url), "utf8");
+  assert.match(pages, /const MarketPage = lazy\(.*import\("\.\/MarketPage"\)/);
 });
 
 

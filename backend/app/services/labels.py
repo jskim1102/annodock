@@ -15,7 +15,7 @@ from app.services.classify import (
     looks_like_class_names,
 )
 from app.services.collect import CollectedFile
-from app.services.annotations_ir import polygon_bounds
+from app.services.annotations_ir import IssueData, polygon_bounds
 
 
 @dataclass(frozen=True)
@@ -30,13 +30,6 @@ class ParsedBox:
 
 def yolo_line(class_id: int, coordinates: Sequence[float]) -> str:
     return f"{class_id} " + " ".join(f"{value:.6f}" for value in coordinates) + "\n"
-
-
-@dataclass(frozen=True)
-class IssueData:
-    kind: str
-    path: str
-    detail: str
 
 
 def class_catalog_issue(

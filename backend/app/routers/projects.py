@@ -259,6 +259,16 @@ class ProjectSummary(BaseModel):
     classes: list[ProjectClassRow]
 
 
+class UploadDatasetName(BaseModel):
+    name: str
+
+
+class UploadProjectSummary(ProjectSummary):
+    id: int
+    updated_at: datetime
+    datasets: list[UploadDatasetName]
+
+
 class ProjectRow(BaseModel):
     id: int
     name: str
@@ -815,18 +825,43 @@ async def get_project_summary(
     current_workspace: CurrentWorkspaceDep,
 ) -> ProjectSummary:
     project = await _owned_project_or_404(session, project_id, current_workspace.id)
+    return ProjectSummary(
+        name=project.name, label_type=project.label_type,
+        classes=await _summary_classes(session, project.id),
+    )
+
+
+async def _summary_classes(session: AsyncSession, project_id: int) -> list[ProjectClassRow]:
     classes = await session.execute(
         select(ProjectClass.class_id, ProjectClass.name, ProjectClass.color)
         .where(
-            ProjectClass.project_id == project.id,
+            ProjectClass.project_id == project_id,
             ProjectClass.upload_dataset_id.is_(None),
         )
         .order_by(ProjectClass.class_id)
     )
-    return ProjectSummary(
-        name=project.name,
-        label_type=project.label_type,
-        classes=[ProjectClassRow(**row) for row in classes.mappings()],
+    return [ProjectClassRow(**row) for row in classes.mappings()]
+
+
+@router.get("/{project_id}/upload-summary", response_model=UploadProjectSummary)
+async def get_upload_project_summary(
+    project_id: int,
+    session: Session,
+    current_workspace: CurrentWorkspaceDep,
+) -> UploadProjectSummary:
+    project = await _owned_project_or_404(session, project_id, current_workspace.id)
+    names = await session.scalars(
+        select(Dataset.name).where(
+            Dataset.project_id == project.id,
+            Dataset.workspace_id == current_workspace.id,
+            Dataset.is_placeholder.is_(False),
+            ~Dataset.id.in_(select(DatasetMergeSource.source_dataset_id)),
+        )
+    )
+    return UploadProjectSummary(
+        id=project.id, name=project.name, label_type=project.label_type, updated_at=project.updated_at,
+        classes=await _summary_classes(session, project.id),
+        datasets=[UploadDatasetName(name=name) for name in names],
     )
 
 

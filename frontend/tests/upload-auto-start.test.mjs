@@ -76,7 +76,6 @@ test("a finished upload shows only the 업로드 완료 button, which returns to
     getAllIssues: () => [],
     rememberUploadDatasetTarget: () => {},
     clearUploadDatasetTarget: () => {},
-    clearUploadBatchResume: () => {},
     invalidateStorageQuotaCache: () => {},
   });
   fileInput(view).props.onChange({ target: { files: [new File(["x"], "sample.jpg")] } });

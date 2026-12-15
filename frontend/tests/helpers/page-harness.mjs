@@ -35,10 +35,12 @@ export function textOf(node) {
   return node && typeof node === "object" ? textOf(node.props?.children) : "";
 }
 
-export async function harness(t, page, role, props = {}, apiValues = {}) {
+export async function harness(t, page, role, props = {}, apiValues = {}, moduleOverrides = {}) {
   const key = `__roleControls${Math.random().toString(16).slice(2)}`;
   const active = { id: 71, kind: "team", role };
   const context = {
+    moduleOverrides,
+    isResumableUploadError: apiValues.isResumableUploadError ?? (error => error instanceof TypeError),
     ApiError, resumeUploadDatasetTarget: apiValues.resumeUploadDatasetTarget ?? (() => null),
     workspace: { active, items: [active] }, calls: [], navigated: [],
     timers: new Map(),
@@ -74,6 +76,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
       if (!(index in frame.slots)) frame.slots[index] = typeof initial === "function" ? initial() : initial;
       return [frame.slots[index], (value) => {
         frame.slots[index] = typeof value === "function" ? value(frame.slots[index]) : value;
+        context.onStateChange?.(frame.slots[index]);
       }];
     },
     useRef(value) { return current.slots[cursor++] ??= { current: value }; },
@@ -125,7 +128,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
           if (name === "ApiError") return "export const ApiError = c.ApiError;";
           if (name === "sourcePreviewUrl") return "export const sourcePreviewUrl = (_, key, index, part) => key + '/' + index + '/' + part;";
           if (name === "resumeUploadDatasetTarget") return "export const resumeUploadDatasetTarget = c.resumeUploadDatasetTarget;";
-          if (name === "isResumableUploadError") return "export const isResumableUploadError = error => error instanceof TypeError;";
+          if (name === "isResumableUploadError") return "export const isResumableUploadError = c.isResumableUploadError;";
           if (name === "captureWorkspaceId") return "export const captureWorkspaceId = () => c.workspace.active.id;";
           return `export const ${name} = (...args) => c.call(${JSON.stringify(name)}, args);`;
         }).join("\n")}`);
@@ -141,6 +144,11 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
       } else {
         assert.ok(dependency.startsWith("."), `unexpected dependency ${dependency}`);
         url = await compile(new URL(`${dependency}.ts`, file));
+        if (dependency in moduleOverrides) {
+          const names = Object.keys(moduleOverrides[dependency]);
+          url = moduleUrl(`export * from "${url}";
+            export const { ${names.join(", ")} } = globalThis[${JSON.stringify(key)}].moduleOverrides[${JSON.stringify(dependency)}];`);
+        }
       }
       compiled = compiled.replace(statement, statement.replace(`"${dependency}"`, `"${url}"`));
     }

@@ -15,7 +15,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import FormData, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
@@ -33,6 +33,7 @@ from app.services.uploads import (
     inspect_chunk,
     locked_upload,
     locked_uploads,
+    manifest_totals,
     store_chunk_files,
     store_chunk_stream,
     upload_directory,
@@ -714,16 +715,9 @@ async def create_upload_batch(
                     status_code=409,
                     detail=f"{item.filename}: 이미 닫힌 업로드 세션입니다.",
                 )
-        current_count, current_size = (
-            await session.execute(
-                select(
-                    func.count(UploadSession.id),
-                    func.coalesce(func.sum(UploadSession.size), 0),
-                ).where(UploadSession.upload_batch_id == upload_batch.id)
-            )
-        ).one()
-        next_count = int(current_count) + len(missing)
-        next_size = int(current_size) + sum(item.size for item, _key in missing)
+        current_count, current_size = await manifest_totals(session, upload_batch.id)
+        next_count = current_count + len(missing)
+        next_size = current_size + sum(item.size for item, _key in missing)
         if (
             next_count > upload_batch.expected_file_count
             or next_size > upload_batch.expected_total_size
@@ -960,7 +954,6 @@ async def finish_upload(
     await _upload_or_404(session, upload_id, current_workspace.id)
     job = await complete_upload(
         session,
-        request.app.state.settings,
         upload_id,
     )
     if request.app.state.auto_start_jobs:
@@ -989,7 +982,6 @@ async def finish_upload_batch(
     )
     job = await complete_upload_batch(
         session,
-        request.app.state.settings,
         dataset_id,
         body.upload_ids,
     )
@@ -1018,10 +1010,9 @@ async def finish_upload_manifest(
     )
     job = await complete_upload_manifest(
         session,
-        request.app.state.settings,
         dataset_id,
         batch_id,
     )
     if request.app.state.auto_start_jobs and job.state == "queued":
-        enqueue_upload_batch_job(request.app, job.id, list(job.upload_ids or []))
+        enqueue_upload_batch_job(request.app, job.id, job.upload_ids)
     return JobCreated(job_id=job.id)

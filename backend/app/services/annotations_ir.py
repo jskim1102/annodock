@@ -6,7 +6,7 @@ import asyncio
 import math
 from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from operator import attrgetter
 from pathlib import Path, PurePosixPath
@@ -46,6 +46,13 @@ def polygon_bounds(points: Sequence[float]) -> tuple[float, float, float, float]
     if right == left or bottom == top or abs(area_twice) <= 1e-12:
         raise ValueError("다각형의 면적은 0보다 커야 합니다.")
     return ((left + right) / 2, (top + bottom) / 2, right - left, bottom - top)
+
+
+@dataclass(frozen=True)
+class IssueData:
+    kind: str
+    path: str
+    detail: str
 
 
 @dataclass(frozen=True)
@@ -277,3 +284,40 @@ async def load_decoded_dimensions(
     for start in range(0, len(images), 64):
         await asyncio.gather(*(load(item) for item in images[start:start + 64]))
     return dimensions, failures
+
+
+async def checked_image_dimensions(
+    matched_images: dict[str, CollectedFile],
+    metadata: Mapping[str, tuple[Any, Any] | None],
+    source_by_image: dict[str, str],
+    issues: list[IssueData],
+) -> dict[str, tuple[int, int]]:
+    dimensions, failures = await load_decoded_dimensions(list(matched_images.values()))
+    for path, detail in failures.items():
+        issues.append(IssueData(
+            "broken_label", source_by_image[path], f"{path}: 이미지 크기를 읽지 못했습니다: {detail}",
+        ))
+    for path, actual in dimensions.items():
+        declared = metadata.get(path)
+        if declared != actual:
+            issues.append(IssueData(
+                "broken_label", source_by_image[path],
+                f"{path}: 메타데이터의 크기 {declared!r}와 실제 크기 {actual!r}가 달라 "
+                "실제 이미지 크기를 사용했습니다.",
+            ))
+    return dimensions
+
+
+def build_annotation_ir(
+    normalized: NormalizedClasses,
+    dimensions: dict[str, tuple[int, int]],
+    boxes_by_image: dict[str, list[IRBox]],
+) -> AnnotationIR:
+    return AnnotationIR(
+        images=tuple(
+            IRImage(path, *dimensions[path], tuple(boxes_by_image.get(path, ())))
+            for path in sorted(dimensions)
+        ),
+        classes=normalized.classes,
+        class_mappings=normalized.mappings,
+    )

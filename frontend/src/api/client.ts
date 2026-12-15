@@ -109,11 +109,6 @@ type ActiveJob = Pick<Job, "job_id" | "phase" | "total" | "processed" | "failed"
   state: Exclude<JobState, "done" | "failed">;
 };
 
-export interface DatasetListItem extends DatasetRow {
-  active_job: ActiveJob | null;
-  source_datasets: DatasetListItem[];
-}
-
 export interface UploadCommitResult {
   datasets: DatasetRow[];
   job_id: number | null;
@@ -521,10 +516,6 @@ function jsonInit(method: string, body?: unknown): RequestInit {
   };
 }
 
-export function getDatasets(): Promise<PageResponse<DatasetListItem>> {
-  return requestJson("/api/datasets?offset=0&limit=200");
-}
-
 export function getProjects(signal?: AbortSignal): Promise<PageResponse<ProjectRow>> {
   return requestJson("/api/projects", { signal });
 }
@@ -535,10 +526,14 @@ export function getActiveProjectJobs(signal: AbortSignal): Promise<Record<number
 
 type ProjectSummary = Pick<ProjectRow, "name" | "label_type" | "classes">;
 
-export function getProject(projectId: number): Promise<ProjectRow>;
+export type UploadProject = ProjectSummary & Pick<ProjectRow, "id" | "updated_at"> & {
+  datasets: { name: string }[];
+};
+
+export function getProject(projectId: number, view: "upload-summary", signal?: AbortSignal): Promise<UploadProject>;
 export function getProject(projectId: number, view: "summary", signal?: AbortSignal): Promise<ProjectSummary>;
-export function getProject(projectId: number, view?: "summary", signal?: AbortSignal): Promise<ProjectSummary> {
-  return requestJson(`/api/projects/${projectId}${view === "summary" ? "/summary" : ""}`, { signal });
+export function getProject(projectId: number, view: "summary" | "upload-summary", signal?: AbortSignal): Promise<ProjectSummary> {
+  return requestJson(`/api/projects/${projectId}/${view}`, { signal });
 }
 
 export function getProjectClassImageCounts(

@@ -170,12 +170,21 @@ async def test_project_list_separates_annotation_coverage_from_completed_work(
         statements.clear()
         summary = await client.get(f"/api/projects/{project_id}/summary")
         assert not any("from images" in sql or "from datasets" in sql for sql in statements)
+        statements.clear()
+        upload_summary = await client.get(f"/api/projects/{project_id}/upload-summary")
+        assert not any(table in sql for sql in statements for table in (
+            "from images", "media_objects", "export_artifacts", "upload_jobs",
+        ))
     finally:
         event.remove(engine, "before_cursor_execute", capture)
 
     assert summary.json() == {key: project[key] for key in ("name", "label_type", "classes")}
     result = next(row for row in listing.json()["items"] if row["id"] == project_id)
     row = result["datasets"][0]
+    assert upload_summary.json() == {
+        **summary.json(), "id": project_id, "updated_at": result["updated_at"],
+        "datasets": [{"name": row["name"]}],
+    }
     assert row["labeled_image_count"] == 1
     assert row["progress"] == {"total": 4, "unlabeled": 1, "in_progress": 1, "labeled": 2}
     first = (await client.get(f"/api/datasets/{dataset_id}/images?limit=1")).json()["items"][0]
@@ -602,6 +611,9 @@ async def test_projects_are_owner_scoped_and_foreign_projects_return_404(
 
     assert foreign_detail.status_code == 404
     assert foreign_summary.status_code == 404
+    assert (await client.get(
+        f"/api/projects/{project_id}/upload-summary", headers=auth_headers(2)
+    )).status_code == 404
     assert foreign_dataset.status_code == 404
     assert all(
         row["id"] != project_id for row in foreign_listing.json()["items"]

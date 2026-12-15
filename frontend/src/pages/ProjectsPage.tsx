@@ -23,6 +23,7 @@ import {
 } from "../api/client";
 import { AppShell } from "../components/AppShell";
 import { AuthenticatedImage } from "../components/AuthenticatedImage";
+import { useDialog } from "../hooks/useDialog";
 import { Icon } from "../components/Icon";
 import { ClassColorPicker } from "../components/ClassColorPicker";
 import { EditProjectClassesDialog } from "../components/EditProjectClassesDialog";
@@ -1364,18 +1365,7 @@ function MergeProjectsDialog({
   const draggedClassKeyRef = useRef<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    inputRef.current?.focus();
-    inputRef.current?.select();
-  }, []);
-
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [busy, onClose]);
+  const onBackdrop = useDialog(inputRef, busy, onClose);
 
   const setMergePolicy = (nextPolicy: ProjectClassMergePolicy) => {
     setPolicy(nextPolicy);
@@ -1430,9 +1420,7 @@ function MergeProjectsDialog({
     <div
       className="dialog-backdrop"
       role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
-      }}
+      onMouseDown={onBackdrop}
     >
       <section
         className="dialog project-action-dialog project-merge-dialog"
@@ -1695,27 +1683,14 @@ function RenameProjectDialog({
   const [name, setName] = useState(project.name);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    inputRef.current?.focus();
-    inputRef.current?.select();
-  }, []);
-
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [busy, onClose]);
+  const onBackdrop = useDialog(inputRef, busy, onClose);
 
   const normalizedName = name.trim();
   return (
     <div
       className="dialog-backdrop"
       role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
-      }}
+      onMouseDown={onBackdrop}
     >
       <section
         className="dialog project-action-dialog"
@@ -1779,25 +1754,13 @@ function DeleteProjectDialog({
 }: DeleteProjectDialogProps) {
   const cancelRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    cancelRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [busy, onClose]);
+  const onBackdrop = useDialog(cancelRef, busy, onClose);
 
   return (
     <div
       className="dialog-backdrop"
       role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
-      }}
+      onMouseDown={onBackdrop}
     >
       <section
         className="dialog project-action-dialog"
@@ -1859,27 +1822,14 @@ function RenameDatasetDialog({
   const [name, setName] = useState(dataset.name);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    inputRef.current?.focus();
-    inputRef.current?.select();
-  }, []);
-
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [busy, onClose]);
+  const onBackdrop = useDialog(inputRef, busy, onClose);
 
   const normalizedName = name.trim();
   return (
     <div
       className="dialog-backdrop"
       role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
-      }}
+      onMouseDown={onBackdrop}
     >
       <section
         className="dialog project-action-dialog"
@@ -1943,25 +1893,13 @@ function DeleteDatasetDialog({
 }: DeleteDatasetDialogProps) {
   const cancelRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    cancelRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [busy, onClose]);
+  const onBackdrop = useDialog(cancelRef, busy, onClose);
 
   return (
     <div
       className="dialog-backdrop"
       role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
-      }}
+      onMouseDown={onBackdrop}
     >
       <section
         className="dialog project-action-dialog"

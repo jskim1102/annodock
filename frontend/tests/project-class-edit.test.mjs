@@ -235,6 +235,14 @@ test("existing class renames cannot introduce duplicate trimmed names", async t 
   assert.deepEqual(h.context.calls, []);
 });
 
+test("an existing class can be renamed and reverted without creating a pending change", async t => {
+  const h = await harness(t);
+  h.name(1, "car");
+  assert.equal(h.button("저장").props.disabled, false);
+  h.name(1, " vehicle ");
+  assert.equal(h.button("저장").props.disabled, true);
+});
+
 test("existing keyboard reorder still sends original IDs in the new order", async t => {
   const h = await harness(t);
   const handle = h.find(node => node.type === "button" && node.props["aria-label"]?.startsWith("vehicle 순서 이동"));

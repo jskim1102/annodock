@@ -17,7 +17,7 @@ import {
   type IssueKind,
   type Job,
   type JobDataset,
-  type ProjectRow,
+  type UploadProject,
   type UploadCommitResult,
 } from "../api/client";
 import {
@@ -69,6 +69,7 @@ import {
   datasetNameAfterSourceChange,
   datasetNameWithSuffix,
   groupInputFiles,
+  groupUploadSources,
   uploadPartitionPreview,
   type UploadSource,
   type UploadSourceDraft,
@@ -105,7 +106,6 @@ interface CompletedDataset {
 
 interface UnitTransferState {
   operation: PreparedUploadOperation;
-  knownJobId: number | null;
   files: readonly CollectedFile[];
   issues?: ScopedIssueRow[];
   pendingBatch?: {
@@ -194,7 +194,7 @@ export function UploadPage() {
   const [issues, setIssues] = useState<ScopedIssueRow[]>([]);
   const [expandedIssueKind, setExpandedIssueKind] = useState<IssueKind | null>(null);
   const [issueLimit, setIssueLimit] = useState(100);
-  const [stats, setStats] = useState({ images: 0, annotations: 0, classes: 0 });
+  const [stats, setStats] = useState({ images: 0, annotations: 0 });
   const [progress, setProgress] = useState({ processed: 0, total: 0, current: "" });
   const [liveProgress, setLiveProgress] = useState<LiveProgress>(EMPTY_LIVE_PROGRESS);
   const [collectionProgress, setCollectionProgress] = useState({
@@ -213,7 +213,7 @@ export function UploadPage() {
   const [pendingClassResolutionJobId, setPendingClassResolutionJobId] = useState<number | null>(null);
   const [classResolutionBusy, setClassResolutionBusy] = useState(false);
   const [classResolutionError, setClassResolutionError] = useState<string | null>(null);
-  const [project, setProject] = useState<ProjectRow | null>(null);
+  const [project, setProject] = useState<UploadProject | null>(null);
   const [projectLoading, setProjectLoading] = useState(true);
 
   // Normal navigation is blocked during an upload. A session change can
@@ -250,7 +250,7 @@ export function UploadPage() {
       setError("프로젝트 목록에서 ‘데이터셋’ 버튼을 눌러 진입하세요.");
       return () => { active = false; };
     }
-    void getProject(requestedProjectId)
+    void getProject(requestedProjectId, "upload-summary")
       .then((row) => {
         if (!active) return;
         setProject(row);
@@ -266,29 +266,25 @@ export function UploadPage() {
     return () => { active = false; };
   }, [requestedProjectId]);
 
-  const files = useMemo(
-    () => sources.flatMap((source) => source.files),
-    [sources],
-  );
+  const { fileCount, selectedImageCount } = useMemo(() => {
+    let fileCount = 0;
+    let selectedImageCount = 0;
+    for (const source of sources) {
+      fileCount += source.files.length;
+      for (const file of source.files) if (file.kind === "image") selectedImageCount++;
+    }
+    return { fileCount, selectedImageCount };
+  }, [sources]);
+  const groups = useMemo(() => groupUploadSources(sources), [sources]);
   const uploadPlan = useMemo(
     () => createUploadPlan(
-      sources,
+      groups,
       datasetName,
       project?.datasets.map((dataset) => dataset.name) ?? [],
     ),
-    [datasetName, project, sources],
+    [datasetName, project, groups],
   );
-  // uploadGrouping 의 isUploadableSource 와 같은 기준 — 이미지 없는 묶음은 데이터셋이 되지 못한다
-  const uploadableSourceCount = useMemo(
-    () => sources.filter((source) =>
-      source.files.some((file) => file.kind === "image" || file.kind === "zip"),
-    ).length,
-    [sources],
-  );
-  const selectedImageCount = useMemo(
-    () => files.filter((file) => file.kind === "image").length,
-    [files],
-  );
+  const uploadableSourceCount = groups.length;
   const partitionPreview = useMemo(
     () => uploadableSourceCount === 1
       ? uploadPartitionPreview(datasetName, selectedImageCount)
@@ -441,7 +437,7 @@ export function UploadPage() {
   }, [busy, classResolutionBusy, hasUploadTargets, uploadPlan]);
 
   // 이미지만 올린 뒤 클래스를 정한다 — 프로젝트 목록의 "클래스 수정" 창을 그대로 쓴다 (2026-12-07 사용자)
-  const [classSettingsProject, setClassSettingsProject] = useState<ProjectRow | null>(null);
+  const [classSettingsProject, setClassSettingsProject] = useState<UploadProject | null>(null);
   const [classSettingsLoading, setClassSettingsLoading] = useState(false);
   const openClassSettings = async () => {
     if (project === null || classSettingsLoading) return;
@@ -450,7 +446,7 @@ export function UploadPage() {
     try {
       // 올리는 동안 프로젝트가 바뀌었다. 저장은 지금의 updated_at 과 클래스 목록으로 해야 받아들여진다.
       // 화면의 project 는 바꾸지 않는다 — 바꾸면 올리던 화면의 클래스 기준까지 바뀐다.
-      setClassSettingsProject(await getProject(project.id));
+      setClassSettingsProject(await getProject(project.id, "upload-summary"));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "프로젝트를 불러오지 못했습니다.");
     } finally {
@@ -545,7 +541,7 @@ export function UploadPage() {
     setClassResolutionError(null);
     setExpandedIssueKind(null);
     setIssueLimit(100);
-    setStats({ images: 0, annotations: 0, classes: 0 });
+    setStats({ images: 0, annotations: 0 });
     setCompletedDatasets([]);
     progressEstimateRef.current = null;
     if (!isResumingPreparedBatch) setLiveProgress(EMPTY_LIVE_PROGRESS);
@@ -559,7 +555,7 @@ export function UploadPage() {
     ]);
     const completed: CompletedDataset[] = [];
     const collectedIssues: ScopedIssueRow[] = [];
-    const collectedStats = { images: 0, annotations: 0, classes: 0 };
+    const collectedStats = { images: 0, annotations: 0 };
     const totalBytes = uploadPlan.reduce(
       (unitTotal, unit) => unitTotal + unit.batches.reduce(
         (batchTotal, batchFiles) => batchTotal + uploadableBytes(batchFiles),
@@ -723,13 +719,12 @@ export function UploadPage() {
               transferState = {
                 operation,
                 files: unitFiles,
-                knownJobId: operation.knownJobId,
               };
               unitTransfersRef.current[unit.key] = transferState;
             }
             const batchStartIndex = batchCounts[unit.key] ?? 0;
             // A replayed sealed manifest already has all of its files.
-            if (transferState.knownJobId !== null && batchStartIndex < unit.batches.length) {
+            if (transferState.operation.knownJobId !== null && batchStartIndex < unit.batches.length) {
               completedWork += unit.batches.slice(batchStartIndex).reduce(
                 (sum, files) => sum + uploadableBytes(files) * 2, 0,
               );
@@ -738,7 +733,7 @@ export function UploadPage() {
               setCompletedBatchCounts({ ...batchCounts });
               setProgress({ processed: completedWork, total: totalWork, current: `${unit.name} · 서버 처리 확인 중` });
             }
-            const pendingBatches = transferState.knownJobId === null
+            const pendingBatches = transferState.operation.knownJobId === null
               ? unit.batches.slice(batchStartIndex)
               : [];
             for (const [pendingIndex, batchFiles] of pendingBatches.entries()) {
@@ -774,7 +769,7 @@ export function UploadPage() {
                 transferState.pendingBatch = { index: batchIndex, batch };
               }
               const transferStart = batchStart + batch.totalBytes;
-              const transferred = await transferUploadBatch(batch, ({
+              await transferUploadBatch(batch, ({
                 uploadedBytes,
                 uploadedImages,
                 totalImages,
@@ -793,10 +788,6 @@ export function UploadPage() {
                   etaSeconds,
                 });
               });
-              if (
-                transferState.knownJobId === null
-                && transferred.knownJobId !== null
-              ) transferState.knownJobId = transferred.knownJobId;
               transferState.pendingBatch = undefined;
               completedWork += batch.totalBytes * 2;
               const etaSeconds = updateOverallEstimate(completedWork);
@@ -813,10 +804,10 @@ export function UploadPage() {
                 etaSeconds,
               }));
             }
-            if (transferState.knownJobId === null) {
+            if (transferState.operation.knownJobId === null) {
               // Seal inside the same recovery boundary: a cached transfer can
               // resume directly here after the server has expired its batch.
-              transferState.knownJobId = await completeUploadBatch(transferState.operation);
+              transferState.operation.knownJobId = await completeUploadBatch(transferState.operation);
             }
           }, () => {
             // A new manifest needs every file in this unit, including batches
@@ -845,7 +836,7 @@ export function UploadPage() {
           if (transferState === undefined) {
             throw new Error(`${unit.name}: 업로드 배치를 복구하지 못했습니다.`);
           }
-          const jobId = transferState.knownJobId;
+          const jobId = transferState.operation.knownJobId;
           if (jobId !== null) {
             const activeJobId = jobId;
             const unitProcessStart = completedWork;
@@ -953,22 +944,11 @@ export function UploadPage() {
           transferState.issues = issueRows.map((issue) => ({ ...issue, summaryScope: String(targetId) }));
         }
         for (const issue of transferState.issues) collectedIssues.push(issue);
-        collectedStats.images += details.reduce(
-          (total, detail) => total + detail.image_count,
-          0,
-        );
-        collectedStats.annotations += details.reduce(
-          (total, detail) => total + detail.annotation_count,
-          0,
-        );
-        collectedStats.classes += details.reduce(
-          (total, detail) => total + detail.class_count,
-          0,
-        );
-        completed.push(...details.map((detail) => ({
-          id: detail.id,
-          name: detail.name,
-        })));
+        for (const detail of details) {
+          collectedStats.images += detail.image_count;
+          collectedStats.annotations += detail.annotation_count;
+          completed.push({ id: detail.id, name: detail.name });
+        }
         setStats({ ...collectedStats });
         setCompletedDatasets([...completed]);
       }
@@ -1297,7 +1277,7 @@ export function UploadPage() {
               </div>
             ) : (
               <span>
-                {project ? `${project.label_type === "polygon" ? "YOLO / COCO / LabelMe" : "YOLO / COCO / VOC / LabelMe"} 자동 감지 · ` : ""}{uploadableSourceCount.toLocaleString()}개 항목 · {files.length.toLocaleString()}개 파일 선택됨
+                {project ? `${project.label_type === "polygon" ? "YOLO / COCO / LabelMe" : "YOLO / COCO / VOC / LabelMe"} 자동 감지 · ` : ""}{uploadableSourceCount.toLocaleString()}개 항목 · {fileCount.toLocaleString()}개 파일 선택됨
               </span>
             )}
             {/* 버튼은 하나다. 고른 것이 없으면 고르는 메뉴를 열고, 있으면(이름 대기 · 이어 올리기) 업로드를 시작한다. */}
@@ -1379,7 +1359,7 @@ export function UploadPage() {
               initialPolygonChoice={rememberedPolygonConversion(
                 classResolutionPreferencesRef.current,
               )}
-              affectedDatasetCount={project?.dataset_count ?? 0}
+              affectedDatasetCount={project?.datasets.length ?? 0}
               busy={classResolutionBusy}
               error={classResolutionError}
               onSubmit={(resolutions) => void continueUploadAfterClassResolution(resolutions)}
@@ -1464,7 +1444,7 @@ export function UploadPage() {
               ) : null}
               <div className="tray-files">
                 <div>
-                  <span>{progress.current || files[0]?.relPath || "파일을 선택하세요"}</span>
+                  <span>{progress.current || sources[0]?.files[0]?.relPath || "파일을 선택하세요"}</span>
                   <span className={pendingClassResolution ? "tag tag-warn" : done ? "tag tag-ok" : "tray-file-progress"}>
                     {pendingClassResolution ? "확인 필요" : done ? "완료" : `${percentageLabel}%`}
                   </span>

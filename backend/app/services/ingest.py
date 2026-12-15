@@ -65,6 +65,7 @@ from app.services.dataset_partition import (
     dataset_partition_name,
 )
 from app.services.format_detect import (
+    FORMAT_PRIORITY,
     detect_formats,
     find_voc_annotation_documents,
 )
@@ -116,7 +117,6 @@ from app.services.zipsafe import ZipIssue, ZipLimits, ZipSafetyError
 
 
 BeforeCommit = Callable[[], None]
-FORMAT_PRIORITY = ("yolo", "coco", "voc", "labelme")
 IMAGE_PREPARE_CONCURRENCY = 4
 PROGRESS_PUBLISH_INTERVAL_SECONDS = 0.5
 POLYGON_SAMPLE_LIMIT = 3
@@ -150,10 +150,6 @@ class PreparedIngestImage:
 
 def _stem(item: CollectedFile) -> str:
     return Path(item.rel_path).stem
-
-
-def _issue(kind: str, path: str, detail: str) -> IssueData:
-    return IssueData(kind=kind, path=path, detail=detail)
 
 
 def _ignored_detail(item: CollectedFile) -> str:
@@ -197,7 +193,7 @@ def _index_pairable_items(
     for item in sorted(items, key=lambda candidate: candidate.rel_path):
         if item.kind in {"other", "zip"} and item.rel_path not in consumed:
             issues.append(
-                _issue(
+                IssueData(
                     "ignored_file",
                     item.rel_path,
                     _ignored_detail(item),
@@ -248,7 +244,7 @@ def _index_pairable_items(
             kept = labels[0]
             split, stem = key
             issues.append(
-                _issue(
+                IssueData(
                     "ignored_file",
                     label.rel_path,
                     (
@@ -533,6 +529,44 @@ def _part_state(parts: list[Dataset]) -> tuple:
     ))
 
 
+async def _store_catalog_changes(
+    session: AsyncSession,
+    project: Project,
+    dataset: Dataset,
+    *,
+    draft_id: int | None,
+    part_ids: list[int],
+    dataset_classes: dict[int, str],
+    project_classes: dict[int, str],
+    renames: dict[int, str],
+) -> None:
+    session.add_all(
+        DatasetClass(dataset_id=dataset.id, class_id=class_id, name=name)
+        for class_id, name in dataset_classes.items()
+    )
+    session.add_all(
+        ProjectClass(
+            project_id=project.id, upload_dataset_id=draft_id, class_id=class_id,
+            name=name, color=class_color(class_id),
+        )
+        for class_id, name in project_classes.items()
+    )
+    # Draft classes are published when the user commits the upload.
+    if draft_id is None:
+        await add_classes_to_project_datasets(session, project.id, project_classes, skip=part_ids)
+    for class_id, name in renames.items():
+        await session.execute(update(ProjectClass).where(
+            ProjectClass.project_id == project.id, ProjectClass.class_id == class_id,
+        ).values(name=name))
+        targets = select(Dataset.id).where(
+            Dataset.project_id == project.id, Dataset.workspace_id == dataset.workspace_id,
+            or_(Dataset.is_placeholder.is_(False), Dataset.id == dataset.id),
+        )
+        await session.execute(update(DatasetClass).where(
+            DatasetClass.class_id == class_id, DatasetClass.dataset_id.in_(targets),
+        ).values(name=name))
+
+
 async def _check_project_catalog(
     session: AsyncSession, project_id: int, expected: dict[int, tuple[str, int | None]],
 ) -> None:
@@ -605,6 +639,35 @@ async def ingest_collected(
                 raise
 
 
+async def _read_annotation_documents(
+    items: list[CollectedFile], label_type: str, convert_polygons: bool,
+) -> tuple[CocoAdapterResult | None, VocAdapterResult | None, LabelMeAdapterResult | None, set[str]]:
+    detection = await detect_formats(items)
+    documents = {name: set() for name in FORMAT_PRIORITY[1:]}
+    for path, annotation_format in detection.by_path.items():
+        if annotation_format in documents:
+            documents[annotation_format].add(path)
+    if documents["voc"]:
+        documents["voc"].update(await find_voc_annotation_documents(items))
+
+    coco = await adapt_coco(
+        items, coco_paths=documents["coco"], label_type=label_type, convert_polygons=convert_polygons,
+    ) if documents["coco"] else None
+    voc = await adapt_voc(items, voc_paths=documents["voc"]) if documents["voc"] else None
+    labelme = await adapt_labelme(
+        items, labelme_paths=documents["labelme"], label_type=label_type, convert_polygons=convert_polygons,
+    ) if documents["labelme"] else None
+    return coco, voc, labelme, set().union(*documents.values())
+
+
+def _finish_ingest_job(job: UploadJob, total: int, images: int, failed: int) -> None:
+    job.state = job.phase = "done"
+    job.total = job.processed = total
+    job.failed = failed
+    job.ingest_cursor = job.image_total = job.image_processed = images
+    job.class_resolution_plan = job.class_resolutions = None
+
+
 async def _ingest_attempt(
     settings: Settings,
     session_factory: async_sessionmaker[AsyncSession],
@@ -666,46 +729,8 @@ async def _ingest_attempt(
 
     issues: list[IssueData] = list(initial_issues or [])
     try:
-        detection = await detect_formats(items)
-        coco_paths = {
-            path
-            for path, annotation_format in detection.by_path.items()
-            if annotation_format == "coco"
-        }
-        voc_paths = {
-            path
-            for path, annotation_format in detection.by_path.items()
-            if annotation_format == "voc"
-        }
-        if voc_paths:
-            voc_paths.update(await find_voc_annotation_documents(items))
-        labelme_paths = {
-            path for path, annotation_format in detection.by_path.items()
-            if annotation_format == "labelme"
-        }
-        coco_result = (
-            await adapt_coco(
-                items,
-                coco_paths=coco_paths,
-                label_type=project_label_type,
-                convert_polygons=convert_polygons,
-            )
-            if coco_paths
-            else None
-        )
-        voc_result = (
-            await adapt_voc(items, voc_paths=voc_paths)
-            if voc_paths
-            else None
-        )
-        labelme_result = (
-            await adapt_labelme(
-                items,
-                labelme_paths=labelme_paths,
-                label_type=project_label_type,
-                convert_polygons=convert_polygons,
-            )
-            if labelme_paths else None
+        coco_result, voc_result, labelme_result, consumed_documents = await _read_annotation_documents(
+            items, project_label_type, convert_polygons,
         )
     except Exception as error:
         if not is_retryable_lock_error(error):
@@ -713,18 +738,14 @@ async def _ingest_attempt(
         raise
 
     adapters = {"coco": coco_result, "voc": voc_result, "labelme": labelme_result}
-    consumed_documents = coco_paths | voc_paths | labelme_paths
     image_by_key, label_by_key, pairing_issues = await asyncio.to_thread(
         _index_pairable_items, items,
         consumed_documents=consumed_documents,
     )
     issues.extend(pairing_issues)
-    if coco_result is not None:
-        issues.extend(coco_result.issues)
-    if voc_result is not None:
-        issues.extend(voc_result.issues)
-    if labelme_result is not None:
-        issues.extend(labelme_result.issues)
+    for adapter in adapters.values():
+        if adapter is not None:
+            issues.extend(adapter.issues)
 
     await transition_job(
         session_factory,
@@ -925,27 +946,23 @@ async def _ingest_attempt(
             for key, label in label_by_key.items():
                 if key not in image_by_key and key not in existing_keys:
                     issues.append(
-                        _issue(
+                        IssueData(
                             "label_without_image",
                             label.rel_path,
                             "같은 분할에서 이름이 일치하는 이미지를 찾지 못했습니다.",
                         )
                     )
 
-            voc_boxes = _adapter_images(voc_result)
             adapter_boxes = {name: _adapter_images(adapter) for name, adapter in adapters.items()}
-            # VOC still represents only boxes. COCO/LabelMe enforce type in
-            # their adapters before returning candidate images.
+            # COCO and LabelMe validate the project type in their adapters.
             rejected_adapter_sources: set[str] = set()
-            if project.label_type == "polygon":
-                for adapter, boxes_by_image in ((voc_result, voc_boxes),):
-                    if adapter is not None:
-                        rejected_adapter_sources.update(
-                            adapter.source_by_image[path]
-                            for path, boxes in boxes_by_image.items() if boxes
-                        )
+            if project.label_type == "polygon" and voc_result is not None:
+                rejected_adapter_sources = {
+                    voc_result.source_by_image[path]
+                    for path, boxes in adapter_boxes["voc"].items() if boxes
+                }
                 for source_path in sorted(rejected_adapter_sources):
-                    issues.append(_issue("label_type_mismatch", source_path,
+                    issues.append(IssueData("label_type_mismatch", source_path,
                                          "polygon 프로젝트에 bbox 라벨이 있어 라벨 파일 전체를 제외했습니다."))
             selected_sources: dict[PairKey, str] = {}
             selected_raw_boxes: dict[
@@ -985,7 +1002,7 @@ async def _ingest_attempt(
                 loser,
             ), counts in sorted(displaced.items()):
                 issues.append(
-                    _issue(
+                    IssueData(
                         "ignored_file",
                         source_path,
                         (
@@ -998,53 +1015,16 @@ async def _ingest_attempt(
             catalog_formats = set(used_formats)
             if label_by_key:
                 catalog_formats.add("yolo")
-            catalogs = {
-                "yolo": (
-                    uploaded_yolo_classes
-                    if uploaded_yolo_classes
-                    else classes_for_ids(seen_class_ids)
-                ),
-                "coco": (
-                    {
-                        item.class_id: item.name
-                        for item in coco_result.ir.classes
-                    }
-                    if coco_result is not None
-                    else {}
-                ),
-                "voc": (
-                    {
-                        item.class_id: item.name
-                        for item in voc_result.ir.classes
-                    }
-                    if voc_result is not None
-                    else {}
-                ),
-                "labelme": ({item.class_id: item.name for item in labelme_result.ir.classes}
-                            if labelme_result is not None else {}),
-            }
+            catalogs = {"yolo": uploaded_yolo_classes or classes_for_ids(seen_class_ids)}
             source_paths = {
-                "yolo": (
-                    loaded_classes.source.rel_path
-                    if loaded_classes.source is not None
-                    else min(
-                        (item.rel_path for item in label_by_key.values()),
-                        default="YOLO labels",
-                    )
-                ),
-                "coco": (
-                    coco_result.documents[0]
-                    if coco_result is not None and coco_result.documents
-                    else "COCO annotations"
-                ),
-                "voc": (
-                    voc_result.documents[0]
-                    if voc_result is not None and voc_result.documents
-                    else "VOC annotations"
-                ),
-                "labelme": (labelme_result.documents[0]
-                            if labelme_result is not None and labelme_result.documents else "LabelMe annotations"),
+                "yolo": loaded_classes.source.rel_path if loaded_classes.source is not None
+                else min((item.rel_path for item in label_by_key.values()), default="YOLO labels"),
             }
+            for name, adapter in adapters.items():
+                if adapter is not None:
+                    catalogs[name] = {item.class_id: item.name for item in adapter.ir.classes}
+                    label = "LabelMe" if name == "labelme" else name.upper()
+                    source_paths[name] = adapter.documents[0] if adapter.documents else f"{label} annotations"
             uploaded_classes, class_remaps, class_sources = (
                 _merge_class_catalogs(
                     catalogs,
@@ -1256,7 +1236,7 @@ async def _ingest_attempt(
                 image_issues: list[IssueData] = []
                 if storage_stem != original_stem:
                     image_issues.append(
-                        _issue(
+                        IssueData(
                             "duplicate_skipped",
                             image_item.rel_path,
                             (
@@ -1267,7 +1247,7 @@ async def _ingest_attempt(
                     )
                 if key not in selected_sources:
                     image_issues.append(
-                        _issue(
+                        IssueData(
                             "image_without_label",
                             image_item.rel_path,
                             "이미지에 맞는 라벨 파일을 찾지 못했습니다.",
@@ -1278,7 +1258,7 @@ async def _ingest_attempt(
                     and key in empty_yolo_label_keys
                 ):
                     image_issues.append(
-                        _issue(
+                        IssueData(
                             "empty_label",
                             label_by_key[key].rel_path,
                             "이미지에 맞는 라벨 파일에 주석이 없습니다.",
@@ -1469,7 +1449,7 @@ async def _ingest_attempt(
                 error: RejectedFile | ImageDecodeError,
             ) -> tuple[IssueData, ...]:
                 rejected = [
-                    _issue(
+                    IssueData(
                         "broken_image",
                         work.source.rel_path,
                         str(error),
@@ -1478,7 +1458,7 @@ async def _ingest_attempt(
                 label = label_by_key.get(work.key)
                 if label is not None:
                     rejected.append(
-                        _issue(
+                        IssueData(
                             "label_without_image",
                             label.rel_path,
                             "연결된 이미지를 가져올 수 없어 라벨을 제외했습니다.",
@@ -1492,7 +1472,7 @@ async def _ingest_attempt(
                     source_path = adapter.source_by_image[work.source.rel_path]
                 if source_path is not None and selected_format is not None:
                     rejected.append(
-                        _issue(
+                        IssueData(
                             "label_without_image",
                             source_path,
                             (
@@ -1595,7 +1575,9 @@ async def _ingest_attempt(
                     raise RuntimeError("이미지 준비가 끝나기 전에 작업이 중단되었습니다.")
                 return [result for result in results if result is not None]
 
-            def unseen_issues(
+            upload_part_ids = [part.id for part in upload_parts]
+
+            def store_new_issues(
                 candidates: list[IssueData],
             ) -> list[IssueData]:
                 unseen: list[IssueData] = []
@@ -1606,6 +1588,10 @@ async def _ingest_attempt(
                         continue
                     candidate_keys.add(key)
                     unseen.append(issue)
+                session.add_all(
+                    ImportIssue(job_id=job_id, kind=issue.kind, path=issue.path, detail=issue.detail)
+                    for issue in unseen
+                )
                 return unseen
 
             chunk_start = resume_cursor
@@ -1692,7 +1678,12 @@ async def _ingest_attempt(
                 session.add_all(chunk_images)
                 chunk_image_count = len(chunk_images)
                 del chunk_images
-                chunk_issues = unseen_issues(
+                await _store_catalog_changes(
+                    session, current_project, current_dataset, draft_id=draft_id,
+                    part_ids=upload_part_ids, dataset_classes=new_dataset_classes,
+                    project_classes=new_project_classes, renames=project_renames,
+                )
+                chunk_issues = store_new_issues(
                     [
                         *pending_global_issues,
                         *(
@@ -1700,71 +1691,6 @@ async def _ingest_attempt(
                             for result in prepared_results
                             for issue in result.issues
                         ),
-                    ]
-                )
-                session.add_all(
-                    [
-                        DatasetClass(
-                            dataset_id=current_dataset.id,
-                            class_id=class_id,
-                            name=name,
-                        )
-                        for class_id, name in new_dataset_classes.items()
-                    ]
-                )
-                session.add_all(
-                    [
-                        ProjectClass(
-                            project_id=current_project.id,
-                            upload_dataset_id=draft_id,
-                            class_id=class_id,
-                            name=name,
-                            color=class_color(class_id),
-                        )
-                        for class_id, name in new_project_classes.items()
-                    ]
-                )
-                if draft_id is None:
-                    # 바로 공개되는 업로드 — 새 클래스를 프로젝트의 다른 데이터셋에도 넣는다 (초안은 업로드 완료 때)
-                    await add_classes_to_project_datasets(
-                        session, current_project.id, new_project_classes,
-                        skip=[part.id for part in upload_parts],
-                    )
-                for class_id, name in project_renames.items():
-                    await session.execute(
-                        update(ProjectClass)
-                        .where(
-                            ProjectClass.project_id == current_project.id,
-                            ProjectClass.class_id == class_id,
-                        )
-                        .values(name=name)
-                    )
-                    await session.execute(
-                        update(DatasetClass)
-                        .where(
-                            DatasetClass.class_id == class_id,
-                            DatasetClass.dataset_id.in_(
-                                select(Dataset.id).where(
-                                    Dataset.project_id == current_project.id,
-                                    Dataset.workspace_id == current_dataset.workspace_id,
-                                    or_(
-                                        Dataset.is_placeholder.is_(False),
-                                        Dataset.id == current_dataset.id,
-                                    ),
-                                )
-                            ),
-                        )
-                        .values(name=name)
-                    )
-                session.add_all(
-                    [
-                        ImportIssue(
-                            job_id=job_id,
-                            kind=issue.kind,
-                            path=issue.path,
-                            detail=issue.detail,
-                        )
-                        for issue in chunk_issues
                     ]
                 )
                 if (new_project_classes or project_renames) and draft_id is None:
@@ -1829,7 +1755,6 @@ async def _ingest_attempt(
                 "thumbnailing",
                 observer=phase_observer,
             )
-            upload_part_ids = [part.id for part in upload_parts]
             await set_local_lock_timeout(session)
             current_project = await session.scalar(
                 select(Project)
@@ -1874,71 +1799,12 @@ async def _ingest_attempt(
             if current_job.state != "running" or current_job.ingest_cursor != len(work_items):
                 raise UploadJobChanged("다른 작업이 업로드 진행 상태를 변경했습니다.")
 
-            final_issues = unseen_issues(pending_global_issues)
-            session.add_all(
-                [
-                    DatasetClass(
-                        dataset_id=current_dataset.id,
-                        class_id=class_id,
-                        name=name,
-                    )
-                    for class_id, name in new_dataset_classes.items()
-                ]
+            await _store_catalog_changes(
+                session, current_project, current_dataset, draft_id=draft_id,
+                part_ids=upload_part_ids, dataset_classes=new_dataset_classes,
+                project_classes=new_project_classes, renames=project_renames,
             )
-            session.add_all(
-                [
-                    ProjectClass(
-                        project_id=current_project.id,
-                        upload_dataset_id=draft_id,
-                        class_id=class_id,
-                        name=name,
-                        color=class_color(class_id),
-                    )
-                    for class_id, name in new_project_classes.items()
-                ]
-            )
-            if draft_id is None:
-                await add_classes_to_project_datasets(
-                    session, current_project.id, new_project_classes,
-                    skip=[part.id for part in upload_parts],
-                )
-            for class_id, name in project_renames.items():
-                await session.execute(
-                    update(ProjectClass)
-                    .where(
-                        ProjectClass.project_id == current_project.id,
-                        ProjectClass.class_id == class_id,
-                    )
-                    .values(name=name)
-                )
-                await session.execute(
-                    update(DatasetClass)
-                    .where(
-                        DatasetClass.class_id == class_id,
-                        DatasetClass.dataset_id.in_(
-                            select(Dataset.id).where(
-                                Dataset.project_id == current_project.id,
-                                Dataset.workspace_id == current_dataset.workspace_id,
-                                or_(
-                                    Dataset.is_placeholder.is_(False),
-                                    Dataset.id == current_dataset.id,
-                                ),
-                            )
-                        ),
-                    )
-                    .values(name=name)
-                )
-            session.add_all(
-                [
-                    ImportIssue(
-                        job_id=job_id,
-                        kind=issue.kind,
-                        path=issue.path,
-                        detail=issue.detail,
-                    )
-                    for issue in final_issues
-                ]
-            )
+            final_issues = store_new_issues(pending_global_issues)
             current_dataset.class_count += len(new_dataset_classes)
             made_dataset_visible = False
             for current_part in current_parts:
@@ -1955,19 +1821,10 @@ async def _ingest_attempt(
                     ProjectClass.project_id == project.id,
                     ProjectClass.class_id.in_(reserved_ids.intersection(classes_to_register)),
                 ).values(upload_dataset_id=None))
-            current_job.state = "done"
-            current_job.phase = "done"
-            current_job.total = len(items)
-            current_job.processed = len(items)
-            current_job.failed = rejected_count + sum(
-                issue.kind in {"broken_image", "rejected_file"}
-                for issue in final_issues
+            _finish_ingest_job(
+                current_job, len(items), len(work_items),
+                rejected_count + sum(issue.kind in {"broken_image", "rejected_file"} for issue in final_issues),
             )
-            current_job.ingest_cursor = len(work_items)
-            current_job.image_total = len(work_items)
-            current_job.image_processed = len(work_items)
-            current_job.class_resolution_plan = None
-            current_job.class_resolutions = None
             if not work_items and before_commit is not None:
                 before_commit()
             await session.commit()
@@ -2146,7 +2003,7 @@ async def run_upload_batch_job(
                 else ()
             ),
             initial_issues=[
-                _issue(issue.kind, issue.path, issue.detail)
+                IssueData(issue.kind, issue.path, issue.detail)
                 for issue in zip_issues
             ],
             require_class_resolution=True,

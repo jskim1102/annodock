@@ -405,29 +405,12 @@ async def stage_run_workdir_async(
     return await _stage_run_subdirectory_async(root, out_dir, "workdir", session)
 
 
-def stage_run_artifacts(
-    root: Path,
-    out_dir: str | Path,
-) -> StagedDeletion | None:
-    return _stage_run_subdirectory(root, out_dir, "artifacts")
-
-
 async def stage_run_artifacts_async(
     root: Path,
     out_dir: str | Path,
     session: AsyncSession,
 ) -> StagedDeletion | None:
     return await _stage_run_subdirectory_async(root, out_dir, "artifacts", session)
-
-
-def stage_training_run_deletion(
-    root: Path,
-    out_dir: str | Path,
-) -> StagedDeletion | None:
-    """Quarantine a complete run only when it is a direct training-runs child."""
-    resolved_root = storage_root(root)
-    run_root = _contained_run_root(resolved_root, out_dir)
-    return stage_dataset_deletion(resolved_root, run_root)
 
 
 async def stage_training_run_deletion_async(

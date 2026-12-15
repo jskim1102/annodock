@@ -97,7 +97,7 @@ async function finishedPage(t, { role = "owner", names = ["a.zip", "b.zip"], ove
     beginUploadBatch: id => ({ knownJobId: id }),
     pollUploadJob: id => ({ state: "done", datasets: [result(id)] }),
     getAllIssues: () => [],
-    clearUploadDatasetTarget: () => {}, clearUploadBatchResume: () => {},
+    clearUploadDatasetTarget: () => {},
     invalidateStorageQuotaCache: () => {}, rememberUploadDatasetTarget: () => {},
     commitUploadDatasets: () => reserved, waitForUploadMerge: () => {},
     discardUploadDatasets: () => {},

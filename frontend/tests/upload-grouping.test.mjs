@@ -2,22 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import ts from "typescript";
-
-async function loadUploadGrouping() {
-  const source = await readFile(
-    new URL("../src/utils/uploadGrouping.ts", import.meta.url),
-    "utf8",
-  );
-  const javascript = ts.transpileModule(source, {
-    compilerOptions: {
-      module: ts.ModuleKind.ESNext,
-      target: ts.ScriptTarget.ES2022,
-    },
-  }).outputText;
-
-  return import(`data:text/javascript;base64,${Buffer.from(javascript).toString("base64")}`);
-}
+import { loadUploadGrouping } from "./helpers/upload-api.mjs";
 
 const uploadPage = await readFile(
   new URL("../src/pages/UploadPage.tsx", import.meta.url),
@@ -53,12 +38,16 @@ function item(name, kind = "image") {
 }
 
 test("one upload source creates one dataset with the entered name", async () => {
-  const { createUploadPlan } = await loadUploadGrouping();
+  const { createUploadPlan, groupUploadSources } = await loadUploadGrouping();
   const sources = [
     { key: "folder:1", name: "train", kind: "folder", files: [item("train/a.jpg")] },
   ];
 
-  const plan = createUploadPlan(sources, "release", []);
+  const groups = groupUploadSources(sources);
+  const plan = createUploadPlan(groups, "release", []);
+  const renamed = createUploadPlan(groups, "release2", []);
+  assert.equal(renamed[0].batches, plan[0].batches);
+  assert.equal(renamed[0].name, "release2");
 
   assert.equal(plan.length, 1);
   assert.equal(plan[0].key, "folder:1");
@@ -70,7 +59,7 @@ test("one upload source creates one dataset with the entered name", async () => 
 });
 
 test("multiple upload sources create uniquely named source datasets for automatic merge", async () => {
-  const { createUploadPlan } = await loadUploadGrouping();
+  const { createUploadPlan, groupUploadSources } = await loadUploadGrouping();
   const sources = [
     { key: "folder:1", name: "train", kind: "folder", files: [item("train/a.jpg")] },
     { key: "folder:2", name: "train", kind: "folder", files: [item("train/b.jpg")] },
@@ -78,7 +67,7 @@ test("multiple upload sources create uniquely named source datasets for automati
     { key: "folder:4", name: "notes", kind: "folder", files: [item("notes/readme.md", "other")] },
   ];
 
-  const plan = createUploadPlan(sources, "train", []);
+  const plan = createUploadPlan(groupUploadSources(sources), "train", []);
 
   assert.deepEqual(plan.map((unit) => unit.key), ["folder:1", "folder:2", "zip:3"]);
   assert.deepEqual(plan.map((unit) => unit.name), ["train (2)", "train (3)", "labels"]);
@@ -114,7 +103,7 @@ test("folder roots and zip files remain separate upload sources", async () => {
 });
 
 test("sibling images and labels folders become one YOLO upload source", async () => {
-  const { coalesceDroppedSources, createUploadPlan } = await loadUploadGrouping();
+  const { coalesceDroppedSources, createUploadPlan, groupUploadSources } = await loadUploadGrouping();
   const sources = coalesceDroppedSources([
     {
       name: "images",
@@ -148,7 +137,7 @@ test("sibling images and labels folders become one YOLO upload source", async ()
   );
 
   const plan = createUploadPlan(
-    [{ ...sources[0], key: "folder:1" }],
+    groupUploadSources([{ ...sources[0], key: "folder:1" }]),
     "release",
     [],
   );
@@ -266,7 +255,7 @@ test("ambiguous or unrelated folder selections remain separate upload sources", 
 });
 
 test("label-only sources belong to the one image source instead of failing as their own dataset", async () => {
-  const { coalesceDroppedSources, createUploadPlan, suggestedDatasetName } = await loadUploadGrouping();
+  const { coalesceDroppedSources, createUploadPlan, groupUploadSources, suggestedDatasetName } = await loadUploadGrouping();
   const keyed = (sources) => sources.map((source, index) => ({ ...source, key: `source:${index}` }));
   const paths = (source) => source.files.map((file) => file.relPath);
 
@@ -279,7 +268,7 @@ test("label-only sources belong to the one image source instead of failing as th
   assert.deepEqual(coco.map((source) => source.name), ["images"]);
   assert.deepEqual(paths(coco[0]), ["images/a.jpg", "annotations/instances.json", "annotations.xml"]);
   assert.equal(suggestedDatasetName(coco), "images");
-  assert.equal(createUploadPlan(coco, "fire", []).length, 1);
+  assert.equal(createUploadPlan(groupUploadSources(coco), "fire", []).length, 1);
 
   // Label Studio 의 YOLO 내보내기: 낱개 notes.json 이 섞여도 classes.txt 는 데이터셋에 남는다
   const labelStudio = coalesceDroppedSources([
@@ -292,7 +281,7 @@ test("label-only sources belong to the one image source instead of failing as th
 });
 
 test("a label-only source next to several image sources is never an upload unit of its own", async () => {
-  const { coalesceDroppedSources, createUploadPlan } = await loadUploadGrouping();
+  const { coalesceDroppedSources, createUploadPlan, groupUploadSources } = await loadUploadGrouping();
   const sources = coalesceDroppedSources([
     { name: "train2017", kind: "folder", files: [item("train2017/a.jpg")] },
     { name: "val2017", kind: "folder", files: [item("val2017/b.jpg")] },
@@ -300,7 +289,7 @@ test("a label-only source next to several image sources is never an upload unit 
   ]).map((source, index) => ({ ...source, key: `source:${index}` }));
 
   // 어느 이미지 묶음의 라벨인지 알 수 없다 — 이미지 0장짜리 데이터셋을 만들어 업로드를 멈추게 하지는 않는다
-  assert.deepEqual(createUploadPlan(sources, "coco", []).map((unit) => unit.baseName), ["train2017", "val2017"]);
+  assert.deepEqual(createUploadPlan(groupUploadSources(sources), "coco", []).map((unit) => unit.baseName), ["train2017", "val2017"]);
 });
 
 test("dataset name is suggested only when exactly one upload source is selected", async () => {
@@ -392,13 +381,13 @@ test("empty upload plans distinguish no selection from unsupported selections", 
 });
 
 test("generated dataset names stay within the backend limit when suffixes are added", async () => {
-  const { createUploadPlan, datasetNameWithSuffix } = await loadUploadGrouping();
+  const { createUploadPlan, groupUploadSources, datasetNameWithSuffix } = await loadUploadGrouping();
   const longName = "가".repeat(255);
   const plan = createUploadPlan(
-    [
+    groupUploadSources([
       { key: "folder:1", name: longName, kind: "folder", files: [item("a.jpg")] },
       { key: "folder:2", name: longName, kind: "folder", files: [item("b.jpg")] },
-    ],
+    ]),
     longName,
     [longName],
   );
@@ -411,7 +400,7 @@ test("generated dataset names stay within the backend limit when suffixes are ad
   assert.match(datasetNameWithSuffix(longName, 12), / \(12\)$/);
 
   const single = createUploadPlan(
-    [{ key: "folder:1", name: "source", kind: "folder", files: [item("a.jpg")] }],
+    groupUploadSources([{ key: "folder:1", name: "source", kind: "folder", files: [item("a.jpg")] }]),
     `${longName}overflow`,
     [],
   );
@@ -454,11 +443,6 @@ test("the upload page chooses grouping automatically and uploads each source seq
   assert.match(uploadPage, /const completedUploadItemCount = uploadPlan\.reduce/);
   assert.match(uploadPage, /uploadDatasetResults\[unit\.key\] \? 1 : 0/);
   assert.match(uploadPage, /\{completedUploadItemCount\}\/\{uploadPlan\.length\}개 완료/);
-  // The retry test in upload-completion-navigation verifies the cleanup order
-  // for both a failed discard and a successful one.
-  assert.doesNotMatch(uploadPage, /clearUploadBatchResume\(transferState\.operation\)/);
-  assert.match(uploadApi, /export function clearUploadBatchResume/);
-  assert.match(uploadApi, /removeStoredValue\(batch\.resumeKey\)/);
   assert.match(uploadPage, /selectionLockedRef\.current = true/);
   assert.match(uploadPage, /if \(selectionLockedRef\.current\) return/);
   assert.match(uploadPage, /if \(busy \|\| collecting \|\| hasUploadTargets\) return/);

@@ -318,30 +318,26 @@ function availableName(base: string, reserved: Set<string>) {
   }
 }
 
+export function groupUploadSources(sources: readonly UploadSource[]) {
+  return sources.filter(isUploadableSource).map(({ key, name, files }) => ({
+    key, name, batches: batchUploadFiles(files),
+  }));
+}
+
 export function createUploadPlan(
-  sources: readonly UploadSource[],
+  groups: readonly Pick<UploadUnit, "key" | "name" | "batches">[],
   finalName: string,
   existingNames: readonly string[],
 ): UploadUnit[] {
-  const uploadableSources = sources.filter(isUploadableSource);
-  if (uploadableSources.length === 0) return [];
-  if (uploadableSources.length === 1) {
-    const [source] = uploadableSources;
-    return [{
-      key: source.key,
-      baseName: normalizedName(finalName),
-      name: normalizedName(finalName),
-      batches: batchUploadFiles(source.files),
-    }];
-  }
+  if (groups.length === 0) return [];
+  const name = normalizedName(finalName);
+  if (groups.length === 1) return [{ ...groups[0], baseName: name, name }];
 
-  // The final name is reserved for the merged dataset. Source datasets use
-  // distinct names so the owner-wide unique-name constraint cannot collide.
-  const reserved = new Set([...existingNames, normalizedName(finalName)]);
-  return uploadableSources.map((source) => ({
-    key: source.key,
-    baseName: normalizedName(source.name),
-    name: availableName(source.name, reserved),
-    batches: batchUploadFiles(source.files),
+  // The final name is reserved for the merged dataset.
+  const reserved = new Set([...existingNames, name]);
+  return groups.map((group) => ({
+    ...group,
+    baseName: normalizedName(group.name),
+    name: availableName(group.name, reserved),
   }));
 }

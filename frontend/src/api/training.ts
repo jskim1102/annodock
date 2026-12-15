@@ -212,9 +212,6 @@ export function getRuns(group: RunGroup, offset: number, limit: number, signal: 
   return requestJson<PageResponse<RunSummary> & { other_total: number }>(`/api/runs?${query}`, { signal });
 }
 
-export const getRun = (runId: number, signal?: AbortSignal) =>
-  requestJson<RunDetail>(`/api/runs/${runId}`, { signal });
-
 export type RunStatus = RunSummary & Pick<RunDetail, "split_mode" | "error">;
 
 export const getRunStatus = (runId: number, signal: AbortSignal) =>
