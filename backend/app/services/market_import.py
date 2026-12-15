@@ -106,13 +106,17 @@ def source_folders(settings, path: str | None):
     parent = root if path is not None else legacy
     if path:
         parent = _directory(root, path)
-    folders = []
+    folders, images = [], 0
     try:
         with os.scandir(parent) as entries:
             for entry in entries:
-                if _visible_folder(entry.name) and entry.is_dir(follow_symlinks=False):
+                if not _visible_folder(entry.name):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
                     folder = parent / entry.name
                     folders.append((folder.relative_to(root).as_posix(), _source_key(folder, root, legacy, settings.market_source_aliases)))
+                elif os.path.splitext(entry.name)[1][1:].lower() in settings.allowed_image_exts and entry.is_file(follow_symlinks=False):
+                    images += 1
     except OSError as error:
         raise HTTPException(503, "NAS 폴더를 읽을 수 없습니다.") from error
 
@@ -120,7 +124,8 @@ def source_folders(settings, path: str | None):
         name = item[0].rsplit("/", 1)[-1]
         number = re.match(r"^\[(\d+)\]_", name)
         return (0, int(number[1]), name.casefold()) if number else (1, 0, name.casefold())
-    return root.name, sorted(folders, key=order)
+    # The image count covers this folder's own files only; the admin shows it where a folder has no subfolders.
+    return root.name, sorted(folders, key=order), images
 
 
 def resolve_market_source(settings, name: str) -> tuple[str, Path]:

@@ -271,8 +271,9 @@ test('NAS selection opens one column at a time and imports only the chosen path'
   const pending = deferred();
   const tree = { '': [folder(people), folder('다른 분야')], [people]: [folder(people + '/' + branch)],
     [people + '/' + branch]: [folder(dataset)], [dataset]: [] };
+  const counts = { [dataset]: 1234 };
   const h = await market(t, {
-    getAdminMarketSources: path => path === '다른 분야' ? pending.promise : {root: 'annodock', sources: tree[path]},
+    getAdminMarketSources: path => path === '다른 분야' ? pending.promise : {root: 'annodock', sources: tree[path], image_count: counts[path] ?? 0},
     startAdminMarketImport: name => ({id: 9, kind: 'dataset', source_folder: name, state: 'done'}),
   });
   selectSource(h, '다른 분야');
@@ -282,7 +283,7 @@ test('NAS selection opens one column at a time and imports only the chosen path'
   await h.flush();
   assert.doesNotMatch(h.text(), /늦은 응답/);
   for (const name of [branch, leaf]) { selectSource(h, name); await h.flush(); }
-  assert.match(h.text(), /하위 폴더 없음/);
+  assert.match(h.text(), /데이터 1,234개/);
   assert.ok(h.text().includes('annodock/' + dataset));
   const inspection=h.find(n=>n.type==='a' && textOf(n)==='데이터 확인');
   assert.equal(new URL(inspection.props.href,'https://annodock.test').searchParams.get('inspect'),dataset);

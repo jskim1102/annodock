@@ -927,6 +927,7 @@ function LabelingImportDialog({ source, fixed, onClose, onConfirm }: { source: M
 interface SourceColumn {
   root: string;
   sources: MarketSource[];
+  image_count?: number;
   revision: number;
   error?: string;
 }
@@ -1250,7 +1251,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
               return <section className="nas-column" key={path} aria-label={path || "NAS 최상위 폴더"} aria-busy={busy}>
                 {busy ? <p className="nas-message" role="status">폴더를 불러오는 중…</p>
                  : column.error ? <div className="nas-message" role="alert">{column.error} <button className="btn btn-ghost btn-sm" type="button" onClick={() => setReload(value => value + 1)}>다시 시도</button></div>
-                 : !column.sources.length ? <p className="nas-message">{path ? "하위 폴더 없음" : "NAS에 원본 폴더가 없습니다"}</p>
+                 : !column.sources.length ? <p className="nas-message">{path ? `데이터 ${(column.image_count ?? 0).toLocaleString("ko-KR")}개` : "NAS에 원본 폴더가 없습니다"}</p>
                  : <ul>{column.sources.map(source => {
                    const leaf = source.path.split("/").pop()!;
                    const destinations = [source.registered && "데이터셋 마켓", source.labeling_label_type && "라벨링 스튜디오"].filter(Boolean).join(" · ");
