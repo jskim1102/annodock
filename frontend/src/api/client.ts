@@ -1033,7 +1033,8 @@ export function getMarketImage(id: number, imageId: number, signal?: AbortSignal
 export function getAdminMarketImage(id: number, imageId: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/admin/market/listings/${id}/images/${imageId}`, { workspaceId: null, signal });
 }
-export function getAdminMarketSources(path = "", signal?: AbortSignal): Promise<{ root: string; sources: MarketSource[] }> {
+/** A folder's subfolders, and how many images sit directly in it. */
+export function getAdminMarketSources(path = "", signal?: AbortSignal): Promise<{ root: string; sources: MarketSource[]; image_count: number }> {
   return requestJson(`/api/admin/market/sources?${new URLSearchParams({ path })}`, { workspaceId: null, signal });
 }
 export interface SourcePreview {

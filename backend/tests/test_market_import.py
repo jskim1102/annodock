@@ -170,6 +170,12 @@ async def test_nas_columns_and_nested_import_identity(client, app, market_admin,
     studio, = await children(f"{people.name}/[2]_labeling")
     assert store["name"] != studio["name"]
     assert await children(store["path"]) == []
+    picture(people / "[1]_store" / name, "two.png")
+    (people / "[1]_store" / name / "._two.png").write_bytes(b"")
+    leaf = await client.get(api, params={"path": store["path"]})
+    assert leaf.json()["image_count"] == 2  # one.jpg and two.png; the label and the hidden file do not count
+    for extra in ("two.png", "._two.png"):
+        (people / "[1]_store" / name / extra).unlink()
     for bad in ("../", "/outside", f"{people.name}/outside", f"{people.name}/outside/child", f"{people.name}/.hidden"):
         assert (await client.get(api, params={"path": bad})).status_code == 400
     assert (await client.get(api, params={"path": people.name}, headers=auth_headers(2))).status_code == 403

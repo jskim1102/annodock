@@ -635,10 +635,10 @@ def market_source_preview_item(request: Request, response: Response, _admin: Mar
 @router.get("/market/sources")
 async def market_sources(request: Request, _admin: MarketAdminDep,
                          session: Annotated[AsyncSession, Depends(get_session)], path: str | None = None):
-    root, folders = await asyncio.to_thread(source_folders, request.app.state.settings, path)
+    root, folders, images = await asyncio.to_thread(source_folders, request.app.state.settings, path)
     keys = [name for _, name in folders]
     if not keys:
-        return {"root": root, "sources": []}
+        return {"root": root, "sources": [], "image_count": images}
     jobs = (await session.scalars(select(MarketImportJob).where(
         MarketImportJob.source_folder.in_(keys),
         ~MarketImportJob.id.in_(select(LabelingImport.job_id))).distinct(MarketImportJob.source_folder)
@@ -652,7 +652,7 @@ async def market_sources(request: Request, _admin: MarketAdminDep,
         .where(LabelingListing.source_folder.in_(keys), Dataset.is_placeholder.is_(False)))).all())
     registered = set(await session.scalars(select(MarketListing.source_folder).join(Dataset)
         .where(MarketListing.source_folder.in_(keys), Dataset.is_placeholder.is_(False)).distinct()))
-    return {"root": root, "sources": [{"name": name, "path": relative, "registered": name in registered, "last_import": latest.get(name),
+    return {"root": root, "image_count": images, "sources": [{"name": name, "path": relative, "registered": name in registered, "last_import": latest.get(name),
                          "last_labeling_import": latest_labeling.get(name),
                          "labeling_label_type": labeling_types.get(name)} for relative, name in folders]}
 
