@@ -160,6 +160,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}, moduleO
     context.calls.push([name, ...args]);
     if (name in apiValues) return typeof apiValues[name] === "function" ? apiValues[name](...args) : structuredClone(apiValues[name]);
     if (name === "getProjects") return { items: [structuredClone(project)] };
+    if (name === "listResumableUploads") return [];
     if (name === "getProject") return structuredClone(project);
     if (name === "getTrainingInputs") return {
       project_id: project.id, label_type: "bbox",

@@ -149,6 +149,7 @@ EXPECTED_COLUMNS = {
         "filename",
         "size",
         "chunk_size",
+        "chunk_sha256",
         "received_chunks",
         "kind",
         "state",
@@ -157,6 +158,7 @@ EXPECTED_COLUMNS = {
     UploadBatch: {
         "id",
         "dataset_id",
+        "selection_fingerprint",
         "expected_file_count",
         "expected_total_size",
         "expected_extracted_size",

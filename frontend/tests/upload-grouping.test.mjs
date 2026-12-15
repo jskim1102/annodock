@@ -358,9 +358,10 @@ test("the one upload button picks when nothing is selected and otherwise starts,
   assert.notEqual(actionsStart, -1);
   assert.notEqual(buttonStart, -1);
   assert.notEqual(buttonEnd, -1);
-  // 끝나기 전에는 버튼 하나. 끝난 뒤에는 "업로드 완료" 와, 이미지만 올린 관리자에게 그 왼쪽의 "클래스 설정"
+  // 선택과 시작은 같은 버튼이고, 전송 도중 정지와 취소가 가능하다. 끝난 뒤에는 "업로드 완료" 와, 이미지만 올린 관리자에게 그 왼쪽의 "클래스 설정"
   assert.match(uploadPage.slice(actionsStart, buttonStart), /\{done \? \(\s*<>[\s\S]*?\{canManage && stats\.annotations === 0 \? \(\s*<button className="btn btn-secondary"[^\n]*>클래스 설정<\/button>\s*\) : null\}\s*[\s\S]*?<button className="btn btn-primary".*?>업로드 완료<\/button>\s*<\/>\s*\) : \(/);
-  assert.equal(uploadPage.slice(actionsStart, actionsEnd).match(/className="btn /g).length, 3);
+  assert.equal(uploadPage.slice(actionsStart, actionsEnd).match(/className="btn /g).length, 5);
+  assert.match(uploadPage.slice(actionsStart, actionsEnd), /일시 정지[\s\S]*업로드 취소/);
 
   const uploadStartButton = uploadPage.slice(buttonStart, buttonEnd);
   assert.match(uploadStartButton, /if \(startsOnClick\) void startUpload\(\);\s*else setPickOpen\(/);

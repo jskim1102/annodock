@@ -43,12 +43,17 @@ export async function loadUploadApi(overrides = {}) {
     export const writeStoredJson = (...args) => harness.writeStoredJson(...args);
     export const removeStoredValue = (...args) => harness.removeStoredValue(...args);
   `);
+  const flowSource = await readFile(new URL("../../src/api/uploadFlow.ts", import.meta.url), "utf8");
+  const flowModule = moduleUrl(ts.transpileModule(flowSource, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText);
   const javascript = ts.transpileModule(source, {
     compilerOptions: {
       module: ts.ModuleKind.ESNext,
       target: ts.ScriptTarget.ES2022,
     },
   }).outputText
+    .replaceAll('from "./uploadFlow"', `from "${flowModule}"`)
     .replace('from "./client"', `from "${clientModule}"`)
     .replace('from "../store/workspace"', `from "${moduleUrl("export const getWorkspaceKind = () => 'personal';")}"`)
     .replace('from "../utils/storage"', `from "${storageModule}"`);

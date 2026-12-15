@@ -14,7 +14,9 @@ export function subscribeAdminAccess(listener: () => void): () => void {
 }
 
 export function cachedAdminAccess(): AdminVerdict | null {
-  const { accessToken, refreshToken, user } = getAuthSnapshot();
+  const { accessToken, refreshToken, user, needsLogin } = getAuthSnapshot();
+  // Preserve a mounted admin page behind the blocking sign-in dialog.
+  if (needsLogin && user && answer?.userId === user.id) return answer.verdict;
   if (!accessToken || !refreshToken) return false;
   if (!answer) return null;
   if (answer.userId !== undefined && user && answer.userId !== user.id) return null;

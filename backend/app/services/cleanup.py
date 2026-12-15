@@ -104,7 +104,11 @@ async def _upload_snapshot(session_factory, ids: list[int]):
         return {}, {}
     async with session_factory() as session:
         uploads = {u.id: u for u in await session.execute(
-            select(UploadSession.id, UploadSession.dataset_id, UploadSession.state)
+            select(UploadSession.id, UploadSession.dataset_id, UploadSession.state,
+                   UploadSession.upload_batch_id, Dataset.is_placeholder, Dataset.created_by,
+                   UploadBatch.state.label("batch_state"))
+            .join(Dataset, Dataset.id == UploadSession.dataset_id)
+            .outerjoin(UploadBatch, UploadBatch.id == UploadSession.upload_batch_id)
             .where(upload_ids_match(ids))
         )}
         if not uploads:
@@ -206,6 +210,12 @@ async def sweep_upload_storage(
     directories = await asyncio.to_thread(_upload_directories, upload_root)
     mtimes = {uid: mtime for uid, _, mtime in directories if 0 < uid <= 2**31 - 1}
     snapshots, jobs = await _upload_snapshot(session_factory, list(mtimes))
+    # During transfer no job exists yet. A manifest is still one unit of
+    # retention, even when its earliest files haven't changed in days.
+    manifests: dict[object, list[int]] = {}
+    for row in snapshots.values():
+        if row.batch_state == "open" and row.state == "open":
+            manifests.setdefault(row.upload_batch_id, []).append(row.id)
     processed_ids: set[int] = set()
     reclaimed = orphaned = expired = failed_jobs = 0
     cutoff = (observed_at - timedelta(hours=ttl_hours)).timestamp()
@@ -224,8 +234,19 @@ async def sweep_upload_storage(
             continue
 
         snapshot_job = jobs.get(upload_id)
-        group_ids = _group_ids(upload_id, snapshot_job)
+        open_batch = (upload.upload_batch_id if snapshot_job is None and upload.state == "open"
+                      and upload.batch_state == "open" else None)
+        if open_batch is not None:
+            # The draft sweep checks all parts, sessions, batch timestamps and
+            # disk activity under the project lock, then removes them together.
+            if upload.is_placeholder and upload.created_by is not None:
+                continue
+            group_ids = sorted(manifests[open_batch])
+        else:
+            group_ids = _group_ids(upload_id, snapshot_job)
         processed_ids.update(group_ids)
+        if upload.upload_batch_id is not None and snapshot_job and snapshot_job.state in {"queued", "running"}:
+            continue
         if _preserve_lock_failure(snapshot_job, cutoff):
             continue
         terminal_guess = (snapshot_job.state in {"done", "failed"} if snapshot_job
@@ -243,6 +264,17 @@ async def sweep_upload_storage(
         dataset_id_to_fail: int | None = None
         async with session_factory() as session:
             await set_local_lock_timeout(session)
+            if open_batch is not None:
+                batch = await session.scalar(select(UploadBatch).where(
+                    UploadBatch.id == open_batch, UploadBatch.state == "open",
+                ).with_for_update())
+                if batch is None:
+                    continue
+                members = list(await session.scalars(select(UploadSession.id).where(
+                    UploadSession.upload_batch_id == open_batch, UploadSession.state == "open",
+                ).order_by(UploadSession.id)))
+                if members != group_ids:
+                    continue
             uploads = list(
                 (
                     await session.scalars(
@@ -285,7 +317,10 @@ async def sweep_upload_storage(
                 .order_by(UploadJob.id.desc()).limit(1).with_for_update()
             )
             if ((job.id if job else None) != (snapshot_job.id if snapshot_job else None)
-                    or _group_ids(upload_id, job) != group_ids):
+                    or (open_batch is None and _group_ids(upload_id, job) != group_ids)
+                    or (open_batch is not None and any(u.state != "open" for u in uploads))):
+                continue
+            if locked_upload.upload_batch_id is not None and job and job.state in {"queued", "running"}:
                 continue
             if _preserve_lock_failure(job, cutoff):
                 continue

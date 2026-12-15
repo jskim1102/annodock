@@ -216,6 +216,7 @@ async function harness(t, options = {}) {
       updateProjectClass = async () => {}, saveImageAnnotations = async () => {},
       prefetchAuthenticatedResource = async () => {}, CLASS_COLOR_PRESETS = [];
     export const BboxCanvas = () => null, ThumbStrip = () => null;
+    export const SessionGuard = () => null;
     export const ThemeProvider = ({ children }) => children;
     const page = (name) => () => {
       const workspaceId = h.workspace.getActiveWorkspaceId();
@@ -592,6 +593,16 @@ test("valid tokens can confirm admin navigation without profile metadata", async
   await h.settle();
   assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market"]);
   assert.equal(brandHref(h), "/admin");
+});
+
+test("a locked session keeps the current admin page mounted until reauthentication", async t => {
+  const h = await harness(t, { path: "/admin/market", granted: true });
+  await h.settle();
+  assert.equal(pageName(h), "AdminMarketPage");
+  h.setSession({ user: account(1).user, accessToken: null, refreshToken: null, needsLogin: true });
+  await h.settle();
+  assert.equal(pageName(h), "AdminMarketPage");
+  assert.equal(h.probeCalls.length, 1);
 });
 
 test("a rotating token keeps the same user’s menu until the new server verdict arrives", async (t) => {

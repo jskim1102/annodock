@@ -385,7 +385,7 @@ test("admin workspace client uses global authenticated endpoints and preserves r
   const bridge = moduleUrl(`
     export const getAuthSnapshot=()=>({accessToken:"admin-token",refreshToken:"refresh"});
     export const getActiveWorkspaceId=()=>window.activeWorkspaceId;
-    export const refreshAuthSession=async()=>{throw new Error("unexpected refresh");};
+    export const accessRefreshDelay = () => null; export const refreshAuthSession=async()=>{throw new Error("unexpected refresh");};
   `);
   const source = await readFile(new URL("../src/api/client.ts", import.meta.url), "utf8");
   const javascript = ts.transpileModule(source, { compilerOptions: {

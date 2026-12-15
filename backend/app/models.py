@@ -548,6 +548,7 @@ class UploadBatch(Base):
     dataset_id: Mapped[int] = mapped_column(
         ForeignKey("datasets.id", ondelete="CASCADE"), nullable=False
     )
+    selection_fingerprint: Mapped[str | None] = mapped_column(String(16))
     expected_file_count: Mapped[int] = mapped_column(Integer, nullable=False)
     expected_total_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
     expected_extracted_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -596,6 +597,7 @@ class UploadSession(Base):
     filename: Mapped[str] = mapped_column(String(1024), nullable=False)
     size: Mapped[int] = mapped_column(BigInteger, nullable=False)
     chunk_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    chunk_sha256: Mapped[dict[str, str] | None] = mapped_column(JSONB)
     received_chunks: Mapped[list[int]] = mapped_column(
         JSON, nullable=False, default=list, server_default="[]"
     )

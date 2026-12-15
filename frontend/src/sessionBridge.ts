@@ -4,9 +4,13 @@ import { getAuthSnapshot, subscribeAuth } from "./store/auth";
 
 export function startSessionBridge(target: string): void {
   let ready = false;
+  const signedInUser = () => {
+    const session = getAuthSnapshot();
+    return session.needsLogin ? null : session.user;
+  };
   const report = () => window.parent.postMessage({
     type: "annodock:session",
-    user: getAuthSnapshot().user,
+    user: signedInUser(),
   }, target);
 
   window.addEventListener("message", event => {
@@ -21,7 +25,7 @@ export function startSessionBridge(target: string): void {
       const port = event.ports[0];
       const userId = event.data.userId;
       const loadCatalog = event.data.type === "annodock:labeling-catalog" ? getLabelingStudioCatalog : getStoreCatalog;
-      const sameUser = () => typeof userId === "number" && getAuthSnapshot().user?.id === userId;
+      const sameUser = () => typeof userId === "number" && signedInUser()?.id === userId;
       const read = async () => {
         try {
           const catalog = sameUser() ? await loadCatalog() : null;

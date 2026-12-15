@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import (
     BaseModel,
     Field,
@@ -15,13 +16,13 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import FormData, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app.db import get_session, set_local_lock_timeout
-from app.deps import CurrentWorkspaceDep, EditorWorkspaceDep
+from app.deps import CurrentUserDep, CurrentWorkspaceDep, EditorWorkspaceDep
 from app.models import Dataset, UploadBatch, UploadJob, UploadSession
 from app.services.uploads import (
     EXPIRED_UPLOAD_MESSAGE,
@@ -74,6 +75,7 @@ class UploadCreate(BaseModel):
 
 
 class UploadCreated(BaseModel):
+    chunk_sha256: dict[str, str] | None = None
     upload_id: int
     chunk_size: int
     received: list[int]
@@ -107,6 +109,7 @@ class UploadBatchComplete(BaseModel):
 
 
 class UploadBatchPreflight(BaseModel):
+    selection_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{16}$")
     total_size: int = Field(ge=0)
     largest_file_size: int = Field(ge=0)
     file_count: int = Field(ge=1)
@@ -126,6 +129,7 @@ class UploadBatchState(BaseModel):
 
 
 class UploadChunkBatchItem(BaseModel):
+    sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     upload_id: int = Field(gt=0)
     chunk_number: int = Field(ge=0)
     size: int = Field(ge=0)
@@ -275,16 +279,24 @@ async def _parse_chunk_batch(
         raise
 
 
+def _upload_scope(workspace_id: int, user_id: int):
+    # Workspace editors may edit public datasets. Unpublished uploads belong
+    # to their creator, including when a session or manifest ID is known.
+    return (Dataset.workspace_id == workspace_id,
+            or_(Dataset.is_placeholder.is_(False), Dataset.created_by == user_id))
+
+
 async def _dataset_or_404(
     session: AsyncSession,
     dataset_id: int,
     workspace_id: int,
     *,
+    user_id: int,
     for_update: bool = False,
 ) -> Dataset:
     statement = select(Dataset).where(
         Dataset.id == dataset_id,
-        Dataset.workspace_id == workspace_id,
+        *_upload_scope(workspace_id, user_id),
     )
     if for_update:
         statement = statement.with_for_update()
@@ -300,6 +312,7 @@ async def _upload_batch_or_404(
     batch_id: UUID,
     workspace_id: int,
     *,
+    user_id: int,
     for_update: bool = False,
 ) -> UploadBatch:
     statement = (
@@ -308,7 +321,7 @@ async def _upload_batch_or_404(
         .where(
             UploadBatch.id == batch_id,
             UploadBatch.dataset_id == dataset_id,
-            Dataset.workspace_id == workspace_id,
+            *_upload_scope(workspace_id, user_id),
         )
     )
     if for_update:
@@ -324,6 +337,7 @@ async def _upload_or_404(
     upload_id: int,
     workspace_id: int,
     *,
+    user_id: int,
     for_update: bool = False,
 ) -> UploadSession:
     statement = (
@@ -331,7 +345,7 @@ async def _upload_or_404(
         .join(Dataset, Dataset.id == UploadSession.dataset_id)
         .where(
             UploadSession.id == upload_id,
-            Dataset.workspace_id == workspace_id,
+            *_upload_scope(workspace_id, user_id),
         )
     )
     if for_update:
@@ -348,12 +362,14 @@ async def delete_upload(
     request: Request,
     session: Session,
     current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> Response:
     await set_local_lock_timeout(session)
     await _upload_or_404(
         session,
         upload_id,
         current_workspace.id,
+        user_id=current_user.id,
         for_update=True,
     )
     await abort_upload(
@@ -433,6 +449,7 @@ async def _check_workspace_quota(
 
 def _created_upload(upload: UploadSession) -> UploadCreated:
     return UploadCreated(
+        chunk_sha256=upload.chunk_sha256,
         upload_id=upload.id,
         chunk_size=upload.chunk_size,
         received=sorted(upload.received_chunks),
@@ -450,6 +467,52 @@ def _manifest_values(body: UploadBatchPreflight) -> tuple[int, int, int, int]:
     )
 
 
+class ResumableUpload(BaseModel):
+    dataset_id: int
+    name: str
+    batch_id: UUID
+    selection_fingerprint: str
+    total_size: int
+    file_count: int
+    received_bytes: int
+    expires_at: datetime
+    state: str
+
+
+@router.get("/api/projects/{project_id}/resumable-uploads")
+async def resumable_uploads(
+    project_id: int, request: Request, session: Session,
+    current_workspace: EditorWorkspaceDep, current_user: CurrentUserDep,
+) -> list[ResumableUpload]:
+    """Only the uploader's unpublished inputs. Count a short last chunk exactly."""
+    rows = await session.execute(text("""
+        SELECT d.id AS dataset_id, d.name, b.id AS batch_id, b.selection_fingerprint,
+               b.expected_total_size AS total_size, b.expected_file_count AS file_count,
+               b.state, greatest(b.updated_at, j.updated_at, d.created_at) AS activity,
+               j.state AS job_state,
+               CASE WHEN b.state = 'sealed' THEN b.expected_total_size ELSE (
+                 SELECT coalesce(sum(least(u.chunk_size::bigint, u.size - part.n::bigint * u.chunk_size)), 0)
+                 FROM upload_sessions u
+                 CROSS JOIN LATERAL json_array_elements_text(u.received_chunks) AS part(n)
+                 WHERE u.upload_batch_id = b.id
+               ) END AS received_bytes
+        FROM datasets d JOIN upload_batches b ON b.dataset_id = d.id
+        LEFT JOIN upload_jobs j ON j.upload_batch_id = b.id
+        WHERE d.workspace_id = :workspace AND d.project_id = :project
+          AND d.created_by = :owner AND d.is_placeholder
+          AND b.selection_fingerprint IS NOT NULL AND b.state IN ('open','sealed')
+        ORDER BY b.updated_at DESC
+    """), {"workspace": current_workspace.id, "project": project_id, "owner": current_user.id})
+    settings = request.app.state.settings
+    result = []
+    for row in rows.mappings():
+        ttl = (timedelta(days=settings.upload_gc_resolution_ttl_days)
+               if row.job_state == "awaiting_class_resolution"
+               else timedelta(hours=settings.upload_gc_ttl_hours))
+        result.append(ResumableUpload(**row, expires_at=row.activity + ttl))
+    return result
+
+
 @router.put(
     "/api/datasets/{dataset_id}/upload-batches/{batch_id}",
     response_model=UploadBatchState,
@@ -461,6 +524,7 @@ async def begin_upload_batch(
     request: Request,
     session: Session,
     current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> UploadBatchState:
     """Create or replay one durable manifest before any file sessions."""
 
@@ -468,6 +532,7 @@ async def begin_upload_batch(
         session,
         dataset_id,
         current_workspace.id,
+        user_id=current_user.id,
         for_update=True,
     )
     upload_batch = await session.get(UploadBatch, batch_id)
@@ -488,7 +553,10 @@ async def begin_upload_batch(
             upload_batch.expected_extracted_size,
             upload_batch.largest_file_size,
         )
-        if persisted != _manifest_values(body):
+        if (persisted != _manifest_values(body) or (
+            upload_batch.selection_fingerprint is not None
+            and body.selection_fingerprint != upload_batch.selection_fingerprint
+        )):
             raise HTTPException(
                 status_code=409,
                 detail="같은 업로드 배치의 파일 수 또는 용량이 변경되었습니다.",
@@ -512,6 +580,7 @@ async def begin_upload_batch(
         upload_batch = UploadBatch(
             id=batch_id,
             dataset_id=dataset_id,
+            selection_fingerprint=body.selection_fingerprint,
             expected_file_count=body.file_count,
             expected_total_size=body.total_size,
             expected_extracted_size=body.expected_extracted_size,
@@ -519,8 +588,9 @@ async def begin_upload_batch(
             state="open",
         )
         session.add(upload_batch)
+    if upload_batch.state == "open":
+        upload_batch.updated_at = func.now()
         await session.commit()
-
     job_id = await session.scalar(
         select(UploadJob.id).where(UploadJob.upload_batch_id == batch_id)
     )
@@ -534,7 +604,7 @@ async def begin_upload_batch(
 @router.post(
     "/api/datasets/{dataset_id}/uploads",
     status_code=201,
-    response_model=UploadCreated,
+    response_model=UploadCreated, response_model_exclude_none=True,
 )
 async def create_upload(
     dataset_id: int,
@@ -542,8 +612,9 @@ async def create_upload(
     request: Request,
     session: Session,
     current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> UploadCreated:
-    await _dataset_or_404(session, dataset_id, current_workspace.id, for_update=True)
+    await _dataset_or_404(session, dataset_id, current_workspace.id, user_id=current_user.id, for_update=True)
     _check_capacity(
         request,
         size=body.size,
@@ -621,7 +692,7 @@ def _create_upload_directories(
 @router.post(
     "/api/datasets/{dataset_id}/uploads/batch",
     status_code=201,
-    response_model=UploadBatchCreated,
+    response_model=UploadBatchCreated, response_model_exclude_none=True,
 )
 async def create_upload_batch(
     dataset_id: int,
@@ -629,6 +700,7 @@ async def create_upload_batch(
     request: Request,
     session: Session,
     current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> UploadBatchCreated:
     total_size = sum(item.size for item in body.files)
     total_file_count = sum(item.file_count for item in body.files)
@@ -645,6 +717,7 @@ async def create_upload_batch(
             dataset_id,
             body.batch_id,
             current_workspace.id,
+            user_id=current_user.id,
             for_update=True,
         )
         if upload_batch.state == "aborted":
@@ -742,6 +815,7 @@ async def create_upload_batch(
             )
             session.add(upload)
             created_by_key[file_key] = upload
+        upload_batch.updated_at = func.now()
         await session.flush()
         uploads = [
             existing_by_key.get(file_key) or created_by_key[file_key]
@@ -763,7 +837,7 @@ async def create_upload_batch(
             uploads=[_created_upload(upload) for upload in uploads]
         )
 
-    await _dataset_or_404(session, dataset_id, current_workspace.id, for_update=True)
+    await _dataset_or_404(session, dataset_id, current_workspace.id, user_id=current_user.id, for_update=True)
     _check_capacity(
         request,
         size=total_size,
@@ -825,8 +899,9 @@ async def preflight_upload_batch(
     request: Request,
     session: Session,
     current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> Response:
-    await _dataset_or_404(session, dataset_id, current_workspace.id)
+    await _dataset_or_404(session, dataset_id, current_workspace.id, user_id=current_user.id)
     _check_capacity(
         request,
         size=body.largest_file_size,
@@ -854,8 +929,9 @@ async def put_chunk_batch(
     request: Request,
     session: Session,
     current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> Response:
-    await _dataset_or_404(session, dataset_id, current_workspace.id)
+    await _dataset_or_404(session, dataset_id, current_workspace.id, user_id=current_user.id)
     form, metadata, files = await _parse_chunk_batch(request)
     try:
         upload_ids = [chunk.upload_id for chunk in metadata.chunks]
@@ -874,6 +950,7 @@ async def put_chunk_batch(
                     upload_id=item.upload_id,
                     chunk_number=item.chunk_number,
                     declared_size=item.size,
+                    sha256=item.sha256,
                     source=file.file,
                 )
                 for item, file in zip(metadata.chunks, files, strict=True)
@@ -889,8 +966,9 @@ async def get_upload(
     upload_id: int,
     session: Session,
     current_workspace: CurrentWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> UploadState:
-    upload = await _upload_or_404(session, upload_id, current_workspace.id)
+    upload = await _upload_or_404(session, upload_id, current_workspace.id, user_id=current_user.id)
     return UploadState(
         upload_id=upload.id,
         chunk_size=upload.chunk_size,
@@ -907,8 +985,10 @@ async def put_chunk(
     request: Request,
     session: Session,
     current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
+    x_chunk_sha256: Annotated[str | None, Header(pattern=r"^[0-9a-f]{64}$")] = None,
 ) -> Response:
-    await _upload_or_404(session, upload_id, current_workspace.id)
+    await _upload_or_404(session, upload_id, current_workspace.id, user_id=current_user.id)
     expected_size = await inspect_chunk(session, upload_id, chunk_number)
     content_length = request.headers.get("content-length")
     if content_length is not None:
@@ -936,6 +1016,7 @@ async def put_chunk(
         chunk_number,
         request.stream(),
         expected_size,
+        x_chunk_sha256,
     )
     return Response(status_code=204)
 
@@ -950,8 +1031,9 @@ async def finish_upload(
     request: Request,
     session: Session,
     current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> JobCreated:
-    await _upload_or_404(session, upload_id, current_workspace.id)
+    await _upload_or_404(session, upload_id, current_workspace.id, user_id=current_user.id)
     job = await complete_upload(
         session,
         upload_id,
@@ -972,8 +1054,9 @@ async def finish_upload_batch(
     request: Request,
     session: Session,
     current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> JobCreated:
-    await _dataset_or_404(session, dataset_id, current_workspace.id)
+    await _dataset_or_404(session, dataset_id, current_workspace.id, user_id=current_user.id)
     await _owned_batch_or_404(
         session,
         dataset_id,
@@ -1001,12 +1084,14 @@ async def finish_upload_manifest(
     request: Request,
     session: Session,
     current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> JobCreated:
     await _upload_batch_or_404(
         session,
         dataset_id,
         batch_id,
         current_workspace.id,
+        user_id=current_user.id,
     )
     job = await complete_upload_manifest(
         session,

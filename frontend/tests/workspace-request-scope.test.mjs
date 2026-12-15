@@ -43,7 +43,7 @@ async function harness(t, handle) {
   });
   const auth = moduleUrl(`
     const h = globalThis[${JSON.stringify(key)}];
-    export const refreshAuthSession = (...args) => h.refresh(...args);
+    export const accessRefreshDelay = () => null; export const refreshAuthSession = (...args) => h.refresh(...args);
   `);
   const identity = moduleUrl(`
     const h = globalThis[${JSON.stringify(key)}];
@@ -77,6 +77,7 @@ async function harness(t, handle) {
   });
   h.client = await import(clientModule);
   h.upload = await import(await compile("../src/api/upload.ts", {
+    "./uploadFlow": await compile("../src/api/uploadFlow.ts", {}),
     "./client": clientModule, "../utils/storage": storage, "../store/workspace": workspace,
   }));
   return h;

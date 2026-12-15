@@ -23,6 +23,7 @@ export interface AuthSnapshot {
   accessToken: string | null;
   refreshToken: string | null;
   user: AuthUser | null;
+  needsLogin?: true;
 }
 
 const SESSION_KEY = "auth:session";
@@ -42,9 +43,14 @@ function isAuthUser(value: unknown): value is AuthUser {
     && candidate.identities.every((identity) => typeof identity === "string");
 }
 
-function loadSnapshot(): AuthSnapshot {
+function loadSnapshot(current?: AuthSnapshot): AuthSnapshot {
   const stored = readStoredJson(SESSION_KEY);
   if (!stored || typeof stored !== "object") return EMPTY_SNAPSHOT;
+  // Only a tab already holding this user's work may retain the mounted page.
+  // A fresh tab sees no credentials and starts on the normal login screen.
+  if ("reauthenticateUserId" in stored && current?.user && stored.reauthenticateUserId === current.user.id) {
+    return { ...EMPTY_SNAPSHOT, user: current.user, needsLogin: true };
+  }
   const candidate = stored as Partial<AuthSnapshot>;
   if (typeof candidate.accessToken !== "string"
     || candidate.accessToken.length === 0
@@ -83,10 +89,13 @@ function sameSnapshot(left: AuthSnapshot, right: AuthSnapshot): boolean {
     && sameUser(left.user, right.user);
 }
 
-function persist(next: AuthSnapshot) {
+function persist(next: AuthSnapshot, requireStorage = false) {
   // One JSON record keeps a rotated access/refresh pair from being restored
   // half-updated after a reload.
   if (!writeStoredJson(SESSION_KEY, next)) {
+    if (requireStorage) {
+      throw new Error("원래 탭에 로그인 상태를 전달하지 못했습니다. 브라우저의 사이트 데이터 저장 공간을 확인해 주세요.");
+    }
     // Never leave an older refresh token restorable after the server has rotated
     // it. The current tab can continue with the in-memory session.
     removeStoredValue(SESSION_KEY);
@@ -101,16 +110,16 @@ export function getAuthSnapshot(): AuthSnapshot {
 export function syncAuthSessionFromStorage(
   preserveCurrentWhenEmpty = false,
 ): AuthSnapshot {
-  const stored = loadSnapshot();
+  const stored = loadSnapshot(snapshot);
   if (
     preserveCurrentWhenEmpty
+    && !stored.needsLogin
     && stored.accessToken === null
     && stored.refreshToken === null
-    && snapshot.accessToken !== null
-    && snapshot.refreshToken !== null
+    && (snapshot.needsLogin || (snapshot.accessToken !== null && snapshot.refreshToken !== null))
   ) return snapshot;
   if (sameSnapshot(snapshot, stored)) return snapshot;
-  if (snapshot.user?.id !== stored.user?.id || stored.accessToken === null) {
+  if (snapshot.user?.id !== stored.user?.id || (!stored.accessToken && !stored.needsLogin)) {
     clearAuthenticatedResourceCache();
   }
   publish(stored);
@@ -128,7 +137,13 @@ export function setAuthTokens(tokens: AuthTokens): void {
   });
 }
 
-export function setAuthSession(tokens: AuthTokens, user: AuthUser): void {
+export function setAuthSession(tokens: AuthTokens, user: AuthUser, resumeUserId?: number): void {
+  if (resumeUserId !== undefined) {
+    const stored = readStoredJson(SESSION_KEY) as { reauthenticateUserId?: number } | null;
+    if (stored?.reauthenticateUserId !== resumeUserId || user.id !== resumeUserId) {
+      throw new Error("로그인 상태가 바뀌었습니다. 원래 작업 탭에서 상태를 확인해 주세요.");
+    }
+  }
   if (!tokens.access_token || !tokens.refresh_token) {
     throw new Error("인증 서버가 올바른 토큰쌍을 반환하지 않았습니다.");
   }
@@ -139,6 +154,41 @@ export function setAuthSession(tokens: AuthTokens, user: AuthUser): void {
     accessToken: tokens.access_token,
     refreshToken: tokens.refresh_token,
     user,
+  }, resumeUserId !== undefined);
+}
+
+export function requireSignIn(): void {
+  if (!snapshot.user) return clearAuthSession();
+  if (!writeStoredJson(SESSION_KEY, { reauthenticateUserId: snapshot.user.id })) {
+    removeStoredValue(SESSION_KEY);
+  }
+  publish({ ...EMPTY_SNAPSHOT, user: snapshot.user, needsLogin: true });
+}
+
+// Public pages (notably email verification) and the market bridge have no
+// recovery dialog. They handle missing credentials themselves.
+let recoveryMounted = false;
+export function mountSessionRecovery() {
+  recoveryMounted = true;
+  return () => {
+    recoveryMounted = false;
+    if (snapshot.needsLogin) listeners.forEach(listener => listener());
+  };
+}
+
+export function waitForSignIn(userId: number, signal?: AbortSignal | null): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const check = () => {
+      if (recoveryMounted && !signal?.aborted && snapshot.needsLogin && snapshot.user?.id === userId) return;
+      unsubscribe();
+      signal?.removeEventListener("abort", check);
+      if (signal?.aborted) reject(signal.reason);
+      else if (snapshot.user?.id === userId && snapshot.accessToken) resolve(snapshot.accessToken);
+      else reject(new DOMException("로그인 상태가 바뀌었습니다.", "AbortError"));
+    };
+    const unsubscribe = subscribeAuth(check);
+    signal?.addEventListener("abort", check, { once: true });
+    check();
   });
 }
 
@@ -158,7 +208,8 @@ export function useAuthSession(): AuthSnapshot {
 }
 
 if (typeof window !== "undefined") {
-  window.addEventListener("storage", () => {
+  window.addEventListener("storage", (event) => {
+    if (event.key != null && event.key !== `annodock:${SESSION_KEY}`) return;
     syncAuthSessionFromStorage();
   });
 }

@@ -525,6 +525,20 @@
   text-align: center;
 }
 
+.session-recovery {
+  margin: auto;
+  color: var(--color-text);
+  line-height: 1.6;
+}
+
+.session-recovery::backdrop {
+  background: var(--color-bg);
+}
+
+.session-recovery .dialog-actions {
+  flex-wrap: wrap;
+}
+
 .auth-card-screen {
   position: relative;
   display: grid;
@@ -1980,6 +1994,23 @@
 }
 
 /* Upload */
+.upload-drafts {
+  width: min(760px, 100%);
+  margin-bottom: var(--space-4);
+  padding: var(--space-5);
+  display: grid;
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+
+.upload-drafts > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
 .upload-source-card,
 .upload-result-card {
   width: 760px;
@@ -2005,7 +2036,8 @@
 .drop-zone {
   margin-top: var(--space-6);
   display: flex;
-  height: 200px;
+  min-height: 200px;
+  padding-block: var(--space-4);
   align-items: center;
   justify-content: center;
   flex-direction: column;
@@ -2029,7 +2061,7 @@
 
 .drop-zone.is-collecting,
 .drop-zone.is-progressing {
-  height: 260px;
+  min-height: 260px;
 }
 
 .drop-zone strong {
@@ -2120,6 +2152,8 @@
 
 .drop-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: var(--space-3);
   margin-top: var(--space-4);
 }

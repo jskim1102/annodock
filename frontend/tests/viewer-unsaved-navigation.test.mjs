@@ -9,7 +9,8 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 async function apiModules() {
   const storeModule = moduleUrl(`
-    export const clearAuthSession = () => {}, getAuthSnapshot = () => ({}),
+    export const requireSignIn = () => {}, waitForSignIn = () => {},
+      clearAuthSession = () => {}, getAuthSnapshot = () => ({}),
       setAuthSession = () => {}, setAuthTokens = () => {}, syncAuthSessionFromStorage = () => {};
   `);
   const compile = async (path, dependencies) => {

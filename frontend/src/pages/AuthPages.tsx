@@ -110,7 +110,19 @@ function clearStoredOAuthReturnPath(): void {
   }
 }
 
+function resumeAccount(path: string): number | undefined {
+  const match = /^\/login\/resume\/(\d+)$/.exec(path);
+  return match ? Number(match[1]) : undefined;
+}
+
+function SignedInAgain() {
+  useEffect(() => { window.close(); }, []);
+  return <AuthCard><Brand /><p role="status">로그인했습니다. 이 탭을 닫고 원래 작업 탭으로 돌아가세요.</p></AuthCard>;
+}
+
 export function LoginPage() {
+  const resumeUserId = resumeAccount(pathAfterLogin());
+  const [resumed, setResumed] = useState(false);
   const { theme } = useTheme();
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -125,7 +137,8 @@ export function LoginPage() {
     setError(null);
     try {
       const tokens = await login(identifier, password);
-      await establishAuthSession(tokens);
+      await establishAuthSession(tokens, resumeUserId);
+      if (resumeUserId !== undefined) return setResumed(true);
       const market = marketReturnUrl(new URLSearchParams(window.location.search).get("next"));
       if (market) window.location.assign(market);
       else navigate(await destinationAfterLogin());
@@ -138,6 +151,7 @@ export function LoginPage() {
     }
   };
 
+  if (resumed) return <SignedInAgain />;
   return (
     <main className="login-screen" data-screen-label="01 로그인">
       <section className="login-hero" aria-label="Annodock 소개">
@@ -155,7 +169,7 @@ export function LoginPage() {
       <section className="auth-pane">
         <div className="auth-form-wrap">
           <Brand />
-          <h1>계정에 로그인하세요</h1>
+          <h1>{resumeUserId === undefined ? "계정에 로그인하세요" : "작업하던 계정으로 로그인하세요"}</h1>
 
           <div className="oauth-stack">
             {providers.map((provider) => (
@@ -172,7 +186,10 @@ export function LoginPage() {
                       const next = new URLSearchParams(window.location.search).get("next");
                       window.sessionStorage.setItem(OAUTH_RETURN_KEY, marketReturnUrl(next) ?? pathAfterLogin());
                     } catch {
-                      // Authentication still works when browser storage is unavailable.
+                      if (resumeUserId !== undefined) {
+                        setError("작업 계정을 확인하려면 브라우저의 사이트 데이터 저장을 허용해 주세요.");
+                        return;
+                      }
                     }
                     window.location.assign(oauthAuthorizeUrl(provider.id as OAuthProvider));
                   }
@@ -217,7 +234,7 @@ export function LoginPage() {
           {error ? <div className="banner-danger auth-banner" role="alert">{error}</div> : null}
 
           <div className="auth-links">
-            <span>계정이 없으신가요? <a href={appHref(authPathWithNext("/signup"))}>회원가입</a></span>
+            {resumeUserId === undefined && <span>계정이 없으신가요? <a href={appHref(authPathWithNext("/signup"))}>회원가입</a></span>}
             <a href={appHref("/password-reset")}>비밀번호를 잊으셨나요?</a>
           </div>
         </div>
@@ -582,6 +599,7 @@ export function OAuthCallbackPage() {
   const code = params.get("code");
   const providerError = params.get("error");
   const needsRecovery = providerError === "account_exists_unverified";
+  const [resumed, setResumed] = useState(false);
   const [returnPath] = useState(() => {
     const stored = storedOAuthReturnPath();
     return marketReturnUrl(stored) ?? pathAfterLogin(params.get("next") ?? stored, "");
@@ -602,9 +620,11 @@ export function OAuthCallbackPage() {
       return;
     }
     let active = true;
-    void exchangeOAuthCodeOnce(code)
+    const resumeUserId = resumeAccount(returnPath);
+    void exchangeOAuthCodeOnce(code, resumeUserId)
       .then(async () => {
         if (!active) return;
+        if (resumeUserId !== undefined) return setResumed(true);
         if (marketReturnUrl(returnPath)) {
           window.location.assign(returnPath);
           return;
@@ -618,6 +638,7 @@ export function OAuthCallbackPage() {
     return () => { active = false; };
   }, [code, providerError, needsRecovery, returnPath]);
 
+  if (resumed) return <SignedInAgain />;
   return (
     <AuthCard>
       <Brand />

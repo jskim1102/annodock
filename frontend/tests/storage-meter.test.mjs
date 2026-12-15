@@ -62,7 +62,7 @@ test("every started upload attempt invalidates quota from finally", () => {
   assert.match(appShell, /addEventListener\(STORAGE_QUOTA_INVALIDATED_EVENT, invalidate\)/);
   assert.match(appShell, /removeEventListener\(STORAGE_QUOTA_INVALIDATED_EVENT, invalidate\)/);
 
-  const handlerStart = uploadPage.indexOf("const startUpload = async () => {");
+  const handlerStart = uploadPage.indexOf("const startUpload = async (");
   const handlerEnd = uploadPage.indexOf("const continueUploadAfterClassResolution", handlerStart);
   const handler = uploadPage.slice(handlerStart, handlerEnd);
   const catchStart = handler.lastIndexOf("} catch (reason: unknown) {");

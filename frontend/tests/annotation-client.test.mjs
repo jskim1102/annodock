@@ -48,7 +48,7 @@ async function harness(t, respond = () => json(annotations)) {
   t.after(() => { Object.assign(globalThis, originals); delete globalThis[key]; });
   const bridge = `const h = globalThis[${JSON.stringify(key)}];`;
   const dependencies = {
-    "./auth": moduleUrl(`${bridge} export const refreshAuthSession = (...args) => h.refresh(...args);`),
+    "./auth": moduleUrl(`${bridge} export const accessRefreshDelay = () => null; export const refreshAuthSession = (...args) => h.refresh(...args);`),
     "../store/auth": moduleUrl(`${bridge} export const getAuthSnapshot = () => h.snapshot;`),
     "../store/workspace": moduleUrl(`${bridge} export const getActiveWorkspaceId = () => h.workspaceId;`),
   };

@@ -79,6 +79,7 @@ async function harness(t, { path = "/projects", authUser = user, bootstrap, hydr
     export const setAuthSession = (tokens,user) => {h.session = {accessToken:tokens.access_token,refreshToken:tokens.refresh_token,user};};
     export const clearAuthSession = () => {h.session = {accessToken:null,refreshToken:null,user:null};};
     export class AuthApiError extends Error {constructor(status,message){super(message);this.status=status;}}
+    export const SessionGuard = () => null;
     export const refreshAuthSession = async () => ({access_token:h.session.accessToken,refresh_token:h.session.refreshToken});
     export const getCurrentUser = async (...args) => {h.hydrateCalls++; return h.hydrate(...args);};
     export const useWorkspace = () => h.workspace, getWorkspaceSnapshot = () => h.workspace;

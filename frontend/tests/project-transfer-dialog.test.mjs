@@ -324,7 +324,7 @@ test("transfer client pins the source header while target quota uses its own wor
   const dependencies = moduleUrl(`
     export const getAuthSnapshot=()=>({accessToken:"transfer-token",refreshToken:"refresh"});
     export const getActiveWorkspaceId=()=>999;
-    export const refreshAuthSession=async()=>{throw new Error("unexpected refresh");};
+    export const accessRefreshDelay = () => null; export const refreshAuthSession=async()=>{throw new Error("unexpected refresh");};
   `);
   const source = await readFile(new URL("../src/api/client.ts", import.meta.url), "utf8");
   const javascript = ts.transpileModule(source, { compilerOptions: {

@@ -11,6 +11,7 @@ import { AuthApiError, getCurrentUser, refreshAuthSession } from "./api/auth";
 import { getAuthSnapshot, setAuthSession, useAuthSession } from "./store/auth";
 import { dismissWorkspaceMessage, getWorkspaceSnapshot, initializeWorkspaces, resetWorkspaces, selectKnownWorkspace, useWorkspace } from "./store/workspace";
 import { resetAdminProbe } from "./utils/adminAccess";
+import { SessionGuard } from "./components/SessionGuard";
 import { ThemeProvider } from "./theme";
 
 type RouteSection = ComponentProps<typeof AppShell>["active"] | "viewer" | "invite";
@@ -34,7 +35,7 @@ function Screen() {
   const [accountRetry, setAccountRetry] = useState(0);
   const path = location.pathname.replace(/\/+$/, "") || "/";
   const session = useAuthSession();
-  const authenticated = Boolean(session.accessToken && session.refreshToken);
+  const authenticated = Boolean(session.needsLogin || (session.accessToken && session.refreshToken));
   // auth-service currently sends reset emails to /reset?token=... while the
   // public product route is /password-reset. Accept both without exposing a
   // second navigation link or changing the read-only auth module.
@@ -118,6 +119,7 @@ function Screen() {
     : <p role="status">계정 정보를 불러오는 중…</p>}</LoadingFrame>;
   const requestedId = location.searchParams.get("ws");
   return <>
+    <SessionGuard session={session} />
     <WorkspaceScreen key={session.user.id} userId={session.user.id} requestedId={requestedId} section={section}
       waitingForAdmin={checkAdmin && (verdict === null || (path === "/" && verdict === true))}>
       {adminRoute && verdict === false ? <NotFound /> : route.page}

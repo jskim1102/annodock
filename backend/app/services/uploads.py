@@ -208,6 +208,7 @@ class ChunkFileUpload:
     chunk_number: int
     declared_size: int
     source: BinaryIO
+    sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,8 +218,10 @@ class _StagedChunk:
     target: Path
 
 
-def _stage_chunk_files(chunks: Sequence[_StagedChunk]) -> None:
-    for chunk in chunks:
+def _stage_chunk_files(chunks: Sequence[_StagedChunk]) -> list[int]:
+    rejected = []
+    for index, chunk in enumerate(chunks):
+        digest = hashlib.sha256() if chunk.upload.sha256 else None
         chunk.upload.source.seek(0)
         received_size = 0
         with chunk.temporary.open("xb") as output:
@@ -229,7 +232,11 @@ def _stage_chunk_files(chunks: Sequence[_StagedChunk]) -> None:
                         status_code=413,
                         detail="청크 본문이 허용 크기를 초과했습니다.",
                     )
+                if digest is not None:
+                    digest.update(content)
                 output.write(content)
+        if digest is not None and digest.hexdigest() != chunk.upload.sha256:
+            rejected.append(index)
         if received_size != chunk.upload.declared_size:
             raise HTTPException(
                 status_code=422,
@@ -238,6 +245,7 @@ def _stage_chunk_files(chunks: Sequence[_StagedChunk]) -> None:
                     f"필요 {chunk.upload.declared_size}바이트"
                 ),
             )
+    return rejected
 
 
 def _publish_chunk_files(chunks: Sequence[_StagedChunk]) -> None:
@@ -266,6 +274,16 @@ def _create_chunk_directories(directories: Sequence[Path]) -> None:
 def _remove_staged_chunks(chunks: Sequence[_StagedChunk]) -> None:
     for chunk in chunks:
         chunk.temporary.unlink(missing_ok=True)
+
+
+async def _touch_batches(session: AsyncSession, uploads: Sequence[UploadSession]) -> None:
+    # Writers already hold session locks. Don't wait on a batch lock held by
+    # sealing / GC in the opposite order. Disk mtimes also protect live drafts.
+    ids = {u.upload_batch_id for u in uploads if u.upload_batch_id is not None}
+    if ids:
+        unlocked = select(UploadBatch.id).where(UploadBatch.id.in_(ids)).with_for_update(skip_locked=True)
+        await session.execute(update(UploadBatch).where(UploadBatch.id.in_(unlocked))
+                              .values(updated_at=func.now()).execution_options(synchronize_session=False))
 
 
 async def store_chunk_files(
@@ -317,19 +335,32 @@ async def store_chunk_files(
         for chunk in chunks
     ]
     try:
-        await finish_file_write(asyncio.to_thread(_stage_chunk_files, staged))
-        await finish_file_write(asyncio.to_thread(_publish_chunk_files, staged))
+        rejected = await finish_file_write(asyncio.to_thread(_stage_chunk_files, staged))
+        accepted = [item for i, item in enumerate(staged) if i not in rejected]
+        await finish_file_write(asyncio.to_thread(_publish_chunk_files, accepted))
         received_by_upload = {
             upload.id: set(upload.received_chunks)
             for upload in uploads
         }
-        for chunk in chunks:
+        for item in accepted:
+            chunk = item.upload
             received_by_upload[chunk.upload_id].add(chunk.chunk_number)
+            if chunk.sha256:
+                row = uploads_by_id[chunk.upload_id]
+                row.chunk_sha256 = {**(row.chunk_sha256 or {}), str(chunk.chunk_number): chunk.sha256}
         for upload in uploads:
             upload.received_chunks = sorted(received_by_upload[upload.id])
+        if accepted:
+            await _touch_batches(session, uploads)
         # Targets are immutable checkpoints. If this commit is interrupted, a
         # replay accepts their identical bytes and restores the row state.
         await session.commit()
+        if rejected:
+            raise HTTPException(422, detail={
+                "code": "chunk_checksum_mismatch",
+                "message": "일부 파일의 체크섬이 일치하지 않습니다. 원본을 다시 확인해 주세요.",
+                "rejected_indexes": rejected,
+            })
     finally:
         await finish_file_write(asyncio.to_thread(_remove_staged_chunks, staged))
 
@@ -353,6 +384,7 @@ async def store_chunk_stream(
     chunk_number: int,
     stream: AsyncIterable[bytes],
     expected_size: int,
+    expected_sha256: str | None = None,
 ) -> None:
     # Validate under the row lock, then leave a filesystem activity marker and
     # release the transaction before waiting on the request body.  The sweeper
@@ -370,6 +402,7 @@ async def store_chunk_stream(
     temporary = chunk_directory / f".{chunk_number}.{uuid4().hex}.tmp"
     output = await asyncio.to_thread(temporary.open, "xb")
     received_size = 0
+    digest = hashlib.sha256() if expected_sha256 else None
     try:
         await session.commit()
         async for content in stream:
@@ -380,6 +413,8 @@ async def store_chunk_stream(
                     status_code=413,
                     detail="청크 본문이 허용 크기를 초과했습니다.",
                 )
+            if digest is not None:
+                digest.update(content)
             await finish_file_write(asyncio.to_thread(output.write, content))
             received_size += len(content)
             await asyncio.to_thread(_refresh_upload_activity, temporary)
@@ -393,6 +428,10 @@ async def store_chunk_stream(
                     f"필요 {expected_size}바이트"
                 ),
             )
+        if digest is not None and digest.hexdigest() != expected_sha256:
+            raise HTTPException(422, detail={
+                "code": "chunk_checksum_mismatch", "message": "파일의 체크섬이 일치하지 않습니다.",
+            })
         upload = await locked_upload(session, upload_id)
         require_open(upload)
         if expected_chunk_size(upload, chunk_number) != expected_size:
@@ -404,6 +443,9 @@ async def store_chunk_stream(
         upload.received_chunks = sorted(
             {*upload.received_chunks, chunk_number}
         )
+        if expected_sha256:
+            upload.chunk_sha256 = {**(upload.chunk_sha256 or {}), str(chunk_number): expected_sha256}
+        await _touch_batches(session, [upload])
         await session.commit()
     finally:
         if not output.closed:

@@ -1,4 +1,5 @@
 import { useWorkspace } from "../store/workspace";
+import type { TransferStats } from "../api/uploadFlow";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
@@ -24,6 +25,8 @@ import {
   type CollectedFile,
   type PreparedUploadBatch,
   type PreparedUploadOperation,
+  type ResumableUpload,
+  listResumableUploads,
   beginUploadBatch,
   clearUploadDatasetTarget,
   completeUploadBatch,
@@ -40,6 +43,7 @@ import { AppShell, BreadcrumbLink } from "../components/AppShell";
 import { ClassConflictResolutionPanel } from "../components/ClassConflictResolutionPanel";
 import { EditProjectClassesDialog } from "../components/EditProjectClassesDialog";
 import { Icon } from "../components/Icon";
+import { formatBytes } from "../utils/formatBytes";
 import { appHref, navigateWithinApp } from "../navigation";
 import {
   choicesWithRememberedPreferences,
@@ -169,6 +173,12 @@ export function UploadPage() {
   const unitTransfersRef = useRef<Record<string, UnitTransferState>>({});
   const selectionLockedRef = useRef(false);
   const uploadingRef = useRef(false);
+  const pauseRequested = useRef(false);
+  const [pausing, setPausing] = useState(false);
+  const [retryDelay, setRetryDelay] = useState(0);
+  const [savedDrafts, setSavedDrafts] = useState<ResumableUpload[]>([]);
+  const [confirmed, setConfirmed] = useState({ bytes: 0, total: 0 });
+  const [transferStats, setTransferStats] = useState<TransferStats | null>(null);
   const submittingResolutionRef = useRef(false);
   const [failedUnitKey, setFailedUnitKey] = useState<string | null>(null);
   const uploadWorkspaceRef = useRef<number | null | undefined>(undefined);
@@ -243,16 +253,22 @@ export function UploadPage() {
     };
   }, [pickOpen]);
 
+  const workspaceId = active?.id;
   useEffect(() => {
+    if (!canUpload || !workspaceId) return;
     let active = true;
     if (requestedProjectId === null) {
       setProjectLoading(false);
       setError("프로젝트 목록에서 ‘데이터셋’ 버튼을 눌러 진입하세요.");
       return () => { active = false; };
     }
-    void getProject(requestedProjectId, "upload-summary")
-      .then((row) => {
+    const controller = new AbortController();
+    void Promise.all([
+      getProject(requestedProjectId, "upload-summary"),
+      listResumableUploads(requestedProjectId, workspaceId, controller.signal),
+    ]).then(([row, drafts]) => {
         if (!active) return;
+        setSavedDrafts(drafts);
         setProject(row);
         setError(null);
       })
@@ -263,8 +279,8 @@ export function UploadPage() {
       .finally(() => {
         if (active) setProjectLoading(false);
       });
-    return () => { active = false; };
-  }, [requestedProjectId]);
+    return () => { active = false; controller.abort(); };
+  }, [requestedProjectId, workspaceId, canUpload]);
 
   const { fileCount, selectedImageCount } = useMemo(() => {
     let fileCount = 0;
@@ -384,34 +400,16 @@ export function UploadPage() {
 
   useEffect(() => {
     if (!busy && !hasUploadTargets) return;
-    // A lost response can leave the merge running on the server. Leaving
-    // this page must not discard its sources before the result is known.
     const hasDrafts = () => committedRef.current === null && !discardedRef.current
       && mergeJobRef.current === null && !commitUncertainRef.current
       && Object.keys(targetsRef.current).length > 0;
-    const discard = (keepalive: boolean) => {
-      if (hasDrafts() && !finishingRef.current) {
-        discardedRef.current = true;
-        void discardUploadDatasets(Object.values(targetsRef.current), uploadWorkspaceRef.current, keepalive)
-          .then(() => {
-            invalidateStorageQuotaCache();
-            if (keepalive) clearResumeRecords();
-          }).catch(() => {}); // The reaper retries abandoned uploads.
-      }
-      if (!keepalive || committedRef.current !== null) clearResumeRecords();
-    };
     const onNavigate = (event: Event) => {
+      if (discardedRef.current) return;
       if (busy || classResolutionBusy || finishingRef.current) {
         event.preventDefault();
-        window.alert("업로드가 진행 중이에요. 처리가 끝난 뒤 이동해 주세요.");
-      } else if (hasDrafts()) {
-        if (window.confirm("업로드 완료를 누르지 않고 떠나면 올린 데이터가 지워져요. 이 화면을 떠날까요?")) {
-          discard(false);
-        } else {
-          event.preventDefault();
-        }
-      } else if (committedRef.current !== null) {
-        clearResumeRecords();
+        window.alert("업로드가 진행 중이에요. 일시 정지하거나 처리가 끝난 뒤 이동해 주세요.");
+      } else if (hasDrafts() && !window.confirm("전송한 파일은 임시 보관됩니다. 돌아오면 같은 파일이나 폴더를 다시 선택해 주세요. 이동할까요?")) {
+        event.preventDefault();
       }
     };
     const onUnload = (event: BeforeUnloadEvent) => {
@@ -420,21 +418,39 @@ export function UploadPage() {
         event.returnValue = true;
       }
     };
-    const onPageHide = () => discard(true);
-    const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted && discardedRef.current) window.location.reload();
-    };
     window.addEventListener("annodock:before-navigate", onNavigate);
     window.addEventListener("beforeunload", onUnload);
-    window.addEventListener("pagehide", onPageHide);
-    window.addEventListener("pageshow", onPageShow);
     return () => {
       window.removeEventListener("annodock:before-navigate", onNavigate);
       window.removeEventListener("beforeunload", onUnload);
-      window.removeEventListener("pagehide", onPageHide);
-      window.removeEventListener("pageshow", onPageShow);
     };
-  }, [busy, classResolutionBusy, hasUploadTargets, uploadPlan]);
+  }, [busy, classResolutionBusy, hasUploadTargets]);
+
+  const cancelUpload = async (draft?: ResumableUpload) => {
+    if (busy || uploadingRef.current || discardedRef.current || finishingRef.current
+      || mergeJobRef.current || commitUncertainRef.current || committedRef.current || classResolutionBusy) return;
+    const ids = draft ? [draft.dataset_id] : Object.values(targetsRef.current);
+    if (!ids.length || !window.confirm("업로드를 취소하고 서버에 임시 보관된 파일을 삭제할까요?")) return;
+    discardedRef.current = true;
+    setRetryDelay(0);
+    setBusy(true);
+    try {
+      await discardUploadDatasets(ids, draft ? workspaceId : uploadWorkspaceRef.current);
+      invalidateStorageQuotaCache();
+      if (draft) {
+        setSavedDrafts(rows => rows.filter(row => row.dataset_id !== draft.dataset_id));
+        discardedRef.current = false;
+      } else {
+        clearResumeRecords();
+        navigateWithinApp(appHref("/projects"));
+      }
+    } catch (reason) {
+      discardedRef.current = false;
+      setError(reason instanceof Error ? reason.message : "업로드를 취소하지 못했습니다.");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   // 이미지만 올린 뒤 클래스를 정한다 — 프로젝트 목록의 "클래스 수정" 창을 그대로 쓴다 (2026-12-07 사용자)
   const [classSettingsProject, setClassSettingsProject] = useState<UploadProject | null>(null);
@@ -503,7 +519,7 @@ export function UploadPage() {
     }
   };
 
-  const startUpload = async () => {
+  const startUpload = async (retry = 0) => {
     const signal = lifetime.current?.signal;
     if (!signal || signal.aborted) return;
     if (!canUpload || uploadingRef.current || discardedRef.current || finishingRef.current) return;
@@ -526,6 +542,8 @@ export function UploadPage() {
       return;
     }
     uploadingRef.current = true;
+    pauseRequested.current = false;
+    setRetryDelay(0);
     selectionLockedRef.current = true;
     if (uploadWorkspaceRef.current === undefined) {
       uploadWorkspaceRef.current = captureWorkspaceId();
@@ -564,6 +582,7 @@ export function UploadPage() {
       0,
     );
     const totalWork = totalBytes * 3;
+    let confirmedBytes = 0;
     let completedWork = uploadPlan.reduce((unitTotal, unit) => {
       const completedCount = Math.min(
         unit.key === failedUnitKey ? 0 : completedBatchCounts[unit.key] ?? 0,
@@ -574,6 +593,7 @@ export function UploadPage() {
         0,
       );
       // 전송(준비+업로드)까지 끝난 배치는 2/3, 서버 처리까지 끝난 유닛은 3/3.
+      confirmedBytes += transferredBytes;
       const processedBytes = datasetResultsByUnit[unit.key] !== undefined
         ? transferredBytes
         : 0;
@@ -599,6 +619,7 @@ export function UploadPage() {
       progressEstimateRef.current = estimate.state;
       return estimate.remainingSeconds;
     };
+    setConfirmed({ bytes: confirmedBytes, total: totalBytes });
     const initialEtaSeconds = updateOverallEstimate(completedWork);
     if (!isResumingPreparedBatch) {
       setProgress({ processed: completedWork, total: totalWork, current: "" });
@@ -678,6 +699,7 @@ export function UploadPage() {
             unitFiles,
             Object.values(targetIds),
             workspaceId,
+            savedDrafts,
           );
           if (resumedTargetId !== null) {
             targetId = resumedTargetId;
@@ -685,6 +707,10 @@ export function UploadPage() {
             targetIds[unit.key] = targetId;
             setUploadTargets({ ...targetIds });
           } else {
+            if (failedUnitKey !== unit.key && savedDrafts.some(draft => draft.name === unit.name)
+              && !window.confirm(`${unit.name}에 보관된 파일 목록과 다릅니다. 기존 업로드는 보관하고 새로 올릴까요?`)) {
+              throw new Error("기존 업로드를 이어 가려면 처음 선택한 폴더나 파일을 다시 선택해 주세요.");
+            }
             targetId = await createTarget();
           }
         }
@@ -716,6 +742,7 @@ export function UploadPage() {
                 targetId = await createTarget();
                 operation = await beginUploadBatch(targetId, unitFiles, workspaceId, signal);
               }
+              operation.shouldPause = () => pauseRequested.current;
               transferState = {
                 operation,
                 files: unitFiles,
@@ -725,9 +752,12 @@ export function UploadPage() {
             const batchStartIndex = batchCounts[unit.key] ?? 0;
             // A replayed sealed manifest already has all of its files.
             if (transferState.operation.knownJobId !== null && batchStartIndex < unit.batches.length) {
-              completedWork += unit.batches.slice(batchStartIndex).reduce(
-                (sum, files) => sum + uploadableBytes(files) * 2, 0,
+              const sealedBytes = unit.batches.slice(batchStartIndex).reduce(
+                (sum, files) => sum + uploadableBytes(files), 0,
               );
+              confirmedBytes += sealedBytes;
+              setConfirmed({ bytes: confirmedBytes, total: totalBytes });
+              completedWork += sealedBytes * 2;
               completedBatches += unit.batches.length - batchStartIndex;
               batchCounts[unit.key] = unit.batches.length;
               setCompletedBatchCounts({ ...batchCounts });
@@ -775,6 +805,7 @@ export function UploadPage() {
                 totalImages,
                 currentPath,
               }) => {
+                setConfirmed({ bytes: confirmedBytes + uploadedBytes, total: totalBytes });
                 const etaSeconds = updateOverallEstimate(transferStart + uploadedBytes);
                 setProgress({
                   processed: transferStart + uploadedBytes,
@@ -787,8 +818,10 @@ export function UploadPage() {
                   imageTotal: totalImages,
                   etaSeconds,
                 });
-              });
+              }, setTransferStats);
+              setTransferStats(null);
               transferState.pendingBatch = undefined;
+              confirmedBytes += batch.totalBytes;
               completedWork += batch.totalBytes * 2;
               const etaSeconds = updateOverallEstimate(completedWork);
               completedBatches += 1;
@@ -807,16 +840,18 @@ export function UploadPage() {
             if (transferState.operation.knownJobId === null) {
               // Seal inside the same recovery boundary: a cached transfer can
               // resume directly here after the server has expired its batch.
+              setLiveProgress(current => ({ ...current, stage: "finishing", etaSeconds: null }));
               transferState.operation.knownJobId = await completeUploadBatch(transferState.operation);
             }
           }, () => {
             // A new manifest needs every file in this unit, including batches
             // transferred before a later page discovered an expired session.
             const transferredCount = batchCounts[unit.key] ?? 0;
-            completedWork -= unit.batches.slice(0, transferredCount).reduce(
-              (total, batchFiles) => total + uploadableBytes(batchFiles) * 2,
-              0,
+            const expiredBytes = unit.batches.slice(0, transferredCount).reduce(
+              (total, batchFiles) => total + uploadableBytes(batchFiles), 0,
             );
+            confirmedBytes -= expiredBytes;
+            completedWork -= expiredBytes * 2;
             completedBatches -= transferredCount;
             batchCounts[unit.key] = 0;
             setCompletedBatchCounts({ ...batchCounts });
@@ -961,8 +996,12 @@ export function UploadPage() {
       }));
       setDone(true);
     } catch (reason: unknown) {
+      setTransferStats(null);
       const resumable = isResumableUploadError(reason);
       setCanResume(resumable);
+      if (resumable && !pauseRequested.current && !signal.aborted && Object.keys(targetIds).length > 0) {
+        setRetryDelay(Math.min(30, retry ? retry * 2 : 3));
+      }
       progressEstimateRef.current = null;
       setLiveProgress((current) => ({
         ...current,
@@ -976,16 +1015,19 @@ export function UploadPage() {
         ...current,
         current: "업로드 중단 · 오류를 확인해 주세요",
       }));
-      const message = reason instanceof Error ? reason.message : "업로드에 실패했습니다.";
+      const message = reason instanceof TypeError && reason.message === "Failed to fetch"
+        ? "서버와 연결이 끊어졌습니다."
+        : reason instanceof Error ? reason.message : "업로드에 실패했습니다.";
       const completedUnits = Object.keys(datasetResultsByUnit).length;
       const partial = completedUnits > 0
         ? `${completedUnits}개 항목은 완료되었습니다. `
         : resumable && completedBatches > 0
           ? `${completedBatches}개 전송 배치는 서버에 보존되었습니다. 재시도하면 이어서 진행합니다. `
           : "";
-      setError(`${partial}${message}`);
+      setError(pauseRequested.current && resumable ? null : `${partial}${message}`);
     } finally {
       uploadingRef.current = false;
+      setPausing(false);
       setIssues(collectedIssues);
       invalidateStorageQuotaCache();
       if (Object.keys(targetIds).length === 0) {
@@ -995,6 +1037,21 @@ export function UploadPage() {
       setBusy(false);
     }
   };
+
+  useEffect(() => {
+    if (!retryDelay || busy || !canResume || !hasUploadTargets) return;
+    const reconnect = () => {
+      if (!pauseRequested.current && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+        void startUpload(retryDelay);
+      }
+    };
+    window.addEventListener("online", reconnect);
+    const timer = window.setTimeout(reconnect, retryDelay * 1000);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("online", reconnect);
+    };
+  }, [retryDelay, busy, canResume, hasUploadTargets]);
 
   const continueUploadAfterClassResolution = async (
     resolutions: ClassResolutionChoice[],
@@ -1062,7 +1119,14 @@ export function UploadPage() {
     : liveProgress.stage === "processing"
       ? "서버에서 이미지 수 확인 중…"
       : null;
-  const etaLabel = (
+  const transfer = liveProgress.stage === "transferring" ? transferStats : null;
+  const speed = transfer?.bytesPerSecond;
+  const rateLabel = speed == null ? "속도 측정 중"
+    : speed > 0 && speed < 100_000 ? `${(speed / 1000).toFixed(1)} KB/s` : `${(speed / 1_000_000).toFixed(2)} MB/s`;
+  const transferNotice = !transfer ? null : transfer.retryInSeconds > 0
+    ? `${transfer.retryInSeconds}초 후 다시 시도합니다.`
+    : transfer.stalled ? "전송 확인이 지연되고 있습니다. 30초간 진행이 없으면 자동으로 재시도합니다." : null;
+  const etaLabel = !transferNotice && (
     liveProgress.stage === "preparing"
     || liveProgress.stage === "transferring"
     || liveProgress.stage === "processing"
@@ -1081,7 +1145,7 @@ export function UploadPage() {
         : busy || done
           // 올리는 중 · 끝난 뒤에는 아래 버튼("처리 중…" · "업로드 완료")이 말해 준다 — 제목을 또 쓰지 않는다 (2026-12-04 사용자)
           ? null
-          : canResume ? "업로드 일시 중지" : "업로드 중단";
+          : retryDelay > 0 ? "자동 재시도 대기 중" : canResume ? "업로드 일시 정지" : "업로드 중단";
 
   // 고른 것이 들어오면 바로 올린다. 이름이 비면(항목이 여럿) 사용자가 채운 뒤 버튼으로 시작한다.
   useEffect(() => {
@@ -1115,6 +1179,19 @@ export function UploadPage() {
         }
       >
         <h1 className="page-title">데이터셋 추가</h1>
+        {!hasUploadTargets && !busy && savedDrafts.length > 0 ? (
+          <section className="card upload-drafts">
+            <strong>이어 올릴 수 있는 업로드</strong>
+            <span>아래에서 처음과 같은 폴더나 파일을 선택하면 서버에 저장된 부분을 확인하고 이어 올립니다.</span>
+            {savedDrafts.map(draft => (
+              <div key={draft.batch_id}>
+                <span><b>{draft.name}</b> · {formatBytes(draft.received_bytes)} / {formatBytes(draft.total_size)}
+                  {" · "}{draft.file_count.toLocaleString()}개 파일 · {new Date(draft.expires_at).toLocaleString("ko-KR")} 만료 예정</span>
+                <button type="button" className="btn btn-secondary" disabled={collecting} onClick={() => void cancelUpload(draft)}>임시 파일 삭제</button>
+              </div>
+            ))}
+          </section>
+        ) : null}
         <section className="card upload-source-card">
           <div className="two-field-grid">
             <div className="field">
@@ -1268,6 +1345,12 @@ export function UploadPage() {
                 >
                   <i style={{ width: `${percentage}%` }} />
                 </span>
+                {transfer ? (
+                  <div className="upload-progress-detail">
+                    <span>동시 요청 {transfer.active}개 · 현재 한도 {transfer.limit}개</span>
+                    <strong className="mono">{rateLabel}</strong>
+                  </div>
+                ) : null}
                 {imageProgressLabel || etaLabel ? (
                   <div className="upload-progress-detail" aria-live="polite">
                     <span>{imageProgressLabel}</span>
@@ -1280,9 +1363,23 @@ export function UploadPage() {
                 {project ? `${project.label_type === "polygon" ? "YOLO / COCO / LabelMe" : "YOLO / COCO / VOC / LabelMe"} 자동 감지 · ` : ""}{uploadableSourceCount.toLocaleString()}개 항목 · {fileCount.toLocaleString()}개 파일 선택됨
               </span>
             )}
-            {/* 버튼은 하나다. 고른 것이 없으면 고르는 메뉴를 열고, 있으면(이름 대기 · 이어 올리기) 업로드를 시작한다. */}
+            {hasUploadTargets && !done && confirmed.total > 0 ? (
+              <span className="hint">서버 수신 확인 {formatBytes(confirmed.bytes)} / {formatBytes(confirmed.total)}</span>
+            ) : null}
+            {transferNotice ? <span role="status">{transferNotice}</span> : null}
+            {retryDelay > 0 ? <span role="status">연결이 복구되면 자동으로 이어 올립니다.</span> : null}
             {/* 다 올린 뒤에는 "업로드 완료" 가 된다 — 누르면 프로젝트로 돌아간다 (2026-12-04 사용자) */}
             <div className="drop-actions">
+              {hasUploadTargets && (retryDelay > 0 || (busy && ["preparing", "transferring"].includes(liveProgress.stage))) ? (
+                <button type="button" className="btn btn-secondary" disabled={pausing} onClick={() => {
+                  pauseRequested.current = true;
+                  setPausing(busy);
+                  setRetryDelay(0);
+                }}>{pausing ? "전송 중인 요청 마치는 중…" : retryDelay > 0 ? "자동 재시도 중지" : "일시 정지"}</button>
+              ) : null}
+              {hasUploadTargets && !done && !busy && !finishing && !commitUnconfirmed && !classResolutionBusy ? (
+                <button type="button" className="btn btn-secondary" onClick={() => void cancelUpload()}>업로드 취소</button>
+              ) : null}
               {done ? (
                 <>
                   {/* 클래스 수정은 관리자만 된다. 라벨이 함께 올라온 업로드는 클래스가 이미 정해져 있다. */}
@@ -1337,6 +1434,9 @@ export function UploadPage() {
             <input ref={fileRef} className="sr-only" type="file" multiple disabled={busy || collecting || hasUploadTargets} accept="image/*,.zip,.txt,.json,.xml,.yaml,.yml" onChange={(event) => { collectInput(event.target.files, false); event.target.value = ""; }} />
             <input ref={folderRef} className="sr-only" type="file" multiple disabled={busy || collecting || hasUploadTargets} onChange={(event) => { collectInput(event.target.files, true); event.target.value = ""; }} />
           </div>
+          {done && !busy && !finishing && !commitUnconfirmed && !classSettingsLoading && !classSettingsProject ? (
+            <button type="button" className="btn btn-secondary" onClick={() => void cancelUpload()}>업로드 취소</button>
+          ) : null}
           {error ? <p className="class-rename-error" role="alert">{error}</p> : null}
         </section>
 
@@ -1430,7 +1530,7 @@ export function UploadPage() {
 
         <aside className={`card upload-tray${trayOpen ? "" : " is-collapsed"}`} aria-label="업로드 진행률">
           <button className="upload-tray-head" type="button" aria-expanded={trayOpen} onClick={() => setTrayOpen((current) => !current)}>
-            <span><strong>{pendingClassResolution ? resolutionLabel(pendingClassResolution) : done ? "업로드 완료" : busy ? "업로드 중" : "업로드 준비"}</strong> <span className="mono">{completedUploadItemCount}/{uploadPlan.length}개 완료</span></span>
+            <span><strong>{pendingClassResolution ? resolutionLabel(pendingClassResolution) : done ? "업로드 완료" : busy ? "업로드 중" : retryDelay > 0 ? "자동 재시도 대기 중" : canResume ? "일시 정지" : "업로드 준비"}</strong> <span className="mono">{completedUploadItemCount}/{uploadPlan.length}개 완료</span></span>
             <Icon name={trayOpen ? "chevron-down" : "chevron-up"} size={15} />
           </button>
           {trayOpen ? (
@@ -1442,6 +1542,7 @@ export function UploadPage() {
                   <strong>{etaLabel}</strong>
                 </div>
               ) : null}
+              {transfer ? <div className="tray-progress-detail"><span>전송 속도</span><strong>{rateLabel}</strong></div> : null}
               <div className="tray-files">
                 <div>
                   <span>{progress.current || sources[0]?.files[0]?.relPath || "파일을 선택하세요"}</span>

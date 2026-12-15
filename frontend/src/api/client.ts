@@ -1,9 +1,11 @@
-import { refreshAuthSession } from "./auth";
+import { accessRefreshDelay, refreshAuthSession } from "./auth";
 import { getAuthSnapshot } from "../store/auth";
 import { getActiveWorkspaceId } from "../store/workspace";
 
 export interface ApiRequestInit extends RequestInit {
   workspaceId?: number | null;
+  /** Only used for resumable binary uploads. Counts bytes sent, before the server ACK. */
+  onUploadProgress?: (fraction: number) => void;
 }
 
 export function captureWorkspaceId(): number | null {
@@ -291,6 +293,7 @@ export class ApiError extends Error {
     public readonly status: number,
     message: string,
     public readonly detail?: unknown,
+    public readonly retryAfterMs?: number,
   ) {
     super(message);
     this.name = "ApiError";
@@ -331,7 +334,13 @@ async function errorFromResponse(response: Response): Promise<ApiError> {
   } catch {
     // Non-JSON responses keep the status-based fallback.
   }
-  return new ApiError(response.status, message, detail);
+  const retry = response.headers?.get("Retry-After")?.trim();
+  let retryAfterMs: number | undefined;
+  if (retry && (response.status === 429 || response.status === 503)) {
+    const delay = /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
+    if (Number.isFinite(delay)) retryAfterMs = Math.max(0, delay);
+  }
+  return new ApiError(response.status, message, detail, retryAfterMs);
 }
 
 export async function responseOrThrow(response: Response): Promise<Response> {
@@ -363,9 +372,66 @@ function abortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("요청이 취소되었습니다.", "AbortError");
 }
 
+// Fetch has no request-body progress events. Keep workspace, auth rotation and
+// the one-shot 401 retry in scopedApiFetch for both transports.
+function uploadOnce(path: string, init: RequestInit, onProgress: (fraction: number) => void): Promise<Response> {
+  const signal = init.signal;
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(init.method ?? "POST", path);
+    new Headers(init.headers).forEach((value, key) => xhr.setRequestHeader(key, value));
+    let timer: number;
+    let loaded = 0;
+    const abort = () => {
+      reject(abortReason(signal!));
+      xhr.abort();
+    };
+    const resetDeadline = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        reject(new ApiRequestTimeoutError("30초간 전송 진행이나 서버 응답이 없어 요청을 중지했습니다."));
+        xhr.abort();
+      }, 30_000);
+    };
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    };
+    xhr.onloadend = cleanup;
+    xhr.upload.onprogress = (event) => {
+      if (event.loaded <= loaded) return;
+      loaded = event.loaded;
+      resetDeadline();
+      if (event.lengthComputable && event.total > 0) onProgress(Math.min(1, loaded / event.total));
+    };
+    xhr.upload.onload = () => {
+      resetDeadline();
+      onProgress(1);
+    };
+    xhr.onerror = () => reject(new TypeError("Failed to fetch"));
+    xhr.onabort = () => reject(new DOMException("전송이 취소되었습니다.", "AbortError"));
+    xhr.onload = () => {
+      const headers = new Headers();
+      for (const key of ["Content-Type", "Retry-After"]) {
+        const value = xhr.getResponseHeader(key);
+        if (value) headers.set(key, value);
+      }
+      resolve(new Response(xhr.responseText || null, { status: xhr.status, headers }));
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    resetDeadline();
+    try {
+      xhr.send(init.body as Blob | FormData);
+    } catch (error) {
+      cleanup();
+      reject(error);
+    }
+  });
+}
+
 async function fetchApiOnce(
   path: string,
-  init: RequestInit | undefined,
+  init: ApiRequestInit | undefined,
   accessToken: string | null,
 ): Promise<Response> {
   const url = new URL(path, window.location.origin);
@@ -375,6 +441,10 @@ async function fetchApiOnce(
 
   const callerSignal = init?.signal;
   if (callerSignal?.aborted) throw abortReason(callerSignal);
+  if (init?.onUploadProgress && typeof XMLHttpRequest !== "undefined") {
+    const options = authorizedInit(init, accessToken, callerSignal ?? new AbortController().signal);
+    return uploadOnce(path, options, init.onUploadProgress);
+  }
 
   const controller = new AbortController();
   const timeoutError = new ApiRequestTimeoutError();
@@ -421,7 +491,7 @@ async function fetchApiOnce(
 
 async function retryApiOnce(
   path: string,
-  init: RequestInit | undefined,
+  init: ApiRequestInit | undefined,
   accessToken: string,
 ): Promise<Response> {
   return fetchApiOnce(path, init, accessToken);
@@ -466,16 +536,22 @@ async function scopedApiFetch(
   // workspaces while token refresh or another request is still in flight.
   const scopedInit = { ...requestInit, headers };
   const initial = getAuthSnapshot();
-  const tokenUsed = initial.accessToken;
+  let tokenUsed = initial.accessToken;
   const currentSession = () => {
     const current = getAuthSnapshot();
     // /auth/me may have identified the owner of this exact token during boot.
     if (!initial.user && tokenUsed && current.accessToken === tokenUsed) return current;
-    if (current.user?.id !== initial.user?.id || (tokenUsed && !current.accessToken)) {
+    if (current.user?.id !== initial.user?.id || (tokenUsed && !current.accessToken && !current.needsLogin)) {
       throw new DOMException("로그인 상태가 바뀌었습니다.", "AbortError");
     }
     return current;
   };
+  if (initial.needsLogin || accessRefreshDelay(tokenUsed) === 0) {
+    requestInit.signal?.throwIfAborted();
+    tokenUsed = await refreshAuthSession(tokenUsed, requestInit.signal);
+    currentSession();
+    requestInit.signal?.throwIfAborted();
+  }
   const response = await fetchApiOnce(path, scopedInit, tokenUsed);
   const current = currentSession();
   if (response.status !== 401) return response;
@@ -486,7 +562,7 @@ async function scopedApiFetch(
   // Refresh errors deliberately propagate: callers can pause and preserve a
   // resumable operation instead of displaying a frozen progress percentage.
   const refreshedAccess = current.accessToken && current.accessToken !== tokenUsed
-    ? current.accessToken : await refreshAuthSession(tokenUsed);
+    ? current.accessToken : await refreshAuthSession(tokenUsed, requestInit.signal);
   currentSession();
   // The original request is retried exactly once. A second 401 is returned to
   // the caller rather than entering another refresh loop.

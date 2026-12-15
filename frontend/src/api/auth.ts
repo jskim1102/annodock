@@ -1,6 +1,8 @@
 import {
   clearAuthSession,
   getAuthSnapshot,
+  requireSignIn,
+  waitForSignIn,
   setAuthSession,
   setAuthTokens,
   syncAuthSessionFromStorage,
@@ -93,7 +95,7 @@ function assertTokenPair(value: AuthTokens): AuthTokens {
     || value.access_token.length === 0
     || typeof value.refresh_token !== "string"
     || value.refresh_token.length === 0) {
-    throw new Error("인증 서버가 올바른 토큰쌍을 반환하지 않았습니다.");
+    throw new AuthApiError(0, "인증 서버가 올바른 토큰쌍을 반환하지 않았습니다.");
   }
   return value;
 }
@@ -138,14 +140,39 @@ export async function getCurrentUser(accessToken: string): Promise<AuthUser> {
   return await response.json() as AuthUser;
 }
 
-export async function establishAuthSession(tokens: AuthTokens): Promise<AuthUser> {
+export async function establishAuthSession(tokens: AuthTokens, resumeUserId?: number): Promise<AuthUser> {
   const validTokens = assertTokenPair(tokens);
   const user = await getCurrentUser(validTokens.access_token);
-  setAuthSession(validTokens, user);
+  if (resumeUserId !== undefined && user.id !== resumeUserId) {
+    throw new Error("작업하던 계정과 다릅니다. 원래 계정으로 다시 로그인해 주세요.");
+  }
+  setAuthSession(validTokens, user, resumeUserId);
   return user;
 }
 
-let refreshFlight: { userId: number | undefined; request: Promise<string> } | null = null;
+// Client-side claims are only hints for scheduling and detecting a mismatched
+// refresh cookie. Every request is still authenticated by the server.
+function accessClaims(token: string | null) {
+  if (!token) return null;
+  try {
+    const payload = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    return JSON.parse(atob(payload)) as { exp: number; iat: number; sub?: string };
+  } catch {
+    return null;
+  }
+}
+
+let clockOffsetMs = 0;
+
+export function accessRefreshDelay(token: string | null): number | null {
+  const claims = accessClaims(token);
+  if (!claims || !Number.isFinite(claims.exp)) return null;
+  const { exp, iat } = claims;
+  const margin = Number.isFinite(iat) && exp > iat ? Math.min(120, (exp - iat) / 3) : 120;
+  return Math.max(0, (exp - margin) * 1000 - Date.now() + clockOffsetMs);
+}
+
+let refreshFlight: { userId: number | undefined; request: Promise<string | null> } | null = null;
 const AUTH_REFRESH_LOCK = "annodock:auth-refresh";
 const AUTH_REFRESH_DEADLINE_MS = 15_000;
 
@@ -190,11 +217,58 @@ async function withRefreshDeadline<T>(
 
 function isTerminalRefreshError(error: unknown): boolean {
   return error instanceof AuthApiError
-    && [400, 401, 403, 422].includes(error.status);
+    && error.status === 401
+    && (error.detail === "no refresh token" || error.detail === "invalid refresh token");
 }
 
-export function refreshAuthSession(staleAccessToken?: string | null): Promise<string> {
+// Prefer the HttpOnly cookie. If the browser lost it, the auth service
+// explicitly reports that *no* credential was presented. Only then may the
+// lock holder use the latest synchronized pair once. Never replay a rejected
+// credential, a stale tab's copy, or an ambiguous timeout.
+async function rotateSession(
+  signal: AbortSignal,
+  session: ReturnType<typeof getAuthSnapshot>,
+  readSession: typeof getAuthSnapshot,
+): Promise<AuthTokens> {
+  try {
+    return await refreshTokens(signal);
+  } catch (error) {
+    if (!(error instanceof AuthApiError) || error.status !== 401) throw error;
+    const absent = error.detail === "no refresh token";
+    if (isTerminalRefreshError(error)) {
+      console.warn("[annodock] refresh", absent ? "cookie_missing" : "credential_rejected");
+    }
+    const latest = readSession();
+    if (!absent || !latest.refreshToken || !latest.user || typeof navigator === "undefined" || !navigator.locks
+      || !window.location.origin.startsWith("https://")
+      || latest.accessToken !== session.accessToken || latest.refreshToken !== session.refreshToken) {
+      throw error;
+    }
+    signal.throwIfAborted();
+    return assertTokenPair(await authJson<AuthTokens>("/auth/token/refresh", {
+      ...jsonPost({ refresh_token: latest.refreshToken }), signal, redirect: "error",
+    }));
+  }
+}
+
+export async function refreshAuthSession(
+  staleAccessToken?: string | null,
+  signal?: AbortSignal | null,
+): Promise<string> {
+  signal?.throwIfAborted();
   const initial = getAuthSnapshot();
+  const token = initial.needsLogin ? null : await rotateAccess(initial, staleAccessToken);
+  if (token) return token;
+  // Do not hold the cross-tab lock or the refresh deadline while waiting for a
+  // person. Each queued request may still be cancelled independently.
+  if (!initial.user) throw new DOMException("로그인 상태가 바뀌었습니다.", "AbortError");
+  return waitForSignIn(initial.user.id, signal);
+}
+
+function rotateAccess(
+  initial: ReturnType<typeof getAuthSnapshot>,
+  staleAccessToken?: string | null,
+): Promise<string | null> {
   const userId = initial.user?.id;
   if (refreshFlight && refreshFlight.userId === userId) return refreshFlight.request;
   const observedAccessToken = staleAccessToken === undefined
@@ -206,7 +280,7 @@ export function refreshAuthSession(staleAccessToken?: string | null): Promise<st
   const readSession = () => {
     const current = syncAuthSessionFromStorage(true);
     if (!initial.user && initial.accessToken && current.accessToken === initial.accessToken) return current;
-    if (current.user?.id !== userId || (initial.accessToken && !current.accessToken)) {
+    if (current.user?.id !== userId || (initial.accessToken && !current.accessToken && !current.needsLogin)) {
       throw new DOMException("로그인 상태가 바뀌었습니다.", "AbortError");
     }
     return current;
@@ -214,6 +288,7 @@ export function refreshAuthSession(staleAccessToken?: string | null): Promise<st
   const request = withRefreshDeadline((signal) => (
     withRefreshLock(signal, async () => {
       const synchronized = readSession();
+      if (synchronized.needsLogin) return null;
       if (
         synchronized.accessToken
         && synchronized.accessToken !== observedAccessToken
@@ -221,10 +296,7 @@ export function refreshAuthSession(staleAccessToken?: string | null): Promise<st
 
       let tokens: AuthTokens;
       try {
-        // The auth service owns refresh rotation in an httpOnly cookie. Keeping
-        // that cookie as the one presented credential prevents stale tabs from
-        // replaying an older JavaScript copy and burning the rotation chain.
-        tokens = await refreshTokens(signal);
+        tokens = await rotateSession(signal, synchronized, readSession);
       } catch (error: unknown) {
         // A different tab may have completed rotation while this request was in
         // flight. Adopt that pair before treating the refresh as a real failure.
@@ -233,14 +305,33 @@ export function refreshAuthSession(staleAccessToken?: string | null): Promise<st
         if (latest.accessToken && latest.accessToken !== observedAccessToken) {
           return latest.accessToken;
         }
-        // Network/5xx failures are not proof that the refresh credential is bad.
-        // Preserve the durable upload session so the same operation can resume.
-        if (isTerminalRefreshError(error)) clearAuthSession();
+        if (latest.needsLogin) return null;
+        if (isTerminalRefreshError(error)) {
+          if (latest.user) {
+            requireSignIn();
+            return null;
+          }
+          clearAuthSession();
+        } else if (error instanceof SyntaxError || (error instanceof AuthApiError && error.status > 0 && error.status < 500)) {
+          // A proxy can return HTML or its own 401/403. Keep resumable operations retryable.
+          throw new AuthApiError(0, "인증 서버 응답을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.");
+        }
         throw error;
       }
       signal.throwIfAborted();
       const latest = readSession();
       if (latest.accessToken && latest.accessToken !== observedAccessToken) return latest.accessToken;
+      if (latest.needsLogin) return null;
+      const claims = accessClaims(tokens.access_token);
+      if (latest.user && claims?.sub !== undefined && claims.sub !== String(latest.user.id)) {
+        requireSignIn();
+        return null;
+      }
+      // A fast device clock can make even a freshly issued JWT look expired,
+      // repeatedly firing the timer. Measure skew only on a new rotation.
+      if (claims && Number.isFinite(claims.iat) && claims.exp > claims.iat) {
+        clockOffsetMs = Date.now() - claims.iat * 1000;
+      }
       setAuthTokens(tokens);
       return tokens.access_token;
     })
@@ -297,13 +388,13 @@ export function oauthAuthorizeUrl(provider: OAuthProvider): string {
 
 const oauthExchangeFlights = new Map<string, Promise<AuthUser>>();
 
-export function exchangeOAuthCodeOnce(code: string): Promise<AuthUser> {
+export function exchangeOAuthCodeOnce(code: string, resumeUserId?: number): Promise<AuthUser> {
   const existing = oauthExchangeFlights.get(code);
   if (existing) return existing;
   const flight = authJson<AuthTokens>(
     "/auth/oauth/exchange",
     jsonPost({ code }),
-  ).then(assertTokenPair).then(establishAuthSession);
+  ).then(tokens => establishAuthSession(tokens, resumeUserId));
   // Keep the promise for this page lifetime: React StrictMode remounts effects in
   // development, while an OAuth code is intentionally consumable only once.
   oauthExchangeFlights.set(code, flight);

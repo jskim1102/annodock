@@ -426,6 +426,7 @@ test("resume guidance is limited to transient upload failures", async () => {
 async function loadUploadPage(t, api, unit) {
   const view = await harness(t, "UploadPage", "owner", {}, {
     ...api,
+    listResumableUploads: () => [],
     getProject: () => ({ id: 9, datasets: [] }),
     createDatasetForUpload: () => ({ id: 51, name: unit.name }),
     getAllIssues: () => [],
@@ -445,7 +446,8 @@ async function loadUploadPage(t, api, unit) {
     if (value?.stage) states.liveProgress = value;
   };
   // Retry transport failures without waiting for real backoff timers.
-  window.setTimeout = callback => queueMicrotask(callback);
+  const schedule = window.setTimeout;
+  window.setTimeout = (callback, delay) => delay < 3000 ? queueMicrotask(callback) : schedule(callback, delay);
   let started = false;
   async function run() {
     if (started) {
@@ -456,6 +458,12 @@ async function loadUploadPage(t, api, unit) {
         .props.onChange({ target: { files: [new File(["x"], "dataset.jpg")] } });
     }
     await view.flush();
+    // Web Crypto may still be hashing the resumed multi-MiB transfer on a worker.
+    const deadline = Date.now() + 3000;
+    while (view.button("처리 중…") && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      await view.flush();
+    }
     const alert = view.find(node => node.props?.role === "alert");
     states.error = alert ? textOf(alert) : null;
     states.done = !!view.button("업로드 완료");
@@ -535,7 +543,7 @@ for (const [failure, expected] of [
     const handler = await loadUploadPage(t, api, { key: "unit", name: "dataset", batches: [[item(1)]] });
     await handler.run();
     assert.equal(handler.states.progress.current, expected);
-    assert.equal(handler.states.error, failure.message);
+    assert.equal(handler.states.error, failure instanceof TypeError ? "서버와 연결이 끊어졌습니다." : failure.message);
     assert.equal(handler.states.liveProgress.stage, "idle");
     assert.equal(handler.states.liveProgress.etaSeconds, null);
   });

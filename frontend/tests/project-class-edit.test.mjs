@@ -295,7 +295,7 @@ test("the catalog API sends a new null class ID with the existing revision and I
   const dependencies = moduleUrl(`
     export const getAuthSnapshot=()=>({accessToken:"classes-token",refreshToken:"refresh"});
     export const getActiveWorkspaceId=()=>71;
-    export const refreshAuthSession=async()=>{throw new Error("unexpected refresh");};
+    export const accessRefreshDelay = () => null; export const refreshAuthSession=async()=>{throw new Error("unexpected refresh");};
   `);
   const source = await readFile(new URL("../src/api/client.ts", import.meta.url), "utf8");
   const javascript = ts.transpileModule(source, { compilerOptions: {

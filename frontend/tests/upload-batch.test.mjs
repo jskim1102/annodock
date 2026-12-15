@@ -55,7 +55,7 @@ test("20,005 files prepare in ordered batches of at most 1000", async () => {
   assert.ok(createBodies.every(body => body.batch_id === operation.batchId));
 });
 
-test("transfer groups tiny files into bounded batches with at most eight requests", async () => {
+test("transfer groups tiny files within the four-request limit", async () => {
   let nextUploadId = 20_000;
   let activeTransfers = 0;
   let maximumTransfers = 0;
@@ -106,10 +106,11 @@ test("transfer groups tiny files into bounded batches with at most eight request
   });
 
   assert.equal(operation.knownJobId, null);
-  assert.equal(maximumTransfers, 8);
+  assert.equal(operation.transferLimit, 4);
+  assert.ok(maximumTransfers >= 2 && maximumTransfers <= 4);
   assert.equal(completedPath, undefined);
   assert.deepEqual(
-    transferBatches.map(({ metadata }) => metadata.chunks.length),
+    transferBatches.map(({ metadata }) => metadata.chunks.length).sort((a, b) => b - a),
     [...Array(8).fill(128), 1],
   );
   assert.ok(transferBatches.every(({ metadata, parts }) => (
@@ -136,15 +137,13 @@ test("transfer groups tiny files into bounded batches with at most eight request
 
 test("retrying the same prepared batch sends only chunks not confirmed before the pause", async () => {
   let attempt = 1;
-  let requestIndex = 0;
   const retryChunkCounts = [];
   const { api } = await loadUploadApi({
     apiFetch: async (_path, options) => {
       const metadata = JSON.parse(options.body.get("metadata"));
       if (attempt === 1) {
-        const currentRequest = requestIndex;
-        requestIndex += 1;
-        if (currentRequest === 0) {
+        // Digest completion order is independent of selection order.
+        if (metadata.chunks[0].upload_id === 40_000) {
           await new Promise((resolve) => setTimeout(resolve, 10));
           return {};
         }
@@ -246,7 +245,7 @@ test("transfer batches stay below the seven MiB payload envelope", async () => {
 
   await api.transferUploadBatch(batch, () => {});
 
-  assert.deepEqual(payloadSizes, [6 * 1024 * 1024, 3 * 1024 * 1024]);
+  assert.deepEqual(payloadSizes.sort((a, b) => b - a), [6 * 1024 * 1024, 3 * 1024 * 1024]);
   assert.ok(payloadSizes.every((size) => size <= 7 * 1024 * 1024));
 });
 
@@ -342,3 +341,54 @@ for (const status of [408, 429, 507]) {
     }
   });
 }
+
+test("a mixed checksum failure resends only the rejected part", async () => {
+  const attempts = [];
+  const { api } = await loadUploadApi({
+    requestJson: async (path, options) => options.method === "PUT"
+      ? { batch_id: path.split("/").at(-1), job_id: null }
+      : { uploads: [50, 51].map(upload_id => ({ upload_id, chunk_size: 8, received: [] })) },
+    apiFetch: async (_path, { body }) => {
+      const { chunks } = JSON.parse(body.get("metadata"));
+      attempts.push(chunks.map(c => c.upload_id));
+      assert.equal(chunks[0].sha256, "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d");
+      if (attempts.length === 1) throw { status: 422, detail: {
+        code: "chunk_checksum_mismatch", rejected_indexes: [1],
+      }};
+      return {};
+    },
+  });
+  const files = [item(0), item(1)];
+  const prepared = await api.prepareUploadBatch(15, files, await api.beginUploadBatch(15, files));
+  await api.transferUploadBatch(prepared, () => {});
+  assert.deepEqual(attempts, [[50, 51], [51]]);
+  assert.deepEqual(prepared.uploads.map(u => u.session.received), [[0], [0]]);
+});
+
+test("a fresh browser reselects the server draft and verifies already received content", async () => {
+  let draft;
+  const files = [item(0)];
+  const { api: first } = await loadUploadApi({ requestJson: async (path, opts) => {
+    draft = { dataset_id: 56, batch_id: path.split("/").at(-1), ...JSON.parse(opts.body) };
+    return { batch_id: draft.batch_id, job_id: null };
+  } });
+  await first.beginUploadBatch(56, files);
+  const { api } = await loadUploadApi({
+    requestJson: async (path, opts) => {
+      if (opts.method === "PUT") {
+        assert.equal(path.split("/").at(-1), draft.batch_id);
+        return { batch_id: draft.batch_id, job_id: null };
+      }
+      return { uploads: [{ upload_id: 1, chunk_size: 8, size: 1, received: [0],
+        chunk_sha256: { 0: "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d" } }] };
+    },
+    apiFetch: () => assert.fail("confirmed chunk was sent again"),
+  });
+  assert.equal(api.resumeUploadDatasetTarget(4, "test", [item(1)], [], 1, [draft]), null);
+  assert.equal(api.resumeUploadDatasetTarget(4, "test", files, [], 1, [draft]), 56);
+  const operation = await api.beginUploadBatch(56, files);
+  const prepared = await api.prepareUploadBatch(56, files, operation);
+  await api.transferUploadBatch(prepared, () => {});
+  files[0].file.slice = () => new Blob(["X"]);
+  await assert.rejects(api.prepareUploadBatch(56, files, operation), /원본이 바뀌어/);
+});

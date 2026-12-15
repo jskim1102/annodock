@@ -7,6 +7,8 @@ import {
   responseOrThrow,
 } from "./client";
 import { getWorkspaceKind } from "../store/workspace";
+import { runTransferQueue, type TransferControl, type TransferStats } from "./uploadFlow";
+export { isResumableUploadError } from "./uploadFlow";
 import {
   readStoredJson,
   removeStoredValue,
@@ -17,6 +19,22 @@ export interface CollectedFile {
   relPath: string;
   file: File;
   kind: "image" | "label" | "classfile" | "zip" | "other";
+}
+
+export interface ResumableUpload {
+  dataset_id: number;
+  name: string;
+  batch_id: string;
+  selection_fingerprint: string;
+  total_size: number;
+  file_count: number;
+  received_bytes: number;
+  expires_at: string;
+  state: "open" | "sealed";
+}
+
+export function listResumableUploads(projectId: number, workspaceId: number, signal?: AbortSignal) {
+  return requestJson<ResumableUpload[]>(`/api/projects/${projectId}/resumable-uploads`, { workspaceId, signal });
 }
 
 interface UploadSession {
@@ -49,8 +67,7 @@ interface UploadTargetResumeRecord {
   fingerprint: string;
 }
 
-export interface PreparedUploadOperation {
-  signal?: AbortSignal;
+export interface PreparedUploadOperation extends TransferControl {
   workspaceId: number | null;
   datasetId: number;
   batchId: string;
@@ -94,11 +111,10 @@ export class UploadError extends Error {
 }
 
 const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024;
-const MAX_CHUNK_ATTEMPTS = 3;
 const MAX_SESSION_BATCH_SIZE = 1_000;
 const MAX_CHUNKS_PER_TRANSFER_BATCH = 128;
 const MAX_TRANSFER_BATCH_BYTES = 7 * 1024 * 1024;
-const MAX_CONCURRENT_TRANSFERS = 8;
+const MAX_CONCURRENT_VERIFICATIONS = 8;
 const manifestMemory = new Map<number, UploadManifestResumeRecord>();
 
 function delay(milliseconds: number) {
@@ -206,8 +222,21 @@ export function resumeUploadDatasetTarget(
   collected: readonly CollectedFile[],
   claimedDatasetIds: readonly number[] = [],
   workspaceId: number | null = captureWorkspaceId(),
+  drafts?: readonly ResumableUpload[],
 ): number | null {
   const { fingerprint, storageKey, legacyKey } = uploadTargetResumeKey(projectId, collected, workspaceId);
+  if (drafts) {
+    const selection = manifestSelection(collected);
+    const matching = drafts.find(row => row.selection_fingerprint === fingerprint
+      && row.file_count === selection.fileCount && row.total_size === selection.totalSize
+      && !claimedDatasetIds.includes(row.dataset_id));
+    if (!matching) return null;
+    const manifest = { ...selection, batchId: matching.batch_id };
+    manifestMemory.set(matching.dataset_id, manifest);
+    writeStoredJson(datasetResumeKey(matching.dataset_id), manifest);
+    rememberUploadDatasetTarget(projectId, datasetName ?? matching.name, matching.dataset_id, collected, workspaceId);
+    return matching.dataset_id;
+  }
   const scoped = parseUploadTargetResume(readStoredJson(storageKey));
   const record = scoped ?? (getWorkspaceKind(workspaceId) === "personal"
     ? parseUploadTargetResume(readStoredJson(legacyKey)) : null);
@@ -335,16 +364,6 @@ function isExpiredUploadError(error: unknown): boolean {
   );
 }
 
-export function isResumableUploadError(error: unknown): boolean {
-  if (error instanceof TypeError) return true; // fetch transport failures
-  if (!error || typeof error !== "object" || !("status" in error)) return false;
-  const status = error.status;
-  return typeof status === "number" && (
-    status === 0 || status === 408 || status === 429
-    || (status >= 500 && status !== 507)
-  );
-}
-
 export async function withUploadBatchRestart<T>(
   datasetId: () => number,
   upload: () => Promise<T>,
@@ -395,6 +414,7 @@ export async function beginUploadBatch(
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        selection_fingerprint: selection.fingerprint,
         total_size: selection.totalSize,
         largest_file_size: selection.largestFileSize,
         file_count: selection.fileCount,
@@ -414,6 +434,7 @@ export async function beginUploadBatch(
 }
 
 interface UploadCreated {
+  chunk_sha256?: Record<string, string>;
   upload_id: number;
   chunk_size: number;
   received: number[];
@@ -447,26 +468,6 @@ async function createUploadBatch(
       }),
     },
   );
-}
-
-async function sendChunks(send: () => Promise<Response>): Promise<void> {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      await responseOrThrow(await send());
-      return;
-    } catch (error) {
-      if (attempt >= MAX_CHUNK_ATTEMPTS || !isResumableUploadError(error)) throw error;
-      const limited = error && typeof error === "object" && "status" in error && error.status === 429;
-      await delay((limited ? 1000 : 250) * 2 ** (attempt - 1));
-    }
-  }
-}
-
-function putChunk(uploadId: number, index: number, chunk: Blob, workspaceId: number | null, signal?: AbortSignal) {
-  return sendChunks(() => apiFetch(
-    `/api/uploads/${uploadId}/chunks/${index}`,
-    { method: "PUT", body: chunk, workspaceId, signal },
-  ));
 }
 
 interface PendingChunk {
@@ -522,45 +523,65 @@ function* pendingChunkBatches(
   if (chunks.length > 0) yield chunks;
 }
 
-async function putChunkBatch(
-  datasetId: number,
-  chunks: readonly PendingChunk[],
-  workspaceId: number | null,
-  signal?: AbortSignal,
-) {
-  // Older resumable sessions can have a chunk size above the new envelope.
-  // Keep their established single-chunk transport instead of invalidating the
-  // durable resume checkpoint.
-  if (chunks.length === 1 && chunks[0].size > MAX_TRANSFER_BATCH_BYTES) {
-    const chunk = chunks[0];
-    await putChunk(
-      chunk.upload.session.upload_id,
-      chunk.chunkNumber,
-      chunk.upload.item.file.slice(chunk.start, chunk.end),
-      workspaceId, signal,
-    );
-    return;
-  }
+async function sha256(blob: Blob): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+  return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
+}
 
-  const body = new FormData();
-  body.append("metadata", JSON.stringify({
-    chunks: chunks.map((chunk) => ({
-      upload_id: chunk.upload.session.upload_id,
-      chunk_number: chunk.chunkNumber,
-      size: chunk.size,
-    })),
+async function putChunkBatch(
+  operation: PreparedUploadOperation,
+  chunks: PendingChunk[],
+  report: (bytes: number, sent: boolean) => void,
+  acknowledge: (accepted: PendingChunk[]) => void,
+) {
+  const { datasetId, workspaceId, signal } = operation;
+  const size = chunks.reduce((total, chunk) => total + chunk.size, 0);
+  const onUploadProgress = (fraction: number) => report(size * fraction, fraction === 1);
+  const parts = await Promise.all(chunks.map(async chunk => {
+    const blob = chunk.upload.item.file.slice(chunk.start, chunk.end);
+    return { blob, metadata: {
+      upload_id: chunk.upload.session.upload_id, chunk_number: chunk.chunkNumber,
+      size: chunk.size, sha256: await sha256(blob),
+    } };
   }));
-  chunks.forEach((chunk) => {
-    body.append(
-      "chunks",
-      chunk.upload.item.file.slice(chunk.start, chunk.end),
-      `${chunk.upload.session.upload_id}-${chunk.chunkNumber}.part`,
-    );
-  });
-  await sendChunks(() => apiFetch(
-    `/api/datasets/${datasetId}/uploads/chunks/batch`,
-    { method: "POST", body, workspaceId, signal },
-  ));
+  checkTransfer(operation);
+  // Older sessions can have a chunk size above the multipart envelope.
+  const single = chunks.length === 1 && size > MAX_TRANSFER_BATCH_BYTES;
+  try {
+    if (single) {
+      const { blob, metadata } = parts[0];
+      await responseOrThrow(await apiFetch(
+        `/api/uploads/${metadata.upload_id}/chunks/${metadata.chunk_number}`,
+        { method: "PUT", body: blob, headers: { "X-Chunk-Sha256": metadata.sha256 },
+          workspaceId, signal, onUploadProgress },
+      ));
+    } else {
+      const body = new FormData();
+      body.append("metadata", JSON.stringify({ chunks: parts.map(part => part.metadata) }));
+      for (const { blob, metadata } of parts) {
+        body.append("chunks", blob, `${metadata.upload_id}-${metadata.chunk_number}.part`);
+      }
+      await responseOrThrow(await apiFetch(
+        `/api/datasets/${datasetId}/uploads/chunks/batch`,
+        { method: "POST", body, workspaceId, signal, onUploadProgress },
+      ));
+    }
+  } catch (error) {
+    const detail = (error as { detail?: { code?: string; rejected_indexes?: number[] } })?.detail;
+    if (!single && detail?.code === "chunk_checksum_mismatch") {
+      const indexes = detail.rejected_indexes;
+      if (!Array.isArray(indexes) || !indexes.length || indexes.some(i => !Number.isInteger(i) || !chunks[i])) {
+        throw new UploadError(422, "서버의 체크섬 확인 결과가 올바르지 않습니다.");
+      }
+      // The server already committed the valid parts. Keep only rejected
+      // chunks in this task even if its next request also fails.
+      const rejected = new Set(indexes);
+      acknowledge(chunks.filter((_, i) => !rejected.has(i)));
+      chunks.splice(0, chunks.length, ...chunks.filter((_, i) => rejected.has(i)));
+    }
+    throw error;
+  }
+  acknowledge(chunks);
 }
 
 export function createDatasetForUpload(
@@ -574,6 +595,11 @@ export function createDatasetForUpload(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name, project_id: projectId, upload_draft: true, await_commit: true }),
   });
+}
+
+function checkTransfer(operation: PreparedUploadOperation) {
+  operation.signal?.throwIfAborted();
+  if (operation.shouldPause?.()) throw new UploadError(0, "업로드를 일시 정지했습니다.");
 }
 
 export async function prepareUploadBatch(
@@ -590,11 +616,26 @@ export async function prepareUploadBatch(
   onPreparationProgress?.({ preparedFiles: 0, totalFiles: accepted.length });
   const uploads: PreparedUpload[] = [];
   for (let offset = 0; offset < accepted.length; offset += MAX_SESSION_BATCH_SIZE) {
+    checkTransfer(operation);
     const items = accepted.slice(offset, offset + MAX_SESSION_BATCH_SIZE);
     const created = await createUploadBatch(datasetId, items, operation.batchId, operation.workspaceId, operation.signal);
     if (created.uploads.length !== items.length) {
       throw new UploadError(502, "업로드 준비 응답의 파일 수가 올바르지 않습니다.");
     }
+    // On re-selection, verify the bytes the server would skip. A same-size
+    // replacement with a preserved timestamp must not be spliced into a file.
+    await runConcurrentIterable(created.uploads, MAX_CONCURRENT_VERIFICATIONS, async (upload, index) => {
+      if (!upload.chunk_sha256) return;
+      const item = items[index];
+      for (const number of upload.received) {
+        checkTransfer(operation);
+        const expected = upload.chunk_sha256[String(number)];
+        const offset = number * upload.chunk_size;
+        if (expected && await sha256(item.file.slice(offset, offset + upload.chunk_size)) !== expected) {
+          throw new UploadError(409, `${item.relPath} 원본이 바뀌어 이어 올릴 수 없습니다. 기존 전송을 취소하고 다시 선택해 주세요.`);
+        }
+      }
+    });
     created.uploads.forEach((upload, index) => {
       const item = items[index];
       if (upload.size !== undefined && upload.size !== item.file.size) {
@@ -626,11 +667,11 @@ export async function prepareUploadBatch(
 export async function transferUploadBatch(
   batch: PreparedUploadBatch,
   onProgress: (progress: UploadProgress) => void,
+  onStats?: (stats: TransferStats) => void,
 ): Promise<void> {
   let uploadedBytes = 0;
   let uploadedImages = 0;
   let totalImages = 0;
-  const { datasetId, workspaceId, signal } = batch.operation;
   const remainingImageChunks = new Map<number, number>();
   const reportProgress = (currentPath: string) => {
     onProgress({
@@ -668,11 +709,12 @@ export async function transferUploadBatch(
     reportProgress(batch.uploads[0].item.relPath);
   }
 
-  await runConcurrentIterable(
+  await runTransferQueue(
     pendingChunkBatches(batch.uploads),
-    MAX_CONCURRENT_TRANSFERS,
-    async (chunks) => {
-      await putChunkBatch(datasetId, chunks, workspaceId, signal);
+    batch.operation,
+    () => checkTransfer(batch.operation),
+    (pending, report) => putChunkBatch(batch.operation, pending, report, (chunks) => {
+      if (!chunks.length) return;
       chunks.forEach((chunk) => {
         // pendingChunkBatches emits each missing index exactly once.
         // Keep acknowledgements in the live batch for an in-tab retry.
@@ -685,13 +727,15 @@ export async function transferUploadBatch(
         else remainingImageChunks.set(uploadId, remaining);
       });
       reportProgress(chunks[chunks.length - 1].upload.item.relPath);
-    },
+    }),
+    onStats,
   );
 }
 
 export async function completeUploadBatch(
   operation: PreparedUploadOperation,
 ): Promise<number> {
+  checkTransfer(operation);
   const created = await requestJson<{ job_id: number }>(
     `/api/datasets/${operation.datasetId}/upload-batches/${operation.batchId}/complete`,
     { method: "POST", workspaceId: operation.workspaceId, signal: operation.signal },

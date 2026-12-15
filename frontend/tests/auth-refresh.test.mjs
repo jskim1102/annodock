@@ -59,6 +59,10 @@ async function loadAuthApi(harness) {
   globalThis[harnessKey] = harness;
   const storeModule = moduleUrl(`
     const harness = globalThis[${JSON.stringify(harnessKey)}];
+    export const requireSignIn = () => {
+      harness.snapshot = { user: harness.snapshot.user, accessToken: null, refreshToken: null, needsLogin: true };
+    };
+    export const waitForSignIn = (...args) => harness.waitForSignIn(...args);
     export const clearAuthSession = () => {
       harness.clearCalls += 1;
       harness.snapshot = { accessToken: null, refreshToken: null, user: null };
@@ -99,8 +103,11 @@ async function loadApiClient(harness) {
   );
   const harnessKey = `__annodockClientHarness${Math.random().toString(16).slice(2)}`;
   globalThis[harnessKey] = harness;
+  const { accessRefreshDelay } = await loadAuthApi(harness);
+  harness.accessRefreshDelay = accessRefreshDelay;
   const authModule = moduleUrl(`
     const harness = globalThis[${JSON.stringify(harnessKey)}];
+    export const accessRefreshDelay = token => harness.accessRefreshDelay(token);
     export const refreshAuthSession = (...args) => harness.refreshAuthSession(...args);
   `);
   const storeModule = moduleUrl(`
@@ -728,4 +735,172 @@ test("an interrupted upload is labeled as paused instead of keeping an active ET
     failurePath.indexOf("setLiveProgress") < failurePath.indexOf("setError"),
     "the active progress state must stop before the failure is surfaced",
   );
+});
+
+test("upload refreshes a soon-expiring JWT before sending the request body", async t => {
+  const now = Math.floor(Date.now() / 1000);
+  const jwt = "jwt." + Buffer.from(JSON.stringify({ iat: now - 810, exp: now + 90 })).toString("base64url") + ".sig";
+  const calls = [];
+  installBrowserGlobals(t, { fetchImpl: async (_path, init) => {
+    calls.push(new Headers(init.headers).get("Authorization"));
+    return new Response(null, { status: 204 });
+  } });
+  const harness = {
+    snapshot: { accessToken: jwt, user: { id: 18 } },
+    refreshAuthSession: async token => {
+      assert.equal(token, jwt);
+      harness.snapshot.accessToken = "rotated";
+      return "rotated";
+    },
+  };
+  const client = await loadApiClient(harness);
+  await client.apiFetch("/api/datasets/5/uploads/chunks/batch", { method: "POST", body: new FormData() });
+  assert.deepEqual(calls, ["Bearer rotated"]);
+});
+
+for (const absent of [true, false]) {
+  test("a synchronized token is used only for a missing cookie, absent=" + absent, async t => {
+    const requests = [];
+    installBrowserGlobals(t, {
+      fetchImpl: async (_, init) => {
+        requests.push(init);
+        if (requests.length === 1) return Response.json({
+          detail: absent ? "no refresh token" : "invalid refresh token",
+        }, { status: 401 });
+        return tokenResponse();
+      },
+      locks: { request: async (_name, _opts, run) => run() },
+    });
+    const harness = {
+      snapshot: { accessToken: "access-old", refreshToken: "refresh-old", user: { id: 18 } },
+      storedSnapshot: null, clearCalls: 0, setTokenCalls: 0,
+    };
+    const auth = await loadAuthApi(harness);
+    if (absent) {
+      const results = await Promise.all([auth.refreshAuthSession(), auth.refreshAuthSession()]);
+      assert.deepEqual(results, ["access-new", "access-new"]);
+      assert.equal(requests.length, 2);
+      assert.deepEqual(JSON.parse(requests[1].body), { refresh_token: "refresh-old" });
+      assert.equal(requests[1].redirect, "error");
+      assert.equal(harness.clearCalls, 0);
+    } else {
+      let resume;
+      const ready = new Promise(resolve => {
+        harness.waitForSignIn = id => new Promise(done => {
+          assert.equal(id, 18);
+          resume = done;
+          resolve();
+        });
+      });
+      const pending = auth.refreshAuthSession();
+      await ready;
+      assert.equal(requests.length, 1);
+      assert.equal(harness.clearCalls, 0);
+      assert.equal(harness.snapshot.needsLogin, true);
+      assert.equal(harness.snapshot.refreshToken, null);
+      resume("access-recovered");
+      assert.equal(await pending, "access-recovered");
+    }
+    assert.equal(requests[0].body, undefined);
+  });
+}
+
+function installUploadTransport(t) {
+  const requests = [], timers = new Map();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "XMLHttpRequest");
+  installBrowserGlobals(t, {
+    fetchImpl: () => assert.fail("upload bypassed the progress transport"),
+    setTimeoutImpl: (fn, ms) => {
+      const id = Symbol();
+      timers.set(id, {fn, ms});
+      return id;
+    },
+  });
+  window.clearTimeout = id => timers.delete(id);
+  globalThis.XMLHttpRequest = class {
+    upload = {};
+    headers = new Headers();
+    open(method, path) { this.method = method; this.path = path; }
+    setRequestHeader(key, value) { this.headers.set(key, value); }
+    getResponseHeader(key) { return this.responseHeaders?.get(key); }
+    send(body) { this.body = body; requests.push(this); }
+    abort() { this.aborted = true; this.onabort(); this.onloadend(); }
+    complete(status, text = "", headers = {}) {
+      this.status = status;
+      this.responseHeaders = new Headers(headers);
+      this.responseText = text;
+      this.onload();
+      this.onloadend();
+    }
+  };
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "XMLHttpRequest", original);
+    else delete globalThis.XMLHttpRequest;
+  });
+  return { requests, timers };
+}
+
+const uploadPath = "/api/datasets/415/uploads/chunks/batch";
+
+test("an upload retains its body, owner, progress hook and workspace across a 401", async t => {
+  const { requests, timers } = installUploadTransport(t);
+  const harness = {
+    snapshot: { accessToken: "old", user: { id: 14 } },
+    refreshAuthSession: async () => {
+      harness.snapshot.accessToken = "new";
+      return "new";
+    },
+  };
+  const client = await loadApiClient(harness);
+  const progress = [], body = new FormData();
+  const uploading = client.apiFetch(uploadPath, {
+    method: "POST", workspaceId: 42, body, onUploadProgress: ratio => progress.push(ratio),
+  });
+  requests[0].complete(401);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].headers.get("authorization"), "Bearer old");
+  assert.equal(requests[1].headers.get("authorization"), "Bearer new");
+  assert(requests.every(r => r.headers.get("x-workspace-id") === "42" && r.body === body));
+  requests[1].upload.onprogress({ loaded: 2, total: 4, lengthComputable: true });
+  requests[1].upload.onload();
+  requests[1].complete(204);
+  assert.equal((await uploading).status, 204);
+  assert.deepEqual(progress, [0.5, 1]);
+  assert.equal(timers.size, 0);
+});
+
+test("a stalled upload times out after 30 seconds of no new bytes, genuine progress resets the timer", async t => {
+  const { requests, timers } = installUploadTransport(t);
+  const client = await loadApiClient({ snapshot: { accessToken: "old", user: null } });
+  const uploading = client.apiFetch(uploadPath, { method: "POST", body: new FormData(), onUploadProgress() {} });
+  const original = [...timers.keys()][0];
+  requests[0].upload.onprogress({loaded: 2, total: 100, lengthComputable: true});
+  assert(!timers.has(original));
+  const [active] = timers.keys();
+  requests[0].upload.onprogress({loaded: 2, total: 100, lengthComputable: true});
+  assert.equal(timers.size, 1);
+  assert.equal(timers.get(active).ms, 30000);
+  timers.get(active).fn();
+  await assert.rejects(uploading, { name: "ApiRequestTimeoutError", status: 0 });
+  assert(requests[0].aborted);
+  assert.equal(timers.size, 0);
+});
+
+test("the upload transport handles a caller cancellation and rate limits", async t => {
+  const { requests, timers } = installUploadTransport(t);
+  const client = await loadApiClient({ snapshot: { accessToken: "old", user: null } });
+  const controller = new AbortController();
+  const init = {method: "POST", body: new FormData(), onUploadProgress() {}};
+  const cancelled = client.apiFetch(uploadPath, { ...init, signal: controller.signal });
+  controller.abort();
+  await assert.rejects(cancelled, { name: "AbortError" });
+  assert(requests[0].aborted);
+  const limited = client.apiFetch(uploadPath, init);
+  requests[1].complete(429, "busy", { "Retry-After": "12" });
+  await assert.rejects(client.responseOrThrow(await limited), { status: 429, retryAfterMs: 12000 });
+  await assert.rejects(client.responseOrThrow(new Response("busy", {
+    status: 503, headers: { "Retry-After": new Date(Date.now() + 10000).toUTCString() },
+  })), error => error.retryAfterMs > 8000 && error.retryAfterMs <= 10000);
+  assert.equal(timers.size, 0);
 });
