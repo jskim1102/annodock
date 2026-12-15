@@ -672,3 +672,42 @@ test("ordinary validation rejection remains terminal and does not advance versio
   await settle();
   assert.deepEqual(calls.at(-1), { boxes: latestEdit, workspaceId: 11, expectedVersion: 7, expectedCatalogVersion: 4 });
 });
+
+for (const status of [408, 429]) {
+  test(`a temporary HTTP ${status} protects the latest edit until retry`, async (t) => {
+    const calls = [];
+    const h = await harness(t, async (...args) => {
+      calls.push(args);
+      if (calls.length === 1) throw new h.ApiError(status, "잠시 후 다시 시도해 주세요");
+      return { version: 8 };
+    });
+    h.render().reset(initialBoxes, 7, 4);
+    h.render().applyChange(firstEdit);
+    await settle();
+    assert.equal(h.render().saveState, "error");
+    assert.equal(h.beforeUnload(), true);
+    h.render().retry();
+    await settle();
+    assert.deepEqual(calls, [[firstEdit, 11, 7, 4], [firstEdit, 11, 7, 4]]);
+    assert.equal(h.render().saveState, "saved");
+    assert.equal(h.beforeUnload(), false);
+  });
+}
+
+test("an old image's failed save cannot strand a new edit or authorize the old action", async (t) => {
+  const old = deferred();
+  const h = await harness(t, () => old.promise);
+  h.render().reset(initialBoxes, 7, 4);
+  h.render().applyChange(firstEdit);
+  const oldAction = h.render().flush({ requireSaved: true });
+  const calls = [];
+  h.switchWorkspace(22, async (...args) => { calls.push(args); return { version: 31 }; });
+  h.render().reset(serverBoxes, 30, 9);
+  h.render().applyChange(latestEdit);
+  await settle();
+  assert.deepEqual(calls, [[latestEdit, 22, 30, 9]]);
+  old.reject(new TypeError("old network failure"));
+  assert.equal(await oldAction, false);
+  assert.equal(h.render().saveState, "saved");
+  assert.equal(h.beforeUnload(), false);
+});

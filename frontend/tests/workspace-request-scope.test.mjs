@@ -119,6 +119,26 @@ test("an explicit operation workspace overrides a later active selection", async
   assert.ok(h.calls.every((call) => !Object.hasOwn(call.init, "workspaceId")));
 });
 
+for (const legacy of [false, true]) {
+  test(`issue pagination retains scope with ${legacy ? "offset" : "after_id"} pages`, async t => {
+    const urls = [];
+    const h = await harness(t, call => {
+      urls.push(call.path);
+      assert.equal(call.headers.get("X-Workspace-Id"), "11");
+      assert.ok(urls.length <= 2);
+      const items = [{ kind: "broken_image", path: String(urls.length), detail: "" }];
+      return json(legacy ? { items, total: 2 } : { items, total: null, next_after_id: urls.length === 1 ? 72 : null });
+    });
+    h.workspaceId = 22;
+    const issues = await h.client.getAllIssues(51, 11);
+    assert.deepEqual(issues.map(issue => issue.path), ["1", "2"]);
+    assert.deepEqual(urls, [
+      "/api/datasets/51/issues?after_id=0&limit=1000",
+      `/api/datasets/51/issues?${legacy ? "offset=1" : "after_id=72"}&limit=1000`,
+    ]);
+  });
+}
+
 test("quota cache isolates the same token between workspaces and ignores a stale response", async (t) => {
   const old = deferred();
   const h = await harness(t, (call) => call.headers.get("X-Workspace-Id") === "11"

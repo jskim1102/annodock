@@ -36,16 +36,21 @@ test("new-project dialog defaults to bbox and submits the selected polygon type"
     .replace(/from "[^"]+"/g, `from "${dependency}"`);
   const { NewProjectDialog } = await import(moduleUrl(compiled));
   const created = [];
-  const render = () => { cursor = 0; return elements(NewProjectDialog({ projects: [], onClose() {}, onCreate: value => created.push(value) })); };
+  const render = () => { cursor = 0; return elements(NewProjectDialog({ projects: [], onClose() {}, onCreate: async value => { created.push(value); } })); };
   const find = predicate => render().find(predicate);
   find(node => node.props.id === "project-name").props.onChange({ target: { value: "shapes" } });
   const type = find(node => node.props.id === "project-label-type");
   assert.equal(type.props.value, "bbox");
   assert.deepEqual(type.props.options.map(option => option.label), ["박스 — 객체 탐지", "다각형 — 세그멘테이션"]);
-  find(node => node.type === "form").props.onSubmit({ preventDefault() {} });
+  const submit = find(node => node.type === "form").props.onSubmit;
+  const pending = submit({ preventDefault() {} });
+  submit({ preventDefault() {} });
+  assert.equal(find(node => node.props.type === "submit").props.disabled, true);
+  await pending;
+  assert.equal(created.length, 1);
   assert.equal(created[0].label_type, "bbox");
   type.props.onChange("polygon");
-  find(node => node.type === "form").props.onSubmit({ preventDefault() {} });
+  await find(node => node.type === "form").props.onSubmit({ preventDefault() {} });
   assert.equal(created[1].label_type, "polygon");
 });
 

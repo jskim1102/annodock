@@ -105,8 +105,12 @@ export interface DatasetRow {
   merge_purpose: "merge" | "train" | null;
 }
 
+type ActiveJob = Pick<Job, "job_id" | "phase" | "total" | "processed" | "failed"> & {
+  state: Exclude<JobState, "done" | "failed">;
+};
+
 export interface DatasetListItem extends DatasetRow {
-  active_job: Job | null;
+  active_job: ActiveJob | null;
   source_datasets: DatasetListItem[];
 }
 
@@ -131,14 +135,23 @@ export interface ProjectClassImageCount extends ProjectClassRow {
   image_count: number;
 }
 
+export interface DatasetProgressSummary {
+  total: number;
+  unlabeled: number;
+  in_progress: number;
+  labeled: number;
+}
+
 export interface ProjectDatasetSourceRow extends DatasetRow {
+  progress: DatasetProgressSummary;
   labeled_image_count: number;
   storage_bytes: number;
   physical_storage_bytes: number;
-  active_job: Job | null;
+  active_job: ActiveJob | null;
 }
 
 export interface ProjectDatasetRow extends ProjectDatasetSourceRow {
+  thumbnail_image_id?: number | null;
   source_datasets: ProjectDatasetSourceRow[];
 }
 
@@ -186,6 +199,7 @@ export interface ProjectMergeInput {
 export interface ProjectRenameResponse {
   id: number;
   name: string;
+  updated_at: string;
 }
 
 export interface ProjectDeleteDataset {
@@ -204,11 +218,12 @@ export interface AnnotationState {
   version: number;
   label_status: "unlabeled" | "in_progress" | "labeled";
   assignee_id: number | null;
+  labeled_by: number | null;
+  labeled_at: string | null;
+  is_modified: boolean;
 }
 
 export interface ImageRow extends AnnotationState {
-  labeled_by: number | null;
-  labeled_at: string | null;
   id: number;
   stem: string;
   filename: string;
@@ -216,7 +231,6 @@ export interface ImageRow extends AnnotationState {
   width: number;
   height: number;
   box_count: number;
-  is_modified: boolean;
 }
 
 export interface BoxDto {
@@ -269,6 +283,12 @@ export interface IssueRow {
   kind: IssueKind;
   path: string;
   detail: string;
+}
+
+interface IssuePage {
+  items: IssueRow[];
+  total: number | null;
+  next_after_id?: number | null;
 }
 
 export class ApiError extends Error {
@@ -387,7 +407,11 @@ async function fetchApiOnce(
     : null;
 
   try {
-    const request = fetch(path, authorizedInit(init, accessToken, controller.signal));
+    // A Response may arrive long before its body. Keep caller cancellation
+    // connected to the stream after the header deadline is cleared below.
+    const signal = callerSignal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([controller.signal, callerSignal]) : controller.signal;
+    const request = fetch(path, authorizedInit(init, accessToken, signal));
     return await Promise.race(
       callerAbort ? [request, timeout, callerAbort] : [request, timeout],
     );
@@ -446,23 +470,34 @@ async function scopedApiFetch(
   // Every retry uses this immutable request scope, even if the user switches
   // workspaces while token refresh or another request is still in flight.
   const scopedInit = { ...requestInit, headers };
-  const tokenUsed = getAuthSnapshot().accessToken;
+  const initial = getAuthSnapshot();
+  const tokenUsed = initial.accessToken;
+  const currentSession = () => {
+    const current = getAuthSnapshot();
+    // /auth/me may have identified the owner of this exact token during boot.
+    if (!initial.user && tokenUsed && current.accessToken === tokenUsed) return current;
+    if (current.user?.id !== initial.user?.id || (tokenUsed && !current.accessToken)) {
+      throw new DOMException("로그인 상태가 바뀌었습니다.", "AbortError");
+    }
+    return current;
+  };
   const response = await fetchApiOnce(path, scopedInit, tokenUsed);
+  const current = currentSession();
   if (response.status !== 401) return response;
 
-  const current = getAuthSnapshot();
-  if (current.accessToken && current.accessToken !== tokenUsed) {
-    // Another request already rotated the pair while this request was in flight.
-    return retryApiOnce(path, scopedInit, current.accessToken);
-  }
+  requestInit.signal?.throwIfAborted();
   // The refresh credential lives in an httpOnly cookie, so recovery remains
   // possible even if this tab's JavaScript/localStorage copy disappeared.
   // Refresh errors deliberately propagate: callers can pause and preserve a
   // resumable operation instead of displaying a frozen progress percentage.
-  const refreshedAccess = await refreshAuthSession(tokenUsed);
+  const refreshedAccess = current.accessToken && current.accessToken !== tokenUsed
+    ? current.accessToken : await refreshAuthSession(tokenUsed);
+  currentSession();
   // The original request is retried exactly once. A second 401 is returned to
   // the caller rather than entering another refresh loop.
-  return retryApiOnce(path, scopedInit, refreshedAccess);
+  const retried = await retryApiOnce(path, scopedInit, refreshedAccess);
+  currentSession();
+  return retried;
 }
 
 export async function requestJson<T>(
@@ -490,23 +525,32 @@ export function getDatasets(): Promise<PageResponse<DatasetListItem>> {
   return requestJson("/api/datasets?offset=0&limit=200");
 }
 
-export function getProjects(): Promise<PageResponse<ProjectRow>> {
-  return requestJson("/api/projects");
+export function getProjects(signal?: AbortSignal): Promise<PageResponse<ProjectRow>> {
+  return requestJson("/api/projects", { signal });
 }
 
-export function getProject(projectId: number): Promise<ProjectRow> {
-  return requestJson(`/api/projects/${projectId}`);
+export function getActiveProjectJobs(signal: AbortSignal): Promise<Record<number, ActiveJob["state"]>> {
+  return requestJson("/api/projects/active-jobs", { signal });
+}
+
+type ProjectSummary = Pick<ProjectRow, "name" | "label_type" | "classes">;
+
+export function getProject(projectId: number): Promise<ProjectRow>;
+export function getProject(projectId: number, view: "summary", signal?: AbortSignal): Promise<ProjectSummary>;
+export function getProject(projectId: number, view?: "summary", signal?: AbortSignal): Promise<ProjectSummary> {
+  return requestJson(`/api/projects/${projectId}${view === "summary" ? "/summary" : ""}`, { signal });
 }
 
 export function getProjectClassImageCounts(
   projectId: number,
   datasetIds: readonly number[],
+  signal?: AbortSignal,
 ): Promise<{ items: ProjectClassImageCount[] }> {
   const query = new URLSearchParams();
   datasetIds.forEach((datasetId) => {
     query.append("dataset_ids", String(datasetId));
   });
-  return requestJson(`/api/projects/${projectId}/class-image-counts?${query}`);
+  return requestJson(`/api/projects/${projectId}/class-image-counts?${query}`, { signal });
 }
 
 export function createProject(project: ProjectCreateInput): Promise<ProjectRow> {
@@ -600,17 +644,21 @@ export function commitUploadDatasets(
 export async function waitForUploadMerge(
   result: UploadCommitResult,
   workspaceId: number | null = captureWorkspaceId(),
+  signal?: AbortSignal,
 ): Promise<void> {
   if (result.job_id === null) return;
 
   while (true) {
-    const job = await getJob(result.job_id, workspaceId);
+    const job = await getJob(result.job_id, workspaceId, signal);
+    signal?.throwIfAborted();
     if (job.state === "done") return;
     if (job.state === "failed") {
       let detail = "데이터셋을 하나로 합치지 못했습니다.";
       try {
-        const issues = await getAllIssues(result.datasets[0].id, workspaceId);
-        detail = issues[0]?.detail || detail;
+        const issues = await requestJson<IssuePage>(
+          `/api/datasets/${result.datasets[0].id}/issues?after_id=0&limit=1`, { workspaceId, signal },
+        );
+        detail = issues.items[0]?.detail || detail;
       } catch {
         // Preserve the terminal job failure when issue details are unavailable.
       }
@@ -624,15 +672,16 @@ export function discardUploadDatasets(ids: number[], workspaceId?: number | null
   return requestJson("/api/datasets/upload-discard", { ...jsonInit("POST", { dataset_ids: ids }), workspaceId, keepalive });
 }
 
-export function getDataset(datasetId: number, workspaceId?: number | null): Promise<DatasetDetail> {
-  return requestJson(`/api/datasets/${datasetId}`, { workspaceId });
+export function getDataset(datasetId: number, workspaceId?: number | null, signal?: AbortSignal): Promise<DatasetDetail> {
+  return requestJson(`/api/datasets/${datasetId}`, { workspaceId, signal });
 }
 
 export function getDatasetClasses(
   datasetId: number,
   workspaceId?: number | null,
+  signal?: AbortSignal,
 ): Promise<ClassCatalog> {
-  return requestJson(`/api/datasets/${datasetId}/classes`, { workspaceId });
+  return requestJson(`/api/datasets/${datasetId}/classes`, { workspaceId, signal });
 }
 
 export function getDatasetImages(
@@ -640,13 +689,15 @@ export function getDatasetImages(
   offset: number,
   limit: number,
   split: string | null = null,
-): Promise<PageResponse<ImageRow>> {
+  options: { includeTotal?: boolean; signal?: AbortSignal } = {},
+): Promise<{ items: ImageRow[]; total: number | null }> {
   const query = new URLSearchParams({
     offset: String(offset),
     limit: String(limit),
   });
   if (split !== null) query.set("split", split);
-  return requestJson(`/api/datasets/${datasetId}/images?${query}`);
+  if (options.includeTotal === false) query.set("include_total", "false");
+  return requestJson(`/api/datasets/${datasetId}/images?${query}`, { signal: options.signal });
 }
 
 export function getImageAnnotations(
@@ -666,7 +717,7 @@ export function saveImageAnnotations(
   workspaceId: number | null | undefined,
   expectedVersion: number,
   expectedCatalogVersion: number,
-): Promise<AnnotationState & ClassCatalog & { image_id: number; boxes: BoxDto[]; is_modified: boolean }> {
+): Promise<Omit<AnnotationResponse, "width" | "height">> {
   return requestJson(
     `/api/images/${imageId}/annotations`,
     { ...jsonInit("PUT", { boxes, expected_version: expectedVersion, expected_catalog_version: expectedCatalogVersion }), workspaceId },
@@ -690,8 +741,8 @@ export function imageResourceUrl(imageId: number, kind: "file" | "thumb" = "file
   return `/api/images/${imageId}/${kind}`;
 }
 
-export function getJob(jobId: number, workspaceId?: number | null): Promise<Job> {
-  return requestJson(`/api/jobs/${jobId}`, { workspaceId });
+export function getJob(jobId: number, workspaceId?: number | null, signal?: AbortSignal): Promise<Job> {
+  return requestJson(`/api/jobs/${jobId}`, { workspaceId, signal });
 }
 
 export function jobPolygonSamplePath(jobId: number, revision: string): string {
@@ -710,17 +761,22 @@ export function resolveJobClassConflicts(
   );
 }
 
-export async function getAllIssues(datasetId: number, workspaceId: number | null = captureWorkspaceId()): Promise<IssueRow[]> {
+export async function getAllIssues(
+  datasetId: number, workspaceId: number | null = captureWorkspaceId(), signal?: AbortSignal,
+): Promise<IssueRow[]> {
   const items: IssueRow[] = [];
-  let total = 1;
-  while (items.length < total) {
-    const page = await requestJson<PageResponse<IssueRow>>(
-      `/api/datasets/${datasetId}/issues?offset=${items.length}&limit=1000`,
-      { workspaceId },
+  let afterId: number | undefined = 0;
+  while (true) {
+    const position: string = afterId === undefined ? `offset=${items.length}` : `after_id=${afterId}`;
+    const page: IssuePage = await requestJson<IssuePage>(
+      `/api/datasets/${datasetId}/issues?${position}&limit=1000`,
+      { workspaceId, signal },
     );
-    total = page.total;
     items.push(...page.items);
-    if (page.items.length === 0) break;
+    if (!page.items.length || page.next_after_id === null) break;
+    // Older servers ignore after_id and return an offset page with a total.
+    if (page.next_after_id === undefined && (page.total === null || items.length >= page.total)) break;
+    afterId = page.next_after_id;
   }
   return items;
 }
@@ -824,22 +880,24 @@ export function getAdminAccess(signal?: AbortSignal): Promise<{ admin: boolean }
   return requestJson("/api/admin/access", { workspaceId: null, signal });
 }
 
-export function getAdminOverview(): Promise<AdminOverview> {
-  return requestJson("/api/admin/overview");
+export function getAdminOverview(signal?: AbortSignal): Promise<AdminOverview> {
+  return requestJson("/api/admin/overview", { workspaceId: null, signal });
 }
 
-export function getAdminUsers(): Promise<{ users: AdminUserRow[] }> {
-  return requestJson("/api/admin/users");
+export function getAdminUsers(signal?: AbortSignal): Promise<{ users: AdminUserRow[] }> {
+  return requestJson("/api/admin/users", { workspaceId: null, signal });
 }
 
-export function getAdminWorkspaces(): Promise<{ workspaces: AdminWorkspaceRow[] }> {
-  return requestJson("/api/admin/workspaces");
+export function getAdminWorkspaces(signal?: AbortSignal): Promise<{ workspaces: AdminWorkspaceRow[] }> {
+  return requestJson("/api/admin/workspaces", { workspaceId: null, signal });
 }
 
 export function updateAdminWorkspaceQuota(
   workspaceId: number, limitBytes: number,
 ): Promise<{ workspace_id: number; limit_bytes: number }> {
-  return requestJson(`/api/admin/workspaces/${workspaceId}/quota`, jsonInit("PATCH", { limit_bytes: limitBytes }));
+  return requestJson(`/api/admin/workspaces/${workspaceId}/quota`, {
+    ...jsonInit("PATCH", { limit_bytes: limitBytes }), workspaceId: null,
+  });
 }
 
 export function updateAdminUserQuota(
@@ -848,13 +906,13 @@ export function updateAdminUserQuota(
 ): Promise<AdminQuotaUpdateResponse> {
   return requestJson(
     `/api/admin/users/${userId}/quota`,
-    jsonInit("PATCH", { limit_bytes: limitBytes }),
+    { ...jsonInit("PATCH", { limit_bytes: limitBytes }), workspaceId: null },
   );
 }
 
 export function deleteAdminUser(userId: number, confirm = false): Promise<void> {
   const suffix = confirm ? "?confirm=true" : "";
-  return requestJson(`/api/admin/users/${userId}${suffix}`, jsonInit("DELETE"));
+  return requestJson(`/api/admin/users/${userId}${suffix}`, { ...jsonInit("DELETE"), workspaceId: null });
 }
 
 
@@ -873,11 +931,7 @@ export function uncompleteImage(imageId: number, workspaceId: number): Promise<I
 export function assignImage(imageId: number, assigneeId: number | null, workspaceId: number): Promise<ImageRow> {
   return requestJson(`/api/images/${imageId}/assignment`, { ...jsonInit("PATCH", { assignee_id: assigneeId }), workspaceId });
 }
-export interface DatasetProgress {
-  total: number;
-  unlabeled: number;
-  in_progress: number;
-  labeled: number;
+export interface DatasetProgress extends DatasetProgressSummary {
   imported_labeled: number;
   members: Array<{user_id: number; in_progress: number; labeled: number}>;
 }
@@ -1059,11 +1113,11 @@ export function getSourcePreviewImage(path: string, snapshot: string, position: 
 export function startAdminMarketImport(name: string): Promise<MarketImportJob> {
   return requestJson(`${marketSourceUrl(name)}/import`, { ...jsonInit("POST"), workspaceId: null });
 }
-export function getAdminMarketImport(id: number): Promise<MarketImportJob> {
-  return requestJson(`/api/admin/market/imports/${id}`, { workspaceId: null });
+export function getAdminMarketImport(id: number, signal?: AbortSignal): Promise<MarketImportJob> {
+  return requestJson(`/api/admin/market/imports/${id}`, { workspaceId: null, signal });
 }
-export function getAdminMarketListings(): Promise<{ fields: string[]; listings: AdminMarketListing[] }> {
-  return requestJson("/api/admin/market/listings", { workspaceId: null });
+export function getAdminMarketListings(signal?: AbortSignal): Promise<{ fields: string[]; listings: AdminMarketListing[] }> {
+  return requestJson("/api/admin/market/listings", { workspaceId: null, signal });
 }
 export function getAdminMarketPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/admin/market/listings/${id}/preview/${n}`, { workspaceId: null, signal });

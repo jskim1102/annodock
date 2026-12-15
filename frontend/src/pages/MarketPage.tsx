@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { getMarketCover, getMarketListings, getMarketPreview, getStoreCatalog, type MarketCard, type MarketCatalog } from "../api/client";
 
@@ -26,7 +26,7 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
   Shell?: typeof AppShell;
   loadStore?: ((signal: AbortSignal) => Promise<MarketCatalog | null>) | null;
 } = {}) {
-  const { catalog, fields, previews, phase, error, retry } = useMarketCatalog<MarketCard>(
+  const { catalog, fields, previews, previewRefs, phase, error, retry } = useMarketCatalog<MarketCard>(
     getMarketListings, loadStore, readCardImage, "데이터셋",
   );
   const [field, setField] = useState("전체");
@@ -36,10 +36,11 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
   const closePreview = () => { setOpened(null); opener.current?.focus(); };
   const query = search.trim();
   const normalizedQuery = query.toLowerCase();
-  const datasets = catalog.filter(dataset => (
-    (field === "전체" || dataset.field === field)
-    && `${dataset.title} ${dataset.class_names.join(" ")} ${dataset.field}`.toLowerCase().includes(normalizedQuery)
-  ));
+  const searchText = useMemo(() => catalog.map(dataset =>
+    `${dataset.title} ${dataset.class_names.join(" ")} ${dataset.field}`.toLowerCase()), [catalog]);
+  const datasets = useMemo(() => catalog.filter((dataset, index) =>
+    (field === "전체" || dataset.field === field) && searchText[index].includes(normalizedQuery)
+  ), [catalog, field, normalizedQuery, searchText]);
   const summary = query
     ? `‘${query}’ 검색 결과 ${datasets.length}개`
     : field === "전체"
@@ -91,7 +92,7 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
             event.preventDefault(); open(event.currentTarget);
           };
           const clickable = id !== null;
-          return <article className={clickable ? "card market-item is-clickable" : "card market-item"} key={dataset.id}
+          return <article className={clickable ? "card market-item is-clickable" : "card market-item"} key={dataset.id} ref={previewRefs?.get(dataset)}
             role={clickable ? "button" : undefined} tabIndex={clickable ? 0 : undefined} aria-haspopup={clickable ? "dialog" : undefined}
             onClick={clickable ? event => open(event.currentTarget) : undefined} onKeyDown={clickable ? openKey : undefined}>
             {published && <span className="market-published" role="img" aria-label="사용자에게 공개됨" title="사용자에게 공개됨">
@@ -100,6 +101,7 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
             {!preview ? <div className="market-thumb" aria-hidden={true} /> : null}
             <img
               className="market-thumb"
+              loading="lazy"
               src={preview}
               hidden={!preview}
               width={736}
@@ -118,7 +120,7 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
         }) : null}
       </div>
       <div className="empty market-empty" hidden={phase !== "ready" || datasets.length > 0}>{catalog.length === 0 ? "아직 등록된 데이터셋이 없습니다" : "검색 결과가 없어요"}</div>
-      {opened ? <MarketPreviewDialog target={opened} onClose={closePreview} /> : null}
+      {opened ? <MarketPreviewDialog key={opened.id} target={opened} onClose={closePreview} /> : null}
     </Shell>
   );
 }

@@ -123,3 +123,78 @@ test("retained resources survive pressure and clear aborts flights and revokes e
     urls.restore();
   }
 });
+
+test("a foreground image can adopt a cancelled prefetch in the same turn", async (t) => {
+  const urls = stubObjectUrls();
+  t.after(urls.restore);
+  const cache = await loadResourceCache();
+  const prefetch = new AbortController();
+  let finish;
+  let networkSignal;
+  let calls = 0;
+  const loader = (_, signal) => new Promise((resolve) => {
+    calls++;
+    networkSignal = signal;
+    finish = resolve;
+  });
+  const pending = cache.prefetchAuthenticatedResource("photo", loader, prefetch.signal);
+  prefetch.abort();
+  const selected = cache.acquireAuthenticatedResource("photo", loader);
+  await Promise.resolve();
+  assert.equal(networkSignal.aborted, false);
+  assert.equal(calls, 1);
+  finish(new Blob(["photo"]));
+  await assert.rejects(pending, { name: "AbortError" });
+  const lease = await selected;
+  assert.equal(cache.peekAuthenticatedResource("photo"), lease.url);
+  lease.release();
+});
+
+test("the shared download is cancelled only after the last consumer leaves", async () => {
+  const cache = await loadResourceCache();
+  const first = new AbortController();
+  const second = new AbortController();
+  let networkSignal;
+  const loader = (_, signal) => new Promise((_, reject) => {
+    networkSignal = signal;
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  const one = cache.acquireAuthenticatedResource("photo", loader, first.signal);
+  const two = cache.acquireAuthenticatedResource("photo", loader, second.signal);
+  first.abort();
+  await Promise.resolve();
+  assert.equal(networkSignal.aborted, false);
+  second.abort();
+  await Promise.all([one, two].map((promise) => assert.rejects(promise, { name: "AbortError" })));
+  assert.equal(networkSignal.aborted, true);
+  assert.equal(cache.peekAuthenticatedResource("photo"), null);
+});
+
+test("the byte budget removes an oversized image only after its last lease", async (t) => {
+  const urls = stubObjectUrls();
+  t.after(urls.restore);
+  const cache = await loadResourceCache();
+  const loader = async () => ({ size: cache.AUTHENTICATED_RESOURCE_BYTE_LIMIT + 1 });
+  const one = await cache.acquireAuthenticatedResource("photo", loader);
+  const two = await cache.acquireAuthenticatedResource("photo", loader);
+  one.release();
+  assert.equal(cache.peekAuthenticatedResource("photo"), two.url);
+  assert.deepEqual(urls.revoked, []);
+  two.release();
+  assert.equal(cache.peekAuthenticatedResource("photo"), null);
+  assert.deepEqual(urls.revoked, [one.url]);
+});
+
+test("discarding an undecodable file allows a fresh download on retry", async (t) => {
+  const urls = stubObjectUrls();
+  t.after(urls.restore);
+  const cache = await loadResourceCache();
+  const loader = async () => new Blob(["image"]);
+  const broken = await cache.acquireAuthenticatedResource("photo", loader);
+  broken.discard();
+  broken.release();
+  const fresh = await cache.acquireAuthenticatedResource("photo", loader);
+  assert.notEqual(fresh.url, broken.url);
+  assert.deepEqual(urls.revoked, [broken.url]);
+  fresh.release();
+});

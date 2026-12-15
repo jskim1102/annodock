@@ -64,6 +64,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
   const dependency = moduleUrl(`
     const h = globalThis[${JSON.stringify(key)}];
     export const { useState, useRef, useEffect } = h;
+    export const useMemo = factory => factory();
     export const subscribeAdminAccess = () => () => {}, useSyncExternalStore = (_, read) => read();
     export const getLabelingStudioCatalog = async () => h.studioRows ? {listings:h.studioRows} : null;
     export const getLabelingMarketListings = async () => { h.calls.push("list"); if(h.pending) return new Promise(()=>{}); if(h.error) throw new Error(h.error); return {listings:h.rows}; };

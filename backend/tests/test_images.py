@@ -148,7 +148,17 @@ async def test_image_list_is_stable_paginated_and_split_filtered(
         "labeled_by": None,
         "labeled_at": None,
     }
+    image_detail = await client.get(f"/api/images/{train_a}")
+    assert image_detail.status_code == 200
+    assert image_detail.json() == first_page.json()["items"][0]
     assert last_page.status_code == 200
+    assert last_page.json()["total"] == 3
+    without_total = await client.get(
+        f"/api/datasets/{dataset_id}/images?offset=2&limit=2&include_total=false"
+    )
+    assert without_total.json() == {"items": last_page.json()["items"], "total": None}
+    beyond_end = await client.get(f"/api/datasets/{dataset_id}/images?offset=50&split=train")
+    assert beyond_end.json() == {"items": [], "total": 2}
     assert [
         (item["stem"], item["split"])
         for item in last_page.json()["items"]

@@ -15,7 +15,7 @@ const appCss = await readFile(
 
 test("training summary loads class image counts for its dataset", () => {
   assert.match(trainPage, /getProjectClassImageCounts/);
-  assert.match(trainPage, /getProjectClassImageCounts\(detail\.project_id, \[datasetId, \.\.\.extraDatasetIds\]\)/);
+  assert.match(trainPage, /getProjectClassImageCounts\(projectId, \[datasetId, \.\.\.extraDatasetIds\], signal\)/);
   assert.match(trainPage, /type ProjectClassImageCount/);
 });
 
@@ -80,11 +80,15 @@ const submitTraining = async (view) => {
 
 test("several datasets train together without creating a dataset the user can see", async (t) => {
   const view = await harness(t, "TrainPage", "owner", { datasetId: 91, extraDatasetIds: [15, 19] }, {
-    getDataset: (id) => ({ ...structuredClone(dataset), id, name: `set-${id}`, image_count: id }),
+    getTrainingInputs: (first, extras) => ({
+      project_id: dataset.project_id, label_type: "bbox",
+      datasets: [first, ...extras].map(id => ({ id, name: `set-${id}`, image_count: id })),
+    }),
   });
   const calls = (wanted) => view.context.calls.filter(([name]) => name === wanted);
-  assert.deepEqual(calls("getDataset").map(([, id]) => id), [91, 15, 19]);
-  assert.deepEqual(calls("getProjectClassImageCounts")[0].slice(1), [31, [91, 15, 19]]);
+  assert.deepEqual(calls("getTrainingInputs").map(call => call.slice(1, 3)), [[91, [15, 19]]]);
+  assert.equal(calls("getDataset").length + calls("getProject").length, 0);
+  assert.deepEqual(calls("getProjectClassImageCounts")[0].slice(1, 3), [31, [91, 15, 19]]);
   assert.ok(calls("getTrainingRecommendation").length > 0);
   for (const [, id, options] of calls("getTrainingRecommendation")) {
     assert.equal(id, 91);
@@ -106,7 +110,7 @@ test("several datasets train together without creating a dataset the user can se
 
 test("one dataset trains exactly as before", async (t) => {
   const view = await harness(t, "TrainPage", "owner", { datasetId: 91 });
-  assert.deepEqual(view.context.calls.filter(([name]) => name === "getDataset").map(([, id]) => id), [91]);
+  assert.deepEqual(view.context.calls.filter(([name]) => name === "getTrainingInputs").map(([, id]) => id), [91]);
   assert.match(view.text(), /학습 데이터 — 단일 데이터셋/);
   assert.doesNotMatch(view.text(), /외 \d+개/);
   const [, , body] = await submitTraining(view);
@@ -133,4 +137,37 @@ test("the recommendation request repeats extra_dataset_ids and the run thumbnail
   assert.match(api, /extra_dataset_ids\?: number\[\];/);
   assert.match(api, /image_id: number \| null;/);
   assert.ok(api.includes("return `/api/runs/${runId}/inference-images/${runImageId}/thumb`;"));
+});
+
+test("a late recommendation preserves user input and can be applied explicitly", async t => {
+  let resolve;
+  const pending = new Promise(done => { resolve = done; });
+  const view = await harness(t, "TrainPage", "owner", { datasetId: 91 }, {
+    getTrainingRecommendation: () => pending,
+  });
+  const batch = () => view.find(node => node.props?.id === "batch");
+  batch().props.onChange({ target: { value: "8" } });
+  resolve({
+    epochs: 100, imgsz: 640, batch: 32, optimizer: "auto", lr0: 0.01, warmup_epochs: 3,
+    patience: 30, mosaic: 1, mixup: 0, scale: 0.5, amp: true, compile: false,
+    train_images: 7, small_object_ratio: 0, effective_max_imgsz: 640,
+  });
+  await view.flush();
+  assert.equal(batch().props.value, "8");
+  view.button("RTX 3090 추천값 적용").props.onClick();
+  await view.flush();
+  assert.equal(batch().props.value, "32");
+  assert.equal(view.context.calls.filter(([name]) => name === "getTrainingRecommendation").length, 1);
+});
+
+test("a warning means the run was accepted and cannot be submitted again", async t => {
+  const view = await harness(t, "TrainPage", "owner", { datasetId: 91 }, {
+    startTraining: { run_id: 42, warnings: ["확인 필요"] },
+  });
+  await submitTraining(view);
+  assert.match(view.text(), /확인 필요/);
+  assert.equal(view.button("학습 요청 완료").props.disabled, true);
+  assert.ok(view.find(node => node.props?.href === "/runs/42"));
+  await submitTraining(view);
+  assert.equal(view.context.calls.filter(([name]) => name === "startTraining").length, 1);
 });

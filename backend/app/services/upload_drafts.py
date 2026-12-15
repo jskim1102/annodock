@@ -118,8 +118,16 @@ async def _require_processed(session: AsyncSession, drafts: list[Dataset]) -> No
         raise HTTPException(409, "업로드 처리가 끝나지 않았습니다.")
 
 
-async def commit_uploads(session: AsyncSession, workspace_id: int, user_id: int, ids: list[int], *, commit: bool = True):
-    parts = await _lock_parts(session, _upload_parts(workspace_id, user_id, ids, include_visible=True))
+async def commit_uploads(
+    session: AsyncSession, workspace_id: int, user_id: int, ids: list[int],
+    *, commit: bool = True, require_drafts: bool = False,
+):
+    scope = _upload_parts(workspace_id, user_id, ids, include_visible=not require_drafts)
+    if require_drafts:
+        # A draft published separately during file preparation is no longer
+        # eligible for deletion by the background merge.
+        scope = scope.where(Dataset.is_placeholder.is_(True))
+    parts = await _lock_parts(session, scope)
     if not set(ids).issubset(part.id for part in parts):
         raise HTTPException(404, "데이터셋을 찾을 수 없습니다.")
     drafts = [part for part in parts if part.is_placeholder]
@@ -320,7 +328,7 @@ async def _expired(
 
     def files_expired() -> bool:
         paths = (storage_dir / "uploads" / str(item.id) for item in sessions)
-        return all(_latest_tree_mtime(path) < cutoff.timestamp()
+        return all(_latest_tree_mtime(path, stop_at=cutoff.timestamp()) < cutoff.timestamp()
                    for path in paths if not path.is_symlink() and path.is_dir())
 
     return await asyncio.to_thread(files_expired)

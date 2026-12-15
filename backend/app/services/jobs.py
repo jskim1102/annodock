@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from fastapi import FastAPI
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db import is_retryable_lock_error
@@ -14,6 +14,11 @@ from app.models import Dataset, ImportIssue, UploadJob
 
 
 PhaseObserver = Callable[[str], None]
+LOCK_RETRY_EXHAUSTED = "lock_retry_exhausted"
+
+
+class UploadJobChanged(LookupError):
+    """The caller no longer owns this job's state or checkpoint."""
 
 
 async def transition_job(
@@ -29,23 +34,24 @@ async def transition_job(
     image_processed: int | None = None,
     observer: PhaseObserver | None = None,
 ) -> None:
+    # A delayed progress update must not reopen a completed or expired job.
+    # An explicit direct ingest can restart a failed checkpoint from provided inputs.
+    allowed = ["queued", "running"]
+    if state == "running" and phase == "uploading":
+        allowed.append("failed")
+    changes = {
+        key: value for key, value in (
+            ("phase", phase), ("state", state), ("total", total), ("processed", processed),
+            ("failed", failed), ("image_total", image_total), ("image_processed", image_processed),
+        ) if value is not None
+    }
     async with session_factory() as session:
-        job = await session.get(UploadJob, job_id)
-        if job is None:
-            raise LookupError(f"upload job {job_id} does not exist")
-        job.phase = phase
-        if state is not None:
-            job.state = state
-        if total is not None:
-            job.total = total
-        if processed is not None:
-            job.processed = processed
-        if failed is not None:
-            job.failed = failed
-        if image_total is not None:
-            job.image_total = image_total
-        if image_processed is not None:
-            job.image_processed = image_processed
+        changed = await session.scalar(
+            update(UploadJob).where(UploadJob.id == job_id, UploadJob.state.in_(allowed))
+            .values(**changes).returning(UploadJob.id)
+        )
+        if changed is None:
+            raise UploadJobChanged(f"upload job {job_id} is no longer active")
         await session.commit()
     if observer is not None:
         observer(phase)
@@ -57,34 +63,35 @@ async def fail_job(
     detail: str,
     *,
     path: str = "",
+    lock_retries_exhausted: bool = False,
 ) -> None:
+    active = (UploadJob.id == job_id, UploadJob.state.in_(("queued", "running")))
     async with session_factory() as session:
-        job = await session.get(UploadJob, job_id)
-        if job is None:
+        dataset = await session.scalar(
+            select(Dataset).join(UploadJob, UploadJob.dataset_id == Dataset.id)
+            .where(*active)
+        )
+        if dataset is None:
             return
-        if job.state == "failed":
+        if dataset.upload_group_id is None:
+            scope = Dataset.id == dataset.id
+        else:
+            scope = (
+                (Dataset.workspace_id == dataset.workspace_id)
+                & (Dataset.upload_group_id == dataset.upload_group_id)
+            )
+        # Parent first, then check the latest job state while updating it.
+        # Roll back the tentative dataset update if another worker finished.
+        await session.execute(
+            update(Dataset).where(scope, Dataset.status != "ready").values(status="failed")
+            .execution_options(synchronize_session=False)
+        )
+        failure = update(UploadJob).where(*active).values(state="failed", failed=UploadJob.failed + 1)
+        if lock_retries_exhausted:
+            failure = failure.values(phase=LOCK_RETRY_EXHAUSTED)
+        changed = await session.scalar(failure.returning(UploadJob.id))
+        if changed is None:
             return
-        dataset = await session.get(Dataset, job.dataset_id)
-        job.state = "failed"
-        job.failed += 1
-        if dataset is not None:
-            if dataset.upload_group_id is None:
-                failed_datasets = [dataset]
-            else:
-                failed_datasets = list(
-                    (
-                        await session.scalars(
-                            select(Dataset).where(
-                                Dataset.workspace_id == dataset.workspace_id,
-                                Dataset.upload_group_id
-                                == dataset.upload_group_id,
-                            )
-                        )
-                    ).all()
-                )
-            for failed_dataset in failed_datasets:
-                if failed_dataset.status != "ready":
-                    failed_dataset.status = "failed"
         session.add(
             ImportIssue(
                 job_id=job_id,
@@ -114,7 +121,10 @@ async def requeue_upload_after_lock_failure(
                 detail=f"잠금 오류로 업로드를 다시 처리합니다 ({(retries or 0) + 1}/3): {detail}"[:2000]))
             await session.commit()
             return
-    await fail_job(session_factory, job_id, f"잠금 오류 재시도 3회 초과. 업로드 파일을 보존했습니다: {detail}")
+    await fail_job(
+        session_factory, job_id, f"잠금 오류 재시도 3회 초과. 업로드 파일을 임시 보관합니다. {detail}",
+        lock_retries_exhausted=True,
+    )
 
 
 async def claim_upload_job(
@@ -124,17 +134,52 @@ async def claim_upload_job(
     """Claim one queued job so duplicate in-process dispatch is harmless."""
 
     async with session_factory() as session:
-        job = await session.scalar(
-            select(UploadJob)
-            .where(UploadJob.id == job_id)
-            .with_for_update()
+        claimed = await session.scalar(
+            update(UploadJob).where(UploadJob.id == job_id, UploadJob.state == "queued")
+            .values(state="running", phase="assembling").returning(UploadJob.id)
         )
-        if job is None or job.state != "queued":
+        if claimed is None:
             return False
-        job.state = "running"
-        job.phase = "assembling"
         await session.commit()
         return True
+
+
+def _enqueue_dataset_job(
+    application: FastAPI, name: str, dispatch: Callable[[], Awaitable[None]],
+    *, resume: bool = False,
+) -> None:
+    tasks = application.state.job_tasks
+    scheduled: dict[str, tuple[asyncio.Task[None], asyncio.Event]] = application.state.dataset_jobs
+    existing = scheduled.get(name)
+    if existing and not existing[0].done():
+        # A class choice may already have committed "queued" while the worker
+        # that published the question is still closing its session.
+        if resume:
+            existing[1].set()
+        return
+
+    rerun = asyncio.Event()
+
+    async def run() -> None:
+        # Claim only after admission. A waiting job stays queued and can still
+        # be discarded by name or recovered if the server stops.
+        while True:
+            async with application.state.dataset_job_slots:
+                rerun.clear()
+                await dispatch()
+            if not rerun.is_set():
+                return
+
+    def finished(task: asyncio.Task[None]) -> None:
+        tasks.discard(task)
+        entry = scheduled.get(name)
+        if entry and entry[0] is task:
+            del scheduled[name]
+
+    task = asyncio.create_task(run(), name=name)
+    scheduled[name] = (task, rerun)
+    tasks.add(task)
+    task.add_done_callback(finished)
 
 
 def enqueue_upload_job(
@@ -149,15 +194,11 @@ def enqueue_upload_batch_job(
     application: FastAPI,
     job_id: int,
     upload_ids: list[int],
+    *,
+    resume: bool = False,
 ) -> None:
     from app.services.ingest import run_upload_batch_job
 
-    task_name = f"dataset-ingest-{job_id}"
-    if any(
-        not task.done() and task.get_name() == task_name
-        for task in application.state.job_tasks
-    ):
-        return
     async def dispatch() -> None:
         # Keep the retry chain in the existing tracked task: duplicate enqueue
         # remains harmless and shutdown cancels the entire chain together.
@@ -175,30 +216,18 @@ def enqueue_upload_batch_job(
                 if state != "queued":
                     return
 
-    task = asyncio.create_task(dispatch(), name=task_name)
-    application.state.job_tasks.add(task)
-    task.add_done_callback(application.state.job_tasks.discard)
+    _enqueue_dataset_job(application, f"dataset-ingest-{job_id}", dispatch, resume=resume)
 
 
 def enqueue_dataset_merge_job(application: FastAPI, job_id: int) -> None:
     from app.services.dataset_merge import run_dataset_merge_job
 
-    task_name = f"dataset-merge-{job_id}"
-    if any(
-        not task.done() and task.get_name() == task_name
-        for task in application.state.job_tasks
-    ):
-        return
-    task = asyncio.create_task(
-        run_dataset_merge_job(
-            application.state.settings,
-            application.state.session_factory,
-            job_id,
-        ),
-        name=task_name,
-    )
-    application.state.job_tasks.add(task)
-    task.add_done_callback(application.state.job_tasks.discard)
+    async def dispatch() -> None:
+        await run_dataset_merge_job(
+            application.state.settings, application.state.session_factory, job_id,
+        )
+
+    _enqueue_dataset_job(application, f"dataset-merge-{job_id}", dispatch)
 
 
 async def recover_upload_jobs(application: FastAPI) -> list[int]:

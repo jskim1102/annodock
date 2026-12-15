@@ -5,7 +5,7 @@ import {
   type SourcePreview, type SourcePreviewImage,
 } from "../api/client";
 import { Brand } from "../components/AppShell";
-import { useAuthenticatedObjectUrl } from "../components/AuthenticatedImage";
+import { prepareAuthenticatedImage, type DecodedImage } from "../components/AuthenticatedImage";
 import { BboxCanvas, type EditorClass } from "../components/BboxCanvas";
 import { Icon } from "../components/Icon";
 import { ThemeToggle } from "../components/ThemeToggle";
@@ -22,29 +22,10 @@ function PreviewMessage({ text, retry }: { text: string; retry?: () => void }) {
   </section></div>;
 }
 
-function SourceImage({ path, snapshot, position, catalog, navigate, retry }: {
-  path: string; snapshot: string; position: number; catalog: Map<string, number>;
-  navigate: (offset: -1 | 1) => void; retry: () => void;
-}) {
-  const resource = useAuthenticatedObjectUrl(sourcePreviewUrl(path, snapshot, position, "image"));
-  const [image, setImage] = useState<SourcePreviewImage | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    const controller = new AbortController();
-    void getSourcePreviewImage(path, snapshot, position, controller.signal).then(result => {
-      if (controller.signal.aborted) return;
-      for (const shape of result.shapes) {
-        if (!catalog.has(shape.name)) catalog.set(shape.name, catalog.size);
-      }
-      setImage(result);
-    }).catch(reason => {
-      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "라벨을 불러오지 못했습니다.");
-    });
-    return () => controller.abort();
-  }, [path, snapshot, position, catalog]);
-  if (error || resource.error) return <PreviewMessage text={error || resource.error!} retry={retry} />;
-  if (!image || !resource.url) return <PreviewMessage text="이미지를 불러오는 중…" />;
-
+function previewFrame(position: number, media: DecodedImage, image: SourcePreviewImage, catalog: Map<string, number>) {
+  for (const shape of image.shapes) {
+    if (!catalog.has(shape.name)) catalog.set(shape.name, catalog.size);
+  }
   const classes = new Map<number, EditorClass>();
   const boxes = image.shapes.map((shape, i) => {
     const id = catalog.get(shape.name)!;
@@ -53,13 +34,72 @@ function SourceImage({ path, snapshot, position, catalog, navigate, retry }: {
     classes.set(id, row);
     return toEditorBox({ ...shape, id: i + 1, class_id: id }, image.width, image.height);
   });
-  return <BboxCanvas inspection readOnly canManageClasses={false} labelType={null}
-    imageSrc={resource.url} imageAlt={image.path} imageWidth={image.width} imageHeight={image.height}
-    boxes={boxes} classes={Array.from(classes.values())} onNavigate={navigate}
-    statusBadge={<span className={`tag tag-${image.state === "invalid" ? "warn" : boxes.length ? "ok" : "neutral"}`}>{labelStates[image.state]}</span>}
-    imageInspector={<section><h2>이 이미지</h2><p className="nas-preview-filename">{image.path}</p>
-      <p className="hint">{image.width} × {image.height} · {labelStates[image.state]}</p></section>}
-  />;
+  return { position, media, image, boxes, classes: Array.from(classes.values()) };
+}
+
+function SourceImage({ path, snapshot, position, catalog, navigate, retry }: {
+  path: string; snapshot: string; position: number; catalog: Map<string, number>;
+  navigate: (offset: -1 | 1) => void; retry: () => void;
+}) {
+  const [frame, setFrame] = useState<ReturnType<typeof previewFrame> | null>(null);
+  const [error, setError] = useState("");
+  const visible = useRef<DecodedImage | null>(null);
+  useEffect(() => () => { visible.current?.release(); }, []);
+  useEffect(() => {
+    setError("");
+    if (frame?.position === position) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let pending: DecodedImage | undefined;
+    const load = async () => {
+      try {
+        const [image, media] = await Promise.all([
+          getSourcePreviewImage(path, snapshot, position, signal),
+          prepareAuthenticatedImage(sourcePreviewUrl(path, snapshot, position, "image"), signal).then(value => {
+            if (signal.aborted) value.release();
+            else pending = value;
+            return value;
+          }),
+        ]);
+        if (signal.aborted) return;
+        const next = previewFrame(position, media, image, catalog);
+        visible.current?.release();
+        visible.current = media;
+        pending = undefined;
+        setFrame(next);
+      } catch (reason) {
+        if (signal.aborted) return;
+        controller.abort();
+        setError(reason instanceof Error ? reason.message : "이미지와 라벨을 불러오지 못했습니다.");
+      } finally {
+        pending?.release();
+        pending = undefined;
+      }
+    };
+    void load();
+    return () => {
+      controller.abort();
+      pending?.release();
+      pending = undefined;
+    };
+  }, [path, snapshot, position, catalog, frame?.position]);
+  if (error) return <PreviewMessage text={error} retry={retry} />;
+  if (!frame) return <PreviewMessage text="이미지를 불러오는 중…" />;
+
+  const { image, media, boxes, classes } = frame;
+  return <>
+    <BboxCanvas key={frame.position} inspection readOnly canManageClasses={false} labelType={null}
+      imageSrc={media.image.src} decodedImage={media.image} imageAlt={image.path}
+      imageWidth={image.width} imageHeight={image.height}
+      boxes={boxes} classes={classes} onNavigate={navigate}
+      statusBadge={<span className={`tag tag-${image.state === "invalid" ? "warn" : boxes.length ? "ok" : "neutral"}`}>{labelStates[image.state]}</span>}
+      imageInspector={<section><h2>이 이미지</h2><p className="nas-preview-filename">{image.path}</p>
+        <p className="hint">{image.width} × {image.height} · {labelStates[image.state]}</p></section>}
+    />
+    {frame.position !== position && <div className="viewer-load-notice is-pending" role="status">
+      {position + 1}번 이미지 불러오는 중…
+    </div>}
+  </>;
 }
 
 export function MarketSourceViewer({ path }: { path: string }) {
@@ -106,7 +146,7 @@ export function MarketSourceViewer({ path }: { path: string }) {
     </header>
     {error ? <PreviewMessage text={error} retry={retry} /> : !preview ? <PreviewMessage text="NAS 이미지 목록을 불러오는 중…" />
      : !total ? <PreviewMessage text="이 폴더에 확인할 이미지가 없습니다." />
-     : <SourceImage key={`${preview.snapshot}:${position}`} path={path} snapshot={preview.snapshot} position={position}
+     : <SourceImage key={preview.snapshot} path={path} snapshot={preview.snapshot} position={position}
          catalog={catalog.current} navigate={navigate} retry={retry} />}
     {preview && total > 0 && <ThumbStrip total={total} currentIndex={position} onSelect={setPosition} onNavigate={navigate}
       thumbnailAt={i => sourcePreviewUrl(path, preview.snapshot, i, "thumb")} />}

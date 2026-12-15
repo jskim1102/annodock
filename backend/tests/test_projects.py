@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.models import (
     Annotation,
@@ -109,6 +109,78 @@ async def test_dataset_is_created_inside_a_project_and_inherits_project_classes(
     assert project["dataset_count"] == 1
     assert [row["id"] for row in project["datasets"]] == [dataset["id"]]
     assert project["datasets"][0]["project_id"] == project_id
+    assert project["datasets"][0]["thumbnail_image_id"] is None
+    assert project["datasets"][0]["progress"] == {
+        "total": 0, "unlabeled": 0, "in_progress": 0, "labeled": 0,
+    }
+
+
+async def test_project_list_separates_annotation_coverage_from_completed_work(
+    client: httpx.AsyncClient,
+    app,
+) -> None:
+    created = await client.post("/api/projects", json={
+        "name": unique_name("progress"), "label_type": "bbox",
+        "classes": [{"name": "person", "color": "#EF4444"}],
+    })
+    project = created.json()
+    project_id = project["id"]
+    dataset_id = (await client.post("/api/datasets", json={
+        "name": unique_name("progress-images"), "project_id": project_id,
+    })).json()["id"]
+
+    async with app.state.session_factory() as session:
+        dataset = await session.get(Dataset, dataset_id)
+        assert dataset is not None
+        dataset.status = "ready"
+        dataset.image_count = 4
+        dataset.annotation_count = 1
+        session.add(ProjectClass(
+            project_id=project_id, class_id=1, name="pending",
+            color="#000000", upload_dataset_id=dataset_id,
+        ))
+        for stem, split, status in [
+            ("b", "train", "in_progress"), ("a", "val", "labeled"),
+            ("a", "train", "unlabeled"), ("a", None, "labeled"),
+        ]:
+            filename = f"{stem}-{split}.jpg"
+            image = image_with_media(
+                workspace_id=dataset.workspace_id, dataset_id=dataset_id,
+                stem=stem, split=split, filename=filename, rel_path=filename,
+                file_path=filename, thumb_path=f"thumb/{filename}", width=32, height=24,
+                label_status=status,
+            )
+            if status == "in_progress":
+                image.assignee_id = 1
+                image.box_count = 1
+                image.annotations.append(Annotation(class_id=0, cx=0.5, cy=0.5, w=0.2, h=0.2))
+            session.add(image)
+        await session.commit()
+
+    statements = []
+
+    def capture(_conn, _cursor, statement, *_args):
+        statements.append(statement.lower())
+
+    engine = app.state.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        listing = await client.get("/api/projects")
+        assert not any("annotations" in sql for sql in statements)
+        statements.clear()
+        summary = await client.get(f"/api/projects/{project_id}/summary")
+        assert not any("from images" in sql or "from datasets" in sql for sql in statements)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert summary.json() == {key: project[key] for key in ("name", "label_type", "classes")}
+    result = next(row for row in listing.json()["items"] if row["id"] == project_id)
+    row = result["datasets"][0]
+    assert row["labeled_image_count"] == 1
+    assert row["progress"] == {"total": 4, "unlabeled": 1, "in_progress": 1, "labeled": 2}
+    first = (await client.get(f"/api/datasets/{dataset_id}/images?limit=1")).json()["items"][0]
+    assert (first["stem"], first["split"]) == ("a", None)
+    assert row["thumbnail_image_id"] == first["id"]
 
 
 async def test_project_dataset_rows_report_actual_accounted_storage_bytes(
@@ -514,6 +586,10 @@ async def test_projects_are_owner_scoped_and_foreign_projects_return_404(
         f"/api/projects/{project_id}",
         headers=auth_headers(2),
     )
+    foreign_summary = await client.get(
+        f"/api/projects/{project_id}/summary",
+        headers=auth_headers(2),
+    )
     foreign_dataset = await client.post(
         "/api/datasets",
         headers=auth_headers(2),
@@ -525,6 +601,7 @@ async def test_projects_are_owner_scoped_and_foreign_projects_return_404(
     )
 
     assert foreign_detail.status_code == 404
+    assert foreign_summary.status_code == 404
     assert foreign_dataset.status_code == 404
     assert all(
         row["id"] != project_id for row in foreign_listing.json()["items"]
@@ -846,6 +923,10 @@ async def test_project_class_reorder_is_atomic_and_blocked_during_upload(
         await session.commit()
 
     detail_before_reorder = await client.get(f"/api/projects/{project_id}")
+    active_id = str(detail_before_reorder.json()["datasets"][0]["active_job"]["job_id"])
+    polled = await client.get("/api/projects/active-jobs")
+    assert polled.status_code == 200, polled.text
+    assert polled.json()[active_id] == "running"
     request = {
         "expected_updated_at": detail_before_reorder.json()["updated_at"],
         "classes": [
@@ -869,6 +950,10 @@ async def test_project_class_reorder_is_atomic_and_blocked_during_upload(
         job.state = "done"
         job.phase = "done"
         await session.commit()
+
+    polled = await client.get("/api/projects/active-jobs")
+    assert polled.status_code == 200, polled.text
+    assert active_id not in polled.json()
 
     async with app.state.session_factory() as locked_session:
         await locked_session.scalar(

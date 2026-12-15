@@ -19,6 +19,7 @@ from app.services.collect import CollectedFile
 AnnotationFormat = Literal["coco", "voc", "yolo", "labelme", "unknown"]
 KNOWN_FORMATS: tuple[AnnotationFormat, ...] = ("coco", "voc", "yolo", "labelme")
 FORMAT_PRIORITY: tuple[AnnotationFormat, ...] = ("yolo", "coco", "voc", "labelme")
+FORMAT_BATCH_SIZE = 64
 FORMAT_EXECUTOR = ThreadPoolExecutor(
     max_workers=min(4, os.cpu_count() or 1),
     thread_name_prefix="dataset-format",
@@ -146,14 +147,16 @@ async def find_voc_annotation_documents(
         for item in items
         if item.kind == "other"
     ]
-    roots = await asyncio.gather(
-        *(load_xml_document(item.abs_path) for item in candidates)
-    )
-    return {
-        item.rel_path
-        for item, root in zip(candidates, roots, strict=True)
-        if root is not None and root.tag == "annotation"
-    }
+    paths: set[str] = set()
+    for start in range(0, len(candidates), FORMAT_BATCH_SIZE):
+        batch = candidates[start:start + FORMAT_BATCH_SIZE]
+        roots = await asyncio.gather(*(load_xml_document(item.abs_path) for item in batch))
+        paths.update(
+            item.rel_path
+            for item, root in zip(batch, roots, strict=True)
+            if root is not None and root.tag == "annotation"
+        )
+    return paths
 
 
 async def detect_formats(items: list[CollectedFile]) -> FormatDetection:
@@ -167,20 +170,14 @@ async def detect_formats(items: list[CollectedFile]) -> FormatDetection:
         for item in items
         if item.kind == "other"
     ]
-    detected = await asyncio.gather(
-        *(detect_file_format(item) for item in candidates)
-    )
-    by_path.update(
-        {
-            item.rel_path: annotation_format
-            for item, annotation_format in zip(
-                candidates,
-                detected,
-                strict=True,
-            )
+    for start in range(0, len(candidates), FORMAT_BATCH_SIZE):
+        batch = candidates[start:start + FORMAT_BATCH_SIZE]
+        detected = await asyncio.gather(*(detect_file_format(item) for item in batch))
+        by_path.update(
+            (item.rel_path, annotation_format)
+            for item, annotation_format in zip(batch, detected, strict=True)
             if annotation_format != "unknown"
-        }
-    )
+        )
     counted = Counter(by_path.values())
     counts = {
         annotation_format: counted.get(annotation_format, 0)

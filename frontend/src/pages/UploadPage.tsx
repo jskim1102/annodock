@@ -5,6 +5,7 @@ import {
   ApiError,
   captureWorkspaceId,
   getAllIssues,
+  getJob,
   commitUploadDatasets,
   discardUploadDatasets,
   getProject,
@@ -25,7 +26,6 @@ import {
   type PreparedUploadOperation,
   beginUploadBatch,
   clearUploadDatasetTarget,
-  clearUploadBatchResume,
   completeUploadBatch,
   createDatasetForUpload,
   isResumableUploadError,
@@ -106,6 +106,8 @@ interface CompletedDataset {
 interface UnitTransferState {
   operation: PreparedUploadOperation;
   knownJobId: number | null;
+  files: readonly CollectedFile[];
+  issues?: ScopedIssueRow[];
   pendingBatch?: {
     index: number;
     batch: PreparedUploadBatch;
@@ -131,6 +133,7 @@ const EMPTY_LIVE_PROGRESS: LiveProgress = {
 const JOB_PHASE_LABELS: Record<string, string> = {
   queued: "서버 접수 대기",
   assembling: "업로드 파일 결합",
+  lock_retry_exhausted: "잠금 재시도 실패 · 파일 임시 보관",
   uploading: "업로드 확인",
   collecting: "파일 목록 정리",
   parsing: "라벨 분석",
@@ -165,6 +168,9 @@ export function UploadPage() {
   // 유닛(=데이터셋)당 영속 매니페스트를 유지해 재시도도 같은 작업으로 수렴시킨다.
   const unitTransfersRef = useRef<Record<string, UnitTransferState>>({});
   const selectionLockedRef = useRef(false);
+  const uploadingRef = useRef(false);
+  const submittingResolutionRef = useRef(false);
+  const [failedUnitKey, setFailedUnitKey] = useState<string | null>(null);
   const uploadWorkspaceRef = useRef<number | null | undefined>(undefined);
   const datasetNameEditedRef = useRef(false);
   const classResolutionPreferencesRef = useRef<ClassResolutionPreferences>({});
@@ -177,6 +183,7 @@ export function UploadPage() {
   const committedRef = useRef<CompletedDataset[] | null>(null);
   // 합치기 예약 결과. 응답을 놓쳐도 같은 작업을 다시 기다린다.
   const mergeJobRef = useRef<UploadCommitResult | null>(null);
+  const commitUncertainRef = useRef(false);
   const discardedRef = useRef(false);
   const finishingRef = useRef(false);
   const [finishing, setFinishing] = useState(false);
@@ -186,6 +193,7 @@ export function UploadPage() {
   const [completedDatasets, setCompletedDatasets] = useState<CompletedDataset[]>([]);
   const [issues, setIssues] = useState<ScopedIssueRow[]>([]);
   const [expandedIssueKind, setExpandedIssueKind] = useState<IssueKind | null>(null);
+  const [issueLimit, setIssueLimit] = useState(100);
   const [stats, setStats] = useState({ images: 0, annotations: 0, classes: 0 });
   const [progress, setProgress] = useState({ processed: 0, total: 0, current: "" });
   const [liveProgress, setLiveProgress] = useState<LiveProgress>(EMPTY_LIVE_PROGRESS);
@@ -208,8 +216,14 @@ export function UploadPage() {
   const [project, setProject] = useState<ProjectRow | null>(null);
   const [projectLoading, setProjectLoading] = useState(true);
 
+  // Normal navigation is blocked during an upload. A session change can
+  // still unmount this page while chunks, polls or a merge are pending.
+  const lifetime = useRef<AbortController | null>(null);
   useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
     folderRef.current?.setAttribute("webkitdirectory", "");
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -282,9 +296,7 @@ export function UploadPage() {
     [datasetName, selectedImageCount, uploadableSourceCount],
   );
   const completedUploadItemCount = uploadPlan.reduce(
-    (count, unit) => count + (
-      (completedBatchCounts[unit.key] ?? 0) >= unit.batches.length ? 1 : 0
-    ),
+    (count, unit) => count + (uploadDatasetResults[unit.key] ? 1 : 0),
     0,
   );
   const datasetNameMissing = uploadableSourceCount > 0 && !datasetName.trim();
@@ -348,6 +360,10 @@ export function UploadPage() {
   };
 
   const issueSummary = useMemo(() => getImportIssueSummary(issues), [issues]);
+  const expandedIssues = useMemo(
+    () => expandedIssueKind === null ? [] : groupImportIssueDetails(issues, expandedIssueKind),
+    [issues, expandedIssueKind],
+  );
   const completedDatasetNames = useMemo(
     () => new Map(completedDatasets.map((dataset) => [String(dataset.id), dataset.name])),
     [completedDatasets],
@@ -362,7 +378,7 @@ export function UploadPage() {
           project.id,
           uploadPlan.length > 1 ? null : unit.name,
           targetId,
-          unit.batches.flat(),
+          unitTransfersRef.current[unit.key]?.files ?? unit.batches.flat(),
           uploadWorkspaceRef.current,
         );
       }
@@ -372,7 +388,10 @@ export function UploadPage() {
 
   useEffect(() => {
     if (!busy && !hasUploadTargets) return;
+    // A lost response can leave the merge running on the server. Leaving
+    // this page must not discard its sources before the result is known.
     const hasDrafts = () => committedRef.current === null && !discardedRef.current
+      && mergeJobRef.current === null && !commitUncertainRef.current
       && Object.keys(targetsRef.current).length > 0;
     const discard = (keepalive: boolean) => {
       if (hasDrafts() && !finishingRef.current) {
@@ -440,7 +459,9 @@ export function UploadPage() {
   };
 
   const finishUpload = async () => {
-    if (finishingRef.current || discardedRef.current) return;
+    const signal = lifetime.current?.signal;
+    if (!signal || signal.aborted) return;
+    if (!done || finishingRef.current || discardedRef.current || committedRef.current !== null) return;
     finishingRef.current = true;
     setFinishing(true);
     setError(null);
@@ -449,11 +470,14 @@ export function UploadPage() {
       // 묶음이 둘 이상이면 이름을 실어 보낸다 — 서버가 데이터셋 하나로 합친다.
       const name = uploadPlan.length > 1 ? datasetName.trim() : undefined;
       const reserved = mergeJobRef.current ?? await commitUploadDatasets(Object.values(targetsRef.current), workspaceId, name);
+      if (signal.aborted) return;
+      commitUncertainRef.current = false;
       if (reserved.job_id !== null) {
         mergeJobRef.current = reserved;
         setProgress((current) => ({ ...current, current: `${uploadPlan.length.toLocaleString()}개 항목을 데이터셋 하나로 합치는 중` }));
         try {
-          await waitForUploadMerge(reserved, workspaceId);
+          await waitForUploadMerge(reserved, workspaceId, signal);
+          if (signal.aborted) return;
         } catch (reason) {
           if (reason instanceof ApiError && reason.detail && typeof reason.detail === "object"
             && "code" in reason.detail && reason.detail.code === "upload_merge_failed") {
@@ -464,12 +488,19 @@ export function UploadPage() {
       }
       // 합치기가 끝난 뒤에만 채운다 — 그 전에는 초안이라 떠나면 지워져야 한다.
       committedRef.current = reserved.datasets;
+      // The background merge may release source files after the upload poll ended.
+      if (reserved.job_id !== null) invalidateStorageQuotaCache();
       clearResumeRecords();
       targetsRef.current = {};
       finishingRef.current = false;
       navigateWithinApp(appHref("/projects"));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "업로드에 실패했습니다.");
+      commitUncertainRef.current = isResumableUploadError(reason);
+      const message = reason instanceof Error ? reason.message : "업로드에 실패했습니다.";
+      setProgress((current) => ({ ...current, current: commitUncertainRef.current || mergeJobRef.current
+        ? "업로드 완료 여부 확인 필요" : "업로드 완료 요청 실패" }));
+      setError(commitUncertainRef.current || mergeJobRef.current
+        ? `${message} 서버에서 처리가 계속될 수 있어요. 업로드 완료를 다시 눌러 확인해 주세요.` : message);
     } finally {
       finishingRef.current = false;
       setFinishing(false);
@@ -477,7 +508,9 @@ export function UploadPage() {
   };
 
   const startUpload = async () => {
-    if (!canUpload) return;
+    const signal = lifetime.current?.signal;
+    if (!signal || signal.aborted) return;
+    if (!canUpload || uploadingRef.current || discardedRef.current || finishingRef.current) return;
     if (project === null) {
       setError("데이터셋을 추가할 프로젝트가 필요합니다.");
       return;
@@ -496,6 +529,7 @@ export function UploadPage() {
       setError("한 번에 올릴 수 있는 폴더·ZIP은 최대 200개입니다.");
       return;
     }
+    uploadingRef.current = true;
     selectionLockedRef.current = true;
     if (uploadWorkspaceRef.current === undefined) {
       uploadWorkspaceRef.current = captureWorkspaceId();
@@ -509,8 +543,8 @@ export function UploadPage() {
     setError(null);
     setCanResume(false);
     setClassResolutionError(null);
-    setIssues([]);
     setExpandedIssueKind(null);
+    setIssueLimit(100);
     setStats({ images: 0, annotations: 0, classes: 0 });
     setCompletedDatasets([]);
     progressEstimateRef.current = null;
@@ -536,7 +570,7 @@ export function UploadPage() {
     const totalWork = totalBytes * 3;
     let completedWork = uploadPlan.reduce((unitTotal, unit) => {
       const completedCount = Math.min(
-        completedBatchCounts[unit.key] ?? 0,
+        unit.key === failedUnitKey ? 0 : completedBatchCounts[unit.key] ?? 0,
         unit.batches.length,
       );
       const transferredBytes = unit.batches.slice(0, completedCount).reduce(
@@ -551,7 +585,7 @@ export function UploadPage() {
     }, 0);
     let completedBatches = uploadPlan.reduce(
       (total, unit) => total + Math.min(
-        completedBatchCounts[unit.key] ?? 0,
+        unit.key === failedUnitKey ? 0 : completedBatchCounts[unit.key] ?? 0,
         unit.batches.length,
       ),
       0,
@@ -582,9 +616,27 @@ export function UploadPage() {
 
     try {
       for (const unit of uploadPlan) {
+        signal.throwIfAborted();
         let unitDatasetResults = datasetResultsByUnit[unit.key] ?? null;
-        const unitFiles = unit.batches.flat();
+        const unitFiles = unitTransfersRef.current[unit.key]?.files ?? Object.freeze(unit.batches.flat());
         const resumeDatasetName = uploadPlan.length > 1 ? null : unit.name;
+        // A terminal job may have committed part of the dataset. Only an
+        // explicit retry may replace that draft, never append another manifest.
+        if (failedUnitKey === unit.key) {
+          const failedId = targetIds[unit.key];
+          try {
+            await discardUploadDatasets([failedId], workspaceId);
+          } catch {
+            throw new Error(`${unit.name} · 실패한 임시 항목을 정리하지 못했어요. 다시 시도해 주세요.`);
+          }
+          clearUploadDatasetTarget(project.id, resumeDatasetName, failedId, unitFiles, workspaceId);
+          delete targetIds[unit.key];
+          delete unitTransfersRef.current[unit.key];
+          delete batchCounts[unit.key];
+          setUploadTargets({ ...targetIds });
+          setCompletedBatchCounts({ ...batchCounts });
+          setFailedUnitKey(null);
+        }
         let targetId = targetIds[unit.key];
         let targetWasResumed = false;
         const createTarget = async () => {
@@ -593,12 +645,14 @@ export function UploadPage() {
           let suffixIndex = 2;
           let duplicateAttempts = 0;
           while (createdTargetId === undefined) {
+            signal.throwIfAborted();
             try {
               const created = await createDatasetForUpload(candidateName, project.id, workspaceId);
               createdTargetId = created.id;
               reservedNames.add(created.name);
             } catch (reason: unknown) {
-              if (!(reason instanceof ApiError && reason.status === 409)) throw reason;
+              if (!(reason instanceof ApiError && reason.status === 409
+                && reason.detail === "이미 있는 이름입니다.")) throw reason;
               duplicateAttempts += 1;
               if (duplicateAttempts >= 100) {
                 throw new Error(`${unit.name}: 중복되지 않는 데이터셋 이름을 만들지 못했습니다.`);
@@ -622,7 +676,7 @@ export function UploadPage() {
           return createdTargetId;
         };
         if (targetId === undefined) {
-          const resumedTargetId = resumeUploadDatasetTarget(
+          const resumedTargetId = failedUnitKey === unit.key ? null : resumeUploadDatasetTarget(
             project.id,
             resumeDatasetName,
             unitFiles,
@@ -649,7 +703,7 @@ export function UploadPage() {
             if (transferState === undefined) {
               let operation: PreparedUploadOperation;
               try {
-                operation = await beginUploadBatch(targetId, unitFiles, workspaceId);
+                operation = await beginUploadBatch(targetId, unitFiles, workspaceId, signal);
               } catch (reason: unknown) {
                 if (!(
                   targetWasResumed
@@ -664,15 +718,26 @@ export function UploadPage() {
                   workspaceId,
                 );
                 targetId = await createTarget();
-                operation = await beginUploadBatch(targetId, unitFiles, workspaceId);
+                operation = await beginUploadBatch(targetId, unitFiles, workspaceId, signal);
               }
               transferState = {
                 operation,
+                files: unitFiles,
                 knownJobId: operation.knownJobId,
               };
               unitTransfersRef.current[unit.key] = transferState;
             }
             const batchStartIndex = batchCounts[unit.key] ?? 0;
+            // A replayed sealed manifest already has all of its files.
+            if (transferState.knownJobId !== null && batchStartIndex < unit.batches.length) {
+              completedWork += unit.batches.slice(batchStartIndex).reduce(
+                (sum, files) => sum + uploadableBytes(files) * 2, 0,
+              );
+              completedBatches += unit.batches.length - batchStartIndex;
+              batchCounts[unit.key] = unit.batches.length;
+              setCompletedBatchCounts({ ...batchCounts });
+              setProgress({ processed: completedWork, total: totalWork, current: `${unit.name} · 서버 처리 확인 중` });
+            }
             const pendingBatches = transferState.knownJobId === null
               ? unit.batches.slice(batchStartIndex)
               : [];
@@ -802,14 +867,7 @@ export function UploadPage() {
                 current: `${unit.name} · ${JOB_PHASE_LABELS[job.phase] ?? job.phase}`,
               });
             };
-            let terminal = await pollUploadJob(activeJobId, updateJobProgress, workspaceId);
-            if (terminal.state === "failed") {
-              delete unitTransfersRef.current[unit.key];
-              batchCounts[unit.key] = 0;
-              setCompletedBatchCounts({ ...batchCounts });
-              clearUploadBatchResume(transferState.operation);
-              throw new Error(`${unit.name}: 서버 처리 중 오류가 발생했습니다.`);
-            }
+            let terminal = await pollUploadJob(activeJobId, updateJobProgress, workspaceId, signal);
             const autoResolvedRevisions = new Set<string>();
             while (terminal.state === "awaiting_class_resolution") {
               if (!terminal.class_resolution) {
@@ -819,7 +877,8 @@ export function UploadPage() {
                 terminal.class_resolution,
                 classResolutionPreferencesRef.current,
               );
-              if (remembered === null) {
+              const revision = terminal.class_resolution.revision;
+              if (remembered === null || autoResolvedRevisions.has(revision)) {
                 const pauseLabel = terminal.class_resolution.conflicts.length > 0
                   ? "클래스 명칭 확인 필요"
                   : "다각형 라벨 변환 확인 필요";
@@ -837,26 +896,35 @@ export function UploadPage() {
                 }));
                 return;
               }
-              if (autoResolvedRevisions.has(terminal.class_resolution.revision)) {
-                throw new Error(`${unit.name}: 클래스 명칭 자동 적용을 완료하지 못했습니다.`);
-              }
-              autoResolvedRevisions.add(terminal.class_resolution.revision);
+              autoResolvedRevisions.add(revision);
               setProgress((current) => ({
                 ...current,
                 current: `${unit.name} · 이전 선택 자동 적용`,
               }));
-              await resolveJobClassConflicts(activeJobId, {
-                revision: terminal.class_resolution.revision,
-                resolutions: remembered,
-              }, workspaceId);
-              terminal = await pollUploadJob(activeJobId, updateJobProgress, workspaceId);
+              try {
+                await resolveJobClassConflicts(activeJobId, { revision, resolutions: remembered }, workspaceId);
+              } catch (reason) {
+                if (!(reason instanceof ApiError && reason.status === 409)) throw reason;
+                // If the same revision still needs input, let the user decide.
+                setClassResolutionError(reason.message);
+              }
+              terminal = await pollUploadJob(activeJobId, updateJobProgress, workspaceId, signal);
             }
-            if (terminal.state === "failed") {
-              delete unitTransfersRef.current[unit.key];
-              batchCounts[unit.key] = 0;
-              setCompletedBatchCounts({ ...batchCounts });
-              clearUploadBatchResume(transferState.operation);
-              throw new Error(`${unit.name}: 서버 처리 중 오류가 발생했습니다.`);
+            if (terminal.state === "failed" || terminal.datasets.some((detail) => detail.status === "failed")) {
+              setFailedUnitKey(unit.key);
+              // A finished import with unusable parts still has a file report.
+              if (terminal.state === "done") {
+                const rejected = await getAllIssues(targetId, workspaceId, signal).catch(() => []);
+                for (const issue of rejected) collectedIssues.push({ ...issue, summaryScope: String(targetId) });
+              }
+              const failure = terminal.phase === "lock_retry_exhausted"
+                ? "서버에서 다른 작업과 충돌해 처리가 중단됐어요."
+                : "서버에서 데이터셋 처리를 완료하지 못했어요.";
+              throw new Error(`${unit.name} · ${failure} 다시 올리면 이 항목의 임시 데이터만 지우고 처음부터 전송합니다.`);
+            }
+            if (terminal.state !== "done" || !terminal.datasets.length
+              || terminal.datasets.some((detail) => detail.status !== "ready")) {
+              throw new Error(`${unit.name} · 데이터셋 처리 결과를 확인하지 못했어요. 다시 시도해 주세요.`);
             }
             unitDatasetResults = terminal.datasets;
             datasetResultsByUnit[unit.key] = terminal.datasets;
@@ -877,10 +945,14 @@ export function UploadPage() {
         }
 
         const details = unitDatasetResults ?? [];
-        const issueRows = await getAllIssues(targetId, workspaceId);
-        if (details.length === 0 || details.some((detail) => detail.status !== "ready")) {
-          throw new Error(`${unit.name}: 사용할 수 있는 데이터셋으로 처리되지 않았습니다.`);
+        if (!transferState || !details.length) throw new Error(`${unit.name} · 처리 결과가 없습니다.`);
+        // A class decision or later unit failure can re-enter this loop.
+        // Only fetch issue pages once for each successfully processed unit.
+        if (!transferState.issues) {
+          const issueRows = await getAllIssues(targetId, workspaceId, signal);
+          transferState.issues = issueRows.map((issue) => ({ ...issue, summaryScope: String(targetId) }));
         }
+        for (const issue of transferState.issues) collectedIssues.push(issue);
         collectedStats.images += details.reduce(
           (total, detail) => total + detail.image_count,
           0,
@@ -893,16 +965,11 @@ export function UploadPage() {
           (total, detail) => total + detail.class_count,
           0,
         );
-        collectedIssues.push(...issueRows.map((issue) => ({
-          ...issue,
-          summaryScope: String(targetId),
-        })));
         completed.push(...details.map((detail) => ({
           id: detail.id,
           name: detail.name,
         })));
         setStats({ ...collectedStats });
-        setIssues([...collectedIssues]);
         setCompletedDatasets([...completed]);
       }
 
@@ -930,13 +997,16 @@ export function UploadPage() {
         current: "업로드 중단 · 오류를 확인해 주세요",
       }));
       const message = reason instanceof Error ? reason.message : "업로드에 실패했습니다.";
-      const partial = completed.length > 0
-        ? `${completed.length}개 항목은 완료되었습니다. `
+      const completedUnits = Object.keys(datasetResultsByUnit).length;
+      const partial = completedUnits > 0
+        ? `${completedUnits}개 항목은 완료되었습니다. `
         : resumable && completedBatches > 0
           ? `${completedBatches}개 전송 배치는 서버에 보존되었습니다. 재시도하면 이어서 진행합니다. `
           : "";
       setError(`${partial}${message}`);
     } finally {
+      uploadingRef.current = false;
+      setIssues(collectedIssues);
       invalidateStorageQuotaCache();
       if (Object.keys(targetIds).length === 0) {
         selectionLockedRef.current = false;
@@ -949,19 +1019,35 @@ export function UploadPage() {
   const continueUploadAfterClassResolution = async (
     resolutions: ClassResolutionChoice[],
   ) => {
-    if (pendingClassResolution === null || pendingClassResolutionJobId === null) return;
+    const signal = lifetime.current?.signal;
+    if (!signal || signal.aborted) return;
+    if (pendingClassResolution === null || pendingClassResolutionJobId === null
+      || submittingResolutionRef.current || uploadingRef.current || discardedRef.current) return;
+    submittingResolutionRef.current = true;
     setClassResolutionBusy(true);
     setClassResolutionError(null);
     try {
-      await resolveJobClassConflicts(pendingClassResolutionJobId, {
-        revision: pendingClassResolution.revision,
-        resolutions,
-      }, uploadWorkspaceRef.current);
-      classResolutionPreferencesRef.current = rememberClassResolutions(
-        classResolutionPreferencesRef.current,
-        pendingClassResolution,
-        resolutions,
-      );
+      const workspaceId = uploadWorkspaceRef.current;
+      try {
+        await resolveJobClassConflicts(pendingClassResolutionJobId, {
+          revision: pendingClassResolution.revision,
+          resolutions,
+        }, workspaceId);
+        classResolutionPreferencesRef.current = rememberClassResolutions(
+          classResolutionPreferencesRef.current, pendingClassResolution, resolutions,
+        );
+      } catch (reason) {
+        if (!(reason instanceof ApiError && reason.status === 409) && !isResumableUploadError(reason)) throw reason;
+        // The POST can succeed even when its response never arrives. Re-read
+        // the job before asking for the same choices or persisting preferences.
+        const current = await getJob(pendingClassResolutionJobId, workspaceId, signal);
+        if (current.state === "awaiting_class_resolution") {
+          if (!current.class_resolution || current.class_resolution.revision === pendingClassResolution.revision) throw reason;
+          setPendingClassResolution(current.class_resolution);
+          setClassResolutionError("클래스 정보가 바뀌었어요. 새 목록에서 다시 선택해 주세요.");
+          return;
+        }
+      }
       setPendingClassResolution(null);
       setPendingClassResolutionJobId(null);
       setProgress((current) => ({
@@ -977,10 +1063,12 @@ export function UploadPage() {
           : "선택을 적용하지 못했습니다.",
       );
     } finally {
+      submittingResolutionRef.current = false;
       setClassResolutionBusy(false);
     }
   };
 
+  const commitUnconfirmed = mergeJobRef.current !== null || commitUncertainRef.current;
   const measuredPercentage = progress.total > 0
     ? Math.min(100, progress.processed / progress.total * 100)
     : 0;
@@ -989,7 +1077,7 @@ export function UploadPage() {
     : Math.min(99.9, measuredPercentage);
   const percentageLabel = Math.floor(percentage * 10) / 10;
   const activeProgressLabel = progress.current || (done ? "처리 완료" : "업로드 준비 중…");
-  const imageProgressLabel = liveProgress.imageTotal > 0 && liveProgress.stage !== "done"
+  const imageProgressLabel = liveProgress.imageTotal > 0 && liveProgress.stage !== "done" && liveProgress.stage !== "idle"
     ? `이미지 ${liveProgress.imageTotal.toLocaleString()}장 중 ${liveProgress.imageProcessed.toLocaleString()}장 ${liveProgress.stage === "transferring" ? "전송" : "처리"}`
     : liveProgress.stage === "processing"
       ? "서버에서 이미지 수 확인 중…"
@@ -1071,7 +1159,7 @@ export function UploadPage() {
                 aria-describedby="dataset-name-hint"
                 disabled={
                   project === null
-                  || busy || finishing
+                  || busy || finishing || commitUnconfirmed
                   || pendingClassResolution !== null
                   || (hasUploadTargets && uploadableSourceCount <= 1)
                 }
@@ -1219,7 +1307,7 @@ export function UploadPage() {
                 <>
                   {/* 클래스 수정은 관리자만 된다. 라벨이 함께 올라온 업로드는 클래스가 이미 정해져 있다. */}
                   {canManage && stats.annotations === 0 ? (
-                    <button className="btn btn-secondary" type="button" disabled={finishing || classSettingsLoading} aria-busy={classSettingsLoading} onClick={() => void openClassSettings()}>클래스 설정</button>
+                    <button className="btn btn-secondary" type="button" disabled={finishing || commitUnconfirmed || classSettingsLoading} aria-busy={classSettingsLoading} onClick={() => void openClassSettings()}>클래스 설정</button>
                   ) : null}
                   {/* 클래스를 정하는 동안에는 공개하지 않는다 — 창 뒤의 버튼도 키보드로는 눌린다 */}
                   <button className="btn btn-primary" type="button" disabled={finishing || classSettingsLoading || classSettingsProject !== null} aria-busy={finishing} onClick={() => void finishUpload()}>업로드 완료</button>
@@ -1247,7 +1335,7 @@ export function UploadPage() {
                       : busy
                         ? "처리 중…"
                         : hasUploadTargets
-                          ? canResume ? "이어 올리기" : "다시 시도"
+                          ? failedUnitKey !== null ? "실패 항목 다시 올리기" : canResume ? "이어 올리기" : "다시 시도"
                           : startsOnClick
                             ? "업로드 시작"
                             : <><Icon name="upload" size={14} /> 업로드</>}
@@ -1281,6 +1369,7 @@ export function UploadPage() {
           </div>
           {pendingClassResolution && pendingClassResolutionJobId !== null ? (
             <ClassConflictResolutionPanel
+              key={pendingClassResolution.revision}
               jobId={pendingClassResolutionJobId}
               plan={pendingClassResolution}
               initialChoices={choicesWithRememberedPreferences(
@@ -1298,8 +1387,7 @@ export function UploadPage() {
           ) : null}
           <div className="issue-list">
             {ISSUE_ORDER.map((kind) => {
-              const detailGroups = groupImportIssueDetails(issues, kind);
-              const expanded = expandedIssueKind === kind && detailGroups.length > 0;
+              const expanded = expandedIssueKind === kind && expandedIssues.length > 0;
               const triggerId = `upload-issue-trigger-${kind}`;
               const detailsId = `upload-issue-details-${kind}`;
               return (
@@ -1310,8 +1398,11 @@ export function UploadPage() {
                     id={triggerId}
                     aria-expanded={expanded}
                     aria-controls={detailsId}
-                    disabled={detailGroups.length === 0}
-                    onClick={() => setExpandedIssueKind(expanded ? null : kind)}
+                    disabled={!issueSummary.counts.has(kind)}
+                    onClick={() => {
+                      setIssueLimit(100);
+                      setExpandedIssueKind(expanded ? null : kind);
+                    }}
                   >
                     <span>{ISSUE_LABELS[kind]}</span>
                     <span className="mono">{issueSummary.counts.get(kind) ?? 0}</span>
@@ -1324,7 +1415,7 @@ export function UploadPage() {
                     aria-labelledby={triggerId}
                     hidden={!expanded}
                   >
-                    {detailGroups.map((group) => {
+                    {expanded && expandedIssues.slice(0, issueLimit).map((group) => {
                       const scopedDatasetName = group.summaryScope
                         ? completedDatasetNames.get(group.summaryScope)
                         : undefined;
@@ -1345,6 +1436,11 @@ export function UploadPage() {
                         </div>
                       );
                     })}
+                    {expanded && expandedIssues.length > issueLimit ? (
+                      <button className="btn btn-ghost btn-sm" type="button" onClick={() => setIssueLimit((limit) => limit + 100)}>
+                        더 보기 ({issueLimit.toLocaleString()} / {expandedIssues.length.toLocaleString()})
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               );

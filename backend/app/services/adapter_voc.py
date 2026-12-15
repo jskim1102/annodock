@@ -5,16 +5,15 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any
 from xml.etree import ElementTree
 
 from app.services.annotations_ir import (
     AnnotationIR,
     IRBox,
     IRImage,
+    ImageReferenceIndex,
     SourceClass,
     load_decoded_dimensions,
-    match_image_reference,
     normalize_source_classes,
     safe_image_reference,
 )
@@ -94,12 +93,8 @@ async def adapt_voc(
     *,
     voc_paths: set[str],
 ) -> VocAdapterResult:
-    documents = tuple(
-        sorted(path for path in voc_paths if any(
-            item.rel_path == path for item in items
-        ))
-    )
     item_by_path = {item.rel_path: item for item in items}
+    documents = tuple(sorted(voc_paths & item_by_path.keys()))
     roots: list[tuple[str, ElementTree.Element]] = []
     issues: list[IssueData] = []
     for path in documents:
@@ -123,7 +118,7 @@ async def adapt_voc(
         mapping.source_name: mapping.class_id
         for mapping in normalized.mappings
     }
-    image_files = [item for item in items if item.kind == "image"]
+    image_index = ImageReferenceIndex(items)
     root_by_image: dict[str, tuple[str, ElementTree.Element]] = {}
     source_by_image: dict[str, str] = {}
     matched_images: dict[str, CollectedFile] = {}
@@ -132,8 +127,8 @@ async def adapt_voc(
     for source_path, root in roots:
         reference = safe_image_reference(root.findtext("filename"))
         matched = (
-            match_image_reference(
-                reference, image_files, source_path=source_path
+            image_index.match(
+                reference, source_path=source_path
             )
             if reference is not None
             else None

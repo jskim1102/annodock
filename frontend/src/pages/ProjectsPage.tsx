@@ -1,13 +1,13 @@
 import { useWorkspace, type WorkspaceRow } from "../store/workspace";
 import { DatasetProgressCell, DatasetProgressPanel } from "../components/DatasetProgressPanel";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   ApiError,
   createProject,
   deleteDataset,
   deleteProject,
-  getDatasetImages,
+  getActiveProjectJobs,
   getProjects,
   getProjectClassImageCounts,
   imageResourceUrl,
@@ -34,31 +34,18 @@ import {
   getDatasetSelectionSummary,
   getProjectSelectionRows,
   toggleDatasetSelection,
+  withoutDeletedDataset,
 } from "../utils/datasetSelectionSummary";
 import { getProjectSummary } from "../utils/projectSummary";
 import { sortProjects, type ProjectSortOrder } from "../utils/projectSort";
 import { formatBytes } from "../utils/formatBytes";
 
-function dateLabel(value: string) {
-  return new Intl.DateTimeFormat("ko-KR", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date(value));
-}
+const projectDate = new Intl.DateTimeFormat("ko-KR", {
+  year: "numeric", month: "2-digit", day: "2-digit",
+});
 
-async function loadThumbnailEntries(datasets: ProjectDatasetRow[]) {
-  return Promise.all(datasets.map(async (dataset) => {
-    if (dataset.status !== "ready" || dataset.image_count === 0) return null;
-    try {
-      const images = await getDatasetImages(dataset.id, 0, 1);
-      return images.items[0]
-        ? [dataset.id, imageResourceUrl(images.items[0].id, "thumb")] as const
-        : null;
-    } catch {
-      return null;
-    }
-  }));
+function dateLabel(value: string) {
+  return projectDate.format(new Date(value));
 }
 
 function deleteConfirmationFrom(error: unknown): ProjectDeleteConfirmation | null {
@@ -182,7 +169,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   const [transferTarget, setTransferTarget] = useState<ProjectRow | null>(null);
   const [transferredTo, setTransferredTo] = useState<WorkspaceRow | null>(null);
   const [progressDataset, setProgressDataset] = useState<{id: number; name: string} | null>(null);
-  const [progressRevision, setProgressRevision] = useState(0);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [selectedProjectIds, setSelectedProjectIds] = useState<Set<number>>(new Set());
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
@@ -192,7 +178,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   const [dialogOpen, setDialogOpen] = useState(initialDialogOpen);
   const [createdProject, setCreatedProject] = useState<string | null>(null);
   const [projects, setProjects] = useState<ProjectRow[]>([]);
-  const [thumbs, setThumbs] = useState<Map<number, string>>(new Map());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -209,60 +194,94 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   const [renamingDatasetId, setRenamingDatasetId] = useState<number | null>(null);
   const [datasetMutationError, setDatasetMutationError] = useState<string | null>(null);
   const [deletingDatasetId, setDeletingDatasetId] = useState<number | null>(null);
-  const mounted = useRef(false);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
+  const listRequest = useRef<AbortController | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const reloadProjects = useCallback(() => {
+    listRequest.current?.abort();
+    setLoadAttempt((current) => current + 1);
   }, []);
 
+  // A snapshot requested before a successful write can undo the local change.
+  const changeProjects = useCallback((change: (rows: ProjectRow[]) => ProjectRow[]) => {
+    if (listRequest.current) reloadProjects();
+    setProjects(change);
+  }, [reloadProjects]);
+
   useEffect(() => {
-    let active = true;
     let timer: number | undefined;
+    let delay = 2000;
+    let pollDelay = 0;
+    let lastSnapshot = 0;
+    const activeJobs = new Map<number, string>();
+    const controller = new AbortController();
+    const { signal } = controller;
     const scheduleRefresh = () => {
-      if (!active) return;
-      if (timer !== undefined) window.clearTimeout(timer);
-      timer = window.setTimeout(() => void refresh(), 2000);
+      timer = window.setTimeout(() => void refresh(), delay);
     };
     const refresh = async () => {
+      if (signal.aborted) return;
+      listRequest.current = controller;
       try {
-        const response = await getProjects();
-        if (!active) return;
+        if (activeJobs.size) {
+          const states = await getActiveProjectJobs(signal);
+          if (signal.aborted) return;
+          let changed = false;
+          let finished = false;
+          for (const [id, state] of activeJobs) {
+            if (states[id] !== state) changed = true;
+            if (!states[id]) finished = true;
+          }
+          if (!changed && Date.now() - lastSnapshot < 30_000) {
+            delay = pollDelay;
+            setLoadError(null);
+            scheduleRefresh();
+            return;
+          }
+          if (finished) invalidateStorageQuotaCache();
+          activeJobs.clear();
+        }
+        const response = await getProjects(signal);
+        if (signal.aborted) return;
+        lastSnapshot = Date.now();
         setProjects(response.items);
         const liveProjectIds = new Set(response.items.map((project) => project.id));
-        setSelectedProjectIds((current) => new Set(
-          [...current].filter((projectId) => liveProjectIds.has(projectId)),
-        ));
-        setError(null);
-        const datasets = response.items.flatMap((project) => project.datasets);
-        const thumbnailEntries = await loadThumbnailEntries(datasets);
-        if (active) {
-          const liveDatasetIds = new Set(datasets.map((dataset) => dataset.id));
-          setThumbs((current) => {
-            const next = new Map(
-              [...current].filter(([datasetId]) => liveDatasetIds.has(datasetId)),
-            );
-            thumbnailEntries.forEach((entry) => {
-              if (entry !== null) next.set(entry[0], entry[1]);
-            });
-            return next;
-          });
+        const liveDatasetIds = new Set<number>();
+        pollDelay = 0;
+        const track = (row: Pick<ProjectDatasetRow, "id" | "active_job">) => {
+          liveDatasetIds.add(row.id);
+          if (!row.active_job) return;
+          activeJobs.set(row.active_job.job_id, row.active_job.state);
+          const interval = row.active_job.state === "awaiting_class_resolution" ? 30000 : 2000;
+          pollDelay = Math.min(pollDelay || interval, interval);
+        };
+        for (const project of response.items) {
+          for (const dataset of project.datasets) {
+            track(dataset);
+            dataset.source_datasets.forEach(track);
+          }
         }
-        if (datasets.some((dataset) => dataset.active_job !== null)) {
-          scheduleRefresh();
-        }
+        setSelectedProjectIds((current) => new Set([...current].filter((id) => liveProjectIds.has(id))));
+        setExpanded((current) => new Set([...current].filter((id) => liveProjectIds.has(id))));
+        setSelected((current) => new Set([...current].filter((datasetId) => liveDatasetIds.has(datasetId))));
+        setLoadError(null);
+        delay = pollDelay || 2000;
+        if (pollDelay) scheduleRefresh();
       } catch (reason: unknown) {
-        if (active) {
-          setError(reason instanceof Error ? reason.message : "프로젝트 목록을 불러오지 못했습니다.");
-          scheduleRefresh();
-        }
+        if (signal.aborted) return;
+        setLoadError(reason instanceof Error ? reason.message : "프로젝트 목록을 불러오지 못했습니다.");
+        if (reason instanceof ApiError && reason.status >= 400 && reason.status < 500
+          && reason.status !== 408 && reason.status !== 429) return;
+        scheduleRefresh();
+        delay = Math.min(delay * 2, 30000);
       } finally {
-        if (active) setLoading(false);
+        if (listRequest.current === controller) listRequest.current = null;
+        if (!signal.aborted) setLoading(false);
       }
     };
     void refresh();
     return () => {
-      active = false;
+      controller.abort();
+      if (listRequest.current === controller) listRequest.current = null;
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [loadAttempt]);
@@ -274,9 +293,9 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   }, [createdProject]);
 
   const retryProjectLoad = () => {
-    setError(null);
-    setLoading(true);
-    setLoadAttempt((current) => current + 1);
+    setLoadError(null);
+    setLoading(projects.length === 0);
+    reloadProjects();
   };
 
   const visibleProjects = useMemo(() => {
@@ -291,10 +310,12 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     return sortProjects(filtered, sortOrder);
   }, [filterOn, projects, search, sortOrder]);
 
-  const allDatasets = projects.flatMap((project) => project.datasets);
-  const totalImages = projects.reduce((sum, project) => sum + project.image_count, 0);
-  const totalAnnotations = projects.reduce((sum, project) => sum + project.annotation_count, 0);
-  const summary = getProjectSummary(projects);
+  const { datasetCount, totalImages, totalAnnotations, summary } = useMemo(() => ({
+    datasetCount: projects.reduce((sum, project) => sum + project.datasets.length, 0),
+    totalImages: projects.reduce((sum, project) => sum + project.image_count, 0),
+    totalAnnotations: projects.reduce((sum, project) => sum + project.annotation_count, 0),
+    summary: getProjectSummary(projects),
+  }), [projects]);
 
   const updateSelected = (id: number, mutuallyExclusiveIds: readonly number[] = []) => {
     setSelected((current) => toggleDatasetSelection(current, id, mutuallyExclusiveIds));
@@ -331,9 +352,9 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     try {
       const merged = await mergeProjects(input);
       const sourceIds = new Set(targets.map((project) => project.id));
-      setProjects((current) => [
+      changeProjects((current) => [
         merged,
-        ...current.filter((project) => !sourceIds.has(project.id)),
+        ...current.filter((project) => project.id !== merged.id && !sourceIds.has(project.id)),
       ]);
       setSelectedProjectIds(new Set());
       setSelected(new Set());
@@ -353,7 +374,7 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     const datasetIds = new Set(
       getProjectSelectionRows(project.datasets).map((dataset) => dataset.id),
     );
-    setProjects((current) => current.filter((candidate) => candidate.id !== project.id));
+    changeProjects((current) => current.filter((candidate) => candidate.id !== project.id));
     setSelectedProjectIds((current) => {
       const next = new Set(current);
       next.delete(project.id);
@@ -367,9 +388,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     setSelected((current) => new Set(
       [...current].filter((datasetId) => !datasetIds.has(datasetId)),
     ));
-    setThumbs((current) => new Map(
-      [...current].filter(([datasetId]) => !datasetIds.has(datasetId)),
-    ));
   };
 
   const submitRename = async (project: ProjectRow, name: string) => {
@@ -378,8 +396,8 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     setProjectMutationError(null);
     try {
       const renamed = await renameProject(project.id, name);
-      setProjects((current) => current.map((candidate) => (
-        candidate.id === renamed.id ? { ...candidate, name: renamed.name } : candidate
+      changeProjects((current) => current.map((candidate) => (
+        candidate.id === renamed.id ? { ...candidate, name: renamed.name, updated_at: renamed.updated_at } : candidate
       )));
       setRenameTarget(null);
     } catch (reason: unknown) {
@@ -431,49 +449,10 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
         next.delete(dataset.id);
         return next;
       });
-      setThumbs((current) => {
-        const next = new Map(current);
-        next.delete(dataset.id);
-        return next;
-      });
       setDeleteDatasetTarget(null);
 
-      try {
-        const response = await getProjects();
-        const datasets = response.items.flatMap((project) => project.datasets);
-        const liveDatasetIds = new Set(
-          response.items.flatMap((project) => (
-            getProjectSelectionRows(project.datasets).map((candidate) => candidate.id)
-          )),
-        );
-        setProjects(response.items);
-        setSelected((current) => new Set(
-          [...current].filter((datasetId) => liveDatasetIds.has(datasetId)),
-        ));
-
-        const thumbnailEntries = await loadThumbnailEntries(datasets);
-        setThumbs((current) => {
-          const next = new Map(
-            [...current].filter(([datasetId]) => liveDatasetIds.has(datasetId)),
-          );
-          thumbnailEntries.forEach((entry) => {
-            if (entry) next.set(entry[0], entry[1]);
-          });
-          return next;
-        });
-      } catch {
-        setProjects((current) => current.map((project) => {
-          if (project.id !== dataset.project_id) return project;
-          return {
-            ...project,
-            datasets: project.datasets.filter((candidate) => candidate.id !== dataset.id),
-            dataset_count: Math.max(0, project.dataset_count - 1),
-            image_count: Math.max(0, project.image_count - dataset.image_count),
-            annotation_count: Math.max(0, project.annotation_count - dataset.annotation_count),
-          };
-        }));
-        setError("데이터셋은 삭제되었지만 프로젝트 목록을 새로고침하지 못했습니다.");
-      }
+      setProjects(current => withoutDeletedDataset(current, dataset.id));
+      reloadProjects();
     } catch (reason: unknown) {
       setDatasetMutationError(
         reason instanceof Error ? reason.message : "데이터셋을 삭제하지 못했습니다.",
@@ -483,31 +462,32 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     }
   };
 
+  const updateDatasetRow = useCallback((
+    datasetId: number,
+    fields: Partial<Pick<ProjectDatasetRow, "name" | "progress">>,
+  ) => {
+    changeProjects((current) => current.map((project) => ({
+      ...project,
+      datasets: project.datasets.map((row) => {
+        if (row.id === datasetId) return { ...row, ...fields };
+        if (!row.source_datasets.some((source) => source.id === datasetId)) return row;
+        return {
+          ...row,
+          source_datasets: row.source_datasets.map((source) =>
+            source.id === datasetId ? { ...source, ...fields } : source),
+        };
+      }),
+    })));
+  }, [changeProjects]);
+
   const requestDatasetRename = async (dataset: ProjectDatasetRow, name: string) => {
     if (renamingDatasetId !== null) return;
     setRenamingDatasetId(dataset.id);
     setDatasetMutationError(null);
     try {
-      await renameDataset(dataset.id, name);
+      const renamed = await renameDataset(dataset.id, name);
+      updateDatasetRow(renamed.id, { name: renamed.name });
       setRenameDatasetTarget(null);
-      try {
-        const response = await getProjects();
-        setProjects(response.items);
-      } catch {
-        setProjects((current) => current.map((project) => ({
-          ...project,
-          datasets: project.datasets.map((candidate) => (
-            candidate.id === dataset.id
-              ? { ...candidate, name }
-              : {
-                ...candidate,
-                source_datasets: candidate.source_datasets.map((source) => (
-                  source.id === dataset.id ? { ...source, name } : source
-                )),
-              }
-          )),
-        })));
-      }
     } catch (reason: unknown) {
       setDatasetMutationError(
         reason instanceof Error ? reason.message : "데이터셋 이름을 변경하지 못했습니다.",
@@ -533,7 +513,7 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
           <div className="page-heading-row">
             <div>
               <h1>프로젝트</h1>
-              <p>데이터셋 {allDatasets.length.toLocaleString()} · 이미지 {totalImages.toLocaleString()} · 라벨 {totalAnnotations.toLocaleString()}</p>
+              <p>데이터셋 {datasetCount.toLocaleString()} · 이미지 {totalImages.toLocaleString()} · 라벨 {totalAnnotations.toLocaleString()}</p>
             </div>
             {canManage ? <button className="btn btn-primary" type="button" onClick={() => setDialogOpen(true)}>
               <Icon name="plus" size={15} /> 새 프로젝트
@@ -544,7 +524,11 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
           {transferredTo ? <div className="created-toast" role="status">
             {transferredTo.name}으로 옮겼어요 · <a onClick={followAppLink} href={appHref(`/projects?ws=${transferredTo.id}`)}>{transferredTo.name}에서 보기 →</a>
           </div> : null}
-          {error && projects.length > 0 ? <div className="created-toast" role="alert">{error}</div> : null}
+          {error ? <div className="created-toast" role="alert">{error}</div> : null}
+          {loadError && projects.length > 0 ? <div className="created-toast" role="alert">
+            목록을 새로고침하지 못했습니다. {loadError}
+            <button className="btn btn-ghost btn-sm" type="button" onClick={retryProjectLoad}>다시 시도</button>
+          </div> : null}
 
           <section className="project-stats" aria-label="프로젝트 요약">
             <div className="card stat-card"><Icon name="folder" /><span>전체</span><strong className="mono">{summary.total}</strong></div>
@@ -557,11 +541,11 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
             <section className="card project-loading-state" role="status">
               프로젝트를 불러오는 중…
             </section>
-          ) : error && projects.length === 0 ? (
+          ) : loadError && projects.length === 0 ? (
             <section className="card project-load-error-state" role="alert">
               <Icon name="warning" size={24} />
               <strong>프로젝트 목록을 불러오지 못했습니다.</strong>
-              <span>{error}</span>
+              <span>{loadError}</span>
               <button className="btn btn-secondary" type="button" onClick={retryProjectLoad}>
                 다시 시도
               </button>
@@ -592,14 +576,13 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
               <div className="project-card-list">
                 {visibleProjects.map((project) => {
                   const isExpanded = expanded.has(project.id);
-                  const selectedRows = getProjectSelectionRows(project.datasets)
-                    .filter((dataset) => selected.has(dataset.id) && dataset.status === "ready");
+                  const selectedRows = isExpanded && selected.size
+                    ? getProjectSelectionRows(project.datasets).filter((dataset) => selected.has(dataset.id) && dataset.status === "ready")
+                    : [];
                   return (
                     <ProjectRows
                       canManage={canManage}
                       canUpload={canUpload}
-                      workspaceId={active?.id ?? 0}
-                      progressRevision={progressRevision}
                       onProgress={setProgressDataset}
                       key={project.id}
                       project={project}
@@ -607,7 +590,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
                       projectSelected={selectedProjectIds.has(project.id)}
                       selected={selected}
                       selectedRows={selectedRows}
-                      thumbs={thumbs}
                       busy={mutatingProjectId === project.id}
                       onToggle={() => toggleProject(project.id)}
                       onSelectProject={() => updateSelectedProjects(project.id)}
@@ -657,23 +639,19 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
 
       {active && progressDataset ? <DatasetProgressPanel key={`${active.id}:${progressDataset.id}`} dataset={progressDataset}
         workspaceId={active.id} canManage={canManage} onClose={() => setProgressDataset(null)}
-        onChanged={() => setProgressRevision((value) => value + 1)} /> : null}
+        onChanged={updateDatasetRow} /> : null}
       {canTransfer && transferTarget ? <ProjectTransferDialog project={transferTarget}
-        onClose={() => setTransferTarget(null)} onTransferred={(result, target) => {
-          setProjects((current) => current.filter((project) => project.id !== result.project_id));
-          setSelectedProjectIds((current) => new Set([...current].filter((id) => id !== result.project_id)));
-          const movedDatasetIds = new Set(transferTarget.datasets.flatMap((dataset) => [dataset.id, ...dataset.source_datasets.map((row) => row.id)]));
-          setSelected((current) => new Set([...current].filter((id) => !movedDatasetIds.has(id))));
+        onClose={() => setTransferTarget(null)} onTransferred={(_result, target) => {
+          removeProjectFromView(transferTarget);
           setTransferTarget(null);
           setTransferredTo(target);
         }} /> : null}
-      {canManage && dialogOpen ? <NewProjectDialog projects={projects} onClose={() => setDialogOpen(false)} onCreate={(projectInput) => {
-        void createProject(projectInput).then((project) => {
-          setProjects((current) => [project, ...current]);
-          setExpanded(new Set([project.id]));
-          setCreatedProject(project.name);
-          setDialogOpen(false);
-        }).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "생성하지 못했습니다."));
+      {canManage && dialogOpen ? <NewProjectDialog projects={projects} onClose={() => setDialogOpen(false)} onCreate={async (projectInput) => {
+        const project = await createProject(projectInput);
+        changeProjects(current => [project, ...current.filter(row => row.id !== project.id)]);
+        setExpanded(new Set([project.id]));
+        setCreatedProject(project.name);
+        setDialogOpen(false);
       }} /> : null}
       {canManage && projectMergeTarget ? (
         <MergeProjectsDialog
@@ -694,14 +672,7 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
           onClose={() => setClassEditTarget(null)}
           onSaved={() => {
             setClassEditTarget(null);
-            void (async () => {
-              try {
-                const response = await getProjects();
-                setProjects(response.items);
-              } catch {
-                setError("클래스는 저장되었지만 프로젝트 목록을 새로고침하지 못했습니다.");
-              }
-            })();
+            reloadProjects();
           }}
         />
       ) : null}
@@ -758,15 +729,12 @@ interface ProjectRowsProps {
   transferDisabledReason?: string;
   canManage: boolean;
   canUpload: boolean;
-  workspaceId: number;
-  progressRevision: number;
   onProgress: (dataset: {id: number; name: string}) => void;
   project: ProjectRow;
   expanded: boolean;
   projectSelected: boolean;
   selected: Set<number>;
   selectedRows: ProjectDatasetRow[];
-  thumbs: Map<number, string>;
   busy: boolean;
   onToggle: () => void;
   onSelectProject: () => void;
@@ -780,6 +748,9 @@ interface ProjectRowsProps {
   onRenameDataset: (dataset: ProjectDatasetRow) => void;
 }
 
+// Both the class-count API and training accept up to 200 datasets.
+const MAX_SELECTED_DATASETS = 200;
+
 interface ClassImageCountResult {
   datasetKey: string;
   items: ProjectClassImageCount[];
@@ -788,13 +759,12 @@ interface ClassImageCountResult {
 
 function ProjectRows({
   onTransfer, transferDisabledReason,
-  canManage, canUpload, workspaceId, progressRevision, onProgress,
+  canManage, canUpload, onProgress,
   project,
   expanded: isExpanded,
   projectSelected,
   selected,
   selectedRows,
-  thumbs,
   busy,
   onToggle,
   onSelectProject,
@@ -809,59 +779,52 @@ function ProjectRows({
 }: ProjectRowsProps) {
   const [expandedMergedDatasets, setExpandedMergedDatasets] = useState<Set<number>>(new Set());
   const selectionSummary = getDatasetSelectionSummary(selectedRows, project.class_count);
-  const selectedDatasetKey = selectedRows.map((dataset) => dataset.id).join(",");
+  const tooManySelected = selectedRows.length > MAX_SELECTED_DATASETS;
+  const selectedDatasetKey = tooManySelected ? "" : selectedRows.map((dataset) => dataset.id).join(",");
+  const countKey = `${project.updated_at}:${selectedDatasetKey}`;
   const [classImageCountResult, setClassImageCountResult] = useState<ClassImageCountResult>({
     datasetKey: "",
     items: [],
     error: null,
   });
-  const classImageCountsReady = classImageCountResult.datasetKey === selectedDatasetKey;
+  const classImageCountsReady = classImageCountResult.datasetKey === countKey;
   const classImageCounts = classImageCountsReady ? classImageCountResult.items : [];
-  const classImageCountsError = classImageCountsReady ? classImageCountResult.error : null;
-  const classImageCountsStatus = !classImageCountsReady
-    ? "클래스 이미지 집계 중"
-    : classImageCountsError
-      ? classImageCountsError
+  const classImageCountsError = tooManySelected
+    ? `클래스 집계와 AI 학습은 데이터셋을 최대 ${MAX_SELECTED_DATASETS}개까지 선택할 수 있습니다.`
+    : classImageCountsReady ? classImageCountResult.error : null;
+  const classImageCountsStatus = classImageCountsError
+    ? classImageCountsError
+    : !classImageCountsReady
+      ? "클래스 이미지 집계 중"
       : classImageCounts.length > 0
         ? `클래스 이미지: ${classImageCounts.map((item) => `${item.name} ${item.image_count}장`).join(", ")}`
         : "등록된 클래스가 없습니다.";
 
   useEffect(() => {
-    let active = true;
-    if (!isExpanded || selectedDatasetKey.length === 0) {
-      setClassImageCountResult({ datasetKey: "", items: [], error: null });
-      return () => {
-        active = false;
-      };
-    }
-
-    const datasetIds = selectedDatasetKey.split(",").map(Number);
-    void getProjectClassImageCounts(project.id, datasetIds)
-      .then((response) => {
-        if (active) {
+    if (!isExpanded || !selectedDatasetKey) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      const datasetIds = selectedDatasetKey.split(",").map(Number);
+      try {
+        const response = await getProjectClassImageCounts(project.id, datasetIds, controller.signal);
+        if (!controller.signal.aborted) {
+          setClassImageCountResult({ datasetKey: countKey, items: response.items, error: null });
+        }
+      } catch {
+        if (!controller.signal.aborted) {
           setClassImageCountResult({
-            datasetKey: selectedDatasetKey,
-            items: response.items,
-            error: null,
+            datasetKey: countKey, items: [], error: "클래스 이미지 수를 불러오지 못했습니다.",
           });
         }
-      })
-      .catch(() => {
-        if (active) {
-          setClassImageCountResult({
-            datasetKey: selectedDatasetKey,
-            items: [],
-            error: "클래스 이미지 수를 불러오지 못했습니다.",
-          });
-        }
-      });
-
+      }
+    }, 180);
     return () => {
-      active = false;
+      window.clearTimeout(timer);
+      controller.abort();
     };
-  }, [isExpanded, project.id, selectedDatasetKey]);
+  }, [isExpanded, project.id, countKey, selectedDatasetKey]);
 
-  const readyDatasetIds = project.datasets
+  const readyDatasetIds = (isExpanded ? project.datasets : [])
     .filter((dataset) => (
       dataset.status === "ready"
       && !dataset.source_datasets.some((source) => selected.has(source.id))
@@ -918,7 +881,7 @@ function ProjectRows({
         </div>
         {isExpanded ? (
           <span className="dataset-actions">
-            {canManage ? selectedRows.length === 0 ? (
+            {canManage ? selectedRows.length === 0 || tooManySelected ? (
               <button className="btn btn-primary btn-sm" type="button" disabled><Icon name="cpu" size={13} />AI 학습</button>
             ) : (
               <a className="btn btn-primary btn-sm" onClick={followAppLink} href={appHref(`/datasets/${selectedRows[0].id}/train${selectedRows.length > 1 ? `?with=${selectedRows.slice(1).map((row) => row.id).join(",")}` : ""}`)}><Icon name="cpu" size={13} />AI 학습</a>
@@ -1069,7 +1032,13 @@ function ProjectRows({
                                 <Icon name={mergeSourcesExpanded ? "chevron-down" : "chevron-right"} size={16} />
                               </button>
                             ) : <span className="merged-dataset-toggle-spacer" aria-hidden="true">−</span>}
-                            {ready ? <a className="dataset-thumb" onClick={followAppLink} href={appHref(`/datasets/${dataset.id}/viewer`)}>{thumbs.get(dataset.id) ? <AuthenticatedImage resourcePath={thumbs.get(dataset.id)} alt="" /> : null}</a> : <span className="dataset-thumb" />}
+                            {ready ? (
+                              <a className="dataset-thumb" onClick={followAppLink} href={appHref(`/datasets/${dataset.id}/viewer`)}>
+                                {dataset.thumbnail_image_id != null ? (
+                                  <AuthenticatedImage resourcePath={imageResourceUrl(dataset.thumbnail_image_id, "thumb")} loading="lazy" alt="" />
+                                ) : null}
+                              </a>
+                            ) : <span className="dataset-thumb" />}
                             {ready ? <a className="dataset-name" onClick={followAppLink} href={appHref(`/datasets/${dataset.id}/viewer`)}><strong>{dataset.name}{dataset.is_merged ? <span className="merged-dataset-badge">{dataset.merge_purpose === "train" ? "학습용" : "병합"}</span> : null}</strong><span>이미지 {dataset.image_count.toLocaleString()} · 라벨 {dataset.annotation_count.toLocaleString()}</span></a> : <span className="dataset-name"><strong>{dataset.name}{dataset.is_merged ? <span className="merged-dataset-badge">{dataset.merge_purpose === "train" ? "학습용" : "병합"}</span> : null}</strong><span>이미지 {dataset.image_count.toLocaleString()} · 라벨 {dataset.annotation_count.toLocaleString()}</span></span>}
                           </div>
                         </td>
@@ -1079,7 +1048,7 @@ function ProjectRows({
                             <span><small>실제 점유</small><strong className="mono">{formatBytes(dataset.physical_storage_bytes)}</strong></span>
                           </span>
                         </td>
-                        <td><DatasetProgressCell dataset={dataset} workspaceId={workspaceId} revision={progressRevision} onOpen={() => onProgress(dataset)} /></td>
+                        <td><DatasetProgressCell dataset={dataset} onOpen={() => onProgress(dataset)} /></td>
                         <td className="dataset-menu-cell">
                           {canManage ? <DatasetRowMenu
                             datasetId={dataset.id}
@@ -1149,7 +1118,7 @@ function ProjectRows({
                                       </span>
                                     </td>
                                     <td>
-                                      <DatasetProgressCell dataset={source} workspaceId={workspaceId} revision={progressRevision} onOpen={() => onProgress(source)} />
+                                      <DatasetProgressCell dataset={source} onOpen={() => onProgress(source)} />
                                     </td>
                                     <td className="dataset-menu-cell">
                                       {canManage ? <DatasetRowMenu
@@ -2013,7 +1982,7 @@ function DeleteDatasetDialog({
           <Icon name="warning" size={18} />
           <div>
             <strong>이 작업은 되돌릴 수 없습니다.</strong>
-            <p>원본 이미지·라벨 파일이 삭제됩니다.</p>
+            <p>선택한 데이터셋의 이미지와 라벨이 삭제됩니다.</p>
           </div>
         </div>
         <p className="project-delete-copy">
@@ -2021,7 +1990,7 @@ function DeleteDatasetDialog({
         </p>
         {dataset.is_merged && dataset.source_datasets.length > 0 ? (
           <p className="project-delete-copy">
-            병합에 포함된 원본 데이터셋 {dataset.source_datasets.length}개도 함께 삭제됩니다.
+            병합에 사용한 원본 데이터셋 {dataset.source_datasets.length}개는 유지됩니다.
           </p>
         ) : null}
         <p className="project-delete-copy">

@@ -14,7 +14,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.deps import CurrentUser, require_workspace_role
 from app.models import AdminUser, Dataset, Image, Project, Workspace, WorkspaceMember
-from app.services.admin import AuthDirectoryUser
 from app.services.workspaces import change_workspace_member_role
 from tests.factories import image_with_media
 
@@ -290,6 +289,10 @@ async def test_complete_records_actor_clears_assignment_and_allows_empty_labels(
     response = await client.post(f"/api/images/{image_id}/complete", headers=_headers(auth_headers, graph, actor))
     body = _image_response(response, image_id, "labeled", None, 8)
     assert body["labeled_by"] == USERS[actor] and body["labeled_at"] is not None
+    labels = await client.get(f"/api/images/{image_id}/annotations", headers=_headers(auth_headers, graph, actor))
+    assert labels.status_code == 200, labels.text
+    for field in ("version", "label_status", "assignee_id", "labeled_by", "labeled_at", "is_modified"):
+        assert labels.json()[field] == body[field]
     state = (await _states(app, [image_id]))[image_id]
     assert state["assigned_at"] is None and state["labeled_by"] == USERS[actor]
     assert state["labeled_at"] is not None
@@ -362,6 +365,27 @@ async def test_distribute_is_deterministic_round_robin_and_preserves_existing_wo
         assert state["assigned_at"] is not None
     for image_id in graph["image_ids"][5:]:
         assert after[image_id] == before[image_id]
+
+
+async def test_bulk_distribution_keeps_unique_user_order_and_zero_counts(client, app, auth_headers):
+    graph = await _seed(app, [{"stem": "first"}, {"stem": "second"}, {"stem": "third"}])
+    url = f"/api/datasets/{graph['dataset_id']}/assignments/distribute"
+    headers = _headers(auth_headers, graph, "owner")
+    users = [OTHER_EDITOR, OTHER_EDITOR, USERS["editor"], USERS["admin"]]
+    async with app.state.session_factory() as locker:
+        await locker.scalar(select(Image.id).where(Image.id == graph["image_ids"][0]).with_for_update())
+        response = await asyncio.wait_for(client.post(
+            url, headers=headers, json={"user_ids": users},
+        ), timeout=5)
+        assert response.json() == {"assigned": {
+            str(OTHER_EDITOR): 1, str(USERS["editor"]): 1, str(USERS["admin"]): 0,
+        }}
+        repeated = await client.post(url, headers=headers, json={"user_ids": users})
+        assert repeated.json() == {"assigned": {str(user_id): 0 for user_id in users}}
+    states = await _states(app, graph["image_ids"])
+    assert [states[key]["assignee_id"] for key in graph["image_ids"]] == [
+        None, OTHER_EDITOR, USERS["editor"],
+    ]
 
 
 async def test_distribution_skips_locked_candidates_without_overwriting_or_waiting(client, app, auth_headers):
@@ -689,9 +713,9 @@ async def test_account_deletion_returns_all_team_assignments_before_auth_and_pre
         await session.commit()
     calls = []
 
-    async def directory(_url):
-        return [AuthDirectoryUser(id=USERS["editor"], email="assignment@test.local", username="assignment",
-                                  created_at=NOW, login_methods=("이메일",))]
+    async def identities(_url, ids):
+        assert ids == [USERS["editor"]]
+        return {USERS["editor"]: ("assignment@test.local", "assignment")}
 
     async def delete_auth(_url, user_id):
         calls.append(user_id)
@@ -706,7 +730,7 @@ async def test_account_deletion_returns_all_team_assignments_before_auth_and_pre
         if auth_fails_once and len(calls) == 1:
             raise RuntimeError("fixture auth outage after assignment release")
 
-    monkeypatch.setattr("app.routers.admin.load_auth_directory", directory)
+    monkeypatch.setattr("app.routers.admin.load_member_identities", identities)
     monkeypatch.setattr("app.routers.admin.delete_auth_account", delete_auth)
     try:
         response = await client.delete(f"/api/admin/users/{USERS['editor']}?confirm=true", headers=auth_headers(1))

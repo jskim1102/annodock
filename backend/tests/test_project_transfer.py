@@ -843,3 +843,36 @@ async def test_transfer_reclaims_only_assignments_outside_target_membership_and_
     assert usage == {graph["source"]: 400, graph["target"]: 837}
     assert sum(usage.values()) == sum(row["bytes_used"] for row in before["workspace_storage"])
     _files_unchanged(app, graph)
+
+
+async def test_transfer_measures_legacy_artifacts_and_skips_already_removed_ones(
+    client, app, auth_headers, transfer_graph,
+):
+    graph = await transfer_graph()
+    async with app.state.session_factory() as session:
+        legacy, removed = [await session.get(TrainingRun, run_id) for run_id in graph["runs"]]
+        legacy.artifact_bytes = None
+        artifacts = app.state.settings.storage_dir / legacy.out_dir / "artifacts"
+        artifacts.mkdir(parents=True)
+        (artifacts / "best.pt").write_bytes(b"x" * 29)
+        removed.artifacts_deleted_at = datetime.now(timezone.utc)
+        source = await session.get(WorkspaceStorage, graph["source"])
+        source.bytes_used -= 31
+        await session.commit()
+    response = await _post(client, auth_headers, graph)
+    assert response.status_code == 200, response.text
+    assert response.json()["moved_bytes"] == 106
+    async with app.state.session_factory() as session:
+        assert (await session.get(WorkspaceStorage, graph["source"])).bytes_used == 400
+        assert (await session.get(WorkspaceStorage, graph["target"])).bytes_used == 806
+
+
+async def test_transfer_rejects_an_undercounted_source_without_creating_usage(
+    client, app, auth_headers, transfer_graph,
+):
+    graph = await transfer_graph()
+    async with app.state.session_factory() as session:
+        source = await session.get(WorkspaceStorage, graph["source"])
+        source.bytes_used = graph["moved_bytes"] - 1
+        await session.commit()
+    await _reject(client, app, auth_headers, graph, 409, "transfer_storage_mismatch")

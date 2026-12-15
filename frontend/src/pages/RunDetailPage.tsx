@@ -5,14 +5,14 @@ import { ApiError, invalidateStorageQuotaCache } from "../api/client";
 import {
   cancelRun,
   deleteRunArtifacts,
-  getRun,
+  getRunStatus,
   getRunInferenceImages,
   getRunLog,
   getRunMetrics,
   inferRunImage,
   runInferenceThumbUrl,
   type InferenceImagePage,
-  type RunDetail,
+  type RunStatus,
   type RunMetric,
   type RunState,
 } from "../api/training";
@@ -21,6 +21,8 @@ import { AuthenticatedImage } from "../components/AuthenticatedImage";
 import { Icon } from "../components/Icon";
 import { SelectMenu } from "../components/SelectMenu";
 import { appHref, followAppLink } from "../navigation";
+import { createInferenceQueue } from "../utils/inferenceQueue";
+import { useNearViewport } from "../utils/useNearViewport";
 import { downloadArtifact } from "../utils/download";
 import {
   formatMetricValue,
@@ -87,7 +89,7 @@ function formatDuration(milliseconds: number) {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
-function timingText(run: RunDetail | null) {
+function timingText(run: RunStatus | null) {
   if (!run?.started_at) return run?.state === "queued" ? "시작 대기 중" : "소요 —";
   const end = run.finished_at ? new Date(run.finished_at).getTime() : Date.now();
   const elapsed = Math.max(0, end - new Date(run.started_at).getTime());
@@ -107,13 +109,15 @@ function lossAxisMax(maxValue: number) {
 }
 
 function chartModel(metrics: RunMetric[], series: MetricSeries[], type: "loss" | "map", totalEpochs: number) {
-  const values = metrics.flatMap((metric) => series.flatMap(({ key }) => {
-    const value = metric[key];
-    return value !== null && Number.isFinite(value) ? [value] : [];
-  }));
+  let maxValue = 0;
+  for (const metric of metrics) {
+    for (const { key } of series) {
+      const value = metric[key];
+      if (value !== null && Number.isFinite(value)) maxValue = Math.max(maxValue, value);
+    }
+  }
   const lastEpoch = metrics.at(-1)?.epoch ?? 0;
   const xMax = Math.max(1, totalEpochs, lastEpoch);
-  const maxValue = values.length > 0 ? Math.max(...values) : 0;
   const yMax = type === "map" ? Math.max(1, maxValue) : lossAxisMax(maxValue);
   const chartWidth = CHART_PLOT_RIGHT - CHART_PLOT_LEFT;
   const chartHeight = CHART_BOTTOM - CHART_TOP;
@@ -250,10 +254,12 @@ function parseLog(log: string): ParsedLogLine[] {
 export function RunDetailPage({ runId }: { runId: number }) {
   const { active } = useWorkspace();
   const canManage = active?.role === "admin" || active?.role === "owner";
-  const [run, setRun] = useState<RunDetail | null>(null);
+  const [run, setRun] = useState<RunStatus | null>(null);
   const [metrics, setMetrics] = useState<RunMetric[]>([]);
   const [log, setLog] = useState("");
   const [loadError, setLoadError] = useState<string | 404 | null>(null);
+  const [metricError, setMetricError] = useState<string | null>(null);
+  const [logError, setLogError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -263,6 +269,9 @@ export function RunDetailPage({ runId }: { runId: number }) {
   const [downloading, setDownloading] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const consoleRef = useRef<HTMLDivElement>(null);
+  const statusRequest = useRef<AbortController | null>(null);
+  const lastMetric = useRef<number | undefined>(undefined);
+  const requestMetrics = useRef<((epoch: number) => void) | null>(null);
   const observedRunStateRef = useRef<RunState | null>(null);
 
   const [inferencePage, setInferencePage] = useState<InferenceImagePage | null>(null);
@@ -272,7 +281,10 @@ export function RunDetailPage({ runId }: { runId: number }) {
   const [selectedImage, setSelectedImage] = useState(0);
   const [inferenceLoading, setInferenceLoading] = useState(false);
   const [inferenceError, setInferenceError] = useState<string | null>(null);
-  const [inferenceImageUrl, setInferenceImageUrl] = useState<string | null>(null);
+  const [prediction, setPrediction] = useState<{ id: number; url: string } | null>(null);
+  const [pageAttempt, setPageAttempt] = useState(0);
+  const [predictionAttempt, setPredictionAttempt] = useState(0);
+  const queueRef = useRef<ReturnType<typeof createInferenceQueue> | null>(null);
   const [predictionLoading, setPredictionLoading] = useState(false);
   const [inferenceZoom, setInferenceZoom] = useState(100);
   const pendingInferenceSelectionRef = useRef<"first" | "last">("first");
@@ -285,65 +297,123 @@ export function RunDetailPage({ runId }: { runId: number }) {
     setActionError(null);
     setNotice(null);
     observedRunStateRef.current = null;
+    lastMetric.current = undefined;
+    setMetricError(null);
+    setLogError(null);
   }, [runId]);
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
+    statusRequest.current = controller;
+    const { signal } = controller;
     let timer: number | undefined;
-    let lastKnownActive = false;
-
+    let delay = 2500;
     const refresh = async () => {
-      const [runResult, metricsResult, logResult] = await Promise.allSettled([
-        getRun(runId),
-        getRunMetrics(runId),
-        getRunLog(runId),
-      ]);
-      if (!active) return;
-
-      const errors: string[] = [];
-      if (runResult.status === "fulfilled") {
-        const previousState = observedRunStateRef.current;
-        const nextState = runResult.value.state;
-        if (
-          previousState !== null
-          && ACTIVE_STATES.has(previousState)
-          && !ACTIVE_STATES.has(nextState)
-        ) {
+      if (signal.aborted) return;
+      try {
+        const next = await getRunStatus(runId, signal);
+        if (signal.aborted) return;
+        const previous = observedRunStateRef.current;
+        if (previous && ACTIVE_STATES.has(previous) && !ACTIVE_STATES.has(next.state)) {
           invalidateStorageQuotaCache();
         }
-        observedRunStateRef.current = nextState;
-        setRun(runResult.value);
-        lastKnownActive = ACTIVE_STATES.has(nextState);
-      } else if (runResult.reason instanceof ApiError && runResult.reason.status === 404) {
-        setRun(null);
-        setLoadError(404);
-        return;
-      } else {
-        errors.push(errorMessage(runResult.reason, "run 정보를 불러오지 못했습니다."));
+        observedRunStateRef.current = next.state;
+        setRun(next);
+        setLoadError(null);
+        delay = 2500;
+        if (!ACTIVE_STATES.has(next.state)) return;
+      } catch (reason) {
+        if (signal.aborted) return;
+        if (reason instanceof ApiError && reason.status === 404) {
+          setRun(null);
+          setLoadError(404);
+          return;
+        }
+        setLoadError(errorMessage(reason, "run 정보를 불러오지 못했습니다."));
+        if (reason instanceof ApiError && [401, 403].includes(reason.status)) return;
+        delay = Math.min(30000, delay * 2);
       }
-      if (metricsResult.status === "fulfilled") {
-        setMetrics(metricsResult.value);
-      } else {
-        errors.push(errorMessage(metricsResult.reason, "학습 metrics를 불러오지 못했습니다."));
-      }
-      if (logResult.status === "fulfilled") {
-        setLog(logResult.value);
-      } else {
-        errors.push(errorMessage(logResult.reason, "학습 로그를 불러오지 못했습니다."));
-      }
-      setLoadError(errors[0] ?? null);
-
-      if (lastKnownActive) {
-        timer = window.setTimeout(() => void refresh(), 2500);
-      }
+      timer = window.setTimeout(() => void refresh(), delay);
     };
-
     void refresh();
     return () => {
-      active = false;
+      controller.abort();
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [refreshVersion, runId]);
+
+  useEffect(() => {
+    if (run?.id !== runId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    // A long history read may span several status polls. Finish that read
+    // and coalesce intervening epochs into one incremental follow-up.
+    let pending: number | undefined;
+    let reading = false;
+    const drain = async () => {
+      reading = true;
+      while (!signal.aborted && pending !== undefined) {
+        const from = lastMetric.current !== undefined && pending >= lastMetric.current
+          ? lastMetric.current : undefined;
+        pending = undefined;
+        try {
+          const rows = await getRunMetrics(runId, signal, from);
+          if (signal.aborted) return;
+          lastMetric.current = rows.at(-1)?.epoch;
+          // The boundary epoch is inclusive so corrected values replace it.
+          setMetrics(current => from === undefined ? rows : [
+            ...current.filter(row => row.epoch < (rows[0]?.epoch ?? from)), ...rows,
+          ]);
+          setMetricError(null);
+        } catch (reason) {
+          if (!signal.aborted) setMetricError(errorMessage(reason, "학습 metrics를 불러오지 못했습니다."));
+        }
+      }
+      reading = false;
+    };
+    requestMetrics.current = epoch => {
+      pending = epoch;
+      if (!reading) void drain();
+    };
+    return () => {
+      requestMetrics.current = null;
+      controller.abort();
+    };
+  }, [runId, run?.id, refreshVersion]);
+
+  useEffect(() => {
+    if (run?.id === runId) requestMetrics.current?.(run.epoch);
+  }, [runId, run?.id, run?.epoch, run?.state, refreshVersion]);
+
+  useEffect(() => {
+    if (!run || run.id !== runId) return;
+    if (run.artifacts_deleted_at) {
+      setLog("");
+      setLogError(null);
+      return;
+    }
+    const running = ACTIVE_STATES.has(run.state);
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number | undefined;
+    const read = async () => {
+      try {
+        const next = await getRunLog(runId, signal);
+        if (signal.aborted) return;
+        setLog(next);
+        setLogError(null);
+      } catch (reason) {
+        if (signal.aborted) return;
+        setLogError(errorMessage(reason, "학습 로그를 불러오지 못했습니다."));
+      }
+      if (running) timer = window.setTimeout(() => void read(), 2500);
+    };
+    void read();
+    return () => {
+      controller.abort();
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [runId, run?.id, run?.state, run?.artifacts_deleted_at, refreshVersion]);
 
   const parsedLogs = useMemo(() => parseLog(log), [log]);
   const visibleLogs = useMemo(() => {
@@ -362,6 +432,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
     && run.state === "done"
     && run.artifacts_deleted_at === null;
 
+  const { ref: inferenceSection, ready: nearViewer } = useNearViewport<HTMLElement>(canInfer);
   useEffect(() => {
     setInferencePage(null);
     setInferenceTotal(null);
@@ -371,19 +442,27 @@ export function RunDetailPage({ runId }: { runId: number }) {
     setInferenceError(null);
     setInferenceZoom(100);
     pendingInferenceSelectionRef.current = "first";
+    if (!canInfer) return;
+    const queue = createInferenceQueue((id, signal) => inferRunImage(runId, id, signal));
+    queueRef.current = queue;
+    return () => {
+      queue.close();
+      queueRef.current = null;
+    };
   }, [canInfer, runId]);
 
   const inferenceCursor = inferenceCursors[inferencePageIndex] ?? null;
 
   useEffect(() => {
-    if (!canInfer) return;
-    let active = true;
+    if (!canInfer || !nearViewer) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     setInferenceLoading(true);
     setInferenceError(null);
     setInferencePage(null);
-    void getRunInferenceImages(runId, inferenceCursor, INFERENCE_PAGE_SIZE)
+    void getRunInferenceImages(runId, inferenceCursor, INFERENCE_PAGE_SIZE, signal)
       .then((page) => {
-        if (!active) return;
+        if (signal.aborted) return;
         setInferencePage(page);
         if (page.total !== null) setInferenceTotal(page.total);
         setSelectedImage(
@@ -394,52 +473,61 @@ export function RunDetailPage({ runId }: { runId: number }) {
         pendingInferenceSelectionRef.current = "first";
       })
       .catch((reason: unknown) => {
-        if (active) setInferenceError(errorMessage(reason, "추론 이미지 목록을 불러오지 못했습니다."));
+        if (!signal.aborted) setInferenceError(errorMessage(reason, "추론 이미지 목록을 불러오지 못했습니다."));
       })
       .finally(() => {
-        if (active) setInferenceLoading(false);
+        if (!signal.aborted) setInferenceLoading(false);
       });
-    return () => { active = false; };
-  }, [canInfer, inferenceCursor, runId]);
+    return () => controller.abort();
+  }, [canInfer, nearViewer, inferenceCursor, runId, pageAttempt]);
 
   const selectedInferenceImage = inferencePage?.items[selectedImage];
+  const imageId = selectedInferenceImage?.id;
+  const inferenceImageUrl = prediction && prediction.id === imageId ? prediction.url : null;
 
   useEffect(() => {
     setInferenceZoom(100);
-  }, [selectedInferenceImage?.id]);
-
-  useEffect(() => {
-    if (!canInfer || !selectedInferenceImage) {
-      setInferenceImageUrl(null);
+    setPrediction(null);
+    const queue = queueRef.current;
+    if (!canInfer || imageId === undefined || !queue) {
       setPredictionLoading(false);
       return;
     }
-    let active = true;
-    let objectUrl: string | null = null;
+    const selection = new AbortController();
+    let url: string | undefined;
+    let timer: number | undefined;
     setPredictionLoading(true);
-    setInferenceImageUrl(null);
     setInferenceError(null);
-    void inferRunImage(runId, selectedInferenceImage.id)
-      .then((blob) => {
-        objectUrl = URL.createObjectURL(blob);
-        if (!active) {
-          URL.revokeObjectURL(objectUrl);
-          objectUrl = null;
-          return;
-        }
-        setInferenceImageUrl(objectUrl);
-      })
-      .catch((reason: unknown) => {
-        if (active) setInferenceError(errorMessage(reason, "이미지 추론에 실패했습니다."));
-      })
-      .finally(() => {
-        if (active) setPredictionLoading(false);
-      });
-    return () => {
-      active = false;
-      if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
+    const show = (blob: Blob) => {
+      if (selection.signal.aborted) return;
+      url = URL.createObjectURL(blob);
+      setPrediction({ id: imageId, url });
+      setPredictionLoading(false);
     };
-  }, [canInfer, runId, selectedInferenceImage]);
+    const cached = queue.cached(imageId);
+    if (cached) show(cached);
+    else timer = window.setTimeout(() => {
+      void queue.request(imageId, selection.signal)
+        .then(blob => { if (blob) show(blob); })
+        .catch(reason => {
+          if (selection.signal.aborted) return;
+          setPredictionLoading(false);
+          setInferenceError(errorMessage(reason, "이미지 추론에 실패했습니다."));
+        });
+    }, 150);
+    return () => {
+      selection.abort();
+      if (timer !== undefined) window.clearTimeout(timer);
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [canInfer, runId, imageId, predictionAttempt]);
+
+  const charts = useMemo(() => (
+    <div className="chart-grid-layout">
+      <ChartCard type="loss" metrics={metrics} totalEpochs={run?.epochs ?? 0} segmentation={run?.weights.endsWith("-seg.pt")} />
+      <ChartCard type="map" metrics={metrics} totalEpochs={run?.epochs ?? 0} segmentation={run?.weights.endsWith("-seg.pt")} />
+    </div>
+  ), [metrics, run?.epochs, run?.weights]);
 
   if (loadError === 404) {
     return (
@@ -464,21 +552,21 @@ export function RunDetailPage({ runId }: { runId: number }) {
     setCanceling(true);
     setActionError(null);
     setNotice(null);
-    setRun((current) => current === null ? null : { ...current, state: "canceling" });
+    statusRequest.current?.abort();
     try {
       const result = await cancelRun(runId);
       setRun((current) => current === null ? null : { ...current, state: result.state });
       setNotice("학습을 취소했습니다.");
-      setRefreshVersion((value) => value + 1);
     } catch (reason: unknown) {
       setActionError(errorMessage(reason, "학습을 취소하지 못했습니다."));
     } finally {
       setCanceling(false);
+      setRefreshVersion(value => value + 1);
     }
   };
 
   const handleDownload = async () => {
-    if (!canDownload || downloading) return;
+    if (!canDownload || downloading || cleaning) return;
     setDownloading(true);
     setActionError(null);
     setNotice(null);
@@ -493,12 +581,13 @@ export function RunDetailPage({ runId }: { runId: number }) {
   };
 
   const handleCleanup = async () => {
-    if (!canClean || cleaning) return;
+    if (!canClean || cleaning || downloading) return;
     setCleaning(true);
     setActionError(null);
     setNotice(null);
     try {
       await deleteRunArtifacts(runId);
+      statusRequest.current?.abort();
       invalidateStorageQuotaCache();
       setRun((current) => current === null ? null : {
         ...current,
@@ -515,6 +604,8 @@ export function RunDetailPage({ runId }: { runId: number }) {
 
   const previousInferencePage = () => {
     if (inferenceLoading || inferencePageIndex === 0) return;
+    setInferencePage(null);
+    setSelectedImage(0);
     pendingInferenceSelectionRef.current = "last";
     setInferencePageIndex((value) => value - 1);
   };
@@ -522,6 +613,8 @@ export function RunDetailPage({ runId }: { runId: number }) {
   const nextInferencePage = () => {
     if (inferenceLoading || inferencePage?.next_cursor === null || inferencePage?.next_cursor === undefined) return;
     const nextCursor = inferencePage.next_cursor;
+    setInferencePage(null);
+    setSelectedImage(0);
     pendingInferenceSelectionRef.current = "first";
     setInferenceCursors((current) => [
       ...current.slice(0, inferencePageIndex + 1),
@@ -534,7 +627,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
     ? inferencePageIndex * INFERENCE_PAGE_SIZE + 1
     : 0;
   const pageEnd = inferencePage ? pageStart + inferencePage.items.length - 1 : 0;
-  const selectedPosition = pageStart + selectedImage;
+  const selectedPosition = selectedInferenceImage ? pageStart + selectedImage : 0;
   const hasPreviousInference = selectedImage > 0 || inferencePageIndex > 0;
   const hasNextInference = inferencePage !== null && (
     selectedImage < inferencePage.items.length - 1
@@ -545,7 +638,11 @@ export function RunDetailPage({ runId }: { runId: number }) {
     : 0;
 
   const navigateInferenceImage = (offset: -1 | 1) => {
-    if (!inferencePage || inferenceLoading || predictionLoading) return;
+    if (inferenceLoading) return;
+    if (!inferencePage) {
+      if (offset === -1) previousInferencePage();
+      return;
+    }
     if (offset === -1) {
       if (selectedImage > 0) {
         setSelectedImage((value) => value - 1);
@@ -572,6 +669,10 @@ export function RunDetailPage({ runId }: { runId: number }) {
       </div>
 
       {loadError ? <div className="run-notice" role="alert">{loadError}</div> : null}
+      {metricError ? <div className="run-notice" role="alert">{metricError}</div> : null}
+      {logError ? <div className="run-notice" role="alert">{logError}</div> : null}
+      {loadError || metricError || logError ? <button className="btn btn-ghost btn-sm" type="button"
+        disabled={canceling || cleaning} onClick={() => setRefreshVersion(value => value + 1)}>다시 시도</button> : null}
       {actionError ? <div className="run-notice" role="alert">{actionError}</div> : null}
       {run?.error ? <div className="run-notice" role="alert">{run.error}</div> : null}
       {notice ? <div className="run-notice" role="status">{notice}</div> : null}
@@ -584,15 +685,12 @@ export function RunDetailPage({ runId }: { runId: number }) {
         </div>
         <div className="run-detail-actions">
           {canManage ? <button className="btn btn-secondary" type="button" disabled={!canCancel || canceling} onClick={() => void handleCancel()}>{canceling ? "취소 중…" : "취소"}</button> : null}
-          <button className="btn btn-primary" type="button" disabled={!canDownload || downloading} onClick={() => void handleDownload()}><Icon name="download" size={14} />{downloading ? "다운로드 중…" : "best.pt 다운로드"}</button>
-          {canManage ? <button className="btn btn-ghost" type="button" disabled={!canClean || cleaning} onClick={() => void handleCleanup()}><Icon name="broom" size={14} />{run?.artifacts_deleted_at ? "정리됨" : cleaning ? "정리 중…" : "산출물 정리"}</button> : null}
+          <button className="btn btn-primary" type="button" disabled={!canDownload || downloading || cleaning} onClick={() => void handleDownload()}><Icon name="download" size={14} />{downloading ? "다운로드 중…" : "best.pt 다운로드"}</button>
+          {canManage ? <button className="btn btn-ghost" type="button" disabled={!canClean || cleaning || downloading} onClick={() => void handleCleanup()}><Icon name="broom" size={14} />{run?.artifacts_deleted_at ? "정리됨" : cleaning ? "정리 중…" : "산출물 정리"}</button> : null}
         </div>
       </section>
 
-      <div className="chart-grid-layout">
-        <ChartCard type="loss" metrics={metrics} totalEpochs={run?.epochs ?? 0} segmentation={run?.weights.endsWith("-seg.pt")} />
-        <ChartCard type="map" metrics={metrics} totalEpochs={run?.epochs ?? 0} segmentation={run?.weights.endsWith("-seg.pt")} />
-      </div>
+      {charts}
 
       <section className="card log-card">
         <header className="log-toolbar">
@@ -607,19 +705,25 @@ export function RunDetailPage({ runId }: { runId: number }) {
         </div>
       </section>
 
-      {canInfer ? <section className="inference-section" aria-labelledby="inference-title">
+      {canInfer ? <section ref={inferenceSection} className="inference-section" aria-labelledby="inference-title">
         <header className="inference-heading">
           <div><h2 id="inference-title">best.pt 추론</h2><p>{inferencePage?.split ?? (run?.split_mode === "3way" ? "test" : "valid")} 분할 이미지를 선택하면 실제 {run?.weights.endsWith("-seg.pt") ? "세그멘테이션" : "bbox"} 추론 결과를 표시합니다</p></div>
           <div className="inference-selection-meta"><span className="mono">{selectedPosition || 0} / {inferenceTotal ?? "—"}</span>{selectedInferenceImage ? <span>{selectedInferenceImage.filename}</span> : null}</div>
         </header>
-        {inferenceError ? <div className="run-notice" role="alert">{inferenceError}</div> : null}
+        {inferenceError ? <div className="run-notice" role="alert">{inferenceError}
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => {
+            if (selectedInferenceImage) setPredictionAttempt(value => value + 1);
+            else setPageAttempt(value => value + 1);
+          }}>다시 시도</button>
+        </div> : null}
         <article className="card inference-viewer" aria-busy={inferenceLoading || predictionLoading}>
           <div className="inference-stage" aria-busy={predictionLoading}>
-            <button className="inference-arrow left" type="button" aria-label="이전 이미지" disabled={!hasPreviousInference || inferenceLoading || predictionLoading} onClick={() => navigateInferenceImage(-1)}><Icon name="chevron-left" size={18} /></button>
+            <button className="inference-arrow left" type="button" aria-label="이전 이미지" disabled={!hasPreviousInference || inferenceLoading} onClick={() => navigateInferenceImage(-1)}><Icon name="chevron-left" size={18} /></button>
             <div className="inference-image-viewport">
-              {inferenceImageUrl && selectedInferenceImage ? <img className="inference-result-image" src={inferenceImageUrl} alt={`${selectedInferenceImage.filename} best.pt 추론 결과`} style={{ transform: `scale(${inferenceZoom / 100})` }} /> : <span>{predictionLoading || inferenceLoading ? "추론 중…" : "추론 결과를 불러오지 못했습니다."}</span>}
+              {inferenceImageUrl && selectedInferenceImage ? <img key={selectedInferenceImage.id} className="inference-result-image" src={inferenceImageUrl} alt={`${selectedInferenceImage.filename} best.pt 추론 결과`} style={{ transform: `scale(${inferenceZoom / 100})` }} /> : <span>{inferenceError ? "추론 결과를 불러오지 못했습니다."
+                : inferencePage?.items.length === 0 ? "추론할 이미지가 없습니다." : "추론 중…"}</span>}
             </div>
-            <button className="inference-arrow right" type="button" aria-label="다음 이미지" disabled={!hasNextInference || inferenceLoading || predictionLoading} onClick={() => navigateInferenceImage(1)}><Icon name="chevron-right" size={18} /></button>
+            <button className="inference-arrow right" type="button" aria-label="다음 이미지" disabled={!hasNextInference || inferenceLoading} onClick={() => navigateInferenceImage(1)}><Icon name="chevron-right" size={18} /></button>
             <div className="zoom-pill inference-zoom-pill">
               <button type="button" aria-label="축소" disabled={inferenceZoom <= 50} onClick={() => setInferenceZoom((value) => Math.max(50, value - 10))}>−</button>
               <span className="mono">{inferenceZoom}%</span>

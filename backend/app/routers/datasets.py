@@ -488,6 +488,7 @@ async def create_merged_dataset(
     response: Response,
     session: Session,
     current_workspace: AdminWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> DatasetListRow:
     try:
         result = await merge_datasets(
@@ -497,6 +498,7 @@ async def create_merged_dataset(
             dataset_ids=body.dataset_ids,
             workspace_id=current_workspace.id,
             purpose=body.purpose,
+            actor_id=current_user.id,
         )
     except DatasetMergeNotFound as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -533,6 +535,7 @@ async def add_merged_dataset_sources(
     request: Request,
     session: Session,
     current_workspace: AdminWorkspaceDep,
+    current_user: CurrentUserDep,
 ) -> DatasetListRow:
     if dataset_id in body.dataset_ids:
         raise HTTPException(
@@ -547,6 +550,7 @@ async def add_merged_dataset_sources(
             dataset_ids=body.dataset_ids,
             workspace_id=current_workspace.id,
             purpose=body.purpose,
+            actor_id=current_user.id,
         )
     except DatasetMergeNotFound as error:
         raise HTTPException(status_code=404, detail=str(error)) from error

@@ -2741,7 +2741,33 @@
 }
 
 /* Labeling editor */
+.viewer-load-notice {
+  position: absolute;
+  z-index: 5;
+  top: calc(var(--size-header) + var(--space-3));
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: 6px;
+  background: var(--color-bg);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 20%);
+}
+
+.viewer-load-notice.is-pending {
+  pointer-events: none;
+  animation: viewer-loading-delay 180ms step-end;
+}
+
+@keyframes viewer-loading-delay {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 .viewer-screen {
+  position: relative;
   display: flex;
   min-width: 1440px;
   min-height: 760px;
@@ -2873,6 +2899,11 @@
   will-change: transform;
 }
 
+.image-frame > .decoded-image {
+  display: contents;
+}
+
+.image-frame > .decoded-image > img,
 .image-frame > img {
   display: block;
   width: 100%;

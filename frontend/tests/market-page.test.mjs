@@ -64,6 +64,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
   const dependency = moduleUrl(`
     const h = globalThis[${JSON.stringify(key)}];
     export const { useState, useRef, useEffect } = h;
+    export const useMemo = factory => factory();
     export const subscribeAdminAccess = () => () => {}, useSyncExternalStore = (_, read) => read();
     export const getStoreCatalog = async () => {
       if (h.storeRows instanceof Error) throw h.storeRows;
@@ -318,4 +319,43 @@ test("catalog loading, failure, empty data and actual server totals", async t =>
       else { assert.equal(h.cards().length,2); assert.match(h.summary(),/2개/); }
     });
   }
+});
+
+test("visible cards share four slots and filtered queued cards skip the request", async t => {
+  const original = globalThis.IntersectionObserver;
+  let notify;
+  globalThis.IntersectionObserver = class {
+    constructor(callback) { notify = callback; }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+  t.after(() => {
+    if (original === undefined) delete globalThis.IntersectionObserver;
+    else globalThis.IntersectionObserver = original;
+  });
+  const h = await harness(t);
+  const cards = h.cards();
+  const targets = cards.map(card => {
+    const target = {};
+    card.props.ref(target);
+    return target;
+  });
+  const reads = () => h.context.calls.filter(Array.isArray).map(call => call[1]);
+  assert.deepEqual(reads(), []);
+  notify(targets.slice(0, 6).map(target => ({ target, isIntersecting: true })));
+  assert.deepEqual(reads(), [1, 2, 3, 4]);
+  cards[4].props.ref(null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(reads(), [1, 2, 3, 4, 6]);
+  notify([{ target: targets[0], isIntersecting: true }]);
+  assert.deepEqual(reads(), [1, 2, 3, 4, 6]);
+});
+
+test("cards use supplied thumbnails and covers can exist without sample images", async t => {
+  const h = await harness(t, { rows: [
+    { ...fixtureRows[0], thumbnail: "data:image/webp;base64,AA==" },
+    { ...fixtureRows[1], has_cover: true, preview_count: 0 },
+  ] });
+  assert.deepEqual(h.context.calls.filter(Array.isArray), [["cover", 2]]);
 });

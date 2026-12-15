@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import random
 import re
 import unicodedata
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Mapping, Sequence
 from uuid import UUID
 
-from sqlalchemy import or_, select
+from sqlalchemy import Row, insert, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Annotation, Image, RunImage
-from app.services.storage import contained_storage_path
+from app.services.preparation import run_preparation
+from app.services.storage import StoragePaths
 
+
+SNAPSHOT_BATCH_SIZE = 500
+SPLIT_PROCESS_THRESHOLD = 1000
 
 VALID_ALL_BACKGROUND_WARNING = (
     "valid 분할의 모든 이미지가 background입니다. "
@@ -84,10 +89,36 @@ class SplitResult:
     warnings: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _SplitInput:
+    id: int
+    allocation_source_key: str
+    allocation_group_key: str
+    class_ids: tuple[int, ...]
+    filename: str
+    rel_path: str
+    file_path: Path
+
+
+@dataclass(frozen=True)
+class _SplitPlan:
+    ids: dict[str, tuple[int, ...]]
+    warnings: tuple[str, ...]
+
+
+def _assignment_ids(
+    assignments: Mapping[str, Sequence[_SplitInput]], warnings: list[str],
+) -> _SplitPlan:
+    return _SplitPlan(
+        ids={split: tuple(image.id for image in rows) for split, rows in assignments.items()},
+        warnings=tuple(warnings),
+    )
+
+
 @dataclass(frozen=True)
 class _AllocationGroup:
     key: str
-    images: tuple[ImageSnapshot, ...]
+    images: tuple[_SplitInput, ...]
     source_counts: Counter[str]
     signature_counts: Counter[tuple[int, ...]]
     source_signature_counts: Counter[tuple[str, tuple[int, ...]]]
@@ -174,9 +205,9 @@ def _largest_remainder_counts(
 
 
 def _build_allocation_groups(
-    images: Sequence[ImageSnapshot],
+    images: Sequence[_SplitInput],
 ) -> dict[str, _AllocationGroup]:
-    grouped: dict[str, list[ImageSnapshot]] = defaultdict(list)
+    grouped: dict[str, list[_SplitInput]] = defaultdict(list)
     for image in images:
         grouped[image.allocation_group_key].append(image)
     result: dict[str, _AllocationGroup] = {}
@@ -318,16 +349,12 @@ def _ensure_required_groups(
             for key, assigned in group_assignments.items()
         ):
             continue
+        donor_counts = Counter(group_assignments.values())
         candidates = []
         for key, assigned in group_assignments.items():
             if assigned == required_split or key in fixed_group_keys:
                 continue
-            donor_groups = [
-                candidate_key
-                for candidate_key, candidate_split in group_assignments.items()
-                if candidate_split == assigned
-            ]
-            if len(donor_groups) <= 1:
+            if donor_counts[assigned] <= 1:
                 continue
             candidates.append((groups[key].size, key))
         if not candidates:
@@ -454,10 +481,10 @@ def _refine_source_balance(
 
 
 def _allocate_single_sequence(
-    images: Sequence[ImageSnapshot],
+    images: Sequence[_SplitInput],
     ratios: Mapping[str, float],
-    test_only_images: Sequence[ImageSnapshot],
-) -> SplitResult:
+    test_only_images: Sequence[_SplitInput],
+) -> _SplitPlan:
     """Allow a single clip to train using contiguous, reproducible frame ranges."""
     ordered = sorted(images, key=lambda image: (
         tuple(int(part) if index % 2 else part for index, part in
@@ -466,7 +493,7 @@ def _allocate_single_sequence(
     ))
     # Merged/extracted copies of the same pixels must stay on one side of a
     # boundary, including copies explicitly reserved for test.
-    frames: dict[Path, list[ImageSnapshot]] = {}
+    frames: dict[Path, list[_SplitInput]] = {}
     for image in ordered:
         frames.setdefault(image.file_path, []).append(image)
     test_paths = {image.file_path for image in test_only_images}
@@ -483,7 +510,7 @@ def _allocate_single_sequence(
                         key=lambda name: counts[name])
             counts[donor] -= 1
             counts[required] += 1
-    assignments: dict[str, tuple[ImageSnapshot, ...]] = {}
+    assignments: dict[str, tuple[_SplitInput, ...]] = {}
     offset = 0
     for split in ("train", "valid", "test"):
         if split not in ratios:
@@ -497,16 +524,16 @@ def _allocate_single_sequence(
     warnings = [SINGLE_SEQUENCE_WARNING]
     if all(not image.class_ids for image in assignments["valid"]):
         warnings.append(VALID_ALL_BACKGROUND_WARNING)
-    return SplitResult(assignments=assignments, warnings=tuple(warnings))
+    return _assignment_ids(assignments, warnings)
 
 
-def allocate_splits(
-    images: Sequence[ImageSnapshot],
+def _plan_splits(
+    images: Sequence[_SplitInput],
     ratios: Mapping[str, float],
     *,
     seed: int,
-    test_only_images: Sequence[ImageSnapshot] = (),
-) -> SplitResult:
+    test_only_images: Sequence[_SplitInput] = (),
+) -> _SplitPlan:
     """Keep source groups intact; use ordered ranges when only one clip exists."""
     if test_only_images and "test" not in ratios:
         raise ValueError("test-only images require a test split")
@@ -623,7 +650,7 @@ def allocate_splits(
         ratios,
         fixed_group_keys=frozenset(forced_test_keys),
     )
-    assignments: dict[str, list[ImageSnapshot]] = {
+    assignments: dict[str, list[_SplitInput]] = {
         split: [] for split in split_names
     }
     for key, split in group_assignments.items():
@@ -637,12 +664,68 @@ def allocate_splits(
     valid_images = assignments["valid"]
     if valid_images and all(not image.class_ids for image in valid_images):
         warnings.append(VALID_ALL_BACKGROUND_WARNING)
+    return _assignment_ids(assignments, warnings)
+
+
+def _split_inputs(images: Sequence[ImageSnapshot]) -> list[_SplitInput]:
+    # Compute each class signature once. Workers never need polygon vertices,
+    # box coordinates, thumbnails or the full ImageSnapshot graph.
+    return [
+        _SplitInput(
+            image.id, image.allocation_source_key, image.allocation_group_key,
+            image.class_ids, image.filename, image.rel_path, image.file_path,
+        )
+        for image in images
+    ]
+
+
+def _resolve_plan(
+    plan: _SplitPlan,
+    images: Sequence[ImageSnapshot],
+    test_only_images: Sequence[ImageSnapshot],
+) -> SplitResult:
+    by_id = {image.id: image for image in images}
+    by_id.update((image.id, image) for image in test_only_images)
     return SplitResult(
         assignments={
-            split: tuple(rows) for split, rows in assignments.items()
+            split: tuple(by_id[image_id] for image_id in ids)
+            for split, ids in plan.ids.items()
         },
-        warnings=tuple(warnings),
+        warnings=plan.warnings,
     )
+
+
+def allocate_splits(
+    images: Sequence[ImageSnapshot],
+    ratios: Mapping[str, float],
+    *,
+    seed: int,
+    test_only_images: Sequence[ImageSnapshot] = (),
+) -> SplitResult:
+    plan = _plan_splits(
+        _split_inputs(images), ratios, seed=seed,
+        test_only_images=_split_inputs(test_only_images),
+    )
+    return _resolve_plan(plan, images, test_only_images)
+
+
+async def prepare_splits(
+    images: Sequence[ImageSnapshot],
+    ratios: Mapping[str, float],
+    *,
+    seed: int,
+    test_only_images: Sequence[ImageSnapshot] = (),
+) -> SplitResult:
+    if len(images) + len(test_only_images) < SPLIT_PROCESS_THRESHOLD:
+        return await asyncio.to_thread(
+            allocate_splits, images, ratios, seed=seed, test_only_images=test_only_images,
+        )
+    inputs = await asyncio.to_thread(_split_inputs, images)
+    test_inputs = await asyncio.to_thread(_split_inputs, test_only_images)
+    plan = await run_preparation(
+        _plan_splits, inputs, dict(ratios), seed=seed, test_only_images=test_inputs,
+    )
+    return await asyncio.to_thread(_resolve_plan, plan, images, test_only_images)
 
 
 async def load_dataset_images(
@@ -652,40 +735,67 @@ async def load_dataset_images(
     *,
     exclude_unlabeled_images: bool = False,
 ) -> list[ImageSnapshot]:
-    """Load immutable image and annotation values needed by a run."""
-    dataset_ids = [dataset_id] if isinstance(dataset_id, int) else list(dataset_id)
-    statement = (
-        select(Image, Annotation)
-        .outerjoin(Annotation, Annotation.image_id == Image.id)
-        .where(Image.dataset_id.in_(dataset_ids))
+    images = await read_dataset_images(
+        session, dataset_id, exclude_unlabeled_images=exclude_unlabeled_images,
     )
+    await asyncio.to_thread(resolve_snapshot_paths, storage_dir, images)
+    return images
+
+
+async def read_dataset_images(
+    session: AsyncSession, dataset_id: int | Sequence[int], *, exclude_unlabeled_images: bool,
+) -> list[ImageSnapshot]:
+    """Read only DB values. Resolve stored paths before using this snapshot."""
+    dataset_ids = [dataset_id] if isinstance(dataset_id, int) else list(dataset_id)
+    statement = select(
+        Image.id, Image.stem, Image.filename, Image.rel_path, Image.file_path,
+        Image.display_path, Image.thumb_path, Image.training_source_key,
+        Image.training_group_key, Image.has_label_source,
+    ).where(Image.dataset_id.in_(dataset_ids))
     if exclude_unlabeled_images:
         statement = statement.where(
-            or_(
-                Image.has_label_source.is_(True),
-                Annotation.id.is_not(None),
+            or_(Image.has_label_source.is_(True), Image.annotations.any())
+        )
+    statement = statement.order_by(Image.id).limit(SNAPSHOT_BATCH_SIZE)
+    snapshots: list[ImageSnapshot] = []
+    cursor = None
+    while True:
+        page = statement if cursor is None else statement.where(Image.id > cursor)
+        images = (await session.execute(page)).all()
+        if not images:
+            break
+        annotations = (await session.execute(
+            select(
+                Annotation.image_id, Annotation.class_id, Annotation.cx,
+                Annotation.cy, Annotation.w, Annotation.h, Annotation.points,
             )
-        )
-    rows = (
-        await session.execute(
-            statement.order_by(Image.id, Annotation.id)
-        )
-    ).all()
-    images: dict[int, Image] = {}
+            .where(Annotation.image_id.in_([image.id for image in images]))
+            .order_by(Annotation.image_id, Annotation.id)
+        )).all()
+        snapshots.extend(await asyncio.to_thread(
+            _snapshot_batch, images, annotations,
+        ))
+        if len(images) < SNAPSHOT_BATCH_SIZE:
+            break
+        cursor = images[-1].id
+    return snapshots
+
+
+def _snapshot_batch(
+    images: Sequence[Row], rows: Sequence[Row],
+) -> list[ImageSnapshot]:
     annotations: dict[int, list[AnnotationSnapshot]] = defaultdict(list)
-    for image, annotation in rows:
-        images[image.id] = image
-        if annotation is not None:
-            annotations[image.id].append(
-                AnnotationSnapshot(
-                    class_id=annotation.class_id,
-                    cx=annotation.cx,
-                    cy=annotation.cy,
-                    w=annotation.w,
-                    h=annotation.h,
-                    points=tuple(annotation.points) if annotation.points is not None else None,
-                )
+    for annotation in rows:
+        annotations[annotation.image_id].append(
+            AnnotationSnapshot(
+                class_id=annotation.class_id,
+                cx=annotation.cx,
+                cy=annotation.cy,
+                w=annotation.w,
+                h=annotation.h,
+                points=tuple(annotation.points) if annotation.points is not None else None,
             )
+        )
     return [
         ImageSnapshot(
             id=image.id,
@@ -695,39 +805,54 @@ async def load_dataset_images(
             # Non-browser formats already have an orientation-correct JPEG
             # derivative. Train on the same pixels shown in the annotator;
             # some originals (notably HEIF) cannot be decoded by the trainer.
-            file_path=contained_storage_path(
-                storage_dir, image.display_path or image.file_path,
-            ),
+            file_path=Path(image.display_path or image.file_path),
             annotations=tuple(annotations[image.id]),
             training_source_key=image.training_source_key,
             training_group_key=image.training_group_key,
             has_label_source=image.has_label_source,
-            thumb_path=(
-                contained_storage_path(storage_dir, image.thumb_path)
-                if image.thumb_path else None
-            ),
+            thumb_path=Path(image.thumb_path) if image.thumb_path else None,
         )
-        for image in images.values()
+        for image in images
     ]
 
 
-def persist_run_images(
+def resolve_snapshot_paths(storage_dir: Path, images: list[ImageSnapshot]) -> None:
+    """Validate every path outside the snapshot transaction, one row at a time."""
+    paths = StoragePaths(storage_dir)
+    for index, image in enumerate(images):
+        images[index] = replace(
+            image,
+            file_path=paths.contained(image.file_path),
+            thumb_path=paths.contained(image.thumb_path) if image.thumb_path else None,
+        )
+
+
+async def persist_run_images(
     session: AsyncSession,
     run_id: int,
     assignments: Mapping[str, Sequence[ImageSnapshot]],
-) -> list[RunImage]:
-    """Persist run-local split membership without touching Image.split."""
-    rows = [
-        RunImage(
-            run_id=run_id,
-            image_id=image.id,
-            split=split,
-            stem=image.stem,
-            filename=image.filename,
-            rel_path=image.rel_path,
-        )
-        for split, images in assignments.items()
-        for image in images
-    ]
-    session.add_all(rows)
-    return rows
+    *,
+    inference_split: str,
+    reserved_ids: dict[int, int] | None = None,
+) -> dict[int, int]:
+    """Insert memberships in batches and retain only the archive ID mapping."""
+    archive_ids: dict[int, int] = {}
+    for split, images in assignments.items():
+        statement = insert(RunImage)
+        if split == inference_split and reserved_ids is None:
+            statement = statement.returning(RunImage.image_id, RunImage.id)
+        for start in range(0, len(images), SNAPSHOT_BATCH_SIZE):
+            rows = [
+                dict(
+                    run_id=run_id, image_id=image.id, split=split, stem=image.stem,
+                    filename=image.filename, rel_path=image.rel_path,
+                )
+                for image in images[start:start + SNAPSHOT_BATCH_SIZE]
+            ]
+            if split == inference_split and reserved_ids is not None:
+                for row in rows:
+                    row["id"] = reserved_ids[row["image_id"]]
+            result = await session.execute(statement, rows)
+            if split == inference_split and reserved_ids is None:
+                archive_ids.update(result.all())
+    return archive_ids if reserved_ids is None else reserved_ids

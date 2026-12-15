@@ -7,8 +7,9 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.db import get_session
 from app.deps import CurrentUserDep, CurrentWorkspaceDep, EditorWorkspaceDep
@@ -73,6 +74,9 @@ class AnnotationState(BaseModel):
     version: int
     label_status: str
     assignee_id: int | None
+    labeled_by: int | None
+    labeled_at: datetime | None
+    is_modified: bool
 
 
 class AnnotationClass(BaseModel):
@@ -94,7 +98,6 @@ class AnnotationRead(AnnotationState):
 class AnnotationSaved(AnnotationState):
     image_id: int
     boxes: list[BoxRow]
-    is_modified: bool
     classes: list[AnnotationClass]
     catalog_version: int
 
@@ -121,6 +124,11 @@ async def _image_or_404(
 ) -> Image:
     image = await session.scalar(
         select(Image)
+        .options(load_only(
+            Image.id, Image.dataset_id, Image.width, Image.height,
+            Image.version, Image.label_status, Image.assignee_id,
+            Image.labeled_by, Image.labeled_at, Image.is_modified,
+        ))
         .join(Dataset, Dataset.id == Image.dataset_id)
         .where(
             Image.id == image_id,
@@ -157,11 +165,61 @@ async def get_annotations(
         version=image.version,
         label_status=image.label_status,
         assignee_id=image.assignee_id,
+        labeled_by=image.labeled_by,
+        labeled_at=image.labeled_at,
+        is_modified=image.is_modified,
         # A fresh read after a conflict must pair the catalog with the same
         # image version; a separate classes endpoint can race with a remap.
         classes=classes,
         catalog_version=catalog_version,
     )
+
+
+def _same_box(row: Annotation, box: BoxInput) -> bool:
+    return (row.class_id, row.cx, row.cy, row.w, row.h, row.points) == (
+        box.class_id, box.cx, box.cy, box.w, box.h, box.points,
+    )
+
+
+async def _replace_boxes(
+    session: AsyncSession, image_id: int, boxes: list[BoxInput],
+) -> list[Annotation]:
+    """Preserve the ID-ordered slots used by GET while replacing the whole list."""
+    if not boxes:
+        await session.execute(delete(Annotation).where(Annotation.image_id == image_id))
+        return []
+
+    rows = list(await session.scalars(
+        select(Annotation).where(Annotation.image_id == image_id).order_by(Annotation.id)
+    ))
+    if len(rows) > len(boxes):
+        # Keep an unchanged suffix in place when a box in the middle was
+        # removed. The ordered IDs for an image need not be contiguous.
+        start, stop = len(boxes), len(rows)
+        while start and _same_box(rows[stop - 1], boxes[start - 1]):
+            start -= 1
+            stop -= 1
+        await session.execute(delete(Annotation).where(
+            Annotation.image_id == image_id,
+            Annotation.id.between(rows[start].id, rows[stop - 1].id),
+        ).execution_options(synchronize_session=False))
+        del rows[start:stop]
+
+    for index, box in enumerate(boxes):
+        if index == len(rows):
+            row = Annotation(image_id=image_id)
+            session.add(row)
+            rows.append(row)
+        else:
+            row = rows[index]
+            if row.serialized_bytes and _same_box(row, box):
+                continue
+        row.class_id = box.class_id
+        row.cx, row.cy, row.w, row.h = box.cx, box.cy, box.w, box.h
+        row.points = box.points
+        coordinates = box.points or (box.cx, box.cy, box.w, box.h)
+        row.serialized_bytes = len(yolo_line(box.class_id, coordinates).encode())
+    return rows
 
 
 @router.put("/{image_id}/annotations", response_model=AnnotationSaved)
@@ -173,24 +231,38 @@ async def replace_annotations(
     current_user: CurrentUserDep,
 ) -> AnnotationSaved:
     role = await lock_actor_workspace(session, current_workspace.id, current_user.id, "editor")
-    locked = (
-        await session.execute(
-            select(Dataset, Image)
-            .join(Image, Image.dataset_id == Dataset.id)
-            .where(
-                Image.id == image_id,
-                Dataset.workspace_id == current_workspace.id,
-                Dataset.is_placeholder.is_(False),
-            )
-            .with_for_update()
+    # Take the parent lock first, as do merge, deletion and class remapping.
+    # KEY SHARE conflicts with their FOR UPDATE, but allows independent image
+    # edits and the non-key counter update at the end of a save.
+    dataset_id = await session.scalar(
+        select(Dataset.id)
+        .join(Image, Image.dataset_id == Dataset.id)
+        .where(
+            Image.id == image_id,
+            Dataset.workspace_id == current_workspace.id,
+            Dataset.is_placeholder.is_(False),
         )
-    ).one_or_none()
+        .with_for_update(read=True, key_share=True, of=Dataset)
+    )
+    if dataset_id is None:
+        raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")
+    locked = (await session.execute(
+        select(Image, Project.label_type)
+        .join(Dataset, Dataset.id == Image.dataset_id)
+        .join(Project, Project.id == Dataset.project_id)
+        .options(load_only(
+            Image.id, Image.version, Image.label_status, Image.assignee_id,
+            Image.box_count, Image.is_modified, Image.labeled_by, Image.labeled_at,
+        ))
+        .where(Image.id == image_id, Image.dataset_id == dataset_id)
+        .with_for_update(of=Image)
+    )).one_or_none()
     if locked is None:
         raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")
-    dataset, image = locked
+    image, label_type = locked
     if body.expected_version is None:
         raise HTTPException(status_code=422, detail={"code": "expected_version_required"})
-    catalog_version, classes = await _catalog(session, dataset.id)
+    catalog_version, classes = await _catalog(session, dataset_id)
     conflict_code = None
     if body.expected_version != image.version:
         conflict_code = "version_conflict"
@@ -218,7 +290,6 @@ async def replace_annotations(
         })
     old_count = image.box_count
 
-    label_type = await session.scalar(select(Project.label_type).where(Project.id == dataset.project_id))
     if any((box.points is not None) != (label_type == "polygon") for box in body.boxes):
         raise HTTPException(status_code=422, detail={
             "code": "label_type_mismatch",
@@ -240,23 +311,7 @@ async def replace_annotations(
                 },
             )
 
-    await session.execute(
-        delete(Annotation).where(Annotation.image_id == image_id)
-    )
-    rows = [
-        Annotation(
-            image_id=image_id,
-            class_id=box.class_id,
-            cx=box.cx,
-            cy=box.cy,
-            w=box.w,
-            h=box.h,
-            points=box.points,
-            serialized_bytes=len(yolo_line(box.class_id, box.points or (box.cx, box.cy, box.w, box.h)).encode()),
-        )
-        for box in body.boxes
-    ]
-    session.add_all(rows)
+    rows = await _replace_boxes(session, image_id, body.boxes)
     image.box_count = len(rows)
     image.is_modified = True
     if image.label_status == "unlabeled" and image.assignee_id is None:
@@ -264,8 +319,15 @@ async def replace_annotations(
         image.assignee_id = current_user.id
         image.assigned_at = datetime.now(timezone.utc)
     image.version += 1
-    dataset.annotation_count += len(rows) - old_count
     await session.flush()
+    delta = image.box_count - old_count
+    if delta:
+        await session.execute(
+            update(Dataset)
+            .where(Dataset.id == dataset_id)
+            .values(annotation_count=Dataset.annotation_count + delta)
+            .execution_options(synchronize_session=False)
+        )
     await session.commit()
     return AnnotationSaved(
         image_id=image.id,
@@ -274,6 +336,8 @@ async def replace_annotations(
         version=image.version,
         label_status=image.label_status,
         assignee_id=image.assignee_id,
+        labeled_by=image.labeled_by,
+        labeled_at=image.labeled_at,
         classes=classes,
         catalog_version=catalog_version,
     )

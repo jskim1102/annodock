@@ -1,15 +1,14 @@
 import { useWorkspace } from "../store/workspace";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 
 import {
-  getDataset,
-  getProject,
   getProjectClassImageCounts,
-  type DatasetDetail,
   type ProjectClassImageCount,
 } from "../api/client";
 import {
   getModels,
+  getTrainingInputs,
+  type TrainingInputs,
   getTrainingRecommendation,
   startTraining,
   type ModelPreset,
@@ -26,8 +25,10 @@ import {
   type TrainingFormNumericErrors,
   type TrainingNumericField,
 } from "../utils/trainingFormValidation";
-import { getRecommendedRatios } from "../utils/trainingRatios";
+import { getRecommendedRatios, splitPreviewCounts } from "../utils/trainingRatios";
 import { RTX_3090_TRAINING_DEFAULTS } from "../utils/trainingArguments";
+
+type TrainingDataset = TrainingInputs["datasets"][number];
 
 type SplitKey = "train" | "valid" | "test";
 
@@ -42,9 +43,9 @@ const NO_EXTRA_DATASETS: number[] = [];
 export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { datasetId: number; extraDatasetIds?: number[] }) {
   const { active } = useWorkspace();
   const canManage = active?.role === "admin" || active?.role === "owner";
-  const [dataset, setDataset] = useState<DatasetDetail | null>(null);
+  const [dataset, setDataset] = useState<TrainingDataset | null>(null);
   // 함께 학습할 나머지 데이터셋. 학습용 데이터셋은 따로 만들지 않는다 — 서버가 run 안에서만 합친다.
-  const [extraDatasets, setExtraDatasets] = useState<DatasetDetail[]>([]);
+  const [extraDatasets, setExtraDatasets] = useState<TrainingDataset[]>([]);
   const extraKey = extraDatasetIds.join(",");
   const [labelType, setLabelType] = useState<"bbox" | "polygon" | null>(null);
   const [classImageCounts, setClassImageCounts] = useState<ProjectClassImageCount[]>([]);
@@ -91,55 +92,84 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
   const [recommendationLoading, setRecommendationLoading] = useState(false);
   const [recommendationError, setRecommendationError] = useState<string | null>(null);
 
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [retryRecommendation, setRetryRecommendation] = useState(0);
+  const [classRetry, setClassRetry] = useState(0);
+  const [projectId, setProjectId] = useState<number | null>(null);
+  const starting = useRef(false);
+  const manualSettings = useRef(false);
+  const [customized, setCustomized] = useState(false);
+  const recommendedFor = useRef("");
+  const firstRecommendation = useRef(true);
+  const markCustomized = () => {
+    manualSettings.current = true;
+    setCustomized(true);
+  };
+
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setSetupError(null);
+    setDataset(null);
+    setExtraDatasets([]);
+    setProjectId(null);
     setLabelType(null);
+    setModels([]);
+    setWeights("");
+    setRecommendation(null);
+    setRecommendationError(null);
+    setError(null);
+    setRunId(null);
+    setWarnings([]);
+    firstRecommendation.current = true;
+    recommendedFor.current = "";
+    if (!canManage) return;
+    if (extraDatasetIds.length > 199) {
+      setSetupError("데이터셋은 최대 200개까지 함께 학습할 수 있습니다.");
+      return;
+    }
+    void getTrainingInputs(datasetId, extraDatasetIds, signal).then(async inputs => {
+      if (signal.aborted) return;
+      const [detail, ...extras] = inputs.datasets;
+      setDataset(detail);
+      setExtraDatasets(extras);
+      setProjectId(inputs.project_id);
+      const type = inputs.label_type;
+      setLabelType(type);
+      const presets = await getModels(type, signal);
+      if (signal.aborted) return;
+      if (presets.length === 0) throw new Error("사용 가능한 모델이 없습니다.");
+      setModels(presets);
+      const defaultWeights = type === "polygon" ? "yolo26s-seg.pt" : "yolo26s.pt";
+      setWeights(presets.find(model => model.name === defaultWeights)?.name ?? presets[0].name);
+    }).catch((reason: unknown) => {
+      if (!signal.aborted) setSetupError(reason instanceof Error ? reason.message : "학습 설정을 불러오지 못했습니다.");
+    });
+    return () => controller.abort();
+  }, [canManage, datasetId, extraKey, loadAttempt]);
+
+  useEffect(() => {
     setClassImageCounts([]);
     setClassImageCountsLoading(true);
     setClassImageCountsError(null);
-    setModels([]);
-    setWeights("");
-    void Promise.all([datasetId, ...extraDatasetIds].map((id) => getDataset(id)))
-      .then(async ([detail, ...extras]) => {
-        const project = await getProject(detail.project_id);
-        const type = project.label_type ?? "bbox";
-        const presets = await getModels(type);
-        return { detail, extras, presets, type };
-      })
-      .then(({ detail, extras, presets, type }) => {
-        if (!active) return;
-        setDataset(detail);
-        setExtraDatasets(extras);
-        setLabelType(type);
-        setModels(presets);
-        const defaultWeights = type === "polygon" ? "yolo26s-seg.pt" : "yolo26s.pt";
-        setWeights(presets.find((model) => model.name === defaultWeights)?.name ?? presets[0]?.name ?? "");
-        void getProjectClassImageCounts(detail.project_id, [datasetId, ...extraDatasetIds])
-          .then((result) => {
-            if (active) setClassImageCounts(result.items);
-          })
-          .catch((reason: unknown) => {
-            if (active) {
-              setClassImageCountsError(reason instanceof Error
-                ? reason.message
-                : "클래스별 이미지 수를 불러오지 못했습니다.");
-            }
-          })
-          .finally(() => {
-            if (active) setClassImageCountsLoading(false);
-          });
-      })
+    if (!canManage || projectId === null || dataset?.id !== datasetId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void getProjectClassImageCounts(projectId, [datasetId, ...extraDatasetIds], signal)
+      .then(result => { if (!signal.aborted) setClassImageCounts(result.items); })
       .catch((reason: unknown) => {
-        if (active) {
-          setClassImageCountsLoading(false);
-          setError(reason instanceof Error ? reason.message : "학습 설정을 불러오지 못했습니다.");
-        }
-      });
-    return () => { active = false; };
-  }, [datasetId, extraKey]);
+        if (!signal.aborted) setClassImageCountsError(reason instanceof Error
+          ? reason.message : "클래스별 이미지 수를 불러오지 못했습니다.");
+      })
+      .finally(() => { if (!signal.aborted) setClassImageCountsLoading(false); });
+    return () => controller.abort();
+  }, [canManage, projectId, dataset?.id, datasetId, extraKey, classRetry]);
 
   const applyRecommendation = (next: TrainingRecommendation) => {
-    setRecommendation(next);
+    manualSettings.current = false;
+    setCustomized(false);
+    recommendedFor.current = recommendationKey(next.imgsz);
     setEpochs(String(next.epochs));
     setImgsz(String(next.imgsz));
     setBatch(String(next.batch));
@@ -155,65 +185,68 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     setFieldErrors({});
   };
 
-  const loadRecommendation = async (options?: { useCurrentValues?: boolean }) => {
-    if (!dataset || !weights) return;
-    setRecommendationLoading(true);
-    setRecommendationError(null);
-    try {
-      const next = await getTrainingRecommendation(dataset.id, {
-        weights,
-        imgsz: options?.useCurrentValues ? Number(imgsz) : RTX_3090_TRAINING_DEFAULTS.imgsz,
-        multiScale: options?.useCurrentValues ? Number(multiScale) : RTX_3090_TRAINING_DEFAULTS.multi_scale,
-        trainRatio: ratios.train / 100,
-        excludeUnlabeledImages,
-        includeUnlabeledImagesInTest,
-        extraDatasetIds,
-      });
-      applyRecommendation(next);
-    } catch (reason: unknown) {
-      setRecommendationError(
-        reason instanceof Error ? reason.message : "추천값을 계산하지 못했습니다.",
-      );
-    } finally {
-      setRecommendationLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!dataset || !weights) return;
-    let active = true;
-    setRecommendationLoading(true);
-    setRecommendationError(null);
-    void getTrainingRecommendation(dataset.id, {
-      weights,
-      imgsz: RTX_3090_TRAINING_DEFAULTS.imgsz,
-      multiScale: RTX_3090_TRAINING_DEFAULTS.multi_scale,
-      trainRatio: ratios.train / 100,
-      excludeUnlabeledImages,
-      includeUnlabeledImagesInTest,
-      extraDatasetIds,
-    })
-      .then((next) => {
-        if (active) applyRecommendation(next);
-      })
-      .catch((reason: unknown) => {
-        if (active) {
-          setRecommendationError(
-            reason instanceof Error ? reason.message : "추천값을 계산하지 못했습니다.",
-          );
-        }
-      })
-      .finally(() => {
-        if (active) setRecommendationLoading(false);
-      });
-    return () => { active = false; };
-  }, [dataset, extraKey, weights, excludeUnlabeledImages, includeUnlabeledImagesInTest]);
-
   const ratios = {
     train: Number(ratioInputs.train),
     valid: Number(ratioInputs.valid),
     test: Number(ratioInputs.test),
   };
+  const requestedSize = Number(imgsz);
+  const requestedScale = Number(multiScale);
+  const trainRatio = ratios.train / 100;
+  const recommendationKey = (size: number) => JSON.stringify([datasetId, extraKey, weights, size,
+    requestedScale, trainRatio, excludeUnlabeledImages, includeUnlabeledImagesInTest, retryRecommendation]);
+  const currentKey = recommendationKey(requestedSize);
+  const validRecommendation = Number.isInteger(requestedSize) && requestedSize > 0
+    && multiScale.trim() !== "" && requestedScale >= 0 && requestedScale <= 1
+    && trainRatio > 0 && trainRatio <= 1;
+
+  useEffect(() => {
+    if (!canManage || !dataset || dataset.id !== datasetId || !weights || !validRecommendation || runId !== null) {
+      setRecommendationError(null);
+      setRecommendationLoading(false);
+      return;
+    }
+    // Applying a new image size should not trigger a second scan of all annotations.
+    if (recommendedFor.current === currentKey) {
+      setRecommendationError(null);
+      setRecommendationLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const request = async () => {
+      try {
+        const next = await getTrainingRecommendation(datasetId, {
+          weights, imgsz: requestedSize, multiScale: requestedScale, trainRatio,
+          excludeUnlabeledImages, includeUnlabeledImagesInTest, extraDatasetIds,
+        }, signal);
+        if (signal.aborted) return;
+        recommendedFor.current = currentKey;
+        setRecommendation(next);
+        if (!manualSettings.current && !starting.current) applyRecommendation(next);
+      } catch (reason: unknown) {
+        if (!signal.aborted) setRecommendationError(reason instanceof Error
+          ? reason.message : "추천값을 계산하지 못했습니다.");
+      } finally {
+        if (!signal.aborted) setRecommendationLoading(false);
+      }
+    };
+    setRecommendationLoading(true);
+    setRecommendationError(null);
+    let timer: number | undefined;
+    if (firstRecommendation.current) {
+      firstRecommendation.current = false;
+      void request();
+    } else {
+      timer = window.setTimeout(() => void request(), 300);
+    }
+    return () => {
+      controller.abort();
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [canManage, dataset, datasetId, extraKey, weights, excludeUnlabeledImages, includeUnlabeledImagesInTest,
+    currentKey, validRecommendation, runId]);
+
   const totalImages = (dataset?.image_count ?? 0)
     + extraDatasets.reduce((sum, extra) => sum + extra.image_count, 0);
   const datasetLabel = dataset === null
@@ -230,7 +263,8 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
   const selectedTotal = excludeUnlabeledImages && !includeUnlabeledImagesInTest
     ? eligibleImages
     : totalImages;
-  const ratioTotal = ratios.train + ratios.valid + (splitMode === "3way" ? ratios.test : 0);
+  const enteredTotal = ratios.train + ratios.valid + (splitMode === "3way" ? ratios.test : 0);
+  const ratioTotal = Math.abs(enteredTotal - 100) <= 1e-7 ? 100 : enteredTotal;
   const splitKeys: SplitKey[] = splitMode === "3way" ? ["train", "valid", "test"] : ["train", "valid"];
   const recommendedRatios = getRecommendedRatios(ratios.train, ratios.valid, splitMode);
   const recommendedRatioText = recommendedRatios === null
@@ -244,13 +278,8 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     : ratioGap > 0
       ? `현재 합 ${ratioTotal} · ${ratioGap} 더 필요`
       : `현재 합 ${ratioTotal} · ${Math.abs(ratioGap)} 줄이기`;
-  const counts = {
-    train: Math.round(eligibleImages * ratios.train / 100),
-    valid: Math.round(eligibleImages * ratios.valid / 100),
-    test: splitMode === "3way"
-      ? eligibleImages - Math.round(eligibleImages * ratios.train / 100) - Math.round(eligibleImages * ratios.valid / 100) + unlabeledTestImages
-      : 0,
-  };
+  const countsKnown = dataset !== null && (!excludeUnlabeledImages || recommendation !== null);
+  const counts = countsKnown ? splitPreviewCounts(eligibleImages, ratios, unlabeledTestImages) : null;
 
   const setMode = (mode: "2way" | "3way") => {
     setSplitMode(mode);
@@ -269,6 +298,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
   };
 
   const clearFieldError = (field: TrainingNumericField) => {
+    if (!field.endsWith("Ratio")) markCustomized();
     setFieldErrors((current) => {
       if (!current[field]) return current;
       const next = { ...current };
@@ -293,10 +323,12 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
       : null;
   };
 
+  const waitingForDefaults = recommendationLoading && !customized;
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const form = event.currentTarget;
-    if (!canManage) return;
+    if (!canManage || starting.current || runId !== null || dataset?.id !== datasetId
+      || waitingForDefaults || !models.length) return;
     const numericErrors = validateTrainingFormNumericValues({
       trainRatio: ratioInputs.train,
       validRatio: ratioInputs.valid,
@@ -330,6 +362,12 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
       setError(`분할 비율의 합은 100이어야 합니다. 현재 ${ratioTotal}입니다.`);
       return;
     }
+    if (ratios.train <= 0 || ratios.valid <= 0 || (countsKnown && (
+      eligibleImages * (ratios.train / 100) < 1 || eligibleImages * (ratios.valid / 100) < 1
+    ))) {
+      setError("train과 valid에 각각 최소 1장이 배정되도록 분할 비율을 조정하세요.");
+      return;
+    }
     if (!weights) {
       setError("사용할 preset을 선택하세요.");
       return;
@@ -338,6 +376,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
       setError("Compile과 Multi-scale은 동시에 사용할 수 없습니다.");
       return;
     }
+    starting.current = true;
     setSubmitting(true);
     setError(null);
     setWarnings([]);
@@ -388,11 +427,21 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     } catch (reason: unknown) {
       setError(reason instanceof Error ? reason.message : "학습을 시작하지 못했습니다.");
     } finally {
+      starting.current = false;
       setSubmitting(false);
     }
   };
 
   if (!canManage) return <AppShell active="projects" breadcrumb="학습"><p className="banner-info">관리자 이상만 학습을 시작할 수 있어요</p></AppShell>;
+
+  if (setupError) return (
+    <AppShell active="projects" breadcrumb="학습">
+      <p className="training-error" role="alert">{setupError}</p>
+      {extraDatasetIds.length <= 199 ? <button className="btn btn-secondary" type="button"
+        onClick={() => setLoadAttempt(value => value + 1)}>다시 시도</button> : null}
+      <a className="btn btn-ghost" onClick={followAppLink} href={appHref("/projects")}>프로젝트로 돌아가기</a>
+    </AppShell>
+  );
 
   return (
     <AppShell
@@ -507,20 +556,23 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
               <button
                 className="btn btn-secondary btn-sm"
                 type="button"
-                disabled={!dataset || !weights || recommendationLoading}
-                onClick={() => void loadRecommendation({ useCurrentValues: true })}
+                disabled={!dataset || !weights || !validRecommendation || recommendationLoading || submitting || runId !== null}
+                onClick={() => {
+                  if (recommendation && recommendedFor.current === currentKey) applyRecommendation(recommendation);
+                  else setRetryRecommendation(value => value + 1);
+                }}
               >
                 {recommendationLoading ? "계산 중…" : "RTX 3090 추천값 적용"}
               </button>
             </div>
-            {recommendation ? (
+            {recommendation && recommendedFor.current === currentKey && validRecommendation ? (
               <div className="training-recommendation" role="status">
-                <strong>추천 적용됨</strong>
+                <strong>{customized ? "추천값 · 직접 입력한 설정 유지" : "추천 적용됨"}</strong>
                 <span>
-                  {excludeUnlabeledImages
-                    ? `라벨 없는 이미지 ${recommendation.unlabeled_images.toLocaleString()}장 제외 · `
-                    : includeUnlabeledImagesInTest
-                      ? `라벨 없는 이미지 ${recommendation.unlabeled_images.toLocaleString()}장 test 전용 · `
+                  {includeUnlabeledImagesInTest
+                    ? `라벨 없는 이미지 ${recommendation.unlabeled_images.toLocaleString()}장 test 전용 · `
+                    : excludeUnlabeledImages
+                      ? `라벨 없는 이미지 ${recommendation.unlabeled_images.toLocaleString()}장 제외 · `
                       : ""}train {recommendation.train_images.toLocaleString()}장 · 작은 객체 {(recommendation.small_object_ratio * 100).toFixed(1)}% · 최대 해상도 {recommendation.effective_max_imgsz} · batch {recommendation.batch}
                 </span>
               </div>
@@ -538,7 +590,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
                 <h2 className="training-section-label training-parameter-title">최적화 파라미터</h2>
                 <div className="training-parameter-panel">
                   <div className="two-field-grid">
-                    <div className="field"><label htmlFor="optimizer">optimizer</label><SelectMenu id="optimizer" value={optimizer} options={["AdamW", "Adam", "Adamax", "NAdam", "RAdam", "RMSProp", "SGD", "MuSGD", "auto"].map((item) => ({ value: item, label: item }))} onChange={(nextValue) => setOptimizer(nextValue as TrainingOptimizer)} /></div>
+                    <div className="field"><label htmlFor="optimizer">optimizer</label><SelectMenu id="optimizer" value={optimizer} options={["AdamW", "Adam", "Adamax", "NAdam", "RAdam", "RMSProp", "SGD", "MuSGD", "auto"].map((item) => ({ value: item, label: item }))} onChange={(nextValue) => { markCustomized(); setOptimizer(nextValue as TrainingOptimizer); }} /></div>
                     <div className="field"><label htmlFor="lr0">lr0</label><input {...numericInputProps("lr0")} id="lr0" data-numeric required type="number" min="0.000001" max="1" step="any" value={lr0} onChange={(event) => { setLr0(event.target.value); clearFieldError("lr0"); }} />{numericFieldError("lr0")}</div>
                   </div>
                   <div className="two-field-grid">
@@ -564,8 +616,8 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
                     <div className="field"><label htmlFor="cache">cache</label><SelectMenu id="cache" value={cache} options={[{ value: "none", label: "사용 안 함" }, { value: "ram", label: "RAM" }, { value: "disk", label: "Disk" }]} onChange={(nextValue) => setCache(nextValue as "none" | "ram" | "disk")} /><div className="hint">시스템 메모리 여유 시 RAM 권장</div></div>
                   </div>
                   <div className="training-option-list">
-                    <label><input type="checkbox" checked={amp} onChange={(event) => setAmp(event.target.checked)} /><span><b>AMP</b><small>켜짐 권장</small></span></label>
-                    <label><input type="checkbox" checked={compile} onChange={(event) => setCompile(event.target.checked)} /><span><b>Compile</b><small>Multi-scale과 동시 사용 불가</small></span></label>
+                    <label><input type="checkbox" checked={amp} onChange={(event) => { markCustomized(); setAmp(event.target.checked); }} /><span><b>AMP</b><small>켜짐 권장</small></span></label>
+                    <label><input type="checkbox" checked={compile} onChange={(event) => { markCustomized(); setCompile(event.target.checked); }} /><span><b>Compile</b><small>Multi-scale과 동시 사용 불가</small></span></label>
                     <label><input type="checkbox" checked={deterministic} onChange={(event) => setDeterministic(event.target.checked)} /><span><b>재현 가능한 학습</b><small>끄면 3090 처리량 우선</small></span></label>
                   </div>
                 </div>
@@ -617,12 +669,14 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
               {extraDatasets.length > 0 && dataset !== null ? [dataset, ...extraDatasets].map((item) => (
                 <div className="training-dataset-row" key={item.id}><span className="checkbox is-on"><Icon name="check" size={10} /></span><span>{item.name}</span><span className="mono">{item.image_count.toLocaleString()}</span></div>
               )) : (
-                <div className="training-dataset-row"><span className="checkbox is-on"><Icon name="check" size={10} /></span><span>{dataset?.name ?? `데이터셋 ${datasetId}`}</span><span className="mono">{selectedTotal.toLocaleString()}</span></div>
+                <div className="training-dataset-row"><span className="checkbox is-on"><Icon name="check" size={10} /></span><span>{dataset?.name ?? `데이터셋 ${datasetId}`}</span><span className="mono">{countsKnown || includeUnlabeledImagesInTest ? selectedTotal.toLocaleString() : "—"}</span></div>
               )}
             </div>
             <div className="training-class-image-list" aria-label="학습 데이터셋의 클래스 이미지 수 및 전체 이미지 수">
               {classImageCountsError ? (
-                <span className="training-class-image-message is-error">{classImageCountsError}</span>
+                <span className="training-class-image-message is-error">{classImageCountsError}
+                  <button className="btn btn-ghost btn-sm" type="button" onClick={() => setClassRetry(value => value + 1)}>다시 시도</button>
+                </span>
               ) : classImageCountsLoading ? (
                 <span className="training-class-image-message">집계 중…</span>
               ) : classImageCounts.length > 0 ? (
@@ -640,20 +694,21 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
               )}
               <span className="training-class-stat is-total">
                 <span className="training-class-stat-heading">전체 이미지</span>
-                <strong className="training-class-stat-value mono">{selectedTotal.toLocaleString()}장</strong>
+                <strong className="training-class-stat-value mono">{countsKnown || includeUnlabeledImagesInTest ? `${selectedTotal.toLocaleString()}장` : "—"}</strong>
               </span>
             </div>
             <hr className="hr" />
             <div className="summary-kicker">분할 미리보기</div>
-            <div className="split-preview">{splitKeys.map((key) => <div key={key}><span>{key}</span><span className="bar"><i style={{ width: `${ratios[key]}%` }} /></span><span className="mono">{counts[key].toLocaleString()}</span></div>)}</div>
+            <div className="split-preview">{splitKeys.map((key) => <div key={key}><span>{key}</span><span className="bar"><i style={{ width: `${ratios[key]}%` }} /></span><span className="mono">{counts?.[key].toLocaleString() ?? "—"}</span></div>)}</div>
           </section>
         </div>
 
         <div className="training-actions">
           {warnings.length > 0 && runId !== null ? <div className="banner-danger">{warnings.map((warning) => <div key={warning}>{warning}</div>)}<a onClick={followAppLink} href={appHref(`/runs/${runId}`)}>run 보기 →</a></div> : null}
-          <button className="btn btn-primary" type="submit" disabled={submitting || !dataset || models.length === 0}><Icon name="cpu" size={14} />{submitting ? "제출 중…" : "학습 시작"}</button>
+          <button className="btn btn-primary" type="submit" disabled={submitting || runId !== null || waitingForDefaults || !dataset || models.length === 0}><Icon name="cpu" size={14} />{submitting ? "제출 중…" : runId !== null ? "학습 요청 완료" : "학습 시작"}</button>
         </div>
-        {error ? <p className="training-error" role="alert">{error}{error.includes("학습 중") ? <> · <a onClick={followAppLink} href={appHref("/runs")}>현재 run 보기</a></> : null}</p> : null}
+        {error ? <p className="training-error" role="alert">{error}
+          {error.includes("학습 중") ? <> · <a onClick={followAppLink} href={appHref("/runs")}>현재 run 보기</a></> : null}</p> : null}
       </form>
     </AppShell>
   );

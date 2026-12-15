@@ -77,23 +77,14 @@ test("run detail polling invalidates quota once on an observed active-to-termina
   assert.match(runDetailPage, /observedRunStateRef\.current = null/);
   assert.match(
     runDetailPage,
-    /const previousState = observedRunStateRef\.current;[\s\S]*?ACTIVE_STATES\.has\(previousState\)[\s\S]*?!ACTIVE_STATES\.has\(nextState\)[\s\S]*?invalidateStorageQuotaCache\(\)[\s\S]*?observedRunStateRef\.current = nextState/,
+    /const previous = observedRunStateRef\.current;[\s\S]*?ACTIVE_STATES\.has\(previous\)[\s\S]*?!ACTIVE_STATES\.has\(next\.state\)[\s\S]*?invalidateStorageQuotaCache\(\)[\s\S]*?observedRunStateRef\.current = next\.state/,
   );
 });
 
-test("run list polling coalesces terminal transitions into one quota invalidation", () => {
-  assert.match(
-    runsPage,
-    /const observedRunStatesRef = useRef<Map<number, RunState>>\(new Map\(\)\)/,
-  );
-  assert.match(
-    runsPage,
-    /const completedSinceLastPoll = response\.items\.some\([\s\S]*?observedRunStatesRef\.current\.get\(run\.id\)[\s\S]*?ACTIVE_STATES\.has\(previousState\)[\s\S]*?!ACTIVE_STATES\.has\(run\.state\)/,
-  );
-  assert.match(
-    runsPage,
-    /observedRunStatesRef\.current = new Map\([\s\S]*?if \(completedSinceLastPoll\) invalidateStorageQuotaCache\(\)/,
-  );
+test("run list polling detects completions even outside the current page", () => {
+  assert.match(runsPage, /const previous = previousCounts\.current/);
+  assert.match(runsPage, /running < previous\.running \|\| ended > previous\.ended\)\) invalidateStorageQuotaCache\(\)/);
+  assert.match(runsPage, /previousCounts\.current = \{ running, ended \}/);
 });
 
 test("the meter always pairs used bytes with the total quota", () => {

@@ -125,7 +125,16 @@ def fake_directory(monkeypatch):
     async def load(_auth_database_url):
         return _directory()
 
+    async def summary(_url, *, count_users):
+        return len(_directory()) if count_users else None
+
+    async def identities(_url, ids):
+        assert len(ids) == 1
+        return {u.id: (u.email, u.username) for u in _directory() if u.id in ids}
+
     monkeypatch.setattr("app.routers.admin.load_auth_directory", load)
+    monkeypatch.setattr("app.routers.admin.auth_directory_summary", summary)
+    monkeypatch.setattr("app.routers.admin.load_member_identities", identities)
 
 
 async def test_non_admin_gets_bare_404(client: httpx.AsyncClient, fake_directory):
@@ -334,10 +343,10 @@ async def test_directory_outage_is_503_not_empty(
 ):
     await _seed(app, admin_ids=[1], usage={})
 
-    async def broken(_auth_database_url):
+    async def broken(_auth_database_url, *, count_users):
         raise RuntimeError("AUTH_DATABASE_URL is not configured")
 
-    monkeypatch.setattr("app.routers.admin.load_auth_directory", broken)
+    monkeypatch.setattr("app.routers.admin.auth_directory_summary", broken)
     response = await client.get("/api/admin/overview")
     assert response.status_code == 503
 
@@ -353,21 +362,35 @@ async def test_real_db_outage_becomes_503(
 
     await _seed(app, admin_ids=[1], usage={})
 
-    async def broken(_engine):
-        raise OperationalError("SELECT 1", {}, Exception("connection refused"))
+    app.state.settings = app.state.settings.model_copy(update={"auth_database_url": "fixture"})
+    errors = (
+        OperationalError("SELECT 1", {}, Exception("connection refused")),
+        ConnectionRefusedError("connect call failed"),
+    )
+    for error in errors:
+        class UnavailableEngine:
+            def connect(self):
+                raise error
 
-    monkeypatch.setattr(admin_service, "_query_directory", broken)
-    response = await client.get("/api/admin/overview")
-    assert response.status_code == 503
+        monkeypatch.setattr(admin_service, "_engine_for", lambda _: UnavailableEngine())
+        for path in ("overview", "users", "workspaces"):
+            response = await client.get(f"/api/admin/{path}")
+            assert response.status_code == 503
 
-    # asyncpg can surface a dead host as a raw OS error (not wrapped in
-    # SQLAlchemyError) — that path must also be the documented 503.
-    async def refused(_engine):
-        raise ConnectionRefusedError("connect call failed")
 
-    monkeypatch.setattr(admin_service, "_query_directory", refused)
-    response = await client.get("/api/admin/overview")
-    assert response.status_code == 503
+async def test_admin_actions_do_not_fetch_all_accounts(app, client, fake_directory, monkeypatch):
+    await _seed(app, admin_ids=[1], usage={})
+
+    async def unexpected(_url):
+        pytest.fail("unnecessary full auth directory read")
+
+    monkeypatch.setattr("app.routers.admin.load_auth_directory", unexpected)
+    assert (await client.get("/api/admin/overview")).json()["user_count"] == 3
+    assert (await client.get("/api/admin/workspaces")).status_code == 200
+    assert (await client.patch("/api/admin/users/2/quota", json={"limit_bytes": 1000})).status_code == 200
+    confirmation = await client.delete("/api/admin/users/2")
+    assert confirmation.status_code == 409
+    assert confirmation.json()["detail"]["email"] == "mid@test.local"
 
 
 def test_login_methods_labels():

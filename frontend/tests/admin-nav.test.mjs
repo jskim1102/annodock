@@ -202,6 +202,7 @@ async function harness(t, options = {}) {
     export const Icon = props => jsx("icon", props), ThemeToggle = () => jsx("button", { "aria-label": "테마" }), NewWorkspaceDialog = () => null;
     export const useAnnotationEdit = () => h.annotation;
     export const useAuthenticatedObjectUrl = () => ({ url: null });
+    export const prepareAuthenticatedImage = async (src) => ({ image: { src }, release() {} });
     export const getDataset = async () => ({ id: 1, name: "empty", image_count: 0, splits: [], project_id: 1, workspace_id: 1, my_role: "owner" });
     export const getWorkspaceMembers = async () => ({ items: [] });
     export const assignImage = async () => {}, claimDatasetImage = async () => {},

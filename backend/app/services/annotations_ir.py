@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import math
+from bisect import bisect_left
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from operator import attrgetter
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -177,56 +180,72 @@ def safe_image_reference(value: Any) -> str | None:
     return path.as_posix()
 
 
+class ImageReferenceIndex:
+    """Resolve COCO/VOC paths without scanning unrelated images per reference."""
+
+    def __init__(self, items: list[CollectedFile]) -> None:
+        self.by_path: dict[str, CollectedFile | None] = {}
+        self.by_name: dict[str, list[CollectedFile]] = defaultdict(list)
+        for item in items:
+            if item.kind != "image":
+                continue
+            path = item.rel_path
+            self.by_path[path] = None if path in self.by_path else item
+            self.by_name[PurePosixPath(path).name].append(item)
+        for bucket in self.by_name.values():
+            if len(bucket) > 1:
+                bucket.sort(key=attrgetter("rel_path"))
+
+    def match(
+        self, reference: str, *, source_path: str | None = None,
+    ) -> CollectedFile | None:
+        bucket = self.by_name.get(PurePosixPath(reference).name)
+        if not bucket:
+            return None
+        if len(bucket) == 1:
+            return bucket[0]
+
+        suffix = f"/{reference}"
+        if source_path is not None:
+            parent = PurePosixPath(source_path).parent
+            for path in ((parent / reference).as_posix(), reference):
+                exact = self.by_path.get(path)
+                if exact is not None:
+                    return exact
+
+            # The nearest directory with any matches wins. Two matches in
+            # that directory are ambiguous even if another split has one.
+            for directory in (parent, *parent.parents):
+                if directory == PurePosixPath("."):
+                    break
+                prefix = directory.as_posix() + "/"
+                start = bisect_left(bucket, prefix, key=attrgetter("rel_path"))
+                match = None
+                for index in range(start, len(bucket)):
+                    item = bucket[index]
+                    if not item.rel_path.startswith(prefix):
+                        break
+                    if item.rel_path.endswith(suffix):
+                        if match is not None:
+                            return None
+                        match = item
+                if match is not None:
+                    return match
+
+        match = None
+        for item in bucket:
+            if item.rel_path == reference or item.rel_path.endswith(suffix):
+                if match is not None:
+                    return None
+                match = item
+        return match
+
+
 def match_image_reference(
-    reference: str,
-    images: list[CollectedFile],
-    *,
-    source_path: str | None = None,
+    reference: str, images: list[CollectedFile], *, source_path: str | None = None,
 ) -> CollectedFile | None:
-    if source_path is not None:
-        parent = PurePosixPath(source_path).parent
-        relative_path = (parent / reference).as_posix()
-        relative = [item for item in images if item.rel_path == relative_path]
-        if len(relative) == 1:
-            return relative[0]
-
-        # Respect an explicitly upload-relative path before searching the
-        # document's surrounding directories for a suffix match.
-        rooted = [item for item in images if item.rel_path == reference]
-        if len(rooted) == 1:
-            return rooted[0]
-
-        # COCO/VOC documents may sit beside images or in a sibling annotation
-        # directory inside a split. Keep duplicate basenames in other splits
-        # from making those references ambiguous.
-        for directory in (parent, *parent.parents):
-            if directory == PurePosixPath("."):
-                break
-            prefix = directory.as_posix() + "/"
-            scoped = [
-                item
-                for item in images
-                if item.rel_path.startswith(prefix)
-                and item.rel_path.endswith(f"/{reference}")
-            ]
-            if scoped:
-                return scoped[0] if len(scoped) == 1 else None
-
-    exact = [
-        item
-        for item in images
-        if item.rel_path == reference
-        or item.rel_path.endswith(f"/{reference}")
-    ]
-    if len(exact) == 1:
-        return exact[0]
-    basename = PurePosixPath(reference).name
-    by_name = [
-        item
-        for item in images
-        if PurePosixPath(item.rel_path).name == basename
-    ]
-    return by_name[0] if len(by_name) == 1 else None
+    """Resolve one reference. Batch adapters share a single ImageReferenceIndex."""
+    return ImageReferenceIndex(images).match(reference, source_path=source_path)
 
 
 def _decoded_dimensions(item: CollectedFile) -> tuple[int, int]:
@@ -255,5 +274,6 @@ async def load_decoded_dimensions(
         except Exception as error:
             failures[item.rel_path] = str(error)
 
-    await asyncio.gather(*(load(item) for item in images))
+    for start in range(0, len(images), 64):
+        await asyncio.gather(*(load(item) for item in images[start:start + 64]))
     return dimensions, failures

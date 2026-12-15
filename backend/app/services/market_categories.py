@@ -1,5 +1,6 @@
 """Dataset market fields from the numbered NAS folders and their store directories."""
 import logging
+import os
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -42,15 +43,16 @@ def scan_categories(configured: str, aliases: dict[str, str] | None = None) -> M
         if scoped:
             root = root.parent
         folders = []
-        for folder in root.iterdir():
-            match = NUMBER.fullmatch(normalize("NFC", folder.name))
-            if not match or folder.is_symlink() or not folder.is_dir():
-                continue
-            store = folder / STORE
-            # A flat legacy import root may also contain numbered dataset names.
-            if not scoped and root.name != "annodock" and not store.is_dir():
-                continue
-            folders.append((int(match[1]), match[0], folder))
+        with os.scandir(root) as entries:
+            for entry in entries:
+                match = NUMBER.fullmatch(normalize("NFC", entry.name))
+                if not match or not entry.is_dir(follow_symlinks=False):
+                    continue
+                folder = root / entry.name
+                # A flat legacy import root may also contain numbered dataset names.
+                if not scoped and root.name != "annodock" and not (folder / STORE).is_dir():
+                    continue
+                folders.append((int(match[1]), match[0], folder))
         for _, label, folder in sorted(folders):
             if label not in categories.fields:
                 categories.fields.append(label)
@@ -60,12 +62,13 @@ def scan_categories(configured: str, aliases: dict[str, str] | None = None) -> M
                 continue
             if folder == source:
                 categories.by_source[source_key(STORE)].add(label)
-            for dataset in store.iterdir():
-                if not dataset.is_symlink() and dataset.is_dir():
-                    categories.by_source[source_key(dataset.name)].add(label)
-                    alias = (aliases or {}).get(dataset.relative_to(root).as_posix())
-                    if alias:
-                        categories.by_source[source_key(alias)].add(label)
+            with os.scandir(store) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        categories.by_source[source_key(entry.name)].add(label)
+                        alias = (aliases or {}).get(f"{folder.name}/{STORE}/{entry.name}")
+                        if alias:
+                            categories.by_source[source_key(alias)].add(label)
     except OSError:
         logging.getLogger(__name__).warning("Cannot read NAS market categories", exc_info=True)
         return MarketCategories()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import HTTPException
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -12,7 +14,7 @@ from app.models import (
     Dataset, ExportArtifact, Image, MediaObject, Project, TrainingRun,
     UploadBatch, UploadJob, UploadSession, Workspace, WorkspaceMember,
 )
-from app.services.quota import QuotaStatus, _locked_storage
+from app.services.quota import QuotaStatus, _locked_storage, run_accounted_bytes
 
 
 def _conflict(code: str, names: list[str] | None = None, **detail: object) -> None:
@@ -34,11 +36,12 @@ async def _reject_active_uploads(session: AsyncSession, project_id: int) -> None
 
 
 async def _name_conflicts(
-    session: AsyncSession, workspace_id: int, project_name: str, dataset_names: list[str],
+    session: AsyncSession, workspace_id: int, project_name: str, project_id: int,
 ) -> list[str]:
     names = set((await session.scalars(select(Project.name).where(
         Project.workspace_id == workspace_id, Project.name == project_name,
     ))).all())
+    dataset_names = select(Dataset.name).where(Dataset.project_id == project_id).correlate(None)
     names.update((await session.scalars(select(Dataset.name).where(
         Dataset.workspace_id == workspace_id, Dataset.name.in_(dataset_names),
     ))).all())
@@ -62,7 +65,7 @@ async def _membership(
 
 async def transfer_project(
     session: AsyncSession, *, project_id: int, source_workspace_id: int,
-    target_workspace_id: int, user_id: int, limit_bytes: int,
+    target_workspace_id: int, user_id: int, limit_bytes: int, storage_dir: Path,
 ) -> dict[str, int]:
     # Exclude role/member changes and other transfers, but allow FK KEY SHARE
     # checks by creators already holding a project/dataset lock. FOR UPDATE
@@ -92,19 +95,19 @@ async def transfer_project(
     datasets = list((await session.scalars(select(Dataset).where(
         Dataset.project_id == project_id,
     ).order_by(Dataset.id).with_for_update().execution_options(populate_existing=True))).all())
-    dataset_ids = [row.id for row in datasets]
+    dataset_ids = select(Dataset.id).where(Dataset.project_id == project_id).correlate(None)
     names_by_id = {row.id: row.name for row in datasets}
     await _reject_active_uploads(session, project_id)
 
     # Lock terminal rows too: a retry must not reopen an old upload while
     # ownership changes. A manifest without sessions is also an active upload.
-    batches = (await session.scalars(select(UploadBatch).where(
+    batches = (await session.execute(select(UploadBatch.dataset_id, UploadBatch.state).where(
         UploadBatch.dataset_id.in_(dataset_ids),
     ).order_by(UploadBatch.id).with_for_update())).all()
-    uploads = (await session.scalars(select(UploadSession).where(
+    uploads = (await session.execute(select(UploadSession.dataset_id, UploadSession.state).where(
         UploadSession.dataset_id.in_(dataset_ids),
     ).order_by(UploadSession.id).with_for_update())).all()
-    jobs = (await session.scalars(select(UploadJob).where(
+    jobs = (await session.execute(select(UploadJob.dataset_id, UploadJob.state).where(
         UploadJob.dataset_id.in_(dataset_ids),
     ).order_by(UploadJob.id).with_for_update())).all()
     busy_dataset_ids = (
@@ -117,14 +120,21 @@ async def transfer_project(
             row.name for row in datasets if row.id in busy_dataset_ids and not row.is_placeholder
         ])
 
-    referenced_media = select(Image.media_object_id).where(Image.dataset_id.in_(dataset_ids))
-    media = (await session.scalars(select(MediaObject).where(
-        MediaObject.id.in_(referenced_media),
-    ).order_by(MediaObject.id).with_for_update())).all()
+    # Keep the set of media IDs in PostgreSQL. Shared images can reference
+    # one physical bundle many times, including in very large projects.
+    referenced_media = select(Image.media_object_id).where(
+        Image.dataset_id.in_(dataset_ids),
+    ).correlate(None)
+    locked_media = select(
+        (MediaObject.original_bytes + MediaObject.display_bytes + MediaObject.thumb_bytes).label("size"),
+    ).where(MediaObject.id.in_(referenced_media)).order_by(
+        MediaObject.id,
+    ).with_for_update().subquery()
+    media_bytes = await session.scalar(select(func.coalesce(func.sum(locked_media.c.size), 0)))
     shared = (await session.execute(select(Dataset.id, Dataset.name).join(
         Image, Image.dataset_id == Dataset.id,
     ).where(
-        Image.media_object_id.in_([row.id for row in media]),
+        Image.media_object_id.in_(referenced_media),
         Dataset.id.not_in(dataset_ids),
     ).distinct().order_by(Dataset.id))).all()
     if shared:
@@ -133,12 +143,13 @@ async def transfer_project(
 
     # Ingest locks jobs before writing images; deletion locks media before
     # cascading to images. Keep image locks after both resource groups.
-    await session.execute(select(Image.id).where(
+    locked_images = select(Image.id).where(
         Image.dataset_id.in_(dataset_ids),
-    ).order_by(Image.id).with_for_update(of=Image))
-    target_members = list(await session.scalars(select(WorkspaceMember.user_id).where(
+    ).order_by(Image.id).with_for_update(of=Image).subquery()
+    await session.scalar(select(func.count()).select_from(locked_images))
+    target_members = select(WorkspaceMember.user_id).where(
         WorkspaceMember.workspace_id == target_workspace_id,
-    )))
+    )
 
     runs = (await session.scalars(select(TrainingRun).where(
         TrainingRun.dataset_id.in_(dataset_ids),
@@ -147,19 +158,17 @@ async def transfer_project(
     if busy_runs:
         _conflict("transfer_run_active", [names_by_id[key] for key in sorted(busy_runs)])
 
-    project_name, dataset_names = project.name, [row.name for row in datasets]
-    conflicting_names = await _name_conflicts(session, target_workspace_id, project_name, dataset_names)
+    project_name = project.name
+    conflicting_names = await _name_conflicts(session, target_workspace_id, project_name, project_id)
     if conflicting_names:
         _conflict("transfer_name_conflict", sorted(conflicting_names))
 
     export_bytes = await session.scalar(select(func.coalesce(func.sum(ExportArtifact.archive_bytes), 0)).where(
         ExportArtifact.dataset_id.in_(dataset_ids),
     ))
-    moved_bytes = (
-        sum(row.original_bytes + row.display_bytes + row.thumb_bytes for row in media)
-        + int(export_bytes or 0)
-        + sum(row.artifact_bytes or 0 for row in runs)
-    )
+    moved_bytes = int(media_bytes or 0) + int(export_bytes or 0)
+    for run in runs:
+        moved_bytes += await run_accounted_bytes(storage_dir, run)
     storage = {}
     for workspace_id in sorted((source_workspace_id, target_workspace_id)):
         storage[workspace_id] = await _locked_storage(session, workspace_id)
@@ -175,16 +184,24 @@ async def transfer_project(
             "required_bytes": moved_bytes, "remaining_bytes": quota.remaining_bytes,
         })
 
+    # A transfer must conserve total usage across both workspaces. A stale
+    # source counter previously failed the nonnegative constraint on flush.
+    if source_storage.bytes_used < moved_bytes:
+        _conflict("transfer_storage_mismatch")
+
     # Return only assignments that have no member in the destination. Keep
     # annotation/labeled history and bump the version for open stale editors.
     await session.execute(update(Image).where(
         Image.dataset_id.in_(dataset_ids), Image.label_status == "in_progress",
         Image.assignee_id.not_in(target_members),
     ).values(label_status="unlabeled", assignee_id=None, assigned_at=None,
-             version=Image.version + 1))
+             version=Image.version + 1).execution_options(synchronize_session=False))
     # Keep IDs, paths, class versions and history. No files are copied.
+    await session.execute(update(MediaObject).where(
+        MediaObject.id.in_(referenced_media),
+    ).values(workspace_id=target_workspace_id).execution_options(synchronize_session=False))
     project.workspace_id = target_workspace_id
-    for row in (*datasets, *media, *runs):
+    for row in (*datasets, *runs):
         row.workspace_id = target_workspace_id
     source_storage.bytes_used -= moved_bytes
     target_storage.bytes_used += moved_bytes
@@ -197,6 +214,6 @@ async def transfer_project(
             raise
         await session.rollback()
         _conflict("transfer_name_conflict", await _name_conflicts(
-            session, target_workspace_id, project_name, dataset_names,
+            session, target_workspace_id, project_name, project_id,
         ))
     return {"project_id": project_id, "workspace_id": target_workspace_id, "moved_bytes": moved_bytes}

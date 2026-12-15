@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { harness } from "./helpers/page-harness.mjs";
+
+const row = id => ({
+  id, state: "done", dataset_name: `데이터셋-${id}`, dataset_id: id, weights: "yolo26s.pt",
+  epoch: 1, epochs: 1, started_at: null, finished_at: null, artifacts_deleted_at: null,
+});
+const select = (view, id) => view.find(node => node.props?.["aria-label"] === `run ${id} 선택`).props.onClick();
+
+test("changing pages clears the previous page's selection", async t => {
+  const view = await harness(t, "RunsPage", "owner", {}, {
+    getRuns: (group, offset) => group === "running"
+      ? { total: 0, other_total: 51, items: [] }
+      : { total: 51, other_total: 0, items: [row(offset + 1)] },
+  });
+  view.button("종료 51").props.onClick();
+  await view.flush();
+  select(view, 1);
+  assert.equal(view.button("선택한 run 삭제").props.disabled, false);
+  view.button("다음").props.onClick();
+  await view.flush();
+  assert.match(view.text(), /데이터셋-51/);
+  assert.equal(view.button("선택한 run 삭제").props.disabled, true);
+  assert.deepEqual(view.context.calls.filter(([name]) => name === "getRuns")
+    .map(call => call.slice(1, 4)), [["running", 0, 50], ["ended", 0, 50], ["ended", 50, 50]]);
+});
+
+test("after partial deletion and a failed refresh, retry targets only the remaining record", async t => {
+  const deleted = [];
+  const view = await harness(t, "RunsPage", "owner", {}, {
+    getRuns: group => {
+      if (group === "running") return { total: 0, other_total: 2, items: [] };
+      if (deleted.length) throw new Error("새로고침 실패");
+      return { total: 2, other_total: 0, items: [row(9), row(10)] };
+    },
+    deleteRun: id => {
+      deleted.push(id);
+      if (deleted.length === 2) throw new Error("삭제 실패");
+    },
+  });
+  view.button("종료 2").props.onClick();
+  await view.flush();
+  select(view, 9);
+  select(view, 10);
+  view.button("선택한 run 삭제").props.onClick();
+  view.button("run 삭제").props.onClick();
+  await view.flush();
+  assert.doesNotMatch(view.text(), /데이터셋-9/);
+  assert.match(view.text(), /새로고침 실패/);
+  assert.match(view.text(), /삭제 대상 run 1개/);
+  view.button("run 삭제").props.onClick();
+  await view.flush();
+  assert.deepEqual(deleted, [9, 10, 10]);
+});

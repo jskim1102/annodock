@@ -9,7 +9,7 @@ import pytest_asyncio
 from PIL import Image as PillowImage
 from sqlalchemy import delete, func, select
 
-from app.models import AdminUser, Annotation, Dataset, Image, MarketListing, Project
+from app.models import AdminUser, Annotation, Dataset, Image, MarketListing
 from app.services.market_import import classify_market_source, run_market_import
 
 pytestmark = pytest.mark.asyncio
@@ -538,6 +538,26 @@ async def test_admin_dataset_previews_include_drafts_but_keep_guest_boundary(cli
     await start_import(client, app, folder.name)
     row = (await client.get('/api/admin/market/listings')).json()['listings'][0]
     await assert_admin_preview_boundary(client, app, auth_headers, row)
+
+
+async def test_nas_preview_reuses_decoded_dimensions_for_shared_coco(client, market_admin, monkeypatch):
+    from app.services import market_import
+
+    folder = market_admin / "shared"
+    picture(folder, "frame.jpg")
+    label(folder, "annotations.json", json.dumps({
+        "images": [{"id": 1, "file_name": "frame.jpg", "width": 100, "height": 80}],
+        "categories": [{"id": 1, "name": "fire"}],
+        "annotations": [{"image_id": 1, "category_id": 1, "bbox": [10, 8, 20, 16]}],
+    }))
+    url = "/api/admin/market/source-preview"
+    opened = (await client.get(url, params={"path": folder.name})).json()
+    monkeypatch.setattr(market_import, "_decoded_dimensions", lambda _: pytest.fail("duplicate decode"))
+    response = await client.get(
+        f"{url}/0/labels", params={"path": folder.name, "snapshot": opened["snapshot"]},
+    )
+    assert response.status_code == 200
+    assert [shape["name"] for shape in response.json()["shapes"]] == ["fire"]
 
 
 async def test_nas_preview_browses_actual_labels_without_importing(client, app, market_admin, auth_headers):

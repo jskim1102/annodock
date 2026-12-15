@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -201,15 +200,41 @@ async def test_reaper_treats_zombie_as_dead(app, tmp_path: Path) -> None:
         assert persisted.state == "failed"
 
 
+async def test_storage_sweep_does_not_delay_training_reconciliation(tmp_path, monkeypatch):
+    cleaning = asyncio.Event()
+    reconciled = asyncio.Event()
+
+    async def wait_for_cleanup(*args, **kwargs):
+        cleaning.set()
+        await asyncio.Event().wait()
+
+    async def reconcile(*args, **kwargs):
+        if cleaning.is_set():
+            reconciled.set()
+
+    monkeypatch.setattr(reaper, "retain_run_artifacts", wait_for_cleanup)
+    monkeypatch.setattr(reaper, "reconcile_training_runs", reconcile)
+    task = asyncio.create_task(reaper.run_reaper_loop(None, storage_dir=tmp_path, interval_seconds=0.01))
+    try:
+        await asyncio.wait_for(reconciled.wait(), timeout=1)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
 async def test_reaper_lifespan_starts_and_stops_periodic_task(
     test_settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     started = asyncio.Event()
     recovery_called = False
+    abandoned = test_settings.storage_dir / "datasets" / ".merge-ab12cd34"
+    (abandoned / "files").mkdir(parents=True)
 
     async def fake_recovery(_application) -> list[int]:
         nonlocal recovery_called
+        assert not abandoned.exists()
         recovery_called = True
         return []
 

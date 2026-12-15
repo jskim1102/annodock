@@ -115,7 +115,8 @@ export function useAnnotationEdit(
   }, []);
 
   const flush = useCallback(async (options: { requireSaved?: boolean } = {}): Promise<boolean> => {
-    while (true) {
+    const startGeneration = generationRef.current;
+    while (generationRef.current === startGeneration) {
       if (conflictRef.current) return false;
       if (blockedRef.current) return !options.requireSaved;
       const existing = inFlightRef.current;
@@ -145,7 +146,7 @@ export function useAnnotationEdit(
         try {
           const result = await edit.save(edit.boxes, edit.workspaceId, edit.version.current, edit.catalogVersion);
           if (result) edit.version.current = result.version;
-          if (generation === generationRef.current) setSaveState("saved");
+          if (generation === generationRef.current && !pendingRef.current) setSaveState("saved");
           return true;
         } catch (reason: unknown) {
           const detail = reason instanceof ApiError && reason.status === 409
@@ -167,7 +168,8 @@ export function useAnnotationEdit(
             return false;
           }
           const rejected = (reason instanceof ApiError || reason instanceof AuthApiError)
-            && reason.status >= 400 && reason.status < 500;
+            && reason.status >= 400 && reason.status < 500
+            && reason.status !== 408 && reason.status !== 429;
           if (generation === generationRef.current) {
             rejectedRef.current = rejected;
             // A rejected payload cannot be saved by retrying. Leave any newer
@@ -176,8 +178,8 @@ export function useAnnotationEdit(
             setSaveState(rejected ? "rejected" : "error");
             setSaveError(reason instanceof Error ? reason.message : "저장하지 못했습니다.");
           }
-          // flush controls navigation: a 4xx releases it without claiming the
-          // edit was saved; network/5xx errors keep unsaved edits protected.
+          // Terminal rejections release navigation only. Transient failures
+          // keep the newest snapshot for a deliberate retry.
           return rejected;
         }
       })();
@@ -187,6 +189,8 @@ export function useAnnotationEdit(
       if (inFlightRef.current === operation) inFlightRef.current = null;
       if (!canContinue) return false;
     }
+    // A reset replaced this image while the caller was waiting.
+    return false;
   }, []);
 
   const scheduleSave = useCallback(() => {
@@ -201,7 +205,8 @@ export function useAnnotationEdit(
       catalogVersion: catalogVersionRef.current,
     };
     setSaveState("saving");
-    void flush();
+    // An active flush already drains the latest queued edit after its write.
+    if (!inFlightRef.current) void flush();
   }, [flush]);
 
   const applyChange = useCallback((next: EditorBox[]) => {
@@ -234,6 +239,8 @@ export function useAnnotationEdit(
     blockedRef.current = false;
     setConflict(null);
     generationRef.current += 1;
+    // An old request can finish, but cannot stall the new image's save queue.
+    inFlightRef.current = null;
     pendingRef.current = null;
     boxesRef.current = next;
     undoStackRef.current = [];
@@ -264,8 +271,7 @@ export function useAnnotationEdit(
     if (pendingRef.current) pendingRef.current.boxes = boxesRef.current;
     const pending = pendingRef.current;
     const generation = generationRef.current;
-    const flushed = await flush();
-    const saved = flushed && !rejectedRef.current;
+    const saved = await flush({ requireSaved: true });
     if (!saved && rejectedRef.current && generation === generationRef.current
       && !conflictRef.current && !blockedRef.current) {
       // The caller has not adopted the new catalog. Keep editing paused until

@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.db import get_session
 from app.deps import (
@@ -34,13 +35,12 @@ from app.services.cleanup import (
     stage_training_run_deletion_async,
 )
 from app.services.inference import render_prediction_file
-from app.services.quota import decrease_bytes_used, path_tree_bytes
+from app.services.quota import decrease_bytes_used, run_accounted_bytes
 from app.services.rundir import INFERENCE_ARCHIVE
 from app.services.storage import (
     StorageBoundaryError,
     contained_storage_path,
-    finalize_staged_deletion,
-    restore_staged_deletion,
+    commit_deletions,
 )
 from app.training_params import normalize_training_args
 
@@ -81,16 +81,21 @@ class RunSummary(BaseModel):
 class RunPage(BaseModel):
     items: list[RunSummary]
     total: int
+    # Included only for status-filtered pages so both tabs can display their totals.
+    other_total: int | None = None
 
 
-class RunDetail(RunSummary):
+class RunStatus(RunSummary):
+    split_mode: Literal["2way", "3way"]
+    error: str | None
+
+
+class RunDetail(RunStatus):
     imgsz: int
     batch: int
-    split_mode: Literal["2way", "3way"]
     ratios: dict[str, float]
     seed: int
     training_args: dict[str, object]
-    error: str | None
     image_counts: dict[Literal["train", "valid", "test"], int]
 
 
@@ -120,28 +125,11 @@ class InferenceImagePage(BaseModel):
     total: int | None
 
 
-def _epoch_subquery():
-    return (
-        select(
-            RunMetric.run_id.label("run_id"),
-            func.max(RunMetric.epoch).label("epoch"),
-        )
-        .group_by(RunMetric.run_id)
-        .subquery()
-    )
-
-
-def _image_count_subquery():
-    return (
-        select(
-            RunImage.run_id.label("run_id"),
-            func.count().filter(RunImage.split == "train").label("train"),
-            func.count().filter(RunImage.split == "valid").label("valid"),
-            func.count().filter(RunImage.split == "test").label("test"),
-        )
-        .group_by(RunImage.run_id)
-        .subquery()
-    )
+def _latest_epoch():
+    # The unique (run_id, epoch) index supports a last-row lookup per visible run.
+    last = (select(RunMetric.epoch).where(RunMetric.run_id == TrainingRun.id)
+            .order_by(RunMetric.epoch.desc()).limit(1).scalar_subquery())
+    return func.coalesce(last, 0).label("epoch")
 
 
 def _summary(run: TrainingRun, epoch: int) -> RunSummary:
@@ -164,18 +152,26 @@ async def _run_with_epoch(
     run_id: int,
     workspace_id: int,
 ) -> tuple[TrainingRun, int, dict[str, int]]:
-    latest_epoch = _epoch_subquery()
-    image_counts = _image_count_subquery()
+    image_counts = (
+        select(
+            RunImage.run_id,
+            func.count().filter(RunImage.split == "train").label("train"),
+            func.count().filter(RunImage.split == "valid").label("valid"),
+            func.count().filter(RunImage.split == "test").label("test"),
+        )
+        .where(RunImage.run_id == run_id)
+        .group_by(RunImage.run_id)
+        .subquery()
+    )
     row = (
         await session.execute(
             select(
                 TrainingRun,
-                func.coalesce(latest_epoch.c.epoch, 0).label("epoch"),
+                _latest_epoch(),
                 func.coalesce(image_counts.c.train, 0).label("train_count"),
                 func.coalesce(image_counts.c.valid, 0).label("valid_count"),
                 func.coalesce(image_counts.c.test, 0).label("test_count"),
             )
-            .outerjoin(latest_epoch, latest_epoch.c.run_id == TrainingRun.id)
             .outerjoin(image_counts, image_counts.c.run_id == TrainingRun.id)
             .where(
                 TrainingRun.id == run_id,
@@ -309,19 +305,42 @@ def _dataset_file(storage_dir: Path, stored_path: str | None) -> Path | None:
     return path if path.is_file() else None
 
 
-async def _inference_run_image_or_404(
-    session: AsyncSession, run: TrainingRun, run_image_id: int,
-) -> RunImage:
+async def _inference_source(
+    session: AsyncSession, run: TrainingRun, run_image_id: int, *, thumbnail: bool,
+) -> str | None:
     split = _inference_split(run)
-    run_image = await session.scalar(select(RunImage).where(
-        RunImage.id == run_image_id, RunImage.run_id == run.id, RunImage.split == split,
-    ))
-    if run_image is None:
+    # An archived run remains usable after the dataset image is deleted.
+    source = Image.thumb_path if thumbnail else func.coalesce(func.nullif(Image.display_path, ""), Image.file_path)
+    row = (await session.execute(
+        select(RunImage.id, source).select_from(RunImage).outerjoin(Image, Image.id == RunImage.image_id)
+        .where(RunImage.id == run_image_id, RunImage.run_id == run.id, RunImage.split == split)
+    )).one_or_none()
+    if row is None:
         raise HTTPException(
             status_code=404,
             detail=f"이 run의 {split} 이미지를 찾을 수 없습니다.",
         )
-    return run_image
+    # All access checks and reads are complete. No connection while queued,
+    # resolving paths, or running the model.
+    await session.close()
+    return row[1]
+
+
+def _inference_path(
+    storage_dir: Path, run: TrainingRun, name: str, fallback: str | None,
+) -> Path | None:
+    return (_archived_file(_inference_archive(storage_dir, run), name)
+            or _dataset_file(storage_dir, fallback))
+
+
+def _render_inference(
+    storage_dir: Path, run: TrainingRun, run_image_id: int, fallback: str | None,
+) -> bytes:
+    image_path = _inference_path(storage_dir, run, str(run_image_id), fallback)
+    if image_path is None:
+        raise HTTPException(status_code=410, detail="원본 데이터셋 이미지가 삭제되었습니다.")
+    best_path = _artifact_file_or_404(storage_dir, run, "best.pt")
+    return render_prediction_file(best_path, image_path, run.imgsz)
 
 
 def _inference_split(run: TrainingRun) -> Literal["valid", "test"]:
@@ -338,27 +357,28 @@ def _ensure_run_can_infer(run: TrainingRun) -> None:
         raise HTTPException(status_code=410, detail="산출물이 삭제되었습니다.")
 
 
-@router.get("", response_model=RunPage)
+@router.get("", response_model=RunPage, response_model_exclude_unset=True)
 async def list_runs(
     session: Session,
     current_workspace: CurrentWorkspaceDep,
     dataset_id: int | None = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    group: Literal["running", "ended"] | None = None,
 ) -> RunPage:
-    latest_epoch = _epoch_subquery()
     workspace_predicate = TrainingRun.workspace_id == current_workspace.id
-    page_query = select(
-        TrainingRun,
-        func.coalesce(latest_epoch.c.epoch, 0).label("epoch"),
-    ).outerjoin(latest_epoch, latest_epoch.c.run_id == TrainingRun.id).where(
-        workspace_predicate
-    )
-    count_query = (
-        select(func.count())
-        .select_from(TrainingRun)
-        .where(workspace_predicate)
-    )
+    page_query = select(TrainingRun, _latest_epoch()).options(
+        load_only(
+            TrainingRun.id, TrainingRun.dataset_id, TrainingRun.dataset_name,
+            TrainingRun.weights, TrainingRun.state, TrainingRun.epochs, TrainingRun.started_at,
+            TrainingRun.finished_at, TrainingRun.artifacts_deleted_at,
+        )
+    ).where(workspace_predicate)
+    active = TrainingRun.state.in_(ACTIVE_RUN_DELETE_STATES)
+    count_query = select(func.count()).select_from(TrainingRun).where(workspace_predicate)
+    if group is not None:
+        page_query = page_query.where(active if group == "running" else ~active)
+        count_query = count_query.add_columns(func.count().filter(active))
     if dataset_id is not None:
         await _owned_dataset_or_404(
             session,
@@ -378,11 +398,12 @@ async def list_runs(
             .limit(limit)
         )
     ).all()
-    total = await session.scalar(count_query)
-    return RunPage(
-        items=[_summary(run, int(epoch)) for run, epoch in rows],
-        total=total or 0,
-    )
+    items = [_summary(run, int(epoch)) for run, epoch in rows]
+    if group is None:
+        return RunPage(items=items, total=await session.scalar(count_query) or 0)
+    total, running = (await session.execute(count_query)).one()
+    matching = running if group == "running" else total - running
+    return RunPage(items=items, total=matching, other_total=total - matching)
 
 
 @router.get("/{run_id}", response_model=RunDetail)
@@ -409,20 +430,41 @@ async def get_run(
     )
 
 
+@router.get("/{run_id}/status", response_model=RunStatus)
+async def get_run_status(
+    run_id: int,
+    session: Session,
+    current_workspace: CurrentWorkspaceDep,
+) -> RunStatus:
+    # Polling does not need split sizes, which require counting all run images.
+    row = (await session.execute(
+        select(TrainingRun, _latest_epoch()).where(
+            TrainingRun.id == run_id,
+            TrainingRun.workspace_id == current_workspace.id,
+        )
+    )).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="학습 run을 찾을 수 없습니다.")
+    run, epoch = row
+    return RunStatus(
+        **_summary(run, int(epoch)).model_dump(),
+        split_mode=run.split_mode,
+        error=run.error,
+    )
+
+
 @router.get("/{run_id}/metrics", response_model=list[MetricRow])
 async def get_run_metrics(
     run_id: int,
     session: Session,
     current_workspace: CurrentWorkspaceDep,
+    from_epoch: Annotated[int | None, Query(ge=0)] = None,
 ) -> list[MetricRow]:
     await _owned_run_or_404(session, run_id, current_workspace.id)
-    metrics = (
-        await session.scalars(
-            select(RunMetric)
-            .where(RunMetric.run_id == run_id)
-            .order_by(RunMetric.epoch.asc())
-        )
-    ).all()
+    query = select(RunMetric).where(RunMetric.run_id == run_id)
+    if from_epoch is not None:
+        query = query.where(RunMetric.epoch >= from_epoch)
+    metrics = (await session.scalars(query.order_by(RunMetric.epoch.asc()))).all()
     return [
         MetricRow(
             epoch=metric.epoch,
@@ -452,9 +494,10 @@ async def get_run_log(
     if run.artifacts_deleted_at is not None:
         content = ""
     else:
+        await session.close()
         try:
-            run_dir = contained_storage_path(
-                request.app.state.settings.storage_dir,
+            run_dir = await asyncio.to_thread(
+                contained_storage_path, request.app.state.settings.storage_dir,
                 run.out_dir,
             )
         except StorageBoundaryError:
@@ -489,41 +532,13 @@ async def delete_run_artifacts(
     if run.artifacts_deleted_at is not None:
         return Response(status_code=204)
 
-    artifact_bytes = run.artifact_bytes
-    if artifact_bytes is None:
-        try:
-            run_dir = contained_storage_path(
-                request.app.state.settings.storage_dir,
-                run.out_dir,
-            )
-        except StorageBoundaryError:
-            artifact_bytes = 0
-        else:
-            artifact_bytes = await asyncio.to_thread(
-                path_tree_bytes,
-                run_dir / "artifacts",
-            )
-    staged = await stage_run_artifacts_async(
-        request.app.state.settings.storage_dir,
-        run.out_dir,
-    )
-    run.artifacts_deleted_at = datetime.now(timezone.utc)
-    run.artifact_bytes = 0
-    try:
-        await session.commit()
-    except BaseException as error:
-        restore_staged_deletion(staged)
-        try:
-            await session.rollback()
-        except BaseException as rollback_error:
-            error.add_note(
-                "run artifact cleanup rollback also failed: "
-                f"{type(rollback_error).__name__}"
-            )
-        raise
-    await asyncio.to_thread(finalize_staged_deletion, staged)
-    await decrease_bytes_used(session, run.workspace_id, artifact_bytes)
-    await session.commit()
+    artifact_bytes = await run_accounted_bytes(request.app.state.settings.storage_dir, run)
+    staged = await stage_run_artifacts_async(request.app.state.settings.storage_dir, run.out_dir, session)
+    async with commit_deletions(session, [staged]):
+        run.artifacts_deleted_at = datetime.now(timezone.utc)
+        run.artifact_bytes = 0
+        if artifact_bytes:
+            await decrease_bytes_used(session, run.workspace_id, artifact_bytes)
     return Response(status_code=204)
 
 
@@ -569,47 +584,13 @@ async def delete_run(
             },
         )
 
-    artifact_bytes = 0
-    if run.artifacts_deleted_at is None:
-        if run.artifact_bytes is not None:
-            artifact_bytes = int(run.artifact_bytes)
-        else:
-            try:
-                run_dir = contained_storage_path(
-                    request.app.state.settings.storage_dir,
-                    run.out_dir,
-                )
-            except StorageBoundaryError:
-                artifact_bytes = 0
-            else:
-                artifact_bytes = await asyncio.to_thread(
-                    path_tree_bytes,
-                    run_dir / "artifacts",
-                )
-
+    artifact_bytes = await run_accounted_bytes(request.app.state.settings.storage_dir, run)
     workspace_id = run.workspace_id
-    staged = await stage_training_run_deletion_async(
-        request.app.state.settings.storage_dir,
-        run.out_dir,
-    )
-    try:
+    staged = await stage_training_run_deletion_async(request.app.state.settings.storage_dir, run.out_dir, session)
+    async with commit_deletions(session, [staged]):
         await session.delete(run)
-        await session.commit()
-    except BaseException as error:
-        restore_staged_deletion(staged)
-        try:
-            await session.rollback()
-        except BaseException as rollback_error:
-            error.add_note(
-                "run delete rollback also failed: "
-                f"{type(rollback_error).__name__}"
-            )
-        raise
-
-    await asyncio.to_thread(finalize_staged_deletion, staged)
-    if artifact_bytes:
-        await decrease_bytes_used(session, workspace_id, artifact_bytes)
-        await session.commit()
+        if artifact_bytes:
+            await decrease_bytes_used(session, workspace_id, artifact_bytes)
     return Response(status_code=204)
 
 
@@ -634,13 +615,13 @@ async def list_run_inference_images(
     split = _inference_split(run)
 
     listed = [RunImage.run_id == run_id, RunImage.split == split]
-    if _inference_archive(request.app.state.settings.storage_dir, run) is None:
+    if await asyncio.to_thread(_inference_archive, request.app.state.settings.storage_dir, run) is None:
         # Older runs read the dataset's files: a deleted image cannot be shown.
         listed.append(RunImage.image_id.is_not(None))
     filters = [*listed, RunImage.id > cursor] if cursor is not None else listed
     rows = (
-        await session.scalars(
-            select(RunImage)
+        await session.execute(
+            select(RunImage.id, RunImage.image_id, RunImage.filename)
             .where(*filters)
             .order_by(RunImage.id.asc())
             .limit(limit + 1)
@@ -679,13 +660,10 @@ async def get_run_inference_thumbnail(
 ) -> FileResponse:
     run = await _owned_run_or_404(session, run_id, current_workspace.id)
     _ensure_run_can_infer(run)
-    run_image = await _inference_run_image_or_404(session, run, run_image_id)
-    storage_dir = request.app.state.settings.storage_dir
-    path = _archived_file(_inference_archive(storage_dir, run), f"{run_image.id}.thumb")
-    if path is None and run_image.image_id is not None:
-        path = _dataset_file(storage_dir, await session.scalar(
-            select(Image.thumb_path).where(Image.id == run_image.image_id)
-        ))
+    fallback = await _inference_source(session, run, run_image_id, thumbnail=True)
+    path = await asyncio.to_thread(
+        _inference_path, request.app.state.settings.storage_dir, run, f"{run_image_id}.thumb", fallback,
+    )
     if path is None:
         raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")
     return FileResponse(
@@ -708,32 +686,14 @@ async def infer_run_image(
 ) -> Response:
     run = await _owned_run_or_404(session, run_id, current_workspace.id)
     _ensure_run_can_infer(run)
-    run_image = await _inference_run_image_or_404(session, run, run_image_id)
-    storage_dir = request.app.state.settings.storage_dir
-    # The run's own copy first; runs from before it existed read the dataset.
-    image_path = _archived_file(_inference_archive(storage_dir, run), str(run_image.id))
-    if image_path is None and run_image.image_id is not None:
-        image = await session.get(Image, run_image.image_id)
-        if image is not None:
-            image_path = _dataset_file(storage_dir, image.display_path or image.file_path)
-    if image_path is None:
-        raise HTTPException(
-            status_code=410,
-            detail="원본 데이터셋 이미지가 삭제되었습니다.",
-        )
-
-    best_path = _artifact_file_or_404(
-        request.app.state.settings.storage_dir,
-        run,
-        "best.pt",
-    )
+    fallback = await _inference_source(session, run, run_image_id, thumbnail=False)
     try:
-        rendered = await asyncio.to_thread(
-            render_prediction_file,
-            best_path,
-            image_path,
-            run.imgsz,
+        rendered = await asyncio.get_running_loop().run_in_executor(
+            request.app.state.inference_executor, _render_inference,
+            request.app.state.settings.storage_dir, run, run_image_id, fallback,
         )
+    except HTTPException:
+        raise
     except Exception as error:
         logger.exception(
             "run %s image %s inference failed",
@@ -768,7 +728,9 @@ async def download_run_artifact(
     if run.artifacts_deleted_at is not None:
         raise HTTPException(status_code=410, detail="산출물이 삭제되었습니다.")
 
-    resolved_candidate = _artifact_file_or_404(
+    await session.close()
+    resolved_candidate = await asyncio.to_thread(
+        _artifact_file_or_404,
         request.app.state.settings.storage_dir,
         run,
         name,

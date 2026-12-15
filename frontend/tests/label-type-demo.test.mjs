@@ -69,7 +69,7 @@ test("every skeleton bone joins two keypoints, and every joint gets placed once"
 });
 
 test("new project dialog shows three watch-only label demos under the label type menu", () => {
-  assert.match(dialog, /<LabelTypeDemos \/>\s*<div className="dialog-actions">/);
+  assert.match(dialog, /<SelectMenu\s+id="project-label-type"[\s\S]*?\/>\s*<\/div>\s*<LabelTypeDemos \/>[\s\S]*?<div className="dialog-actions">/);
   // 키포인트는 예시 칸만 — 고르는 항목 · 타입은 그대로다
   assert.doesNotMatch(dialog, /keypoint/);
   for (const kind of KINDS) {

@@ -16,6 +16,7 @@ function transferError(reason: unknown, targetName: string): { message: string; 
     transfer_run_active: "학습이 진행 중이에요. 끝나거나 취소한 뒤 다시 시도하세요.",
     transfer_name_conflict: `${targetName}에 같은 이름이 있어요. 이름을 바꾼 뒤 다시 시도하세요.`,
     transfer_same_workspace: "같은 워크스페이스로는 옮길 수 없어요.",
+    transfer_storage_mismatch: "보내는 워크스페이스의 사용량 기록이 프로젝트 용량보다 작아 옮기지 못했어요. 관리자에게 문의해 주세요.",
     transfer_quota_exceeded: `${targetName} 용량이 부족해요.`,
   };
   const names = detail.code === "transfer_shared_media" && Array.isArray(detail.datasets)

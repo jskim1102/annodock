@@ -5,6 +5,8 @@ import {
   type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -30,6 +32,7 @@ interface CanvasContent {
   imageInspector?: ReactNode;
   completionAction?: ReactNode;
   imageSrc: string;
+  decodedImage?: HTMLImageElement;
   imageAlt?: string;
   imageWidth: number;
   imageHeight: number;
@@ -171,28 +174,22 @@ function resizedBox(
   let right = box.x + box.width;
   let bottom = box.y + box.height;
 
-  if (handle.includes("w")) left = clamp(box.x + deltaX, 0, right - minimumBoxSize);
-  if (handle.includes("e")) right = clamp(box.x + box.width + deltaX, left + minimumBoxSize, imageWidth);
-  if (handle.includes("n")) top = clamp(box.y + deltaY, 0, bottom - minimumBoxSize);
-  if (handle.includes("s")) bottom = clamp(box.y + box.height + deltaY, top + minimumBoxSize, imageHeight);
+  // A box may already be smaller than four screen pixels at this zoom.
+  const minWidth = Math.min(minimumBoxSize, box.width);
+  const minHeight = Math.min(minimumBoxSize, box.height);
+  if (handle.includes("w")) left = clamp(box.x + deltaX, 0, right - minWidth);
+  if (handle.includes("e")) right = clamp(box.x + box.width + deltaX, left + minWidth, imageWidth);
+  if (handle.includes("n")) top = clamp(box.y + deltaY, 0, bottom - minHeight);
+  if (handle.includes("s")) bottom = clamp(box.y + box.height + deltaY, top + minHeight, imageHeight);
 
   return { ...box, x: left, y: top, width: right - left, height: bottom - top };
 }
 
-function boxesChanged(before: EditorBox[], after: EditorBox[]) {
-  if (before.length !== after.length) return true;
-  return before.some((box, index) => {
-    const next = after[index];
-    return !next
-      || box.id !== next.id
-      || box.classId !== next.classId
-      || box.x !== next.x
-      || box.y !== next.y
-      || box.width !== next.width
-      || box.height !== next.height
-      || box.points?.length !== next.points?.length
-      || !!box.points?.some((value, pointIndex) => value !== next.points?.[pointIndex]);
-  });
+function shapeChanged(box: EditorBox, next: EditorBox) {
+  return box.x !== next.x || box.y !== next.y
+    || box.width !== next.width || box.height !== next.height
+    || box.points?.length !== next.points?.length
+    || !!box.points?.some((value, index) => value !== next.points?.[index]);
 }
 
 export function BboxCanvas({
@@ -200,6 +197,7 @@ export function BboxCanvas({
   readOnly = false, canManageClasses = true, statusBadge, imageInspector, completionAction,
   catalogVersion,
   imageSrc,
+  decodedImage,
   imageAlt = "도로 장면 라벨링 이미지",
   inspection = false,
   imageWidth,
@@ -215,19 +213,30 @@ export function BboxCanvas({
   onRenameClass,
   onChangeClassColor,
 }: BboxCanvasProps) {
+  // Use the very node that finished decoding. Creating a new <img> here
+  // can paint an empty frame underneath the already visible annotations.
+  const mountImage = useCallback((host: HTMLDivElement | null) => {
+    if (!host || !decodedImage) return;
+    decodedImage.draggable = false;
+    decodedImage.alt = imageAlt;
+    host.replaceChildren(decodedImage);
+  }, [decodedImage, imageAlt]);
+
   const stageRef = useRef<HTMLElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragState | null>(null);
-  const previewRef = useRef<EditorBox[] | null>(null);
-  const draftRef = useRef<DraftBox | null>(null);
+  const moveFrameRef = useRef<number | null>(null);
+  const pointerRef = useRef({ x: 0, y: 0 });
   const polygonDraftRef = useRef<number[]>([]);
   const [polygonDraft, setPolygonDraft] = useState<number[]>([]);
-  const nextBoxIdRef = useRef(Math.max(0, ...boxes.map((box) => box.id)) + 1);
+  const nextId = useMemo(() => boxes.reduce((next, box) => Math.max(next, box.id + 1), 1), [boxes]);
+  const nextBoxIdRef = useRef(nextId);
+  const classById = useMemo(() => new Map(classes.map((item) => [item.id, item])), [classes]);
   const spaceDownRef = useRef(false);
   const [tool, setTool] = useState<Tool>("select");
   const [selectedId, setSelectedId] = useState(0);
   const [selectedClass, setSelectedClass] = useState(boxes[0]?.classId ?? classes[0]?.id ?? 0);
-  const [previewBoxes, setPreviewBoxes] = useState<EditorBox[] | null>(null);
+  const [previewBox, setPreviewBox] = useState<EditorBox | null>(null);
   const [draft, setDraft] = useState<DraftBox | null>(null);
   const [zoom, setZoom] = useState(FIT_ZOOM);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -244,7 +253,6 @@ export function BboxCanvas({
     setRenameError("");
   }, [catalogVersion]);
 
-  const renderedBoxes = previewBoxes ?? boxes;
   const visualScale = fitScale * (zoom / FIT_ZOOM);
   const minimumBoxSize = MIN_BOX_SIZE / Math.max(visualScale, 0.001);
   const handleSize = 8 / Math.max(visualScale, 0.001);
@@ -279,7 +287,7 @@ export function BboxCanvas({
     setTool("select");
   }, [boxes, imageHeight, imageWidth, labelType, onChange, readOnly, selectedClass, updatePolygonDraft]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
     const updateFit = () => {
@@ -299,14 +307,14 @@ export function BboxCanvas({
   }, [imageHeight, imageWidth]);
 
   useEffect(() => {
-    nextBoxIdRef.current = Math.max(nextBoxIdRef.current, Math.max(0, ...boxes.map((box) => box.id)) + 1);
+    nextBoxIdRef.current = Math.max(nextBoxIdRef.current, nextId);
     const selected = boxes.find((box) => box.id === selectedId);
     if (!selected) {
       if (selectedId !== 0) setSelectedId(0);
     } else if (selected.classId !== selectedClass) {
       setSelectedClass(selected.classId);
     }
-  }, [boxes, selectedClass, selectedId]);
+  }, [boxes, nextId, selectedClass, selectedId]);
 
   const pointInImage = useCallback((clientX: number, clientY: number) => {
     const bounds = frameRef.current?.getBoundingClientRect();
@@ -325,13 +333,43 @@ export function BboxCanvas({
     }
   };
 
-  const releasePointer = (pointerId: number) => {
+  const releasePointer = useCallback((pointerId: number) => {
     try {
       if (stageRef.current?.hasPointerCapture(pointerId)) stageRef.current.releasePointerCapture(pointerId);
     } catch {
       // The browser may already have released capture.
     }
-  };
+  }, []);
+
+  const clearPointer = useCallback(() => {
+    if (moveFrameRef.current !== null) {
+      window.cancelAnimationFrame(moveFrameRef.current);
+      moveFrameRef.current = null;
+    }
+    const drag = dragRef.current;
+    dragRef.current = null;
+    if (drag) releasePointer(drag.pointerId);
+  }, [releasePointer]);
+
+  const cancelDrag = useCallback(() => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    clearPointer();
+    if (drag.kind === "pan") {
+      setPan({ x: drag.originX, y: drag.originY });
+      setIsPanning(false);
+    } else {
+      setPreviewBox(null);
+      setDraft(null);
+    }
+  }, [clearPointer]);
+
+  useLayoutEffect(() => clearPointer, [clearPointer]);
+  useLayoutEffect(() => {
+    // Undo, deletion or a read-only transition invalidates the drag snapshot.
+    const drag = dragRef.current;
+    if (drag && drag.kind !== "pan" && (readOnly || drag.boxes !== boxes)) cancelDrag();
+  }, [boxes, readOnly, cancelDrag]);
 
   const beginPan = (event: ReactPointerEvent) => {
     dragRef.current = {
@@ -347,12 +385,17 @@ export function BboxCanvas({
   };
 
   const beginBoxDrag = (event: ReactPointerEvent, box: EditorBox) => {
+    if (dragRef.current) return;
     if (inspection && event.button === 0 && !spaceDownRef.current) {
       setSelectedId(box.id);
       setSelectedClass(box.classId);
       return;
     }
-    if (readOnly || event.button !== 0 || tool !== "select") return;
+    if (readOnly || event.button !== 0) return;
+    // 상자 도구에서 기존 상자를 누르면 선택 도구로 바꿔 그 상자를 고른다 — 상자는 <button> 이라 스테이지도 무시해서
+    // 고르지도 그리지도 않았고, 그래서 Delete 가 아무것도 지우지 않았다 (2026-12-14). 다각형은 그대로 점 찍기다.
+    if (tool === "draw" && !box.points) setTool("select");
+    else if (tool !== "select") return;
     event.preventDefault();
     event.stopPropagation();
     if (spaceDownRef.current) {
@@ -370,12 +413,11 @@ export function BboxCanvas({
       box,
       boxes,
     };
-    previewRef.current = boxes;
-    setPreviewBoxes(boxes);
     capturePointer(event.pointerId);
   };
 
   const beginResize = (event: ReactPointerEvent, box: EditorBox, handle: HandleName) => {
+    if (dragRef.current) return;
     if (readOnly || event.button !== 0 || tool !== "select") return;
     event.preventDefault();
     event.stopPropagation();
@@ -395,12 +437,11 @@ export function BboxCanvas({
       box,
       boxes,
     };
-    previewRef.current = boxes;
-    setPreviewBoxes(boxes);
     capturePointer(event.pointerId);
   };
 
   const beginVertexDrag = (event: ReactPointerEvent, box: EditorBox, vertexIndex: number) => {
+    if (dragRef.current) return;
     if (readOnly || event.button !== 0 || tool !== "select" || !box.points) return;
     event.preventDefault();
     event.stopPropagation();
@@ -414,8 +455,6 @@ export function BboxCanvas({
     const point = pointInImage(event.clientX, event.clientY);
     dragRef.current = { kind: "vertex", pointerId: event.pointerId, vertexIndex,
       startX: point.x, startY: point.y, box, boxes };
-    previewRef.current = boxes;
-    setPreviewBoxes(boxes);
     capturePointer(event.pointerId);
   };
 
@@ -447,6 +486,7 @@ export function BboxCanvas({
   };
 
   const onStagePointerDown = (event: ReactPointerEvent<HTMLElement>) => {
+    if (dragRef.current) return;
     if (event.button !== 0) return;
     if (spaceDownRef.current) {
       event.preventDefault();
@@ -482,7 +522,6 @@ export function BboxCanvas({
       return;
     }
     const nextDraft = { x: point.x, y: point.y, width: 0, height: 0 };
-    draftRef.current = nextDraft;
     setDraft(nextDraft);
     dragRef.current = {
       kind: "draw",
@@ -495,91 +534,87 @@ export function BboxCanvas({
     capturePointer(event.pointerId);
   };
 
+  const dragPosition = (drag: DragState, clientX: number, clientY: number) => {
+    if (drag.kind === "pan") {
+      return { kind: "pan" as const, pan: {
+        x: drag.originX + clientX - drag.startClientX,
+        y: drag.originY + clientY - drag.startClientY,
+      } };
+    }
+    const point = pointInImage(clientX, clientY);
+    const dx = point.x - drag.startX;
+    const dy = point.y - drag.startY;
+    if (drag.kind === "draw") {
+      return { kind: "draw" as const, draft: {
+        x: Math.min(drag.startX, point.x),
+        y: Math.min(drag.startY, point.y),
+        width: Math.abs(dx), height: Math.abs(dy),
+      }, classId: drag.classId };
+    }
+    const { box } = drag;
+    let next = box;
+    if (dx !== 0 || dy !== 0) {
+      if (drag.kind === "move") {
+        next = movedBox(box, dx, dy, imageWidth, imageHeight);
+      } else if (drag.kind === "vertex") {
+        const points = box.points!.slice();
+        const index = drag.vertexIndex;
+        points[index] = clamp(points[index] + dx, 0, imageWidth);
+        points[index + 1] = clamp(points[index + 1] + dy, 0, imageHeight);
+        next = withPolygonPoints(box, points);
+      } else {
+        next = resizedBox(box, drag.handle, dx, dy, imageWidth, imageHeight, minimumBoxSize);
+      }
+    }
+    return { kind: "edit" as const, box, next };
+  };
+
   const onStagePointerMove = (event: ReactPointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
-
-    if (drag.kind === "pan") {
-      setPan({
-        x: drag.originX + event.clientX - drag.startClientX,
-        y: drag.originY + event.clientY - drag.startClientY,
-      });
-      return;
-    }
-
-    const point = pointInImage(event.clientX, event.clientY);
-    if (drag.kind === "draw") {
-      const nextDraft = {
-        x: Math.min(drag.startX, point.x),
-        y: Math.min(drag.startY, point.y),
-        width: Math.abs(point.x - drag.startX),
-        height: Math.abs(point.y - drag.startY),
-      };
-      draftRef.current = nextDraft;
-      setDraft(nextDraft);
-      return;
-    }
-
-    const deltaX = point.x - drag.startX;
-    const deltaY = point.y - drag.startY;
-    const nextBox = drag.kind === "move"
-      ? movedBox(drag.box, deltaX, deltaY, imageWidth, imageHeight)
-      : drag.kind === "vertex"
-        ? withPolygonPoints(drag.box, drag.box.points!.map((value, index) =>
-            index === drag.vertexIndex ? point.x : index === drag.vertexIndex + 1 ? point.y : value))
-      : resizedBox(
-          drag.box,
-          drag.handle,
-          deltaX,
-          deltaY,
-          imageWidth,
-          imageHeight,
-          minimumBoxSize,
-        );
-    const next = drag.boxes.map((box) => box.id === drag.box.id ? nextBox : box);
-    previewRef.current = next;
-    setPreviewBoxes(next);
+    pointerRef.current = { x: event.clientX, y: event.clientY };
+    if (moveFrameRef.current !== null) return;
+    moveFrameRef.current = window.requestAnimationFrame(() => {
+      moveFrameRef.current = null;
+      if (dragRef.current !== drag) return;
+      const { x, y } = pointerRef.current;
+      const preview = dragPosition(drag, x, y);
+      if (preview.kind === "pan") setPan(preview.pan);
+      else if (preview.kind === "draw") setDraft(preview.draft);
+      else setPreviewBox(preview.next);
+    });
   };
 
-  const finishPointer = (commit: boolean) => {
+  const finishPointer = (event: ReactPointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
-    if (!drag) return;
-    releasePointer(drag.pointerId);
-    dragRef.current = null;
-
-    if (drag.kind === "pan") {
-      if (!commit) setPan({ x: drag.originX, y: drag.originY });
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (drag.kind !== "pan" && (readOnly || drag.boxes !== boxes)) {
+      cancelDrag();
+      return;
+    }
+    // The pointer may be released before the scheduled preview paints.
+    clearPointer();
+    const result = dragPosition(drag, event.clientX, event.clientY);
+    if (result.kind === "pan") {
+      setPan(result.pan);
       setIsPanning(false);
-      return;
-    }
-
-    commit = commit && !readOnly;
-    if (drag.kind === "draw") {
-      const nextDraft = draftRef.current;
-      draftRef.current = null;
+    } else if (result.kind === "draw") {
       setDraft(null);
-      if (
-        commit
-        && nextDraft
-        && nextDraft.width * visualScale >= MIN_BOX_SIZE
-        && nextDraft.height * visualScale >= MIN_BOX_SIZE
-      ) {
-        const newBox: EditorBox = {
-          id: nextBoxIdRef.current++,
-          classId: drag.classId,
-          ...nextDraft,
-        };
-        onChange?.([...drag.boxes, newBox]);
-        setSelectedId(newBox.id);
-        setTool("select");
+      if (result.draft.width * visualScale < MIN_BOX_SIZE || result.draft.height * visualScale < MIN_BOX_SIZE) return;
+      const newBox = { id: nextBoxIdRef.current++, classId: result.classId, ...result.draft };
+      onChange?.([...boxes, newBox]);
+      setSelectedId(newBox.id);
+      setTool("select");
+    } else {
+      setPreviewBox(null);
+      if (shapeChanged(result.box, result.next)) {
+        onChange?.(boxes.map((box) => box.id === result.box.id ? result.next : box));
       }
-      return;
     }
+  };
 
-    const next = previewRef.current;
-    previewRef.current = null;
-    setPreviewBoxes(null);
-    if (commit && next && boxesChanged(drag.boxes, next)) onChange?.(next);
+  const cancelPointer = (event: ReactPointerEvent<HTMLElement>) => {
+    if (dragRef.current?.pointerId === event.pointerId) cancelDrag();
   };
 
   const deleteSelected = useCallback(() => {
@@ -653,6 +688,7 @@ export function BboxCanvas({
         return;
       }
       if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key === "Escape") cancelDrag();
       if (tool === "draw" && labelType === "polygon") {
         if (event.key === "Enter") {
           event.preventDefault(); finishPolygon(); return;
@@ -675,7 +711,7 @@ export function BboxCanvas({
         setSelectedClass(next.classId);
       } else if (/^[0-9]$/.test(event.key)) {
         const classId = Number(event.key);
-        if (classes.some((item) => item.id === classId)) chooseClass(classId);
+        if (classById.has(classId)) chooseClass(classId);
       } else if (event.code === "KeyN") {
         if (!readOnly && labelType !== null) { setSelectedId(0); setTool("draw"); }
       } else if (event.key === "Escape") {
@@ -689,6 +725,7 @@ export function BboxCanvas({
       }
     };
     const onBlur = () => {
+      cancelDrag();
       spaceDownRef.current = false;
       setSpaceDown(false);
     };
@@ -700,7 +737,7 @@ export function BboxCanvas({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [boxes, chooseClass, classes, deleteSelected, finishPolygon, inspection, labelType, readOnly, resetView, selectedId, tool, updatePolygonDraft]);
+  }, [boxes, cancelDrag, chooseClass, classById, deleteSelected, finishPolygon, inspection, labelType, readOnly, resetView, selectedId, tool, updatePolygonDraft]);
 
   const submitRename = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -738,8 +775,9 @@ export function BboxCanvas({
         tabIndex={0}
         onPointerDown={onStagePointerDown}
         onPointerMove={onStagePointerMove}
-        onPointerUp={() => finishPointer(true)}
-        onPointerCancel={() => finishPointer(false)}
+        onPointerUp={finishPointer}
+        onPointerCancel={cancelPointer}
+        onLostPointerCapture={cancelPointer}
         onDoubleClick={onStageDoubleClick}
       >
         {statusBadge ? <div className="viewer-status-badge">{statusBadge}</div> : null}
@@ -752,9 +790,12 @@ export function BboxCanvas({
             transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${visualScale})`,
           }}
         >
-          <img src={imageSrc} alt={imageAlt} draggable="false" />
-          {renderedBoxes.map((box) => {
-            const editorClass = classes.find((item) => item.id === box.classId) ?? classes[0];
+          {decodedImage
+            ? <div className="decoded-image" ref={mountImage} />
+            : <img src={imageSrc} alt={imageAlt} draggable="false" />}
+          {boxes.map((original) => {
+            const box = previewBox?.id === original.id ? previewBox : original;
+            const editorClass = classById.get(box.classId) ?? classes[0];
             const selected = box.id === selectedId;
             if (box.points) {
               const points = box.points;
@@ -799,11 +840,11 @@ export function BboxCanvas({
           {draft ? (
             <span
               className="editor-box draft-box"
-              style={{ ...draft, color: classes.find((item) => item.id === selectedClass)?.color }}
+              style={{ left: draft.x, top: draft.y, width: draft.width, height: draft.height, color: classById.get(selectedClass)?.color }}
             />
           ) : null}
           {polygonDraft.length > 0 ? <svg className="polygon-draft" width={imageWidth} height={imageHeight}
-            style={{ color: classes.find((item) => item.id === selectedClass)?.color }}>
+            style={{ color: classById.get(selectedClass)?.color }}>
             <polyline points={polygonDraft.join(" ")} />
             {polygonDraft.map((value, index) => index % 2 ? null : <rect key={index} className="polygon-handle"
               x={value - handleSize / 2} y={polygonDraft[index + 1] - handleSize / 2} width={handleSize} height={handleSize} />)}

@@ -40,10 +40,15 @@ test("bulk run deletion refreshes canonical state and preserves failed selection
 
   assert.match(handler, /await deleteRun\(run\.id\)/);
   assert.match(handler, /completedIds\.add\(run\.id\)/);
-  assert.match(handler, /finally \{[\s\S]*?await getRuns\(\)/);
+  assert.match(handler, /finally \{\s*finishMutation\(completedIds, true\)/);
+  assert.match(
+    runsPage,
+    /const finishMutation =[\s\S]*?if \(completedIds\.size > 0\) invalidateStorageQuotaCache\(\)/,
+  );
+  assert.match(runsPage, /for \(const id of completedIds\) next\.delete\(id\)/);
+  // 다 지우면 확인 창을 닫고, 일부 실패면 남은 run 만 창에 남긴다.
   assert.match(
     handler,
-    /finally \{[\s\S]*?if \(completedIds\.size > 0\) invalidateStorageQuotaCache\(\)/,
+    /const remaining = targets\.filter\(\(run\) => !completedIds\.has\(run\.id\)\);\s*if \(mountedRef\.current\) setDeleteTargets\(remaining\.length > 0 \? remaining : null\)/,
   );
-  assert.match(handler, /for \(const id of completedIds\) next\.delete\(id\)/);
 });

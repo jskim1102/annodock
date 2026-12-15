@@ -327,3 +327,44 @@ async def test_existing_dataset_cannot_exceed_the_server_image_limit(
             ImportIssue.job_id == next_job_id, ImportIssue.kind == "rejected_file",
         ))
         assert detail == str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_committed_partition_directories_survive_cancellation_before_first_image(
+    client, app, tmp_path, monkeypatch,
+):
+    import asyncio
+
+    from app.services.storage import FileCommit
+
+    dataset_id, job_id = await _draft_dataset_and_job(client, app, f"test-partition-cancel-{uuid4().hex}")
+    settings = app.state.settings.model_copy(update={"dataset_max_images": 2})
+    factory = app.state.session_factory
+    items = []
+    for index in range(3):
+        path = tmp_path / f"partition-{index}.jpg"
+        _make_jpeg(path, (index * 30, 40, 100))
+        items.append(_collected_image(path, index))
+
+    commit = FileCommit.commit
+
+    async def cancel_after_commit(files, session):
+        await commit(files, session)
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FileCommit, "commit", cancel_after_commit)
+        with pytest.raises(asyncio.CancelledError):
+            await ingest_collected(settings, factory, job_id, items)
+
+    async with factory() as session:
+        first = await session.get(Dataset, dataset_id)
+        assert first.upload_group_id is not None
+        parts = list(await session.scalars(select(Dataset).where(Dataset.upload_group_id == first.upload_group_id)))
+        assert len(parts) == 2 and all(part.image_count == 0 for part in parts)
+        assert all(contained_storage_path(settings.storage_dir, part.storage_path).is_dir() for part in parts)
+
+    await ingest_collected(settings, factory, job_id, items)
+    async with factory() as session:
+        job = await session.get(UploadJob, job_id)
+        assert (job.state, job.ingest_cursor) == ("done", 3)

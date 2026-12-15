@@ -1,4 +1,4 @@
-import type { ProjectDatasetRow } from "../api/client";
+import type { ProjectDatasetRow, ProjectRow } from "../api/client";
 
 export interface DatasetSelectionSummary {
   datasetCount: number;
@@ -47,4 +47,32 @@ export function getDatasetSelectionSummary(
     imageCount: rows.reduce((total, row) => total + row.image_count, 0),
     classCount: projectClassCount,
   };
+}
+
+// Deleting one member severs the whole merge relation. The other datasets survive.
+export function withoutDeletedDataset(projects: ProjectRow[], deletedId: number): ProjectRow[] {
+  const restored = new Map<number, ProjectDatasetRow[]>();
+  const detached = new Set<number>();
+  for (const project of projects) {
+    for (const row of project.datasets) {
+      if (row.id !== deletedId && !row.source_datasets.some(source => source.id === deletedId)) continue;
+      detached.add(row.id);
+      for (const source of row.source_datasets) {
+        if (source.id === deletedId) continue;
+        const rows = restored.get(source.project_id) ?? [];
+        rows.push({ ...source, source_datasets: [] });
+        restored.set(source.project_id, rows);
+      }
+    }
+  }
+  return projects.map(project => {
+    const originals = restored.get(project.id) ?? [];
+    if (!originals.length && !project.datasets.some(row => detached.has(row.id))) return project;
+    const datasets = project.datasets.filter(row => row.id !== deletedId)
+      .map(row => detached.has(row.id) ? { ...row, source_datasets: [] } : row)
+      .concat(originals);
+    return { ...project, datasets, dataset_count: datasets.length,
+      image_count: datasets.reduce((total, row) => total + row.image_count, 0),
+      annotation_count: datasets.reduce((total, row) => total + row.annotation_count, 0) };
+  });
 }

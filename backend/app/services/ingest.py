@@ -7,19 +7,20 @@ import os
 import shutil
 import tempfile
 import time
+from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path, PurePosixPath
-from typing import Any, TypeVar
 from uuid import uuid4
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.class_colors import class_color
 from app.config import Settings
-from app.db import is_retryable_lock_error
+from app.db import is_retryable_lock_error, set_local_lock_timeout
 from app.models import (
     Annotation,
     Dataset,
@@ -67,9 +68,12 @@ from app.services.format_detect import (
     detect_formats,
     find_voc_annotation_documents,
 )
-from app.services.jobs import claim_upload_job, fail_job, requeue_upload_after_lock_failure, transition_job
+from app.services.jobs import (
+    UploadJobChanged, claim_upload_job, fail_job, requeue_upload_after_lock_failure, transition_job,
+)
 from app.services.image_names import (
     PairKey,
+    SuffixOffsets,
     available_pair_key,
     replace_filename_stem,
 )
@@ -79,13 +83,18 @@ from app.services.labels import (
     class_catalog_issue,
     classes_for_ids,
     load_classes_with_source,
-    parse_yolo_label,
+    ParsedLabel,
+    parse_yolo_batch,
     yolo_line,
 )
+from app.services.preparation import run_preparation
 from app.services.quota import increase_bytes_used
 from app.services.storage import (
+    FileCommit,
+    StoragePaths,
     contained_storage_path,
     create_dataset_storage,
+    finish_file_write as _finish_file_write,
     storage_relative_path,
     storage_root,
 )
@@ -95,6 +104,7 @@ from app.services.split import (
 )
 from app.services.upload_drafts import add_classes_to_project_datasets
 from app.services.uploads import (
+    UploadSource,
     assemble_uploads,
     assembled_upload_path,
     polygon_sample_path,
@@ -201,8 +211,8 @@ def _index_pairable_items(
 
     image_by_key: dict[PairKey, CollectedFile] = {}
     label_by_key: dict[PairKey, CollectedFile] = {}
-    reserved_keys = set(image_candidates) | set(label_candidates)
-    occupied_keys = set(reserved_keys)
+    occupied_keys = set(image_candidates) | set(label_candidates)
+    offsets: SuffixOffsets = {}
     ordered_keys = [
         *image_candidates,
         *(key for key in label_candidates if key not in image_candidates),
@@ -219,6 +229,7 @@ def _index_pairable_items(
                     key,
                     occupied_keys,
                     Path(image.rel_path).suffix,
+                    offsets=offsets,
                 )
                 occupied_keys.add(assigned_key)
             image_by_key[assigned_key] = image
@@ -312,24 +323,6 @@ def _remap_boxes(
     ]
 
 
-_FileResult = TypeVar("_FileResult")
-
-
-async def _finish_file_write(operation: Coroutine[Any, Any, _FileResult]) -> _FileResult:
-    # Executor threads can still create files after cancellation. Join the write
-    # before a canceled ingest releases its directories to discard.
-    write = asyncio.create_task(operation)
-    try:
-        return await asyncio.shield(write)
-    except asyncio.CancelledError:
-        while not write.done():
-            try:
-                await asyncio.shield(write)
-            except asyncio.CancelledError:
-                continue
-        raise
-
-
 async def _polygon_sample(
     settings: Settings,
     upload_ids: list[int],
@@ -368,7 +361,251 @@ async def _polygon_sample(
     }
 
 
+def _validate_source(
+    item: CollectedFile, allowed_extensions: tuple[str, ...], upload_root: Path,
+) -> bool:
+    validate_image_file(item.abs_path, item.rel_path, allowed_extensions)
+    return upload_root in item.abs_path.resolve().parents
+
+
+def _build_chunk_images(
+    prepared_results: list[PreparedIngestImage],
+    *,
+    storage_dir: Path,
+    active_final_chunk: Path,
+    dataset_id: int,
+    workspace_id: int,
+    image_source_key: str,
+    source_rel_paths: dict[str, str],
+) -> tuple[list[Image], int, int]:
+    """Prepare transient rows before taking the checkpoint locks."""
+    paths = StoragePaths(storage_dir)
+    images: list[Image] = []
+    chunk_annotation_count = 0
+    chunk_bytes = 0
+    for result in prepared_results:
+        prepared = result.prepared
+        if prepared is None:
+            continue
+        file_path = active_final_chunk / prepared.file_relative
+        display_path = (
+            active_final_chunk / prepared.display_relative
+            if prepared.display_relative is not None
+            else None
+        )
+        thumb_path = active_final_chunk / prepared.thumb_relative
+        work = result.work
+        # Market inputs use unique storage stems, retaining the NAS
+        # identity atomically with each image checkpoint for retries.
+        original_rel_path = source_rel_paths.get(
+            work.source.rel_path, work.storage_item.rel_path,
+        )
+        image_filename = Path(original_rel_path).name
+        image = Image(
+            dataset_id=dataset_id,
+            media_object=MediaObject(
+                workspace_id=workspace_id,
+                created_by_dataset_id=dataset_id,
+                original_bytes=prepared.original_bytes,
+                display_bytes=prepared.display_bytes,
+                thumb_bytes=prepared.thumb_bytes,
+            ),
+            stem=work.storage_stem,
+            filename=image_filename,
+            rel_path=original_rel_path,
+            training_source_key=image_source_key,
+            training_group_key=build_training_group_key(
+                image_source_key,
+                filename=image_filename,
+                rel_path=original_rel_path,
+            ),
+            split=work.storage_item.split,
+            width=prepared.width,
+            height=prepared.height,
+            file_path=paths.relative(file_path),
+            display_path=(
+                paths.relative(display_path)
+                if display_path is not None
+                else None
+            ),
+            thumb_path=paths.relative(thumb_path),
+            original_bytes=prepared.original_bytes,
+            display_bytes=prepared.display_bytes,
+            thumb_bytes=prepared.thumb_bytes,
+            box_count=len(work.boxes),
+            has_label_source=work.has_label_source,
+            label_status="labeled" if work.has_label_source or work.boxes else "unlabeled",
+            is_modified=False,
+        )
+        image.annotations = [
+            Annotation(
+                class_id=box.class_id,
+                cx=box.cx,
+                cy=box.cy,
+                w=box.w,
+                h=box.h,
+                points=list(box.points) if box.points is not None else None,
+                serialized_bytes=len(yolo_line(box.class_id, box.points or (box.cx, box.cy, box.w, box.h)).encode()),
+            )
+            for box in work.boxes
+        ]
+        images.append(image)
+        chunk_annotation_count += len(work.boxes)
+        chunk_bytes += (
+            prepared.original_bytes
+            + prepared.display_bytes
+            + prepared.thumb_bytes
+        )
+    return images, chunk_annotation_count, chunk_bytes
+
+
+YOLO_PARSE_BATCH_SIZE = 256
+
+
+async def _parse_yolo_files(
+    labels: dict[PairKey, CollectedFile],
+    known_ids: frozenset[int] | None,
+    label_type: str,
+    convert_polygons: bool,
+) -> dict[PairKey, ParsedLabel]:
+    # Keep small imports free of process startup and serialization costs.
+    run = run_preparation if len(labels) >= YOLO_PARSE_BATCH_SIZE else asyncio.to_thread
+    parsed: dict[PairKey, ParsedLabel] = {}
+    entries = iter(labels.items())
+    while batch := list(islice(entries, YOLO_PARSE_BATCH_SIZE)):
+        files = [(item.abs_path, item.rel_path) for _, item in batch]
+        results = await run(parse_yolo_batch, files, known_ids, label_type, convert_polygons)
+        for (key, _), result in zip(batch, results, strict=True):
+            parsed[key] = result
+    return parsed
+
+
+async def _known_yolo_ids(
+    session_factory: async_sessionmaker[AsyncSession], job_id: int, uploaded: dict[int, str],
+) -> frozenset[int]:
+    async with session_factory() as session:
+        dataset_classes = select(DatasetClass.class_id).join(
+            UploadJob, UploadJob.dataset_id == DatasetClass.dataset_id,
+        ).where(UploadJob.id == job_id)
+        project_classes = select(ProjectClass.class_id).join(
+            Dataset, Dataset.project_id == ProjectClass.project_id,
+        ).join(UploadJob, UploadJob.dataset_id == Dataset.id).where(UploadJob.id == job_id)
+        catalog = await session.scalars(dataset_classes.union_all(project_classes))
+        return frozenset(uploaded).union(catalog)
+
+
+async def _apply_chunk_counts(
+    session: AsyncSession, dataset_id: int, *, images: int, annotations: int,
+    classes: int, image_limit: int,
+) -> None:
+    # Keep KEY SHARE until the bulk inserts are done. A label save can update
+    # the counter in the meantime, so apply deltas to the current row in SQL.
+    await session.flush()
+    stored = await session.scalar(
+        update(Dataset)
+        .where(Dataset.id == dataset_id, Dataset.image_count + images <= image_limit)
+        .values(
+            image_count=Dataset.image_count + images,
+            annotation_count=Dataset.annotation_count + annotations,
+            class_count=Dataset.class_count + classes,
+            status=case((Dataset.status == "ready", "ready"), else_="processing"),
+        )
+        .returning(Dataset.id)
+        .execution_options(synchronize_session=False)
+    )
+    if stored is None:
+        raise RuntimeError(
+            f"업로드 진행 상태를 저장하는 중에 데이터셋당 이미지 상한인 {image_limit:,}장을 초과했습니다."
+        )
+
+
+class _UploadPlanChanged(RuntimeError):
+    """The planning snapshot became stale before publication."""
+
+
+def _part_state(parts: list[Dataset]) -> tuple:
+    # An unrelated box edit changes annotation_count but not the import plan.
+    return tuple(sorted(
+        (part.id, part.project_id, part.workspace_id, part.storage_path, part.name,
+         part.is_placeholder, part.created_by, part.image_count, part.class_catalog_version,
+         part.upload_group_id, part.upload_part_index, part.upload_part_count)
+        for part in parts
+    ))
+
+
+async def _check_project_catalog(
+    session: AsyncSession, project_id: int, expected: dict[int, tuple[str, int | None]],
+) -> None:
+    current = {
+        class_id: (name, owner)
+        for class_id, name, owner in await session.execute(
+            select(ProjectClass.class_id, ProjectClass.name, ProjectClass.upload_dataset_id)
+            .where(ProjectClass.project_id == project_id)
+        )
+    }
+    if current != expected:
+        raise _UploadPlanChanged("업로드 준비 중 프로젝트 클래스 구성이 변경되었습니다.")
+
+
+async def _lock_upload_plan(
+    session: AsyncSession, project: Project, parts: list[Dataset], job: UploadJob,
+    catalog: dict[int, tuple[str, int | None]],
+) -> None:
+    """Refresh the read-only plan under the same parent-first order as publication."""
+    expected = _part_state(parts)
+    job_state = (job.dataset_id, job.ingest_cursor, job.state, job.class_resolution_plan, job.class_resolutions)
+    await set_local_lock_timeout(session)
+    parent = await session.scalar(select(Project.id).where(
+        Project.id == project.id, Project.workspace_id == project.workspace_id,
+    ).with_for_update())
+    current_parts = list(await session.scalars(
+        select(Dataset).where(Dataset.id.in_([part.id for part in parts]))
+        .order_by(Dataset.id).with_for_update().execution_options(populate_existing=True)
+    ))
+    await _check_project_catalog(session, project.id, catalog)
+    current = await session.scalar(
+        select(UploadJob).where(UploadJob.id == job.id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
+    if current is None or current.state != "running" or job_state != (
+        current.dataset_id, current.ingest_cursor, current.state,
+        current.class_resolution_plan, current.class_resolutions,
+    ):
+        raise UploadJobChanged("다른 작업이 업로드 진행 상태를 변경했습니다.")
+    if parent is None or _part_state(current_parts) != expected:
+        raise _UploadPlanChanged("업로드 준비 중 데이터셋 또는 클래스 구성이 변경되었습니다.")
+
+
 async def ingest_collected(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    job_id: int,
+    items: list[CollectedFile],
+    *,
+    phase_observer: Callable[[str], None] | None = None,
+    initial_phases: tuple[str, ...] = ("uploading",),
+    initial_issues: list[IssueData] | None = None,
+    before_commit: BeforeCommit | None = None,
+    require_class_resolution: bool = False,
+    source_rel_paths: dict[str, str] | None = None,
+) -> None:
+    for attempt in range(3):
+        try:
+            await _ingest_attempt(
+                settings, session_factory, job_id, items,
+                phase_observer=phase_observer, initial_phases=initial_phases,
+                initial_issues=initial_issues, before_commit=before_commit,
+                require_class_resolution=require_class_resolution, source_rel_paths=source_rel_paths,
+            )
+            return
+        except _UploadPlanChanged as error:
+            # Rebuild from the durable cursor, never from uncommitted files.
+            if attempt == 2:
+                await fail_job(session_factory, job_id, str(error))
+                raise
+
+
+async def _ingest_attempt(
     settings: Settings,
     session_factory: async_sessionmaker[AsyncSession],
     job_id: int,
@@ -477,8 +714,8 @@ async def ingest_collected(
 
     adapters = {"coco": coco_result, "voc": voc_result, "labelme": labelme_result}
     consumed_documents = coco_paths | voc_paths | labelme_paths
-    image_by_key, label_by_key, pairing_issues = _index_pairable_items(
-        items,
+    image_by_key, label_by_key, pairing_issues = await asyncio.to_thread(
+        _index_pairable_items, items,
         consumed_documents=consumed_documents,
     )
     issues.extend(pairing_issues)
@@ -495,7 +732,7 @@ async def ingest_collected(
         "parsing",
         observer=phase_observer,
     )
-    loaded_classes = load_classes_with_source(items)
+    loaded_classes = await asyncio.to_thread(load_classes_with_source, items)
     uploaded_yolo_classes = loaded_classes.classes
     parsed_labels: dict[PairKey, list] = {}
     empty_yolo_label_keys: set[PairKey] = set()
@@ -504,19 +741,27 @@ async def ingest_collected(
     yolo_polygon_samples: dict[PairKey, tuple] = {}
     seen_class_ids: set[int] = set()
     active_staging: Path | None = None
-    active_final_chunk: Path | None = None
-    active_chunk_end = 0
+    stale_chunk: Path | None = None
+    partition_commit = FileCommit()
     uncommitted_partition_paths: list[Path] = []
 
     try:
+        # Class membership is sufficient for parsing. Recheck against the
+        # planning snapshot before applying name and conflict rules.
+        constraint = (
+            await _known_yolo_ids(session_factory, job_id, uploaded_yolo_classes)
+            if label_by_key and uploaded_yolo_classes else None
+        )
+        yolo_results = await _parse_yolo_files(
+            label_by_key, constraint, project_label_type, convert_polygons,
+        )
         async with session_factory() as session:
+            await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             job = await session.scalar(
                 select(UploadJob).where(UploadJob.id == job_id)
             )
             if job is None:
                 raise LookupError(f"업로드 작업을 찾을 수 없습니다 (ID {job_id}).")
-            # Catalog triggers also update sibling datasets. Serialize on the
-            # project before holding any dataset row, including during planning.
             dataset = await session.scalar(
                 select(Dataset).where(Dataset.id == job.dataset_id)
             )
@@ -525,20 +770,11 @@ async def ingest_collected(
             project = await session.scalar(
                 select(Project)
                 .where(Project.id == dataset.project_id)
-                .with_for_update()
             )
             if project is None:
                 raise LookupError(
                     f"프로젝트를 찾을 수 없습니다 (ID {dataset.project_id})."
                 )
-
-            dataset = await session.scalar(
-                select(Dataset)
-                .where(Dataset.id == job.dataset_id, Dataset.project_id == project.id)
-                .execution_options(populate_existing=True)
-            )
-            if dataset is None:
-                raise LookupError("업로드 대상 데이터셋이 이동하거나 삭제되었습니다.")
 
             parts_query = select(Dataset).where(
                 Dataset.project_id == project.id,
@@ -549,7 +785,7 @@ async def ingest_collected(
             else:
                 parts_query = parts_query.where(Dataset.upload_group_id == dataset.upload_group_id)
             upload_parts = list((await session.scalars(
-                parts_query.order_by(Dataset.id).with_for_update()
+                parts_query.order_by(Dataset.id)
                 .execution_options(populate_existing=True)
             )).all())
             dataset = next((part for part in upload_parts if part.id == job.dataset_id), None)
@@ -572,7 +808,7 @@ async def ingest_collected(
                 ):
                     raise RuntimeError("업로드 대상 데이터셋의 분할 정보가 올바르지 않습니다.")
 
-            def ensure_batch_paths(
+            def batch_paths(
                 parts: list[Dataset],
             ) -> tuple[dict[int, Path], dict[int, Path], dict[int, str]]:
                 parents: dict[int, Path] = {}
@@ -584,9 +820,7 @@ async def ingest_collected(
                         part.storage_path,
                     )
                     parent = part_path / "batches"
-                    parent.mkdir(parents=True, exist_ok=True)
                     final = parent / str(job_id)
-                    final.mkdir(parents=True, exist_ok=True)
                     parents[part.id] = parent
                     final_batches[part.id] = final
                     prefixes[part.id] = (
@@ -596,7 +830,7 @@ async def ingest_collected(
                 return parents, final_batches, prefixes
 
             batch_parents, final_batches, final_batch_prefixes = (
-                ensure_batch_paths(upload_parts)
+                batch_paths(upload_parts)
             )
             existing_rows = (
                 (
@@ -621,8 +855,8 @@ async def ingest_collected(
             )
             existing_image_count = len(existing_rows)
             existing_keys = set(existing_rows)
-            reserved_incoming_keys = set(image_by_key)
-            occupied_keys = existing_keys | reserved_incoming_keys
+            del existing_rows
+            occupied_keys = existing_keys.union(image_by_key)
             dataset_class_rows = (
                 await session.scalars(
                     select(DatasetClass).where(
@@ -637,9 +871,23 @@ async def ingest_collected(
                 await session.scalars(
                     select(ProjectClass)
                     .where(ProjectClass.project_id == project.id)
-                    .with_for_update()
                 )
             ).all()
+            persisted_issues = (await session.execute(
+                select(ImportIssue.kind, ImportIssue.path, ImportIssue.detail)
+                .where(ImportIssue.job_id == job_id)
+            )).all()
+            # expire_on_commit=False keeps the snapshot usable with no
+            # connection checked out during pairing, conversion or previews.
+            await session.commit()
+            persisted_issue_keys = {tuple(issue) for issue in persisted_issues}
+            rejected_count = sum(
+                issue.kind in {"broken_image", "rejected_file"} for issue in persisted_issues
+            )
+            del persisted_issues
+            planned_catalog = {
+                row.class_id: (row.name, row.upload_dataset_id) for row in project_class_rows
+            }
             project_classes = {
                 row.class_id: row.name for row in project_class_rows
             }
@@ -649,21 +897,17 @@ async def ingest_collected(
                 **dataset_classes,
                 **project_classes,
             }
-            known_yolo_classes = {
-                **uploaded_yolo_classes,
-                **existing_classes,
-            }
-            class_constraint = (
-                known_yolo_classes if uploaded_yolo_classes else None
-            )
+            if constraint is not None:
+                snapshot_ids = frozenset(uploaded_yolo_classes).union(existing_classes)
+                if snapshot_ids != constraint:
+                    # A concurrent catalog edit can change both validation and
+                    # polygon conversion. Re-evaluate against the snapshot.
+                    yolo_results.clear()
+                    yolo_results = await _parse_yolo_files(
+                        label_by_key, snapshot_ids, project.label_type, convert_polygons,
+                    )
             for key, label in label_by_key.items():
-                parsed = parse_yolo_label(
-                    label.abs_path,
-                    class_constraint,
-                    label.rel_path,
-                    label_type=project.label_type,
-                    convert_polygons=convert_polygons,
-                )
+                parsed = yolo_results.pop(key)
                 parsed_labels[key] = parsed.boxes
                 issues.extend(parsed.issues)
                 if parsed.polygons:
@@ -905,6 +1149,7 @@ async def ingest_collected(
                             )
                             if sample is not None:
                                 polygon_plan["sample"] = sample
+                        await _lock_upload_plan(session, project, upload_parts, job, planned_catalog)
                         job.state = "awaiting_class_resolution"
                         job.phase = "awaiting_class_resolution"
                         job.class_resolution_plan = resolution_plan
@@ -988,6 +1233,7 @@ async def ingest_collected(
                 and name not in existing_project_names
             }
 
+            offsets: SuffixOffsets = {}
             work_items: list[IngestImageWork] = []
             for key, image_item in image_by_key.items():
                 split, _assigned_stem = key
@@ -998,6 +1244,7 @@ async def ingest_collected(
                         key,
                         occupied_keys,
                         Path(image_item.rel_path).suffix,
+                        offsets=offsets,
                     )
                     occupied_keys.add(storage_key)
                 storage_stem = storage_key[1]
@@ -1049,6 +1296,7 @@ async def ingest_collected(
                     )
                 )
 
+            await _lock_upload_plan(session, project, upload_parts, job, planned_catalog)
             resume_cursor = int(job.ingest_cursor)
             if resume_cursor > len(work_items):
                 raise RuntimeError(
@@ -1163,7 +1411,7 @@ async def ingest_collected(
                         batch_parents,
                         final_batches,
                         final_batch_prefixes,
-                    ) = ensure_batch_paths(upload_parts)
+                    ) = batch_paths(upload_parts)
                 elif existing_image_count + len(work_items) > (
                     settings.dataset_max_images
                 ):
@@ -1171,27 +1419,15 @@ async def ingest_collected(
                         f"이 업로드를 추가하면 데이터셋당 이미지 상한인 {settings.dataset_max_images:,}장을 초과합니다."
                     )
 
+            for directory in final_batches.values():
+                directory.mkdir(parents=True, exist_ok=True)
+
             partition_boundaries: list[int] = []
             boundary = 0
             for partition_size in partition_sizes:
                 boundary += partition_size
                 partition_boundaries.append(boundary)
 
-            persisted_issues = list(
-                (
-                    await session.scalars(
-                        select(ImportIssue).where(ImportIssue.job_id == job_id)
-                    )
-                ).all()
-            )
-            persisted_issue_keys = {
-                (issue.kind, issue.path, issue.detail)
-                for issue in persisted_issues
-            }
-            rejected_count = sum(
-                issue.kind in {"broken_image", "rejected_file"}
-                for issue in persisted_issues
-            )
             # Global issues were committed with the first image checkpoint, possibly in an older format.
             pending_global_issues = [] if resume_cursor else list(issues)
             base_processed = len(items) - len(work_items)
@@ -1204,7 +1440,10 @@ async def ingest_collected(
                 session.add(DatasetClass(dataset_id=dataset.id, class_id=class_id,
                                          name=new_dataset_classes.pop(class_id)))
                 dataset.class_count += 1
-            await session.commit()
+            if uncommitted_partition_paths:
+                await partition_commit.commit(session)
+            else:
+                await session.commit()
             uncommitted_partition_paths.clear()
 
             await transition_job(
@@ -1282,28 +1521,25 @@ async def ingest_collected(
                 chunk_rejections = 0
                 last_progress_publish = 0.0
 
+                stopping = False
+
                 async def worker() -> None:
                     nonlocal completed, chunk_rejections, last_progress_publish
-                    while True:
+                    while not stopping:
                         try:
                             index, work = queue.get_nowait()
                         except asyncio.QueueEmpty:
                             return
                         try:
-                            await asyncio.to_thread(
-                                validate_image_file,
-                                work.storage_item.abs_path,
-                                work.storage_item.rel_path,
-                                settings.allowed_image_exts,
+                            link_original = await asyncio.to_thread(
+                                _validate_source, work.storage_item,
+                                settings.allowed_image_exts, managed_upload_root,
                             )
                             prepared = await prepare_image(
                                 work.storage_item.abs_path,
                                 staging_root,
                                 work.storage_item.rel_path,
-                                link_original=(
-                                    managed_upload_root
-                                    in work.storage_item.abs_path.resolve().parents
-                                ),
+                                link_original=link_original,
                             )
                             result = PreparedIngestImage(
                                 work=work,
@@ -1343,14 +1579,18 @@ async def ingest_collected(
                                     image_processed=image_index,
                                 )
 
-                await asyncio.gather(
-                    *(
-                        worker()
-                        for _ in range(
-                            min(IMAGE_PREPARE_CONCURRENCY, len(chunk_items))
-                        )
-                    )
-                )
+                workers = [
+                    asyncio.create_task(worker())
+                    for _ in range(min(IMAGE_PREPARE_CONCURRENCY, len(chunk_items)))
+                ]
+                try:
+                    await asyncio.gather(*workers)
+                except BaseException:
+                    # A failed progress write or decoder must not leave sibling
+                    # threads publishing into a directory being rolled back.
+                    stopping = True
+                    await asyncio.gather(*workers, return_exceptions=True)
+                    raise
                 if any(result is None for result in results):
                     raise RuntimeError("이미지 준비가 끝나기 전에 작업이 중단되었습니다.")
                 return [result for result in results if result is not None]
@@ -1359,10 +1599,10 @@ async def ingest_collected(
                 candidates: list[IssueData],
             ) -> list[IssueData]:
                 unseen: list[IssueData] = []
-                candidate_keys = set(persisted_issue_keys)
+                candidate_keys: set[tuple[str, str, str]] = set()
                 for issue in candidates:
                     key = (issue.kind, issue.path, issue.detail)
-                    if key in candidate_keys:
+                    if key in persisted_issue_keys or key in candidate_keys:
                         continue
                     candidate_keys.add(key)
                     unseen.append(issue)
@@ -1370,18 +1610,13 @@ async def ingest_collected(
 
             chunk_start = resume_cursor
             while chunk_start < len(work_items):
-                part_position = next(
-                    index
-                    for index, part_boundary in enumerate(partition_boundaries)
-                    if chunk_start < part_boundary
-                )
+                part_position = bisect_right(partition_boundaries, chunk_start)
                 target_part = upload_parts[part_position]
                 chunk_end = min(
                     chunk_start + settings.ingest_batch_size,
                     partition_boundaries[part_position],
                     len(work_items),
                 )
-                active_chunk_end = chunk_end
                 active_staging = Path(
                     tempfile.mkdtemp(
                         prefix=f".job-{job_id}-{chunk_start:09d}-",
@@ -1396,15 +1631,33 @@ async def ingest_collected(
                     active_staging,
                     chunk_start,
                 ))
-                if active_final_chunk.exists():
-                    shutil.rmtree(active_final_chunk)
+                planned_workspace = target_part.workspace_id
+                planned_group = target_part.upload_group_id
+                chunk_images, chunk_annotation_count, chunk_bytes = await asyncio.to_thread(
+                    _build_chunk_images,
+                    prepared_results,
+                    storage_dir=settings.storage_dir,
+                    active_final_chunk=active_final_chunk,
+                    dataset_id=target_part.id,
+                    workspace_id=planned_workspace,
+                    image_source_key=build_training_source_key(target_part.id, planned_group),
+                    source_rel_paths=source_rel_paths or {},
+                )
 
+                await set_local_lock_timeout(session)
+                changes_catalog = bool(new_project_classes or new_dataset_classes or project_renames)
+                # Image-only batches still protect the parent against deletion
+                # and class changes, while other datasets may store in parallel.
                 current_project = await session.scalar(
                     select(Project)
                     .where(Project.id == project.id)
-                    .with_for_update()
+                    .with_for_update(read=not changes_catalog, key_share=not changes_catalog)
                     .execution_options(populate_existing=True)
                 )
+                if changes_catalog:
+                    # First-chunk decoding happens after the planning commit.
+                    # A parallel import may have claimed one of our class IDs.
+                    await _check_project_catalog(session, project.id, planned_catalog)
                 if project_renames:
                     await session.execute(select(Dataset.id).where(
                         Dataset.project_id == project.id,
@@ -1412,7 +1665,7 @@ async def ingest_collected(
                 current_dataset = await session.scalar(
                     select(Dataset)
                     .where(Dataset.id == target_part.id)
-                    .with_for_update()
+                    .with_for_update(read=not changes_catalog, key_share=not changes_catalog)
                     .execution_options(populate_existing=True)
                 )
                 current_job = await session.scalar(
@@ -1427,12 +1680,18 @@ async def ingest_collected(
                     or current_job is None
                 ):
                     raise LookupError("업로드 진행 상태를 저장할 데이터셋을 찾을 수 없습니다.")
-                if current_job.ingest_cursor != chunk_start:
-                    raise RuntimeError("다른 작업이 업로드 진행 상태를 변경했습니다.")
+                if current_job.state != "running" or current_job.ingest_cursor != chunk_start:
+                    raise UploadJobChanged("다른 작업이 업로드 진행 상태를 변경했습니다.")
 
-                chunk_image_count = 0
-                chunk_annotation_count = 0
-                chunk_bytes = 0
+                if (
+                    current_dataset.workspace_id != planned_workspace
+                    or current_dataset.upload_group_id != planned_group
+                    or current_dataset.project_id != current_project.id
+                ):
+                    raise RuntimeError("업로드 진행 중 데이터셋 소속이 변경되었습니다.")
+                session.add_all(chunk_images)
+                chunk_image_count = len(chunk_images)
+                del chunk_images
                 chunk_issues = unseen_issues(
                     [
                         *pending_global_issues,
@@ -1443,94 +1702,6 @@ async def ingest_collected(
                         ),
                     ]
                 )
-                for result in prepared_results:
-                    prepared = result.prepared
-                    if prepared is None:
-                        continue
-                    file_path = active_final_chunk / prepared.file_relative
-                    display_path = (
-                        active_final_chunk / prepared.display_relative
-                        if prepared.display_relative is not None
-                        else None
-                    )
-                    thumb_path = active_final_chunk / prepared.thumb_relative
-                    work = result.work
-                    image_source_key = build_training_source_key(
-                        current_dataset.id,
-                        current_dataset.upload_group_id,
-                    )
-                    # Market inputs use unique storage stems, retaining the NAS
-                    # identity atomically with each image checkpoint for retries.
-                    original_rel_path = (source_rel_paths or {}).get(
-                        work.source.rel_path, work.storage_item.rel_path,
-                    )
-                    image_filename = Path(original_rel_path).name
-                    image = Image(
-                        dataset_id=current_dataset.id,
-                        media_object=MediaObject(
-                            workspace_id=current_dataset.workspace_id,
-                            created_by_dataset_id=current_dataset.id,
-                            original_bytes=prepared.original_bytes,
-                            display_bytes=prepared.display_bytes,
-                            thumb_bytes=prepared.thumb_bytes,
-                        ),
-                        stem=work.storage_stem,
-                        filename=image_filename,
-                        rel_path=original_rel_path,
-                        training_source_key=image_source_key,
-                        training_group_key=build_training_group_key(
-                            image_source_key,
-                            filename=image_filename,
-                            rel_path=original_rel_path,
-                        ),
-                        split=work.storage_item.split,
-                        width=prepared.width,
-                        height=prepared.height,
-                        file_path=storage_relative_path(
-                            settings.storage_dir,
-                            file_path,
-                        ),
-                        display_path=(
-                            storage_relative_path(
-                                settings.storage_dir,
-                                display_path,
-                            )
-                            if display_path is not None
-                            else None
-                        ),
-                        thumb_path=storage_relative_path(
-                            settings.storage_dir,
-                            thumb_path,
-                        ),
-                        original_bytes=prepared.original_bytes,
-                        display_bytes=prepared.display_bytes,
-                        thumb_bytes=prepared.thumb_bytes,
-                        box_count=len(work.boxes),
-                        has_label_source=work.has_label_source,
-                        label_status="labeled" if work.has_label_source or work.boxes else "unlabeled",
-                        is_modified=False,
-                    )
-                    image.annotations = [
-                        Annotation(
-                            class_id=box.class_id,
-                            cx=box.cx,
-                            cy=box.cy,
-                            w=box.w,
-                            h=box.h,
-                            points=list(box.points) if box.points is not None else None,
-                            serialized_bytes=len(yolo_line(box.class_id, box.points or (box.cx, box.cy, box.w, box.h)).encode()),
-                        )
-                        for box in work.boxes
-                    ]
-                    session.add(image)
-                    chunk_image_count += 1
-                    chunk_annotation_count += len(work.boxes)
-                    chunk_bytes += (
-                        prepared.original_bytes
-                        + prepared.display_bytes
-                        + prepared.thumb_bytes
-                    )
-
                 session.add_all(
                     [
                         DatasetClass(
@@ -1596,15 +1767,6 @@ async def ingest_collected(
                         for issue in chunk_issues
                     ]
                 )
-                current_dataset.image_count += chunk_image_count
-                current_dataset.annotation_count += chunk_annotation_count
-                current_dataset.class_count += len(new_dataset_classes)
-                if current_dataset.image_count > settings.dataset_max_images:
-                    raise RuntimeError(
-                        f"업로드 진행 상태를 저장하는 중에 데이터셋당 이미지 상한인 {settings.dataset_max_images:,}장을 초과했습니다."
-                    )
-                if current_dataset.status != "ready":
-                    current_dataset.status = "processing"
                 if (new_project_classes or project_renames) and draft_id is None:
                     current_project.updated_at = func.now()
                 current_job.ingest_cursor = chunk_end
@@ -1616,18 +1778,40 @@ async def ingest_collected(
                     issue.kind in {"broken_image", "rejected_file"}
                     for issue in chunk_issues
                 )
+                await _apply_chunk_counts(
+                    session, current_dataset.id, images=chunk_image_count,
+                    annotations=chunk_annotation_count, classes=len(new_dataset_classes),
+                    image_limit=settings.dataset_max_images,
+                )
                 await increase_bytes_used(
                     session,
                     current_dataset.workspace_id,
                     chunk_bytes,
                 )
 
+                await session.flush()
+                # Only the holder of the matching job cursor can replace a
+                # leftover from an interrupted checkpoint. Detach it quickly,
+                # then reclaim it after releasing the database locks.
+                if active_final_chunk.exists():
+                    stale_chunk = active_staging.with_name(active_staging.name + ".stale")
+                    active_final_chunk.rename(stale_chunk)
+                publication = FileCommit()
                 os.replace(active_staging, active_final_chunk)
+                try:
+                    if before_commit is not None:
+                        before_commit()
+                    await publication.commit(session)
+                except BaseException:
+                    # Undo our own move before releasing the cursor lock. A
+                    # later retry may reuse the same final name immediately.
+                    if publication.restore_on_error:
+                        active_final_chunk.rename(active_staging)
+                    raise
                 active_staging = None
-                if before_commit is not None:
-                    before_commit()
-                await session.commit()
-                active_final_chunk = None
+                if stale_chunk is not None:
+                    await _finish_file_write(asyncio.to_thread(shutil.rmtree, stale_chunk, ignore_errors=True))
+                    stale_chunk = None
                 persisted_issue_keys.update(
                     (issue.kind, issue.path, issue.detail)
                     for issue in chunk_issues
@@ -1646,12 +1830,15 @@ async def ingest_collected(
                 observer=phase_observer,
             )
             upload_part_ids = [part.id for part in upload_parts]
+            await set_local_lock_timeout(session)
             current_project = await session.scalar(
                 select(Project)
                 .where(Project.id == project.id)
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
+            if new_project_classes or new_dataset_classes or project_renames:
+                await _check_project_catalog(session, project.id, planned_catalog)
             if project_renames:
                 await session.execute(select(Dataset.id).where(
                     Dataset.project_id == project.id,
@@ -1684,6 +1871,8 @@ async def ingest_collected(
                 or len(current_parts) != len(upload_parts)
             ):
                 raise LookupError("업로드를 마칠 데이터셋을 찾을 수 없습니다.")
+            if current_job.state != "running" or current_job.ingest_cursor != len(work_items):
+                raise UploadJobChanged("다른 작업이 업로드 진행 상태를 변경했습니다.")
 
             final_issues = unseen_issues(pending_global_issues)
             session.add_all(
@@ -1784,36 +1973,15 @@ async def ingest_collected(
             await session.commit()
     except ClassResolutionRequired:
         raise
-    except asyncio.CancelledError:
-        for partition_path in reversed(uncommitted_partition_paths):
-            shutil.rmtree(partition_path, ignore_errors=True)
-        if active_staging is not None:
-            shutil.rmtree(active_staging, ignore_errors=True)
-        if active_final_chunk is not None:
-            async with session_factory() as checkpoint_session:
-                committed_cursor = await checkpoint_session.scalar(
-                    select(UploadJob.ingest_cursor).where(
-                        UploadJob.id == job_id
-                    )
-                )
-            if (committed_cursor or 0) < active_chunk_end:
-                shutil.rmtree(active_final_chunk, ignore_errors=True)
-        raise
-    except Exception as error:
-        for partition_path in reversed(uncommitted_partition_paths):
-            shutil.rmtree(partition_path, ignore_errors=True)
-        if active_staging is not None:
-            shutil.rmtree(active_staging, ignore_errors=True)
-        if active_final_chunk is not None:
-            async with session_factory() as checkpoint_session:
-                committed_cursor = await checkpoint_session.scalar(
-                    select(UploadJob.ingest_cursor).where(
-                        UploadJob.id == job_id
-                    )
-                )
-            if (committed_cursor or 0) < active_chunk_end:
-                shutil.rmtree(active_final_chunk, ignore_errors=True)
-        if not is_retryable_lock_error(error):
+    except (asyncio.CancelledError, Exception) as error:
+        if partition_commit.restore_on_error:
+            for partition_path in reversed(uncommitted_partition_paths):
+                await _finish_file_write(asyncio.to_thread(shutil.rmtree, partition_path, ignore_errors=True))
+        for temporary in (active_staging, stale_chunk):
+            if temporary is not None:
+                await _finish_file_write(asyncio.to_thread(shutil.rmtree, temporary, ignore_errors=True))
+        if (isinstance(error, Exception) and not isinstance(error, (_UploadPlanChanged, UploadJobChanged))
+                and not is_retryable_lock_error(error)):
             await fail_job(session_factory, job_id, str(error))
         raise
 
@@ -1835,6 +2003,81 @@ async def run_upload_job(
     )
 
 
+ASSEMBLY_BATCH_SIZE = 64
+
+
+def _assembly_batches(uploads: list[UploadSource]) -> Iterator[list[UploadSource]]:
+    # Single chunks are just renames. Publish progress between large copies
+    # so cancellation never waits for a batch of multi-chunk archives.
+    batch: list[UploadSource] = []
+    for upload in uploads:
+        if upload.size > upload.chunk_size:
+            if batch:
+                yield batch
+                batch = []
+            yield [upload]
+            continue
+        batch.append(upload)
+        if len(batch) == ASSEMBLY_BATCH_SIZE:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def _collect_uploads(
+    settings: Settings, uploads: list[UploadSource],
+) -> tuple[list[CollectedFile], list[ZipIssue], bool]:
+    groups: list[list[CollectedFile]] = []
+    zip_issues: list[ZipIssue] = []
+    has_zip = False
+    file_sources: list[SourceFile] = []
+    for upload in uploads:
+        source = assembled_upload_path(settings, upload.id)
+        if upload.kind == "zip":
+            has_zip = True
+            extraction_directory = source.parent / "extracted"
+            # A class-resolution pause intentionally retains the upload.
+            # Recreate only this generated extraction on resume; the
+            # assembled source and chunks remain the immutable input.
+            if extraction_directory.exists():
+                shutil.rmtree(extraction_directory, ignore_errors=True)
+            groups.append(
+                collect_zip(
+                    source,
+                    extraction_directory,
+                    settings.allowed_image_exts,
+                    ZipLimits(
+                        max_extracted_bytes=settings.max_extracted_bytes,
+                        max_file_count=settings.max_file_count,
+                        max_compression_ratio=settings.max_compression_ratio,
+                    ),
+                    issues=zip_issues,
+                )
+            )
+        else:
+            file_sources.append(
+                SourceFile(
+                    rel_path=upload.filename,
+                    abs_path=source,
+                )
+            )
+    if file_sources:
+        groups.append(
+            collect_sources(
+                file_sources,
+                settings.allowed_image_exts,
+            )
+        )
+    items = [item for group in groups for item in group]
+    return items, zip_issues, has_zip
+
+
+def _remove_upload_sources(settings: Settings, upload_ids: list[int]) -> None:
+    for upload_id in upload_ids:
+        shutil.rmtree(upload_directory(settings, upload_id), ignore_errors=True)
+
+
 async def run_upload_batch_job(
     settings: Settings,
     session_factory: async_sessionmaker[AsyncSession],
@@ -1847,13 +2090,16 @@ async def run_upload_batch_job(
             preserve_uploads = True
             return
         async with session_factory() as session:
-            uploads = (
-                await session.scalars(
-                    select(UploadSession)
-                    .where(upload_ids_match(upload_ids))
-                    .order_by(UploadSession.id)
+            rows = await session.stream(
+                select(
+                    UploadSession.id, UploadSession.filename, UploadSession.kind,
+                    UploadSession.size, UploadSession.chunk_size,
                 )
-            ).all()
+                .where(upload_ids_match(upload_ids))
+                .order_by(UploadSession.id)
+                .execution_options(yield_per=1000)
+            )
+            uploads = [UploadSource(*row) async for row in rows]
             if len(uploads) != len(upload_ids):
                 raise LookupError("요청한 업로드 세션 중 일부를 찾을 수 없습니다.")
 
@@ -1866,8 +2112,10 @@ async def run_upload_batch_job(
             processed=0,
         )
         last_progress_publish = 0.0
-        for index, upload in enumerate(uploads, start=1):
-            await _finish_file_write(assemble_uploads(settings, [upload]))
+        index = 0
+        for batch in _assembly_batches(uploads):
+            await _finish_file_write(assemble_uploads(settings, batch))
+            index += len(batch)
             now = time.monotonic()
             if (
                 now - last_progress_publish
@@ -1883,48 +2131,10 @@ async def run_upload_batch_job(
                     processed=index,
                 )
 
-        groups: list[list[CollectedFile]] = []
-        zip_issues: list[ZipIssue] = []
-        has_zip = False
-        file_sources: list[SourceFile] = []
-        for upload in uploads:
-            source = assembled_upload_path(settings, upload.id)
-            if upload.kind == "zip":
-                has_zip = True
-                extraction_directory = source.parent / "extracted"
-                # A class-resolution pause intentionally retains the upload.
-                # Recreate only this generated extraction on resume; the
-                # assembled source and chunks remain the immutable input.
-                if extraction_directory.exists():
-                    shutil.rmtree(extraction_directory, ignore_errors=True)
-                groups.append(
-                    collect_zip(
-                        source,
-                        extraction_directory,
-                        settings.allowed_image_exts,
-                        ZipLimits(
-                            max_extracted_bytes=settings.max_extracted_bytes,
-                            max_file_count=settings.max_file_count,
-                            max_compression_ratio=settings.max_compression_ratio,
-                        ),
-                        issues=zip_issues,
-                    )
-                )
-            else:
-                file_sources.append(
-                    SourceFile(
-                        rel_path=upload.filename,
-                        abs_path=source,
-                    )
-                )
-        if file_sources:
-            groups.append(
-                collect_sources(
-                    file_sources,
-                    settings.allowed_image_exts,
-                )
-            )
-        items = [item for group in groups for item in group]
+        items, zip_issues, has_zip = await _finish_file_write(
+            asyncio.to_thread(_collect_uploads, settings, uploads)
+        )
+        del uploads
         await ingest_collected(
             settings,
             session_factory,
@@ -1941,7 +2151,8 @@ async def run_upload_batch_job(
             ],
             require_class_resolution=True,
         )
-    except ClassResolutionRequired:
+    except (ClassResolutionRequired, UploadJobChanged):
+        # Leave both the inputs and the status to the current owner.
         preserve_uploads = True
     except asyncio.CancelledError as error:
         preserve_uploads = True
@@ -1971,8 +2182,6 @@ async def run_upload_batch_job(
             raise
     finally:
         if not preserve_uploads:
-            for upload_id in upload_ids:
-                shutil.rmtree(
-                    upload_directory(settings, upload_id),
-                    ignore_errors=True,
-                )
+            await _finish_file_write(
+                asyncio.to_thread(_remove_upload_sources, settings, upload_ids)
+            )

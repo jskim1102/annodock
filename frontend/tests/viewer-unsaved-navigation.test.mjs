@@ -104,6 +104,7 @@ async function harness(t, save) {
   const reactModule = moduleUrl(`
     const hooks = globalThis[${JSON.stringify(key)}].react;
     export const { useState, useRef, useCallback, useMemo, useEffect } = hooks;
+    export const useLayoutEffect = useEffect;
   `);
   const source = await readFile(new URL("../src/hooks/useAnnotationEdit.ts", import.meta.url), "utf8");
   const compiled = ts.transpileModule(source, {
@@ -155,6 +156,7 @@ async function harness(t, save) {
     export const jsxs = jsx;
     export const Fragment = "fragment";
     export const useAuthenticatedObjectUrl = () => ({ url: null });
+    export const prepareAuthenticatedImage = async (src) => ({ image: { src }, release() {} });
     export const appHref = (path) => path;
     export const CLASS_COLOR_PRESETS = [];
     export const getDataset = () => {}, getDatasetClasses = () => {},

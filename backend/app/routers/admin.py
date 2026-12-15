@@ -11,11 +11,11 @@ import asyncio
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.db import get_session, set_local_lock_timeout
 from app.deps import (
@@ -38,14 +38,16 @@ from app.models import (
     TrainingRun,
     UploadSession,
     Workspace,
-    WorkspaceMember,
     WorkspaceStorage,
 )
 from app.services.admin import (
     AuthDirectoryUser,
+    auth_directory_summary,
     delete_auth_account,
     is_admin,
     load_auth_directory,
+    load_member_identities,
+    load_workspace_totals,
     load_workspace_usage,
 )
 from app.services.cleanup import contained_training_run_path
@@ -55,27 +57,24 @@ from app.services.quota import (
     set_quota_limit,
 )
 from app.services.storage import (
-    StorageBoundaryError,
-    contained_storage_path,
-    finalize_staged_deletions,
-    restore_staged_deletions,
+    commit_deletions,
     stage_deletions_async,
 )
-from app.services.uploads import upload_directory
+from app.services.uploads import existing_upload_directories
 from app.services.workspaces import (
     lock_account_team_memberships,
     release_unreferenced_workspace_media,
     remove_workspace_member,
     revoke_created_workspace_invites,
 )
-from app.services.dataset_deletion import delete_locked_datasets
+from app.services.dataset_deletion import dataset_deletion_path, delete_locked_datasets
 from app.services.market_import import (
     enqueue_market_import, job_payload, resolve_market_source, source_folders,
 )
 from app.services.market_preview import open_preview, preview_item
 from app.services.market_store import store_cards
 from app.routers.market import (
-    Categories, Folder, ListingUpdate, browse_page, image_thumb, listing_rows, preview_labels,
+    Categories, Folder, ListingUpdate, browse_page, image_thumb, listing_rows, preview_labels, thumb_response,
 )
 from app.routers.labeling_market import LabelingListingUpdate, labeling_listing_rows
 
@@ -88,6 +87,7 @@ async def require_admin(
 ) -> CurrentUser:
     if not await is_admin(session, current_user.id):
         raise HTTPException(status_code=404, detail="Not Found")
+    await session.rollback()  # Release the grant lookup before auth-service or NAS I/O.
     return current_user
 
 
@@ -150,23 +150,17 @@ class AdminWorkspaceQuotaUpdateResponse(BaseModel):
     limit_bytes: int
 
 
-async def _workspace_rows(
+async def _memberships(
     session: AsyncSession, default_limit_bytes: int,
-) -> tuple[dict[int, list[AdminUserWorkspaceRow]], list[AdminWorkspaceRow]]:
+) -> dict[int, list[AdminUserWorkspaceRow]]:
     by_user: dict[int, list[AdminUserWorkspaceRow]] = {}
-    workspaces: dict[int, AdminWorkspaceRow] = {}
     for row in await load_workspace_usage(session):
-        fields = dict(id=row.id, kind=row.kind, name=row.name, bytes_used=row.bytes_used,
-                      limit_bytes=row.quota_limit_bytes if row.quota_limit_bytes is not None else default_limit_bytes,
-                      quota_override=row.quota_limit_bytes is not None)
-        if row.id not in workspaces:
-            workspaces[row.id] = AdminWorkspaceRow(**fields, owner_user_id=None, member_count=0)
-        if row.user_id is not None:
-            workspaces[row.id].member_count += 1
-            if row.role == "owner":
-                workspaces[row.id].owner_user_id = row.user_id
-            by_user.setdefault(row.user_id, []).append(AdminUserWorkspaceRow(**fields, role=row.role))
-    return by_user, sorted(workspaces.values(), key=lambda row: (-row.bytes_used, row.id))
+        by_user.setdefault(row.user_id, []).append(AdminUserWorkspaceRow(
+            id=row.id, kind=row.kind, name=row.name, bytes_used=row.bytes_used,
+            limit_bytes=row.quota_limit_bytes if row.quota_limit_bytes is not None else default_limit_bytes,
+            quota_override=row.quota_limit_bytes is not None, role=row.role,
+        ))
+    return by_user
 
 
 def _row(
@@ -188,12 +182,20 @@ def _row(
     )
 
 
-async def _directory(request: Request) -> list[AuthDirectoryUser]:
-    settings = request.app.state.settings
+async def _auth_query(request: Request, query, *args, **kwargs):
     try:
-        return await load_auth_directory(settings.auth_database_url)
+        return await query(request.app.state.settings.auth_database_url, *args, **kwargs)
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+async def _target_identity(request: Request, user_id: int) -> tuple[str | None, str | None]:
+    if not 0 < user_id <= 2**31 - 1:
+        raise HTTPException(status_code=404, detail="Not Found")
+    identities = await _auth_query(request, load_member_identities, [user_id])
+    if user_id not in identities:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return identities[user_id]
 
 
 @router.get("/access")
@@ -210,10 +212,10 @@ async def admin_overview(
     _admin: AdminDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AdminOverview:
-    directory = await _directory(request)
+    user_count = await _auth_query(request, auth_directory_summary, count_users=True)
     total = await session.scalar(select(func.coalesce(func.sum(WorkspaceStorage.bytes_used), 0)))
     return AdminOverview(
-        user_count=len(directory),
+        user_count=user_count,
         storage_total_bytes=total,
     )
 
@@ -224,8 +226,8 @@ async def admin_users(
     _admin: AdminDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AdminUsersResponse:
-    directory = await _directory(request)
-    memberships, _workspaces = await _workspace_rows(session, request.app.state.settings.quota_bytes_per_user)
+    directory = await _auth_query(request, load_auth_directory)
+    memberships = await _memberships(session, request.app.state.settings.quota_bytes_per_user)
     rows = [
         _row(
             user,
@@ -243,8 +245,8 @@ async def admin_workspaces(
     request: Request, _admin: AdminDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AdminWorkspacesResponse:
-    await _directory(request)
-    _memberships, workspaces = await _workspace_rows(session, request.app.state.settings.quota_bytes_per_user)
+    await _auth_query(request, auth_directory_summary, count_users=False)
+    workspaces = await load_workspace_totals(session, request.app.state.settings.quota_bytes_per_user)
     return AdminWorkspacesResponse(workspaces=workspaces)
 
 
@@ -253,7 +255,7 @@ async def admin_update_workspace_quota(
     workspace_id: int, body: AdminQuotaUpdate, request: Request, _admin: AdminDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AdminWorkspaceQuotaUpdateResponse:
-    await _directory(request)
+    await _auth_query(request, auth_directory_summary, count_users=False)
     if not 0 < workspace_id <= 2**31 - 1:
         raise HTTPException(status_code=404, detail="Not Found")
     await set_local_lock_timeout(session)
@@ -278,9 +280,7 @@ async def admin_update_user_quota(
     _admin: AdminDep,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AdminQuotaUpdateResponse:
-    directory = await _directory(request)
-    if not any(user.id == user_id for user in directory):
-        raise HTTPException(status_code=404, detail="Not Found")
+    await _target_identity(request, user_id)
 
     await set_local_lock_timeout(session)
     workspace = await ensure_personal_workspace(session, user_id)
@@ -312,10 +312,7 @@ async def admin_delete_user(
                 "message": "자기 자신의 계정은 삭제할 수 없습니다.",
             },
         )
-    directory = await _directory(request)
-    target = next((user for user in directory if user.id == user_id), None)
-    if target is None:
-        raise HTTPException(status_code=404, detail="Not Found")
+    email, username = await _target_identity(request, user_id)
     if await is_admin(session, user_id):
         raise HTTPException(
             status_code=409,
@@ -395,8 +392,8 @@ async def admin_delete_user(
                 "code": "admin-user-delete-confirmation-required",
                 "requires_confirmation": True,
                 "warning": "이 작업은 되돌릴 수 없습니다.",
-                "email": target.email,
-                "username": target.username,
+                "email": email,
+                "username": username,
                 "project_count": len(projects),
                 "dataset_count": len(visible_datasets),
                 "bytes_used": bytes_used,
@@ -421,19 +418,14 @@ async def admin_delete_user(
 
     storage_dir = request.app.state.settings.storage_dir
     release_plan = await plan_dataset_storage_release(session, dataset_ids)
-    deletion_paths = [
-        dataset.storage_path for dataset in datasets if dataset.storage_path
-    ]
-    deletion_paths.extend(
-        upload_directory(request.app.state.settings, upload_id)
-        for upload_id in upload_ids
-    )
+    deletion_paths = [path for dataset in datasets if (path := dataset_deletion_path(dataset))]
+    deletion_paths.extend(await asyncio.to_thread(existing_upload_directories, storage_dir, upload_ids))
     deletion_paths.extend(
         contained_training_run_path(storage_dir, run.out_dir) for run in runs
     )
 
     staged_deletions = await stage_deletions_async(storage_dir, deletion_paths, session)
-    try:
+    async with commit_deletions(session, staged_deletions):
         await revoke_created_workspace_invites(session, user_id)
         for team_workspace_id in team_workspace_ids:
             await remove_workspace_member(
@@ -461,19 +453,6 @@ async def admin_delete_user(
             # personal workspace and its cascading membership rows are removed.
             await session.flush()
             await session.delete(workspace)
-        await session.commit()
-    except BaseException as error:
-        restore_staged_deletions(reversed(staged_deletions))
-        try:
-            await session.rollback()
-        except BaseException as rollback_error:
-            error.add_note(
-                "admin user delete rollback also failed: "
-                f"{type(rollback_error).__name__}"
-            )
-        raise
-
-    await asyncio.to_thread(finalize_staged_deletions, staged_deletions)
 
     settings = request.app.state.settings
     try:
@@ -491,6 +470,7 @@ async def require_market_admin(
 ) -> CurrentUser:
     if not await is_admin(session, current_user.id):
         raise HTTPException(403, "관리자만 사용할 수 있습니다.")
+    await session.rollback()  # Release the grant lookup before auth-service or NAS I/O.
     return current_user
 
 
@@ -503,15 +483,7 @@ async def _admin_listing_preview(model, listing_id, n, request, session):
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     path = await session.scalar(select(Image.thumb_path).join(model, model.dataset_id == Image.dataset_id)
         .where(model.id == listing_id).order_by(Image.id).offset(n).limit(1))
-    if path is None:
-        raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
-    try:
-        stored = contained_storage_path(request.app.state.settings.storage_dir, path)
-    except (StorageBoundaryError, ValueError):
-        raise HTTPException(404, "미리보기를 찾을 수 없습니다.") from None
-    if not stored.is_file():
-        raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
-    return FileResponse(stored, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+    return await thumb_response(session, request.app.state.settings, path)
 
 
 @router.get("/market/listings/{listing_id}/preview/{n}")
@@ -677,11 +649,17 @@ async def market_import_status(job_id: int, _admin: MarketAdminDep,
                                session: Annotated[AsyncSession, Depends(get_session)]):
     if not 0 < job_id <= 2**31 - 1:
         raise HTTPException(404, "불러오기 작업을 찾을 수 없습니다.")
-    job = await session.get(MarketImportJob, job_id)
-    if job is None:
+    row = (await session.execute(
+        select(MarketImportJob, UploadJob, LabelingImport)
+        .select_from(MarketImportJob)
+        .outerjoin(UploadJob, UploadJob.id == MarketImportJob.upload_job_id)
+        .outerjoin(LabelingImport, LabelingImport.job_id == MarketImportJob.id)
+        .options(load_only(UploadJob.image_processed, UploadJob.image_total))
+        .where(MarketImportJob.id == job_id)
+    )).one_or_none()
+    if row is None:
         raise HTTPException(404, "불러오기 작업을 찾을 수 없습니다.")
-    upload = await session.get(UploadJob, job.upload_job_id) if job.upload_job_id else None
-    return job_payload(job, upload, await session.get(LabelingImport, job.id))
+    return job_payload(*row)
 
 
 class LabelingImportStart(BaseModel):
@@ -719,6 +697,7 @@ async def admin_labeling_listings(request: Request, response: Response, _admin: 
     response.headers["Cache-Control"] = "private, no-store"
     rows = await labeling_listing_rows(session, admin=True)
     if include_nas:
+        await session.close()
         try:
             rows = await asyncio.to_thread(store_cards, request.app.state.settings, rows, labeling=True)
         except HTTPException as error:

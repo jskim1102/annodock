@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ from app.models import (
     Workspace,
     WorkspaceStorage,
 )
+from app.services.storage import StorageBoundaryError, contained_storage_path
 
 
 MIB = 1024**2
@@ -91,6 +93,7 @@ async def _locked_storage(
         select(WorkspaceStorage)
         .where(WorkspaceStorage.workspace_id == workspace_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if storage is None:  # pragma: no cover - protected by the upsert
         raise RuntimeError("workspace storage row could not be created")
@@ -173,15 +176,34 @@ async def get_referenced_bytes(session: AsyncSession, workspace_id: int) -> int:
     )
 
 
+async def _adjust_bytes_used(
+    session: AsyncSession, workspace_id: int, delta: int,
+) -> int:
+    # Apply the delta to the current database value even when this session
+    # has an older WorkspaceStorage instance in its identity map.
+    statement = postgresql_insert(WorkspaceStorage).values(
+        workspace_id=workspace_id,
+        bytes_used=max(0, delta),
+    ).on_conflict_do_update(
+        index_elements=[WorkspaceStorage.workspace_id],
+        set_={
+            "bytes_used": func.greatest(0, WorkspaceStorage.bytes_used + delta),
+            "updated_at": func.now(),
+        },
+    ).returning(WorkspaceStorage)
+    storage = (await session.scalars(
+        statement.execution_options(populate_existing=True)
+    )).one()
+    return int(storage.bytes_used)
+
+
 async def increase_bytes_used(
     session: AsyncSession,
     workspace_id: int,
     amount: int,
 ) -> int:
     amount = _validated_amount(amount, field="amount")
-    storage = await _locked_storage(session, workspace_id)
-    storage.bytes_used += amount
-    return int(storage.bytes_used)
+    return await _adjust_bytes_used(session, workspace_id, amount)
 
 
 async def decrease_bytes_used(
@@ -192,9 +214,7 @@ async def decrease_bytes_used(
     """Release accounted bytes, clamping legacy under-counted rows at zero."""
 
     amount = _validated_amount(amount, field="amount")
-    storage = await _locked_storage(session, workspace_id)
-    storage.bytes_used = max(0, int(storage.bytes_used) - amount)
-    return int(storage.bytes_used)
+    return await _adjust_bytes_used(session, workspace_id, -amount)
 
 
 async def quota_status(
@@ -224,6 +244,19 @@ async def quota_status(
         required_bytes=_validated_amount(required_bytes, field="required_bytes"),
         workspace_kind=row.kind if row is not None else "personal",
     )
+
+
+async def run_accounted_bytes(storage_dir: Path, run: TrainingRun) -> int:
+    """Use the persisted physical size, measuring only legacy artifact trees."""
+    if run.artifacts_deleted_at is not None:
+        return 0
+    if run.artifact_bytes is not None:
+        return int(run.artifact_bytes)
+    try:
+        run_root = contained_storage_path(storage_dir, run.out_dir)
+    except StorageBoundaryError:
+        return 0
+    return await asyncio.to_thread(path_tree_bytes, run_root / "artifacts")
 
 
 async def dataset_accounted_bytes(

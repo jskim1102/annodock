@@ -60,3 +60,10 @@ test("split recommendation stays compact and visually secondary", () => {
   assert.match(rule, /color:\s*var\(--color-muted\)/);
   assert.match(appCss, /\.split-ratio-guidance\.is-warning[\s\S]*color:\s*var\(--color-danger\)/);
 });
+
+test("preview allocates rounding remainders once and reserves unlabeled images for test", async () => {
+  const { splitPreviewCounts } = await loadTrainingRatios();
+  assert.deepEqual(splitPreviewCounts(5, { train: 50, valid: 50, test: 0 }, 0), { train: 3, valid: 2, test: 0 });
+  assert.deepEqual(splitPreviewCounts(7, { train: 70, valid: 20, test: 10 }, 3), { train: 5, valid: 1, test: 4 });
+  assert.equal(splitPreviewCounts(10, { train: 80, valid: 40, test: 0 }, 0), null);
+});

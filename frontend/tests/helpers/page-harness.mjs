@@ -41,12 +41,18 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
   const context = {
     ApiError, resumeUploadDatasetTarget: apiValues.resumeUploadDatasetTarget ?? (() => null),
     workspace: { active, items: [active] }, calls: [], navigated: [],
+    timers: new Map(),
   };
   const originalWindow = globalThis.window, originalDocument = globalThis.document;
   const listeners = new Map();
   const browser = {
     location: { search: "?project_id=31" },
-    setTimeout: () => 1, clearTimeout() {},
+    setTimeout(callback, delay) {
+      const id = Symbol();
+      context.timers.set(id, { delay, fire() { context.timers.delete(id); callback(); } });
+      return id;
+    },
+    clearTimeout(id) { context.timers.delete(id); },
     addEventListener(name, listener) {
       if (!listeners.has(name)) listeners.set(name, new Set());
       listeners.get(name).add(listener);
@@ -87,8 +93,12 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
   };
   context.hooks = hooks;
   globalThis[key] = context;
-  t.after(() => {
+  const unmount = () => {
     frames.forEach((frame) => frame.cleanups.forEach((cleanup) => cleanup?.()));
+    frames.clear();
+  };
+  t.after(() => {
+    unmount();
     globalThis.window = originalWindow; globalThis.document = originalDocument;
     delete globalThis[key];
   });
@@ -113,14 +123,18 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
         const names = bindings.replace(/[{}]/g, "").split(",").map((name) => name.trim()).filter(Boolean);
         url = moduleUrl(`const c = globalThis[${JSON.stringify(key)}];\n${names.map((name) => {
           if (name === "ApiError") return "export const ApiError = c.ApiError;";
+          if (name === "sourcePreviewUrl") return "export const sourcePreviewUrl = (_, key, index, part) => key + '/' + index + '/' + part;";
           if (name === "resumeUploadDatasetTarget") return "export const resumeUploadDatasetTarget = c.resumeUploadDatasetTarget;";
           if (name === "isResumableUploadError") return "export const isResumableUploadError = error => error instanceof TypeError;";
           if (name === "captureWorkspaceId") return "export const captureWorkspaceId = () => c.workspace.active.id;";
           return `export const ${name} = (...args) => c.call(${JSON.stringify(name)}, args);`;
         }).join("\n")}`);
+      } else if (dependency === "./Viewer") {
+        url = moduleUrl("export const toEditorBox = shape => shape;");
       } else if (dependency.includes("/components/")) {
         const names = bindings.replace(/[{}]/g, "").split(",").map((name) => name.trim()).filter(Boolean);
         url = moduleUrl(names.map((name) => name === "Icon" ? "export const Icon = () => null;"
+          : name === "prepareAuthenticatedImage" ? `export const prepareAuthenticatedImage = (...args) => globalThis[${JSON.stringify(key)}].call("prepareAuthenticatedImage", args);`
           : `export const ${name} = (props) => ({type:${JSON.stringify(name)},props});`).join("\n"));
       } else if (dependency === "../navigation") {
         url = moduleUrl(`const c=globalThis[${JSON.stringify(key)}]; export const appHref=(path)=>path; export const followAppLink=()=>{}, navigateWithinApp=(path)=>c.navigated.push(path);`);
@@ -139,6 +153,11 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
     if (name in apiValues) return typeof apiValues[name] === "function" ? apiValues[name](...args) : structuredClone(apiValues[name]);
     if (name === "getProjects") return { items: [structuredClone(project)] };
     if (name === "getProject") return structuredClone(project);
+    if (name === "getTrainingInputs") return {
+      project_id: project.id, label_type: "bbox",
+      datasets: [args[0], ...args[1]].map(id => ({ id, name: dataset.name, image_count: dataset.image_count })),
+    };
+    if (name === "invalidateStorageQuotaCache") return;
     if (name === "getDataset") return structuredClone(dataset);
     if (name === "getDatasetImages") return { items: [], next_cursor: null };
     if (name === "getProjectClassImageCounts") return { items: [] };
@@ -170,7 +189,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}) {
   const flush = async () => { for (let turn = 0; turn < 5; turn++) { render(); await settle(); } };
   await flush();
   return {
-    context, render, flush, text: () => textOf(render()),
+    context, render, flush, unmount, text: () => textOf(render()),
     find: (predicate) => elements(render()).find(predicate),
     button: (name) => elements(render()).find((node) => node.type === "button" && textOf(node).trim() === name),
   };

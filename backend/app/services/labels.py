@@ -83,7 +83,7 @@ def _broken(path: str, line_number: int, reason: str) -> IssueData:
 
 def parse_yolo_label(
     path: Path,
-    known_classes: dict[int, str] | None,
+    known_classes: dict[int, str] | frozenset[int] | None,
     rel_path: str | None = None,
     *,
     label_type: str | None = None,
@@ -154,6 +154,21 @@ def parse_yolo_label(
         ))
         return ParsedLabel(boxes=[], issues=issues, polygons=tuple(polygons))
     return ParsedLabel(boxes=boxes, issues=issues, polygons=tuple(polygons))
+
+
+def parse_yolo_batch(
+    files: list[tuple[Path, str]],
+    known_ids: frozenset[int] | None,
+    label_type: str,
+    convert_polygons: bool,
+) -> list[ParsedLabel]:
+    return [
+        parse_yolo_label(
+            path, known_ids, rel_path, label_type=label_type,
+            convert_polygons=convert_polygons,
+        )
+        for path, rel_path in files
+    ]
 
 
 def _classes_from_text(path: Path) -> dict[int, str]:

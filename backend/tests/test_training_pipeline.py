@@ -149,15 +149,18 @@ def test_uploaded_images_load_in_real_training_pipeline(
     )
     annotation = Annotation(id=1, image_id=1, class_id=0, cx=0.25, cy=0.5, w=0.25, h=0.5)
     session = AsyncMock()
-    session.execute.return_value = SimpleNamespace(all=lambda: [(image, annotation)])
+    session.execute.side_effect = [
+        SimpleNamespace(all=lambda: [image]),
+        SimpleNamespace(all=lambda: [annotation]),
+    ]
     snapshots = asyncio.run(load_dataset_images(session, 1, tmp_path))
     assignments = {"train": tuple(snapshots), "valid": ()}
     build_run_directory(tmp_path / "run", assignments, {0: "object"}, split_mode="2way")
-    run_images = MagicMock()
-    persist_run_images(run_images, 1, assignments)
-    persisted_image = list(run_images.add_all.call_args.args[0])[0]
-    assert persisted_image.filename == filename
-    assert persisted_image.rel_path == filename
+    run_images = AsyncMock()
+    asyncio.run(persist_run_images(run_images, 1, assignments, inference_split="valid"))
+    persisted_image = run_images.execute.call_args.args[1][0]
+    assert persisted_image["filename"] == filename
+    assert persisted_image["rel_path"] == filename
     expected = display or original
     linked = tmp_path / "run/workdir/images/train" / f"photo{expected.suffix}"
     assert linked.stat().st_ino == expected.stat().st_ino

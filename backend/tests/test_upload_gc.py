@@ -12,7 +12,7 @@ import pytest
 from asyncpg.exceptions import DeadlockDetectedError
 from fastapi import HTTPException
 from PIL import Image as PillowImage
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,13 +21,14 @@ from app.services import dataset_deletion
 from app.routers import uploads as uploads_router
 from app.services import ingest as ingest_service
 from app.services import cleanup as cleanup_service
+from app.services import jobs as jobs_service
 from app.models import Dataset, Image, UploadJob, UploadSession, WorkspaceStorage
 from app.services.collect import CollectedFile
 from app.services.cleanup import sweep_upload_storage
 from app.services.ingest import ingest_collected, run_upload_batch_job
 from app.services.quota import get_bytes_used
 from app.services.storage import contained_storage_path
-from app.services.uploads import abort_upload, store_chunk_stream, upload_directory
+from app.services.uploads import abort_upload, assembled_upload_path, store_chunk_stream, upload_directory
 
 
 pytestmark = pytest.mark.asyncio
@@ -150,6 +151,32 @@ async def test_gc_removes_orphans_and_stale_open_but_preserves_recent_upload(
         assert stale is not None and stale.state == "aborted"
         assert recent is not None and recent.state == "open"
         assert await get_bytes_used(session, 1) == 777
+
+
+async def test_gc_reads_fresh_sessions_in_bulk_without_walking_each_tree(client, app, monkeypatch):
+    dataset_id = await _dataset(client)
+    for _ in range(8):
+        await _upload(client, dataset_id)
+
+    def unexpected_walk(*args, **kwargs):
+        pytest.fail("fresh directory should not require a recursive scan")
+
+    monkeypatch.setattr(cleanup_service, "_latest_tree_mtime", unexpected_walk)
+    selects = []
+
+    def observe(_conn, _cursor, sql, _params, _ctx, _many):
+        if sql.lstrip().upper().startswith("SELECT"):
+            selects.append(sql)
+
+    engine = app.state.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        result = await sweep_upload_storage(app.state.session_factory, storage_dir=app.state.settings.storage_dir)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+    assert result.expired_sessions == result.reclaimed_directories == 0
+    assert len(selects) == 2
+    assert all("FOR UPDATE" not in sql for sql in selects)
 
 
 async def test_gc_finishes_during_an_active_chunk_and_preserves_the_upload(
@@ -361,10 +388,11 @@ async def test_gc_and_dataset_delete_do_not_deadlock(
     async def pause_sweeper_after_upload_locks(
         storage_dir: Path,
         paths: list[Path],
+        session: AsyncSession,
     ):
         sweeper_has_upload_lock.set()
         await allow_sweeper_to_continue.wait()
-        return await original_stage_upload_paths(storage_dir, paths)
+        return await original_stage_upload_paths(storage_dir, paths, session)
 
     monkeypatch.setattr(
         dataset_deletion,
@@ -432,7 +460,7 @@ async def test_gc_high_id_first_and_dataset_delete_do_not_deadlock(
     delete_has_dataset_lock = asyncio.Event()
     allow_delete_to_continue = asyncio.Event()
     original_iterdir = Path.iterdir
-    original_scalar = AsyncSession.scalar
+    original_snapshot = cleanup_service._upload_snapshot
     original_release_plan = dataset_deletion.plan_dataset_storage_release
     sweeper_task: asyncio.Task | None = None
 
@@ -447,22 +475,13 @@ async def test_gc_high_id_first_and_dataset_delete_do_not_deadlock(
             )
         return iter(entries)
 
-    async def pause_after_high_lookup(
-        session: AsyncSession,
-        statement,
-        *args,
-        **kwargs,
-    ):
-        value = await original_scalar(session, statement, *args, **kwargs)
-        if (
-            asyncio.current_task() is sweeper_task
-            and isinstance(value, UploadSession)
-            and value.id == high_id
-            and not high_lookup_complete.is_set()
-        ):
+    async def pause_after_high_lookup(factory, ids):
+        snapshot = await original_snapshot(factory, ids)
+        if asyncio.current_task() is sweeper_task and ids[0] == high_id:
+            assert high_id in snapshot[0]
             high_lookup_complete.set()
             await allow_sweeper_to_continue.wait()
-        return value
+        return snapshot
 
     async def pause_delete_after_dataset_lock(
         session: AsyncSession,
@@ -473,7 +492,7 @@ async def test_gc_high_id_first_and_dataset_delete_do_not_deadlock(
         return await original_release_plan(session, target_dataset_ids)
 
     monkeypatch.setattr(Path, "iterdir", high_id_first)
-    monkeypatch.setattr(AsyncSession, "scalar", pause_after_high_lookup)
+    monkeypatch.setattr(cleanup_service, "_upload_snapshot", pause_after_high_lookup)
     monkeypatch.setattr(
         dataset_deletion,
         "plan_dataset_storage_release",
@@ -506,6 +525,29 @@ async def test_gc_high_id_first_and_dataset_delete_do_not_deadlock(
     delete_response = results[0]
     assert isinstance(delete_response, httpx.Response)
     assert delete_response.status_code == 204
+
+
+async def test_gc_rechecks_job_membership_after_unlocked_snapshot(client, app, monkeypatch):
+    now = datetime.now(timezone.utc)
+    dataset_id = await _dataset(client)
+    upload_id = await _upload(client, dataset_id)
+    path = upload_directory(app.state.settings, upload_id)
+    _set_tree_mtime(path, now - timedelta(hours=25))
+    original = cleanup_service._upload_snapshot
+
+    async def queue_after_snapshot(factory, ids):
+        snapshot = await original(factory, ids)
+        async with factory() as session:
+            session.add(UploadJob(dataset_id=dataset_id, kind="zip", state="queued", upload_ids=[upload_id]))
+            await session.commit()
+        return snapshot
+
+    monkeypatch.setattr(cleanup_service, "_upload_snapshot", queue_after_snapshot)
+    result = await sweep_upload_storage(
+        app.state.session_factory, storage_dir=app.state.settings.storage_dir, now=now,
+    )
+    assert result.expired_sessions == result.failed_jobs == result.reclaimed_directories == 0
+    assert path.is_dir()
 
 
 async def test_gc_does_not_fail_dataset_with_active_sibling_job(
@@ -647,16 +689,26 @@ async def test_lock_unavailable_http_error_is_retryable(
     }
 
 
+@pytest.mark.parametrize("cancel_retry", [False, True])
 async def test_dataset_lock_does_not_fail_ingest_or_delete_upload_sources(
     client: httpx.AsyncClient,
     app,
     monkeypatch: pytest.MonkeyPatch,
+    cancel_retry: bool,
 ) -> None:
     dataset_id = await _dataset(client)
     upload_id, job_id = await _completed_image_upload(client, dataset_id)
     path = upload_directory(app.state.settings, upload_id)
     fail_calls: list[int] = []
     original_fail_job = ingest_service.fail_job
+    original_requeue = ingest_service.requeue_upload_after_lock_failure
+    requeued, resume = asyncio.Event(), asyncio.Event()
+    source = assembled_upload_path(app.state.settings, upload_id)
+
+    async def observe_requeue(factory, target_job_id, detail):
+        await original_requeue(factory, target_job_id, detail)
+        requeued.set()
+        await resume.wait()
 
     async def observe_fail_job(session_factory, target_job_id, *args, **kwargs):
         fail_calls.append(target_job_id)
@@ -668,32 +720,44 @@ async def test_dataset_lock_does_not_fail_ingest_or_delete_upload_sources(
         )
 
     monkeypatch.setattr(ingest_service, "fail_job", observe_fail_job)
+    monkeypatch.setattr(ingest_service, "requeue_upload_after_lock_failure", observe_requeue)
+    monkeypatch.setattr(db_service, "SHORT_LOCK_TIMEOUT_MS", 100)
     async with app.state.session_factory() as blocker:
         dataset = await blocker.scalar(
             select(Dataset).where(Dataset.id == dataset_id).with_for_update()
         )
         assert dataset is not None
-        worker = asyncio.create_task(
-            run_upload_batch_job(
-                app.state.settings,
-                app.state.session_factory,
-                job_id,
-                [upload_id],
-            )
-        )
-        await asyncio.sleep(6.1)
-        assert not worker.done()
-        assert fail_calls == []
-        assert path.is_dir()
-        async with app.state.session_factory() as session:
-            job = await session.get(UploadJob, job_id)
-            assert job is not None and job.state != "failed"
-        worker.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await worker
-        await blocker.rollback()
+        # A single attempt now times out. The dispatcher owns the retry chain.
+        jobs_service.enqueue_upload_batch_job(app, job_id, [upload_id])
+        worker, _ = app.state.dataset_jobs[f"dataset-ingest-{job_id}"]
+        try:
+            await asyncio.wait_for(requeued.wait(), timeout=5)
+            assert not worker.done()
+            assert fail_calls == []
+            assert source.read_bytes() == _jpeg_bytes()
+            async with app.state.session_factory() as session:
+                job = await session.get(UploadJob, job_id)
+                assert (job.state, job.phase, job.failed) == ("queued", "queued", 0)
+            if cancel_retry:
+                worker.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await worker
+                assert source.read_bytes() == _jpeg_bytes()
+                return
+            await blocker.rollback()
+            resume.set()
+            await asyncio.wait_for(worker, timeout=5)
+        finally:
+            if not worker.done():
+                worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
-    assert path.is_dir()
+    assert fail_calls == []
+    async with app.state.session_factory() as session:
+        job = await session.get(UploadJob, job_id)
+        assert (job.state, job.failed) == ("done", 0)
+        assert len((await session.scalars(select(Image.id).where(Image.dataset_id == dataset_id))).all()) == 1
+    assert not path.exists()
 
 
 async def test_ingest_lock_timeout_does_not_mark_job_failed(
@@ -973,3 +1037,25 @@ async def test_gc_restores_expired_upload_when_database_commit_fails(
     async with app.state.session_factory() as session:
         upload = await session.get(UploadSession, upload_id)
         assert upload is not None and upload.state == "open"
+
+
+async def test_exhausted_lock_retries_keep_inputs_for_one_ttl_from_failure(client, app):
+    from app.services.jobs import requeue_upload_after_lock_failure
+
+    factory = app.state.session_factory
+    dataset_id = await _dataset(client)
+    upload_id, job_id = await _completed_image_upload(client, dataset_id)
+    path = upload_directory(app.state.settings, upload_id)
+    _set_tree_mtime(path, datetime.now(timezone.utc) - timedelta(days=3))
+    for _ in range(4):
+        await requeue_upload_after_lock_failure(factory, job_id, "fixture lock timeout")
+
+    async with factory() as session:
+        job = await session.get(UploadJob, job_id)
+        assert job.state == "failed" and job.failed == 1
+        failed_at = job.updated_at
+    root = app.state.settings.storage_dir
+    await sweep_upload_storage(factory, storage_dir=root, ttl_hours=2, now=failed_at + timedelta(hours=1))
+    assert (path / "chunks" / "0.part").is_file()
+    await sweep_upload_storage(factory, storage_dir=root, ttl_hours=2, now=failed_at + timedelta(hours=3))
+    assert not path.exists()

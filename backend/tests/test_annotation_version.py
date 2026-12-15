@@ -651,3 +651,59 @@ async def test_annotation_get_keeps_version_boxes_and_classes_coherent_during_re
     finally:
         release_reader.set()
         await _finish_tasks(tasks)
+
+
+async def test_autosaves_on_different_images_share_dataset_and_preserve_both_deltas(
+    client, app, auth_headers, annotation_case, monkeypatch,
+):
+    case = annotation_case
+    acquired, release, _ = _pause_first_annotation_lock(monkeypatch)
+    first = asyncio.create_task(client.put(
+        _url(case, "blank"), headers=_headers(auth_headers, case),
+        json={"expected_version": 0, "expected_catalog_version": case["catalog_versions"]["blank"],
+              "boxes": [BOX_ZERO]},
+    ))
+    try:
+        await asyncio.wait_for(acquired.wait(), timeout=5)
+        # The parent snapshot guard must allow a second image and a counter
+        # change before the first writer has released its image lock.
+        second = await asyncio.wait_for(client.put(
+            _url(case, "labeled"), headers=_headers(auth_headers, case, ADMIN),
+            json={"expected_version": 3, "expected_catalog_version": case["catalog_versions"]["labeled"],
+                  "boxes": [BOX_ZERO, BOX_ONE]},
+        ), timeout=5)
+        assert second.status_code == 200, second.text
+        release.set()
+        saved = await asyncio.wait_for(first, timeout=5)
+        assert saved.status_code == 200, saved.text
+        state = await _snapshot(app, case["images"]["blank"])
+        assert state["dataset_annotation_count"] == 3
+    finally:
+        release.set()
+        await _finish_tasks([first])
+
+
+async def test_autosave_reuses_unchanged_rows_after_a_move_and_removal(
+    client, app, auth_headers, annotation_case,
+):
+    case = annotation_case
+    headers = _headers(auth_headers, case)
+
+    async def save(version, boxes):
+        response = await client.put(_url(case), headers=headers, json={
+            "expected_version": version, "expected_catalog_version": case["catalog_versions"]["blank"],
+            "boxes": boxes,
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["version"] == version + 1
+        return response.json()["boxes"]
+
+    initial = await save(0, [BOX_ZERO, BOX_ONE])
+    moved = {**BOX_ONE, "cx": 0.75}
+    edited = await save(1, [BOX_ZERO, moved])
+    assert edited == [initial[0], {**moved, "id": initial[1]["id"]}]
+    trimmed = await save(2, [moved])
+    assert trimmed == [edited[1]]
+    assert (await client.get(_url(case), headers=headers)).json()["boxes"] == trimmed
+    state = await _snapshot(app, case["images"]["blank"])
+    assert (state["box_count"], state["dataset_annotation_count"]) == (1, 2)

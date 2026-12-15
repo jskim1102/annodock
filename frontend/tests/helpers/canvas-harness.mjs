@@ -48,6 +48,7 @@ export async function harness(t, overrides = {}) {
       const frame = this.props.className === "image-frame";
       return { left: 0, top: 0, width: frame ? 100 : 132, height: frame ? 100 : 132 };
     }
+    replaceChildren(...children) { this.children = children; }
     setPointerCapture(id) { this.captures.add(id); }
     hasPointerCapture(id) { return this.captures.has(id); }
     releasePointerCapture(id) { this.captures.delete(id); }
@@ -59,6 +60,10 @@ export async function harness(t, overrides = {}) {
     focus() { globalThis.document.activeElement = this; }
   }
   const windowHost = new HostElement();
+  const frames = new Map();
+  let nextFrame = 0;
+  windowHost.requestAnimationFrame = (callback) => { frames.set(++nextFrame, callback); return nextFrame; };
+  windowHost.cancelAnimationFrame = (id) => frames.delete(id);
   Object.assign(globalThis, {
     window: windowHost, document: { activeElement: null },
     Node: HostNode, Element: HostElement, HTMLElement: HostElement,
@@ -88,6 +93,11 @@ export async function harness(t, overrides = {}) {
       if (!sameDependencies(slots[index]?.dependencies, dependencies)) slots[index] = { callback, dependencies };
       return slots[index].callback;
     },
+    useMemo(factory, dependencies) {
+      const index = cursor++;
+      if (!sameDependencies(slots[index]?.dependencies, dependencies)) slots[index] = { value: factory(), dependencies };
+      return slots[index].value;
+    },
     useEffect(callback, dependencies) {
       const index = cursor++;
       if (!sameDependencies(slots[index], dependencies)) {
@@ -106,7 +116,7 @@ export async function harness(t, overrides = {}) {
     }
     delete globalThis[key];
   });
-  const reactModule = moduleUrl(`export const {useState,useRef,useCallback,useEffect} = globalThis[${JSON.stringify(key)}];`);
+  const reactModule = moduleUrl(`export const {useState,useRef,useCallback,useEffect,useMemo} = globalThis[${JSON.stringify(key)}]; export const useLayoutEffect = useEffect;`);
   const jsxModule = moduleUrl(`
     export const jsx = (type, props) => ({type,props}), jsxs = jsx, Fragment = "fragment";
     export const Icon = () => null, ClassColorPicker = () => null;
@@ -138,7 +148,8 @@ export async function harness(t, overrides = {}) {
       host = hosts.get(path);
       host.parentElement = parent; host.tagName = element.type.toUpperCase(); host.props = element.props;
       element.host = host;
-      if (element.props.ref) element.props.ref.current = host;
+      if (typeof element.props.ref === "function") element.props.ref(host);
+      else if (element.props.ref) element.props.ref.current = host;
     }
     [element.props.children].flat(Infinity).forEach((child, index) => attachRefs(child, `${path}.${index}`, host));
   };
@@ -164,9 +175,22 @@ export async function harness(t, overrides = {}) {
     if (!node.props.disabled) node.props.onClick?.(event(node.host));
     render();
   };
-  const pointer = (node, kind, overrides = {}) => {
+  const paint = () => {
+    const callbacks = [...frames.values()];
+    frames.clear();
+    callbacks.forEach((callback) => callback());
+    render();
+  };
+  const positions = new Map();
+  const pointer = (node, kind, overrides = {}, autoPaint = true) => {
     assert.ok(node, "pointer target exists");
-    node.props[`onPointer${kind}`]?.(event(node.host, overrides)); render();
+    const id = overrides.pointerId ?? 7;
+    const prior = kind === "Down" ? {} : positions.get(id);
+    const input = event(node.host, { ...prior, ...overrides });
+    positions.set(id, { clientX: input.clientX, clientY: input.clientY });
+    node.props[`onPointer${kind}`]?.(input);
+    if (autoPaint) paint();
+    else render();
   };
   const keydown = (key, code = key) => {
     const target = labeled("라벨 편집 캔버스").host;
@@ -174,7 +198,7 @@ export async function harness(t, overrides = {}) {
     [...(windowHost.listeners.get("keydown") ?? [])].forEach((listener) => listener(value)); render();
   };
   render();
-  return { calls, props, render, find, labeled, button, click, pointer, keydown,
+  return { calls, props, render, find, labeled, button, click, pointer, keydown, paint, frames,
     doubleClick(node, overrides = {}) { node.props.onDoubleClick?.(event(node.host, overrides)); render(); },
     setProps(next) { Object.assign(props, next); render(); },
     stage: () => labeled("라벨 편집 캔버스"),

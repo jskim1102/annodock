@@ -81,7 +81,13 @@ async def test_patch_is_owner_scoped_and_name_unique_per_owner(
     )
 
     assert allowed.status_code == 200
-    assert allowed.json() == {"id": source["id"], "name": shared_name}
+    detail = await client.get(f"/api/projects/{source['id']}")
+    assert detail.status_code == 200
+    assert allowed.json() == {
+        "id": source["id"],
+        "name": shared_name,
+        "updated_at": detail.json()["updated_at"],
+    }
 
     duplicate_name = unique_name("duplicate")
     await create_project(client, duplicate_name)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -28,6 +29,8 @@ from app.services import training
 from app.services.quota import increase_bytes_used
 from app.services.storage import (
     contained_storage_path,
+    merge_staging_directory,
+    recover_merge_staging,
     stage_deletions_async as real_stage_deletions_async,
     storage_relative_path,
 )
@@ -35,6 +38,36 @@ from tests.factories import image_with_media
 
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_merge_recovery_releases_orphan_links_but_skips_active_and_foreign_trees(tmp_path):
+    parent = tmp_path / "datasets"
+    original = parent / "42" / "source.jpg"
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b"source image")
+    abandoned = parent / ".merge-a1b2c3d4"
+    (abandoned / "files").mkdir(parents=True)
+    (abandoned / "files" / original.name).hardlink_to(original)
+    assert original.stat().st_nlink == 2
+
+    unrelated = parent / ".merge-abcdefgh"
+    unrelated.mkdir()
+    (unrelated / "notes").write_text("keep")
+    symlink = parent / ".merge-87654321"
+    symlink.symlink_to(original.parent, target_is_directory=True)
+    async with merge_staging_directory(tmp_path) as active:
+        (active / "files").mkdir()
+        marker = active / "files" / "working.jpg"
+        marker.write_bytes(b"working")
+        assert await asyncio.to_thread(recover_merge_staging, tmp_path) == 1
+        assert not abandoned.exists()
+        assert original.stat().st_nlink == 1
+        assert original.read_bytes() == b"source image"
+        assert marker.read_bytes() == b"working"
+        assert symlink.is_symlink()
+        assert (unrelated / "notes").read_text() == "keep"
+    assert not active.exists()
+    assert await asyncio.to_thread(recover_merge_staging, tmp_path) == 0
 
 
 async def create_ready_dataset(
@@ -166,7 +199,10 @@ def training_body() -> dict[str, object]:
 async def test_merge_creates_trainable_copy_and_groups_originals(
     client: httpx.AsyncClient,
     app,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Identical stems and remapped class IDs must survive a batch boundary.
+    monkeypatch.setattr(dataset_merge_service, "MERGE_BATCH_SIZE", 1)
     project = await client.post(
         "/api/projects",
         json={
@@ -332,6 +368,8 @@ async def test_merge_creates_trainable_copy_and_groups_originals(
         project_id,
     ]
     assert [source["image_count"] for source in project_sources] == [1, 1]
+    assert [source["labeled_image_count"] for source in project_sources] == [1, 1]
+    assert [source["progress"]["total"] for source in project_sources] == [1, 1]
     assert [source["annotation_count"] for source in project_sources] == [1, 1]
     assert [source["class_count"] for source in project_sources] == [2, 2]
     assert [source["status"] for source in project_sources] == ["ready", "ready"]
@@ -1570,6 +1608,7 @@ async def test_extend_merged_dataset_cancellation_restores_files_before_failed_r
     app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(dataset_merge_service, "MERGE_BATCH_SIZE", 1)
     target_id, losing_ids = await _merged_consolidation_fixture(
         client,
         app,
@@ -1892,3 +1931,109 @@ async def test_new_snapshot_labels_preserve_content_without_copying_assignment_o
         assert {image.id: snapshot(image) for image in unchanged_sources} == before
         assert await session.scalar(select(func.count()).select_from(Annotation).join(
             Image, Annotation.image_id == Image.id).where(Image.dataset_id == target_id)) == 2
+
+
+@pytest.mark.parametrize("replace_media", [False, True])
+async def test_merge_rechecks_files_and_reads_latest_labels_after_staging(
+    app, client, monkeypatch, replace_media,
+):
+    project = await client.post("/api/projects", json={
+        "name": f"test-merge-staging-{uuid4().hex}", "classes": [],
+    })
+    project_id = project.json()["id"]
+    ids = [
+        await create_ready_dataset(
+            client, app, project_id=project_id, suffix=f"staging-{index}",
+            classes={0: "box"}, annotation_class_id=0, content=f"original-{index}".encode(),
+        )
+        for index in range(2)
+    ]
+    stage = dataset_merge_service._stage_merge_files
+
+    @asynccontextmanager
+    async def edit_during_staging(settings, session, *args, **kwargs):
+        async with stage(settings, session, *args, **kwargs) as files:
+            assert not session.in_transaction()
+            async with app.state.session_factory() as other:
+                await other.execute(select(Dataset.id).where(
+                    Dataset.id.in_(ids),
+                ).with_for_update(nowait=True))
+                image = await other.scalar(select(Image).where(Image.dataset_id == ids[0]))
+                if replace_media:
+                    image.file_path = image.thumb_path
+                else:
+                    box = await other.scalar(select(Annotation).where(Annotation.image_id == image.id))
+                    box.cx = 0.25
+                await other.commit()
+            yield files
+
+    monkeypatch.setattr(dataset_merge_service, "_stage_merge_files", edit_during_staging)
+    name = f"test-staged-merge-{uuid4().hex}"
+    response = await client.post("/api/datasets/merge", json={"name": name, "dataset_ids": ids})
+    assert not list((app.state.settings.storage_dir / "datasets").glob(".merge-*"))
+    async with app.state.session_factory() as session:
+        if replace_media:
+            assert response.status_code == 409
+            assert response.json()["detail"] == dataset_merge_service.MEDIA_CHANGED
+            assert await session.scalar(select(Dataset.id).where(Dataset.name == name)) is None
+        else:
+            assert response.status_code == 201, response.text
+            assert await session.scalar(
+                select(Annotation.cx).join(Image).where(
+                    Image.dataset_id == response.json()["id"], Image.stem == "same",
+                )
+            ) == 0.25
+
+
+async def test_extension_cancellation_after_commit_keeps_published_media(client, app, monkeypatch):
+    from app.services.storage import recover_dataset_deletions
+
+    target_id, losing_ids = await _merged_consolidation_fixture(client, app, suffix="cancel-published")
+    root = app.state.settings.storage_dir
+    factory = app.state.session_factory
+    async with factory() as session:
+        commit = session.commit
+
+        async def commit_then_cancel():
+            await commit()
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(session, "commit", commit_then_cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await dataset_merge_service.extend_merged_dataset(
+                app.state.settings, session, merged_dataset_id=target_id,
+                dataset_ids=losing_ids, workspace_id=1,
+            )
+
+    await recover_dataset_deletions(root, factory, periodic=True)
+    assert not list((root / ".delete-pending").glob("tx-*"))
+    async with factory() as session:
+        assert await session.scalar(select(Dataset.id).where(Dataset.id.in_(losing_ids))) is None
+        images = list(await session.scalars(select(Image).where(Image.dataset_id == target_id)))
+        assert len(images) == 6
+        for image in images:
+            for path in (image.file_path, image.thumb_path):
+                assert contained_storage_path(root, path).is_file()
+
+
+@pytest.mark.parametrize("status", ["pending", "failed"])
+async def test_deleting_unpublished_merge_reservation(client, app, status):
+    project = await client.post("/api/projects", json={"name": f"test-reservation-{uuid4().hex}"})
+    assert project.status_code == 201
+    async with app.state.session_factory() as session:
+        reservation = Dataset(
+            workspace_id=1, project_id=project.json()["id"], name=f"test-merge-reserved-{uuid4().hex}",
+            status=status, storage_path="", is_merged=True, merge_purpose="merge",
+        )
+        session.add(reservation)
+        await session.commit()
+        reserved_id = reservation.id
+    path = app.state.settings.storage_dir / "datasets" / str(reserved_id)
+    if status == "failed":
+        path.mkdir(parents=True)
+        (path / "uncommitted").write_bytes(b"partial")
+    response = await client.delete(f"/api/datasets/{reserved_id}")
+    assert response.status_code == 204, response.text
+    assert not path.exists()
+    async with app.state.session_factory() as session:
+        assert await session.get(Dataset, reserved_id) is None

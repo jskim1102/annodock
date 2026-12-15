@@ -1,11 +1,12 @@
 import { useWorkspace } from "../store/workspace";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 
-import { invalidateStorageQuotaCache } from "../api/client";
+import { ApiError, invalidateStorageQuotaCache } from "../api/client";
 import {
   deleteRun,
   deleteRunArtifacts,
   getRuns,
+  type RunGroup,
   type RunState,
   type RunSummary,
 } from "../api/training";
@@ -13,6 +14,7 @@ import { AppShell } from "../components/AppShell";
 import { Icon } from "../components/Icon";
 import { appHref, followAppLink } from "../navigation";
 
+const PAGE_SIZE = 50;
 const ACTIVE_STATES = new Set<RunState>(["queued", "running", "canceling"]);
 
 function RunStateTag({ state }: { state: RunState }) {
@@ -117,7 +119,14 @@ export function RunsPage() {
   const canManage = active?.role === "admin" || active?.role === "owner";
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
-  const [chip, setChip] = useState<"running" | "ended">("running");
+  const [chip, setChip] = useState<RunGroup>("running");
+  const [page, setPage] = useState(0);
+  const [counts, setCounts] = useState({ running: 0, ended: 0 });
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [revision, setRevision] = useState(0);
+  const listRequest = useRef<AbortController | null>(null);
+  const mutating = useRef(false);
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -126,7 +135,7 @@ export function RunsPage() {
   const [deleteTargets, setDeleteTargets] = useState<RunSummary[] | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const mountedRef = useRef(true);
-  const observedRunStatesRef = useRef<Map<number, RunState>>(new Map());
+  const previousCounts = useRef<typeof counts | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -136,49 +145,85 @@ export function RunsPage() {
   }, []);
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
+    listRequest.current = controller;
+    const { signal } = controller;
     let timer: number | undefined;
+    let delay = 2500;
     const scheduleRefresh = () => {
-      if (!active) return;
-      timer = window.setTimeout(() => void refresh(), 2500);
+      timer = window.setTimeout(() => void refresh(), delay);
     };
     const refresh = async () => {
+      if (signal.aborted) return;
       try {
-        const response = await getRuns();
-        if (!active) return;
-        const completedSinceLastPoll = response.items.some((run) => {
-          const previousState = observedRunStatesRef.current.get(run.id);
-          return previousState !== undefined
-            && ACTIVE_STATES.has(previousState)
-            && !ACTIVE_STATES.has(run.state);
-        });
-        observedRunStatesRef.current = new Map(
-          response.items.map((run) => [run.id, run.state]),
-        );
-        if (completedSinceLastPoll) invalidateStorageQuotaCache();
-        setRuns(response.items);
-        setError(null);
-        if (response.items.some((run) => ACTIVE_STATES.has(run.state))) {
-          scheduleRefresh();
+        const response = await getRuns(chip, page * PAGE_SIZE, PAGE_SIZE, signal);
+        if (signal.aborted) return;
+        const running = chip === "running" ? response.total : response.other_total;
+        const ended = chip === "ended" ? response.total : response.other_total;
+        const previous = previousCounts.current;
+        if (previous && (running < previous.running || ended > previous.ended)) invalidateStorageQuotaCache();
+        previousCounts.current = { running, ended };
+        setCounts({ running, ended });
+        setLoadError(null);
+        const lastPage = Math.max(0, Math.ceil(response.total / PAGE_SIZE) - 1);
+        if (page > lastPage) {
+          setRuns([]);
+          setSelected(new Set());
+          setExpandedId(null);
+          setPage(lastPage);
+          return;
         }
+        setRuns(response.items);
+        const ids = new Set(response.items.map(run => run.id));
+        setSelected(current => new Set([...current].filter(id => ids.has(id))));
+        delay = chip === "running" ? 2500 : 10000;
+        if (running > 0 || (chip === "running" && response.items.length > 0)) scheduleRefresh();
       } catch (reason: unknown) {
-        if (!active) return;
-        setError(reason instanceof Error ? reason.message : "run 목록을 불러오지 못했습니다.");
+        if (signal.aborted) return;
+        setLoadError(reason instanceof Error ? reason.message : "run 목록을 불러오지 못했습니다.");
+        if (reason instanceof ApiError && reason.status >= 400 && reason.status < 500
+          && reason.status !== 408 && reason.status !== 429) return;
         scheduleRefresh();
+        delay = Math.min(delay * 2, 30000);
+      } finally {
+        if (!signal.aborted) setLoading(false);
       }
     };
     void refresh();
     return () => {
-      active = false;
+      controller.abort();
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, []);
+  }, [chip, page, revision]);
 
-  const runningCount = runs.filter((run) => ACTIVE_STATES.has(run.state)).length;
-  const endedCount = runs.length - runningCount;
-  const visibleRuns = useMemo(() => runs.filter((run) => chip === "running"
-    ? ACTIVE_STATES.has(run.state)
-    : !ACTIVE_STATES.has(run.state)), [chip, runs]);
+  const showPage = (group: RunGroup, index: number) => {
+    if (mutating.current || (group === chip && index === page)) return;
+    listRequest.current?.abort();
+    setChip(group);
+    setPage(index);
+    setExpandedId(null);
+    setSelected(new Set());
+    setRuns([]);
+    setLoading(true);
+    setLoadError(null);
+  };
+
+  const finishMutation = (completedIds: Set<number>, remove: boolean) => {
+    mutating.current = false;
+    if (completedIds.size > 0) invalidateStorageQuotaCache();
+    if (!mountedRef.current) return;
+    const cleanedAt = new Date().toISOString();
+    setRuns(current => remove
+      ? current.filter(run => !completedIds.has(run.id))
+      : current.map(run => completedIds.has(run.id) ? { ...run, artifacts_deleted_at: cleanedAt } : run));
+    if (remove) setCounts(current => ({ ...current, ended: Math.max(0, current.ended - completedIds.size) }));
+    setSelected(current => {
+      const next = new Set(current);
+      for (const id of completedIds) next.delete(id);
+      return next;
+    });
+    setRevision(value => value + 1);
+  };
 
   const toggleSelected = (id: number) => {
     setSelected((current) => {
@@ -193,16 +238,19 @@ export function RunsPage() {
   const cleanable = selectedRuns.filter((run) => !ACTIVE_STATES.has(run.state) && run.artifacts_deleted_at === null);
 
   const cleanupSelected = async () => {
-    if (!canManage) return;
+    if (!canManage || mutating.current) return;
     if (cleanable.length === 0 || cleaning || deleting) return;
     const targets = [...cleanable];
     const completedIds = new Set<number>();
     let cleanedCount = 0;
+    mutating.current = true;
+    listRequest.current?.abort();
     setCleaning(true);
     setError(null);
     setNotice(null);
     try {
       for (const run of targets) {
+        if (!mountedRef.current) break;
         await deleteRunArtifacts(run.id);
         completedIds.add(run.id);
         cleanedCount += 1;
@@ -220,43 +268,26 @@ export function RunsPage() {
           : message);
       }
     } finally {
-      if (completedIds.size > 0) invalidateStorageQuotaCache();
-      try {
-        const response = await getRuns();
-        if (mountedRef.current) {
-          setRuns(response.items);
-        }
-      } catch (reason: unknown) {
-        if (mountedRef.current) {
-          setError((current) => current ?? (reason instanceof Error
-            ? reason.message
-            : "정리 결과를 다시 불러오지 못했습니다."));
-        }
-      }
-      if (mountedRef.current) {
-        setSelected((current) => {
-          if (completedIds.size === targets.length) return new Set();
-          const next = new Set(current);
-          for (const id of completedIds) next.delete(id);
-          return next;
-        });
-        setCleaning(false);
-      }
+      finishMutation(completedIds, false);
+      if (mountedRef.current) setCleaning(false);
     }
   };
 
   const deleteSelectedRuns = async () => {
-    if (!canManage) return;
+    if (!canManage || mutating.current) return;
     if (deleteTargets === null || deleteTargets.length === 0 || deleting) return;
     const targets = [...deleteTargets];
     const completedIds = new Set<number>();
     let deletedCount = 0;
+    mutating.current = true;
+    listRequest.current?.abort();
     setDeleting(true);
     setDeleteError(null);
     setError(null);
     setNotice(null);
     try {
       for (const run of targets) {
+        if (!mountedRef.current) break;
         await deleteRun(run.id);
         completedIds.add(run.id);
         deletedCount += 1;
@@ -274,29 +305,10 @@ export function RunsPage() {
           : message);
       }
     } finally {
-      if (completedIds.size > 0) invalidateStorageQuotaCache();
-      try {
-        const response = await getRuns();
-        if (mountedRef.current) {
-          setRuns(response.items);
-        }
-      } catch (reason: unknown) {
-        if (mountedRef.current) {
-          setError(reason instanceof Error
-            ? reason.message
-            : "삭제 결과를 다시 불러오지 못했습니다.");
-        }
-      }
-      if (mountedRef.current) {
-        setSelected((current) => {
-          const next = new Set(current);
-          for (const id of completedIds) next.delete(id);
-          return next;
-        });
-        const remaining = targets.filter((run) => !completedIds.has(run.id));
-        setDeleteTargets(remaining.length > 0 ? remaining : null);
-        setDeleting(false);
-      }
+      finishMutation(completedIds, true);
+      if (mountedRef.current) setDeleting(false);
+      const remaining = targets.filter((run) => !completedIds.has(run.id));
+      if (mountedRef.current) setDeleteTargets(remaining.length > 0 ? remaining : null);
     }
   };
 
@@ -306,8 +318,8 @@ export function RunsPage() {
         <div>
           <h1>AI 학습</h1>
           <div className="run-filter-chips">
-            <button className="chip" type="button" aria-pressed={chip === "running"} onClick={() => setChip("running")}>실행중 <b>{runningCount}</b></button>
-            <button className="chip" type="button" aria-pressed={chip === "ended"} onClick={() => setChip("ended")}>종료 <b>{endedCount}</b></button>
+            <button className="chip" type="button" aria-pressed={chip === "running"} disabled={cleaning || deleting} onClick={() => showPage("running", 0)}>실행중 <b>{counts.running}</b></button>
+            <button className="chip" type="button" aria-pressed={chip === "ended"} disabled={cleaning || deleting} onClick={() => showPage("ended", 0)}>종료 <b>{counts.ended}</b></button>
           </div>
         </div>
         {canManage ? <div className="run-detail-actions">
@@ -324,6 +336,10 @@ export function RunsPage() {
           ><Icon name="trash" size={14} />선택한 run 삭제</button>
         </div> : null}
       </div>
+      {loadError ? <div className="training-error" role="alert">{loadError}
+        <button className="btn btn-ghost btn-sm" type="button" disabled={cleaning || deleting}
+          onClick={() => setRevision(value => value + 1)}>다시 시도</button>
+      </div> : null}
       {error ? <p className="training-error" role="alert">{error}</p> : null}
       {notice ? <div className="run-notice" role="status">{notice}</div> : null}
 
@@ -331,12 +347,12 @@ export function RunsPage() {
         <table className="table runs-table">
           <thead><tr><th><span className="sr-only">선택</span></th><th>run</th><th>데이터셋</th><th>preset</th><th>진행</th><th className="num">소요</th></tr></thead>
           <tbody>
-            {visibleRuns.map((run) => {
+            {runs.map((run) => {
               const expanded = expandedId === run.id;
               const progress = run.epochs > 0 ? Math.min(100, Math.round(run.epoch / run.epochs * 100)) : 0;
               return <Fragment key={run.id}>
                 <tr className={ACTIVE_STATES.has(run.state) ? "run-main-row" : undefined}>
-                  <td>{canManage ? <button className={`checkbox${selected.has(run.id) ? " is-on" : ""}`} role="checkbox" aria-checked={selected.has(run.id)} type="button" aria-label={`run ${run.id} 선택`} onClick={() => toggleSelected(run.id)}>{selected.has(run.id) ? <Icon name="check" size={10} /> : null}</button> : null}</td>
+                  <td>{canManage ? <button className={`checkbox${selected.has(run.id) ? " is-on" : ""}`} role="checkbox" aria-checked={selected.has(run.id)} type="button" disabled={cleaning || deleting} aria-label={`run ${run.id} 선택`} onClick={() => toggleSelected(run.id)}>{selected.has(run.id) ? <Icon name="check" size={10} /> : null}</button> : null}</td>
                   <td><button className="run-expand" type="button" aria-label={expanded ? "run 접기" : "run 펼치기"} aria-expanded={expanded} onClick={() => setExpandedId(expanded ? null : run.id)}><Icon name={expanded ? "chevron-down" : "chevron-right"} size={13} /></button>{ACTIVE_STATES.has(run.state) ? <span className="running-dot" /> : null}<a className="mono run-link" onClick={followAppLink} href={appHref(`/runs/${run.id}`)}>run {run.id}</a></td>
                   <td>{run.dataset_name}</td><td className="mono">{run.weights.replace(".pt", "")}</td>
                   <td>{ACTIVE_STATES.has(run.state) ? <span className="run-progress"><span className="bar"><i style={{ width: `${progress}%` }} /></span><span className="mono">{run.epoch} / {run.epochs}</span></span> : <span className="run-state-tags"><RunStateTag state={run.state} />{run.artifacts_deleted_at !== null ? <span className="tag tag-neutral">산출물 정리됨</span> : null}</span>}</td>
@@ -345,10 +361,18 @@ export function RunsPage() {
                 {expanded ? <tr className="subrow"><td /><td colSpan={5}><span className="run-dataset-indent">{run.dataset_name} <span>— dataset {run.dataset_id ?? "삭제됨"} · {run.weights} · {run.state}</span></span></td></tr> : null}
               </Fragment>;
             })}
-            {visibleRuns.length === 0 ? <tr><td colSpan={6}>표시할 run이 없습니다.</td></tr> : null}
+            {loading ? <tr><td colSpan={6} role="status">학습 기록을 불러오는 중…</td></tr> : !loadError && runs.length === 0 ? <tr><td colSpan={6}>표시할 run이 없습니다.</td></tr> : null}
           </tbody>
         </table>
-        <div className="table-footer"><span className="mono">총 {visibleRuns.length}개</span></div>
+        <div className="table-footer"><span className="mono">총 {counts[chip].toLocaleString()}개</span>
+          {counts[chip] > PAGE_SIZE ? <div className="pagi">
+            <button className="btn btn-ghost btn-sm" type="button" disabled={page === 0 || cleaning || deleting}
+              onClick={() => showPage(chip, page - 1)}>이전</button>
+            <span className="mono">{page + 1} / {Math.ceil(counts[chip] / PAGE_SIZE)}</span>
+            <button className="btn btn-ghost btn-sm" type="button" disabled={(page + 1) * PAGE_SIZE >= counts[chip] || cleaning || deleting}
+              onClick={() => showPage(chip, page + 1)}>다음</button>
+          </div> : null}
+        </div>
       </section>
       {canManage && deleteTargets ? (
         <DeleteRunsDialog

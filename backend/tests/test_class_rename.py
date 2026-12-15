@@ -10,6 +10,7 @@ import yaml
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import db as db_service
 from app.models import Annotation, Dataset, DatasetClass, Image, Project, ProjectClass, TrainingRun
 from app.services import training
 from app.services.storage import contained_storage_path
@@ -372,13 +373,14 @@ async def test_class_rename_waits_for_sibling_autosave_then_succeeds(client, app
         who = actor.get()
         lock = getattr(statement, "_for_update_arg", None)
         write_lock = getattr(statement, "is_select", False) and lock is not None and not lock.read
-        sql = str(statement).lower()
-        if who == "rename" and write_lock and "from datasets" in sql:
+        locked_entity = statement.column_descriptions[0].get("entity") if write_lock else None
+        if who == "rename" and locked_entity is Dataset:
             backend_pids["waiter"] = await original_scalar(session, text("SELECT pg_backend_pid()"))
             rename_attempted.set()
         result = await original_execute(session, statement, *args, **kwargs)
-        if who == "autosave" and write_lock and "join images" in sql and not acquired.is_set():
-            # Annotation PUT already owns both its real Dataset and Image locks.
+        if who == "autosave" and locked_entity is Image and not acquired.is_set():
+            # The PUT now takes Dataset KEY SHARE before Image FOR UPDATE.
+            # pg_blocking_pids below still proves the parent lock blocks rename.
             backend_pids["holder"] = await original_scalar(session, text("SELECT pg_backend_pid()"))
             acquired.set()
             await asyncio.wait_for(release.wait(), timeout=15)
@@ -466,7 +468,7 @@ async def test_class_rename_times_out_behind_real_merge_without_blocking_sibling
         who = actor.get()
         lock = getattr(statement, "_for_update_arg", None)
         project_lock = (getattr(statement, "is_select", False) and lock is not None and not lock.read
-                        and "from projects" in str(statement).lower())
+                        and statement.column_descriptions[0].get("entity") is Project)
         if who == "rename" and project_lock:
             pids["waiter"] = await original_scalar(session, text("SELECT pg_backend_pid()"))
             observed["rename_timeout"] = await original_scalar(session, text("SHOW lock_timeout"))
@@ -475,7 +477,9 @@ async def test_class_rename_times_out_behind_real_merge_without_blocking_sibling
         result = await original(session, statement, *args, **kwargs)
         if who == "merge" and project_lock and not acquired.is_set():
             pids["holder"] = await original_scalar(session, text("SELECT pg_backend_pid()"))
-            observed["merge_timeout"] = await original_scalar(session, text("SHOW lock_timeout"))
+            observed["merge_timeout_ms"] = await original_scalar(session, text(
+                "SELECT setting::int FROM pg_settings WHERE name = 'lock_timeout'"
+            ))
             acquired.set()  # Real merge owns Project, before it takes any Dataset lock.
             await asyncio.wait_for(release.wait(), timeout=15)
         return result
@@ -535,7 +539,10 @@ async def test_class_rename_times_out_behind_real_merge_without_blocking_sibling
         seconds = float(setting[:-2]) / 1000 if setting.endswith("ms") else float(setting.removesuffix("s"))
         assert 2 <= seconds <= 3
         assert seconds - .15 <= elapsed < seconds + 2
-        assert observed["merge_timeout"] == default_timeout
+        # Inline merge sets its own transaction-local limit. It must not
+        # inherit rename's shorter limit or change the connection default.
+        assert observed["merge_timeout_ms"] == db_service.SHORT_LOCK_TIMEOUT_MS
+        assert seconds * 1000 < observed["merge_timeout_ms"]
         async with app.state.session_factory() as observer:
             assert await original_scalar(observer, text("SHOW lock_timeout")) == default_timeout
         after = await _rename_snapshot(app, case)

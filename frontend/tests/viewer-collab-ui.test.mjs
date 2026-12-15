@@ -50,6 +50,7 @@ async function harness(t, {
   h.annotation = (id) => {
     const row = h.rows.get(id);
     const response = { image_id: id, width: row.width, height: row.height, version: row.version,
+      labeled_by: row.labeled_by, labeled_at: row.labeled_at, is_modified: row.is_modified,
       label_status: row.label_status, assignee_id: row.assignee_id, boxes: structuredClone(h.boxes.get(id)), catalog_version: h.catalogVersion,
       classes: h.catalog.map(({ class_id, name }) => ({ class_id, name })).sort((a, b) => a.class_id - b.class_id) };
     if (h.omitClasses) delete response.classes;
@@ -69,11 +70,13 @@ async function harness(t, {
       { user_id: 3, username: "작업자", email: null, role: "editor" },
       { user_id: 4, username: "동료", email: null, role: "editor" },
     ] }),
-    getDatasetImages: async (_id, from, limit, split) => {
+    getDatasetImages: async (_id, from, limit, split, options) => {
       const rows = [...h.rows.values()].filter((row) => split === null || row.split === split);
-      return { total: rows.length, items: structuredClone(rows.slice(from, from + limit)) };
+      return { total: options?.includeTotal === false ? null : rows.length, items: structuredClone(rows.slice(from, from + limit)) };
     },
     getImageAnnotations: async (id) => h.annotation(id),
+    prepareAuthenticatedImage: async (path) => ({ image: { src: "blob:" + path }, release() {} }),
+    prefetchAuthenticatedResource: async () => {},
     getImage: async (id) => structuredClone(h.rows.get(id)),
     saveImageAnnotations: async (id, boxes, _workspaceId, expectedVersion) => {
       const row = h.rows.get(id);
@@ -184,8 +187,9 @@ async function harness(t, {
     export const jsx = (type,props) => ({type,props}), jsxs = jsx, Fragment = "fragment";
     export function BboxCanvas() {} export function ThumbStrip() {} export function WorkspaceDialog() {}
     export function Brand() {} export function ThemeToggle() {}
-    export const useAuthenticatedObjectUrl = (path) => ({ url: path ? "blob:"+path : null });
-    export const prefetchAuthenticatedResource = async () => {};
+    const fixture = globalThis[${JSON.stringify(key)}];
+    export const prepareAuthenticatedImage = (...args) => fixture.invoke("prepareAuthenticatedImage", args);
+    export const prefetchAuthenticatedResource = (...args) => fixture.invoke("prefetchAuthenticatedResource", args);
     export const adminHomePath = async () => "/projects";
     export const navigateWithinApp = () => {}, isAppLinkClick = () => true;
     export const appHref = (path) => path, CLASS_COLOR_PRESETS = [{value:"#123456"}];
@@ -236,6 +240,185 @@ async function harness(t, {
   assert.ok(h.canvas(), "fixture loads the actual Viewer and real annotation hook");
   return h;
 }
+
+function extendDataset(h, count) {
+  h.dataset.image_count = count;
+  for (let id = 103; id <= 100 + count; id++) {
+    h.rows.set(id, { ...h.rows.get(102), id, stem: String(id) });
+    h.boxes.set(id, []);
+  }
+}
+
+for (const waitingFor of ["prepareAuthenticatedImage", "getImageAnnotations"]) {
+  test(`viewer keeps the previous photo and boxes together while waiting for ${waitingFor}`, async (t) => {
+    const h = await harness(t);
+    const before = h.canvas().props;
+    const pending = deferred();
+    h.handlers[waitingFor] = () => pending.promise;
+    await selectImage(h, 1);
+    assert.equal(h.strip().props.currentIndex, 1);
+    const waiting = h.canvas().props;
+    assert.equal(waiting.decodedImage, before.decodedImage);
+    assert.deepEqual(waiting.boxes, before.boxes);
+    assert.equal(waiting.readOnly, true);
+    assert.equal(waiting.completionAction.props.disabled, true);
+    waiting.onChange(editedBoxes);
+    assert.equal(h.requests("saveImageAnnotations").length, 0);
+    pending.resolve(await h.defaults[waitingFor](...h.requests(waitingFor).at(-1).args));
+    await h.drain();
+    const next = h.canvas().props;
+    assert.equal(next.decodedImage.src, "blob:/api/images/102/file");
+    assert.deepEqual(next.boxes, []);
+    assert.equal(next.readOnly, false);
+  });
+
+  test(`viewer can retry ${waitingFor} without losing the displayed image`, async (t) => {
+    const h = await harness(t);
+    const before = h.canvas().props;
+    h.handlers[waitingFor] = async () => { throw new Error("load failure"); };
+    await selectImage(h, 1);
+    assert.equal(h.canvas().props.decodedImage, before.decodedImage);
+    assert.equal(h.canvas().props.readOnly, true);
+    assert.match(content(h.render()), /load failure/);
+    delete h.handlers[waitingFor];
+    await h.press("다시 불러오기");
+    assert.equal(h.canvas().props.imageSrc, "blob:/api/images/102/file");
+    assert.equal(h.canvas().props.readOnly, false);
+    assert.doesNotMatch(content(h.render()), /load failure/);
+  });
+}
+
+test("an annotation response for another image cannot be displayed or cached for the target", async (t) => {
+  const h = await harness(t);
+  const before = h.canvas().props;
+  h.handlers.getImageAnnotations = async () => h.annotation(101);
+  await selectImage(h, 1);
+  assert.equal(h.canvas().props.decodedImage, before.decodedImage);
+  assert.match(content(h.render()), /라벨이 일치하지 않습니다/);
+  delete h.handlers.getImageAnnotations;
+  await h.press("다시 불러오기");
+  assert.equal(h.canvas().props.imageSrc, "blob:/api/images/102/file");
+  assert.deepEqual(h.canvas().props.boxes, []);
+});
+
+test("rapid navigation cancels the skipped decode and ignores a late result", async (t) => {
+  const h = await harness(t, { beforeMount(current) { extendDataset(current, 4); } });
+  const pending = deferred();
+  let releases = 0;
+  h.handlers.prepareAuthenticatedImage = () => pending.promise;
+  await selectImage(h, 1);
+  const signal = h.requests("prepareAuthenticatedImage").at(-1).args[1];
+  delete h.handlers.prepareAuthenticatedImage;
+  const advance = h.canvas().props.onNavigate;
+  advance(1);
+  advance(1);
+  await h.drain();
+  assert.equal(signal.aborted, true);
+  assert.equal(h.strip().props.currentIndex, 3);
+  assert.equal(h.canvas().props.imageSrc, "blob:/api/images/104/file");
+  pending.resolve({ image: { src: "blob:skipped" }, release() { releases++; } });
+  await h.drain();
+  assert.equal(releases, 1);
+  assert.equal(h.canvas().props.imageSrc, "blob:/api/images/104/file");
+});
+
+test("abandoning a decoded image cancels pending labels and releases the unused file", async (t) => {
+  const h = await harness(t);
+  const pending = deferred();
+  let releases = 0;
+  const before = h.canvas().props.decodedImage;
+  h.handlers.getImageAnnotations = () => pending.promise;
+  h.handlers.prepareAuthenticatedImage = async () => ({ image: { src: "blob:unused" }, release() { releases++; } });
+  await selectImage(h, 1);
+  const signal = h.requests("getImageAnnotations").at(-1).args[1];
+  await selectImage(h, 0);
+  assert.equal(releases, 1);
+  assert.equal(signal.aborted, true);
+  pending.resolve(h.annotation(102));
+  await h.drain();
+  assert.equal(releases, 1);
+  assert.equal(h.canvas().props.decodedImage, before);
+  assert.equal(h.canvas().props.readOnly, false);
+});
+
+test("idle loads prioritize navigation direction, limit concurrency, and stop after a jump", async (t) => {
+  const h = await harness(t, { beforeMount(current) { extendDataset(current, 12); } });
+  await selectImage(h, 7);
+  await selectImage(h, 5);
+  const pending = deferred();
+  h.handlers.prefetchAuthenticatedResource = () => pending.promise;
+  await h.runIdle();
+  const neighbors = h.requests("prefetchAuthenticatedResource");
+  assert.deepEqual(neighbors.map(({ args }) => args[0]), ["/api/images/105/file", "/api/images/107/file"]);
+  await selectImage(h, 0);
+  assert.ok(neighbors.every(({ args }) => args[1].aborted));
+  pending.resolve();
+  await h.drain();
+  assert.equal(h.requests("prefetchAuthenticatedResource").length, 2);
+});
+
+test("thumbnail and editor ranges share pages and only the first page asks for a total", async (t) => {
+  const h = await harness(t, { beforeMount(current) { extendDataset(current, 150); } });
+  assert.deepEqual(h.requests("getProject")[0].args.slice(0, 2), [1, "summary"]);
+  assert.ok(h.requests("getProject")[0].args[2] instanceof AbortSignal);
+  const request = h.strip().props.onRangeRequest;
+  request(0, 17);
+  request(20, 61);
+  request(52, 70);
+  request(60, 75);
+  await h.drain();
+  await selectImage(h, 70);
+  await selectImage(h, 0);
+  assert.deepEqual(h.requests("getDatasetImages").map(({ args }) =>
+    [args[1], args[2], args[4].includeTotal]), [[0, 64, true], [64, 64, false]]);
+  assert.equal(h.strip().props.items.get(70).id, 171);
+  assert.equal(h.strip().props.total, 150);
+});
+
+test("a split change cancels pending pages and ignores late results", async (t) => {
+  const h = await harness(t, { beforeMount(current) { extendDataset(current, 100); } });
+  const pending = deferred();
+  h.handlers.getDatasetImages = (...args) => args[1] === 64 ? pending.promise : h.defaults.getDatasetImages(...args);
+  h.strip().props.onRangeRequest(63, 70);
+  const { signal } = h.requests("getDatasetImages").at(-1).args[4];
+  const train = elements(h.render(), (node) => node.type === "button" && content(node).startsWith("train"))[0];
+  train.props.onClick();
+  await h.drain();
+  assert.equal(signal.aborted, true);
+  pending.resolve({ items: [h.rows.get(165)], total: 100 });
+  await h.drain();
+  assert.equal(h.strip().props.total, 1);
+  assert.deepEqual([...h.strip().props.items.keys()], [0]);
+});
+
+test("loading other thumbnail ranges keeps the editor and its annotations mounted", async (t) => {
+  const h = await harness(t, { beforeMount(current) { extendDataset(current, 640); } });
+  const before = h.canvas().props;
+  for (let start = 64; start < 640; start += 64) {
+    h.strip().props.onRangeRequest(start, start + 10);
+    await h.drain();
+  }
+  assert.equal(h.strip().props.items.get(0).id, 101);
+  assert.equal(h.strip().props.items.has(64), false);
+  assert.ok(h.strip().props.items.size <= 8 * 64);
+  assert.equal(h.canvas().props.imageSrc, before.imageSrc);
+  assert.deepEqual(h.canvas().props.boxes, before.boxes);
+});
+
+test("failed pages can be retried and evicted pages are fetched again", async (t) => {
+  const h = await harness(t, { beforeMount(current) { extendDataset(current, 640); } });
+  h.handlers.getDatasetImages = async () => { throw new Error("failed page"); };
+  await selectImage(h, 96);
+  delete h.handlers.getDatasetImages;
+  await h.press("다시 불러오기");
+  assert.equal(h.strip().props.items.get(96).id, 197);
+  for (let index = 160; index < 640; index += 64) await selectImage(h, index);
+  assert.ok(h.strip().props.items.size <= 8 * 64);
+  assert.equal(h.strip().props.items.has(0), false);
+  await selectImage(h, 0);
+  assert.equal(h.requests("getDatasetImages").filter(({ args }) => args[1] === 0).length, 2);
+  assert.equal(h.strip().props.items.get(0).id, 101);
+});
 
 for (const split of [null, "train"]) {
   test(`claim null preserves the current image and offers retry with split ${split}`, async (t) => {
@@ -331,6 +514,7 @@ test("assignment conflict changes the current canvas to read-only and stops queu
   h.handlers.saveImageAnnotations = async () => save.promise;
   h.canvas().props.onChange(editedBoxes);
   h.canvas().props.onChange(latestBoxes);
+  h.patchImage(101, { label_status: "in_progress", assignee_id: 4, version: 4 });
   save.reject(new h.ApiError(409, "conflict", { code: "image_assigned_to_other", assignee_id: 4 }));
   await h.drain();
   assert.equal(h.canvas().props.readOnly, true);
@@ -340,6 +524,10 @@ test("assignment conflict changes the current canvas to read-only and stops queu
   h.canvas().props.onUndo();
   await h.drain();
   assert.equal(h.requests("saveImageAnnotations").length, 1);
+  await selectImage(h, 1);
+  await selectImage(h, 0);
+  assert.equal(h.canvas().props.readOnly, true, "returning to the image must not reuse its old assignment");
+  assert.equal(h.requests("getImageAnnotations").filter(({ args }) => args[0] === 101).length, 2);
 });
 
 for (const choice of ["서버 것으로", "내 것 유지"]) {
@@ -368,7 +556,7 @@ for (const choice of ["서버 것으로", "내 것 유지"]) {
     assert.equal(h.dialog(), undefined);
     assert.equal(h.requests("getImageAnnotations").length, 3, "resolution fetches again after initial read and conflict refresh");
     assert.deepEqual(h.requests("getImageAnnotations").at(-1).args, [101, undefined, 11]);
-    assert.deepEqual(h.requests("getImage").at(-1).args, [101, 11]);
+    assert.equal(h.requests("getImage").length, 0, "the annotation read includes completion metadata");
     if (choice === "내 것 유지") {
       assert.deepEqual(h.requests("saveImageAnnotations").at(-1).args, [101, [
         { class_id: 0, cx: 0.2, cy: 0.2, w: 0.2, h: 0.2 },
@@ -1001,4 +1189,131 @@ test("a failed fresh conflict GET retains the versioned original snapshot for sa
   await h.press("내 것 유지");
   assert.equal(h.dialog(), undefined);
   assertSaveVersions(h, 9, 5);
+});
+
+for (const action of ["completeImage", "uncompleteImage", "assignImage", "claimDatasetImage"]) {
+  test(`${action} cannot overtake a save or write after a terminal rejection`, async (t) => {
+    const h = await harness(t, {
+      role: "admin",
+      image: action === "uncompleteImage" ? { label_status: "labeled", labeled_by: 3 } : {},
+    });
+    if (action === "assignImage") {
+      const toggle = elements(h.canvas().props.imageInspector, (node) => node.type === "button")[0];
+      toggle.props.onClick();
+      await h.drain();
+    }
+    const pending = deferred();
+    h.handlers.saveImageAnnotations = () => pending.promise;
+    h.canvas().props.onChange(editedBoxes);
+    await h.drain();
+    const trigger = () => {
+      if (action === "claimDatasetImage") h.button("다음 이미지 →").props.onClick();
+      else if (action === "assignImage") {
+        const select = elements(h.canvas().props.imageInspector, (node) => node.type === "select")[0];
+        select.props.onChange({ target: { value: "4" } });
+      } else h.canvas().props.completionAction.props.onClick();
+    };
+    trigger();
+    await h.drain();
+    assert.equal(h.requests(action).length, 0);
+    pending.reject(new h.ApiError(422, "invalid boxes"));
+    await h.drain();
+    assert.equal(h.canvas().props.saveState, "rejected");
+    assert.equal(h.canvas().props.completionAction.props.disabled, true);
+    assert.equal(h.button("다음 이미지 →").props.disabled, true);
+    trigger();
+    await h.drain();
+    assert.equal(h.requests(action).length, 0);
+    assert.equal(h.requests("saveImageAnnotations").length, 1);
+    assert.deepEqual(h.canvas().props.boxes, editedBoxes);
+    delete h.handlers.saveImageAnnotations;
+    h.canvas().props.onChange(latestBoxes);
+    await h.drain();
+    trigger();
+    await h.drain();
+    assert.equal(h.requests(action).length, 1);
+  });
+}
+
+test("completion waits for a newer queued edit even if the first save was rejected", async (t) => {
+  const h = await harness(t);
+  const first = deferred();
+  const second = deferred();
+  h.handlers.saveImageAnnotations = (...args) => h.requests("saveImageAnnotations").length === 1
+    ? first.promise : second.promise.then(() => h.defaults.saveImageAnnotations(...args));
+  h.canvas().props.onChange(editedBoxes);
+  h.canvas().props.onChange(latestBoxes);
+  h.canvas().props.completionAction.props.onClick();
+  first.reject(new h.ApiError(422, "invalid first edit"));
+  await h.drain();
+  assert.equal(h.requests("completeImage").length, 0);
+  assert.equal(h.requests("saveImageAnnotations").length, 2);
+  assert.equal(h.canvas().props.saveState, "saving");
+  second.resolve();
+  await h.drain();
+  assert.equal(h.requests("completeImage").length, 1);
+  assert.equal(h.canvas().props.boxes.length, 2);
+});
+
+test("after completion succeeds, a failed annotation refresh retries only the GET", async (t) => {
+  const h = await harness(t);
+  h.handlers.getImageAnnotations = async () => { throw new TypeError("unavailable"); };
+  h.canvas().props.completionAction.props.onClick();
+  await h.drain();
+  assert.equal(h.requests("completeImage").length, 1);
+  assert.equal(content(h.canvas().props.completionAction), "완료 취소");
+  assert.equal(h.canvas().props.completionAction.props.disabled, true);
+  assert.equal(h.canvas().props.readOnly, true);
+  h.canvas().props.onChange(editedBoxes);
+  assert.equal(h.requests("saveImageAnnotations").length, 0);
+  await h.press("다시 불러오기");
+  delete h.handlers.getImageAnnotations;
+  await h.press("다시 불러오기");
+  assert.equal(h.requests("completeImage").length, 1);
+  assert.equal(h.requests("uncompleteImage").length, 0);
+  assert.equal(h.canvas().props.readOnly, false);
+  h.canvas().props.onChange(editedBoxes);
+  await h.drain();
+  assertSaveVersions(h, 4, 5);
+});
+
+test("conflict resolution refuses a snapshot older than the conflict", async (t) => {
+  const h = await catalogConflict(t);
+  const local = h.canvas().props.boxes;
+  h.handlers.getImageAnnotations = async (id) => ({ ...h.annotation(id), version: 1 });
+  await h.press("서버 것으로");
+  assert.ok(h.dialog());
+  assert.deepEqual(h.canvas().props.boxes, local);
+  assert.match(content(h.render()), /조회 중 이미지 상태가 바뀌었어요/);
+  delete h.handlers.getImageAnnotations;
+  await h.press("서버 것으로");
+  assert.equal(h.dialog(), undefined);
+});
+
+test("a project lookup error survives photo navigation and retries only that lookup", async (t) => {
+  const h = await harness(t, { beforeMount(current) {
+    current.handlers.getProject = async () => { throw new Error("유형 조회 실패"); };
+  } });
+  await selectImage(h, 1);
+  assert.match(content(h.render()), /유형 조회 실패/);
+  assert.equal(h.canvas().props.readOnly, true);
+  const visible = h.canvas().props.decodedImage;
+  delete h.handlers.getProject;
+  await h.press("프로젝트 다시 불러오기");
+  assert.equal(h.canvas().props.readOnly, false);
+  assert.equal(h.canvas().props.decodedImage, visible);
+  assert.equal(h.requests("getDataset").length, 1);
+  assert.equal(h.requests("getProject").length, 2);
+});
+
+test("expired neighbor snapshots refresh completion metadata in both editor and strip", async (t) => {
+  const h = await harness(t);
+  await h.runIdle();
+  h.patchImage(102, { version: 2, label_status: "labeled", labeled_by: h.user.id, labeled_at: "2026-12-01T00:00:00Z" });
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 60_000);
+  await selectImage(h, 1);
+  assert.equal(h.requests("getImageAnnotations").filter(({ args }) => args[0] === 102).length, 2);
+  assert.equal(content(h.canvas().props.completionAction), "완료 취소");
+  assert.equal(h.strip().props.items.get(1).labeled_by, h.user.id);
 });

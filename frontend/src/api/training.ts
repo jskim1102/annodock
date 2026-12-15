@@ -155,8 +155,22 @@ function jsonPost(body?: unknown): RequestInit {
   };
 }
 
-export const getModels = (labelType: "bbox" | "polygon" = "bbox") =>
-  requestJson<ModelPreset[]>(`/api/models${labelType === "polygon" ? "?label_type=polygon" : ""}`);
+export interface TrainingInputs {
+  project_id: number;
+  label_type: "bbox" | "polygon";
+  datasets: Array<{ id: number; name: string; image_count: number }>;
+}
+
+export function getTrainingInputs(datasetId: number, extraDatasetIds: number[], signal: AbortSignal) {
+  const query = new URLSearchParams();
+  for (const id of extraDatasetIds) query.append("extra_dataset_ids", String(id));
+  return requestJson<TrainingInputs>(
+    `/api/datasets/${datasetId}/training-inputs${query.size ? `?${query}` : ""}`, { signal },
+  );
+}
+
+export const getModels = (labelType: "bbox" | "polygon" = "bbox", signal?: AbortSignal) =>
+  requestJson<ModelPreset[]>(`/api/models${labelType === "polygon" ? "?label_type=polygon" : ""}`, { signal });
 
 export function getTrainingRecommendation(
   datasetId: number,
@@ -169,6 +183,7 @@ export function getTrainingRecommendation(
     includeUnlabeledImagesInTest: boolean;
     extraDatasetIds?: number[];
   },
+  signal?: AbortSignal,
 ) {
   const query = new URLSearchParams({
     weights: options.weights,
@@ -180,7 +195,7 @@ export function getTrainingRecommendation(
   });
   for (const id of options.extraDatasetIds ?? []) query.append("extra_dataset_ids", String(id));
   return requestJson<TrainingRecommendation>(
-    `/api/datasets/${datasetId}/training-recommendation?${query}`,
+    `/api/datasets/${datasetId}/training-recommendation?${query}`, { signal },
   );
 }
 
@@ -190,21 +205,27 @@ export const startTraining = (datasetId: number, body: StartTrainingBody) =>
     jsonPost(body),
   );
 
-export function getRuns(datasetId?: number): Promise<PageResponse<RunSummary>> {
-  const query = new URLSearchParams({ offset: "0", limit: "200" });
-  if (datasetId !== undefined) query.set("dataset_id", String(datasetId));
-  return requestJson(`/api/runs?${query}`);
+export type RunGroup = "running" | "ended";
+
+export function getRuns(group: RunGroup, offset: number, limit: number, signal: AbortSignal) {
+  const query = new URLSearchParams({ group, offset: String(offset), limit: String(limit) });
+  return requestJson<PageResponse<RunSummary> & { other_total: number }>(`/api/runs?${query}`, { signal });
 }
 
-export const getRun = (runId: number) =>
-  requestJson<RunDetail>(`/api/runs/${runId}`);
+export const getRun = (runId: number, signal?: AbortSignal) =>
+  requestJson<RunDetail>(`/api/runs/${runId}`, { signal });
 
-export const getRunMetrics = (runId: number) =>
-  requestJson<RunMetric[]>(`/api/runs/${runId}/metrics`);
+export type RunStatus = RunSummary & Pick<RunDetail, "split_mode" | "error">;
 
-export async function getRunLog(runId: number): Promise<string> {
+export const getRunStatus = (runId: number, signal: AbortSignal) =>
+  requestJson<RunStatus>(`/api/runs/${runId}/status`, { signal });
+
+export const getRunMetrics = (runId: number, signal?: AbortSignal, fromEpoch?: number) =>
+  requestJson<RunMetric[]>(`/api/runs/${runId}/metrics${fromEpoch === undefined ? "" : `?from_epoch=${fromEpoch}`}`, { signal });
+
+export async function getRunLog(runId: number, signal?: AbortSignal): Promise<string> {
   const response = await responseOrThrow(
-    await apiFetch(`/api/runs/${runId}/log?tail=200`),
+    await apiFetch(`/api/runs/${runId}/log?tail=200`, { signal }),
   );
   return response.text();
 }
@@ -239,19 +260,21 @@ export function getRunInferenceImages(
   runId: number,
   cursor: number | null = null,
   limit = 12,
+  signal?: AbortSignal,
 ): Promise<InferenceImagePage> {
   const query = new URLSearchParams({ limit: String(limit) });
   if (cursor !== null) query.set("cursor", String(cursor));
-  return requestJson(`/api/runs/${runId}/inference-images?${query}`);
+  return requestJson(`/api/runs/${runId}/inference-images?${query}`, { signal });
 }
 
 export async function inferRunImage(
   runId: number,
   runImageId: number,
+  signal?: AbortSignal,
 ): Promise<Blob> {
   const response = await responseOrThrow(await apiFetch(
     `/api/runs/${runId}/inference-images/${runImageId}`,
-    { method: "POST" },
+    { method: "POST", signal },
   ));
   return response.blob();
 }

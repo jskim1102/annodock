@@ -5,25 +5,28 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import stat
 import time
-from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import select, update
+from sqlalchemy import cast, func, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import load_only
 
 from app.db import set_local_lock_timeout
 from app.models import Dataset, TrainingRun, UploadBatch, UploadJob, UploadSession
-from app.services.quota import decrease_bytes_used, path_tree_bytes
+from app.services.jobs import LOCK_RETRY_EXHAUSTED
+from app.services.quota import decrease_bytes_used, run_accounted_bytes
 from app.services.uploads import upload_ids_match
 from app.services.storage import (
     StagedDeletion,
     StorageBoundaryError,
-    contained_storage_path,
+    StoragePaths,
     finalize_staged_deletions,
-    restore_staged_deletions,
+    commit_deletions,
     stage_deletions_async,
     stage_dataset_deletion,
     storage_root,
@@ -60,25 +63,104 @@ def _upload_root(root: Path) -> Path:
     return uploads
 
 
-def _latest_tree_mtime(path: Path) -> float:
-    """Return the newest lstat mtime without following directory symlinks."""
+def _latest_tree_mtime(path: Path, *, stop_at: float | None = None) -> float:
+    """Find the newest lstat mtime, stopping early when freshness is proven."""
     latest = path.lstat().st_mtime
+    if stop_at is not None and latest >= stop_at:
+        return latest
     for directory, names, files in os.walk(path, followlinks=False):
         root = Path(directory)
         for name in (*names, *files):
             candidate = root / name
             try:
                 latest = max(latest, candidate.lstat().st_mtime)
+                if stop_at is not None and latest >= stop_at:
+                    return latest
             except FileNotFoundError:
                 continue
     return latest
 
 
+def _upload_directories(root: Path) -> list[tuple[int, Path, float]]:
+    directories = []
+    for path in root.iterdir():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        try:
+            upload_id = int(path.name)
+        except ValueError:
+            upload_id = -1
+        directories.append((upload_id, path, info.st_mtime))
+    return directories
+
+
+async def _upload_snapshot(session_factory, ids: list[int]):
+    """Index the newest job once per upload, without loading plans or chunk lists."""
+    if not ids:
+        return {}, {}
+    async with session_factory() as session:
+        uploads = {u.id: u for u in await session.execute(
+            select(UploadSession.id, UploadSession.dataset_id, UploadSession.state)
+            .where(upload_ids_match(ids))
+        )}
+        if not uploads:
+            return {}, {}
+        jobs = await session.execute(
+            select(UploadJob.id, UploadJob.dataset_id, UploadJob.state, UploadJob.phase,
+                   UploadJob.updated_at, UploadJob.upload_ids)
+            .where(UploadJob.dataset_id.in_(
+                select(UploadSession.dataset_id).where(upload_ids_match(ids))
+            ))
+            .order_by(UploadJob.id.desc())
+        )
+    by_upload = {}
+    for job in jobs:
+        for member in job.upload_ids or ():
+            if isinstance(member, int) and (upload := uploads.get(member)) is not None:
+                if upload.dataset_id == job.dataset_id:
+                    by_upload.setdefault(member, job)
+    return uploads, by_upload
+
+
+def _preserve_lock_failure(job, cutoff: float) -> bool:
+    # Give the operator a full upload TTL from the failure, even if the last
+    # chunk arrived long before lock retries were exhausted.
+    return (job is not None and job.state == "failed" and job.phase == LOCK_RETRY_EXHAUSTED
+            and job.updated_at.timestamp() >= cutoff)
+
+
+def _group_ids(upload_id: int, job) -> list[int]:
+    if job is None:
+        return [upload_id]
+    return sorted({item for item in job.upload_ids or () if isinstance(item, int) and item > 0})
+
+
+def _reclaimable_upload_paths(root: Path, ids: list[int], cutoff: float | None) -> list[Path]:
+    """One worker call per group. A recent file protects the entire group."""
+    paths = []
+    for upload_id in ids:
+        path = root / str(upload_id)
+        try:
+            if not stat.S_ISDIR(path.lstat().st_mode):
+                continue
+            if cutoff is not None and _latest_tree_mtime(path, stop_at=cutoff) >= cutoff:
+                return []
+        except FileNotFoundError:
+            continue
+        paths.append(path)
+    return paths
+
+
 async def _stage_upload_paths(
     storage_dir: Path,
     paths: list[Path],
+    session: AsyncSession | None = None,
 ) -> list[StagedDeletion | None]:
-    return await stage_deletions_async(storage_dir, paths)
+    return await stage_deletions_async(storage_dir, paths, session)
 
 
 async def _fail_processing_dataset(
@@ -121,108 +203,55 @@ async def sweep_upload_storage(
         raise ValueError("upload GC TTL values must be positive")
     observed_at = now or datetime.now(timezone.utc)
     upload_root = await asyncio.to_thread(_upload_root, storage_dir)
-    directories = tuple(
-        path
-        for path in upload_root.iterdir()
-        if path.is_dir() and not path.is_symlink()
-    )
+    directories = await asyncio.to_thread(_upload_directories, upload_root)
+    mtimes = {uid: mtime for uid, _, mtime in directories if 0 < uid <= 2**31 - 1}
+    snapshots, jobs = await _upload_snapshot(session_factory, list(mtimes))
     processed_ids: set[int] = set()
     reclaimed = orphaned = expired = failed_jobs = 0
+    cutoff = (observed_at - timedelta(hours=ttl_hours)).timestamp()
+    resolution_cutoff = (observed_at - timedelta(days=resolution_ttl_days)).timestamp()
 
-    for directory in directories:
-        try:
-            upload_id = int(directory.name)
-        except ValueError:
-            upload_id = -1
-        if upload_id <= 0:
+    for upload_id, directory, _ in directories:
+        if upload_id in processed_ids:
+            continue
+        upload = snapshots.get(upload_id)
+        if upload is None:
+            # The upload endpoints commit session rows before creating directories.
             staged = await _stage_upload_paths(storage_dir, [directory])
             await asyncio.to_thread(finalize_staged_deletions, staged)
             reclaimed += int(staged[0] is not None)
             orphaned += int(staged[0] is not None)
             continue
-        if upload_id in processed_ids:
+
+        snapshot_job = jobs.get(upload_id)
+        group_ids = _group_ids(upload_id, snapshot_job)
+        processed_ids.update(group_ids)
+        if _preserve_lock_failure(snapshot_job, cutoff):
             continue
+        terminal_guess = (snapshot_job.state in {"done", "failed"} if snapshot_job
+                          else upload.state == "aborted")
+        if not terminal_guess:
+            deadline = (resolution_cutoff if snapshot_job and snapshot_job.state == "awaiting_class_resolution"
+                        else cutoff)
+            # Fresh groups need neither a tree walk nor a lock. The snapshot
+            # connection has already been returned before any filesystem work.
+            if any(mtimes.get(uid, 0) >= deadline for uid in group_ids):
+                continue
+            if not await asyncio.to_thread(_reclaimable_upload_paths, upload_root, group_ids, deadline):
+                continue
 
         dataset_id_to_fail: int | None = None
         async with session_factory() as session:
             await set_local_lock_timeout(session)
-            upload = await session.scalar(
-                select(UploadSession).where(UploadSession.id == upload_id)
-            )
-            if upload is None:
-                staged = await _stage_upload_paths(storage_dir, [directory])
-                await asyncio.to_thread(finalize_staged_deletions, staged)
-                reclaimed += int(staged[0] is not None)
-                orphaned += int(staged[0] is not None)
-                continue
-
-            snapshot_jobs = list(
-                (
-                    await session.scalars(
-                        select(UploadJob)
-                        .where(UploadJob.dataset_id == upload.dataset_id)
-                        .order_by(UploadJob.id.desc())
-                    )
-                ).all()
-            )
-            snapshot_job = next(
-                (
-                    candidate
-                    for candidate in snapshot_jobs
-                    if upload_id in (candidate.upload_ids or [])
-                ),
-                None,
-            )
-            group_ids = sorted(
-                {
-                    item
-                    for item in (
-                        (snapshot_job.upload_ids or [])
-                        if snapshot_job
-                        else [upload_id]
-                    )
-                    if isinstance(item, int) and item > 0
-                }
-            )
-            # Unlocked staleness pre-check: fresh non-terminal groups skip
-            # the FOR UPDATE + tree walk below, so a large in-flight job's
-            # progress commits never stall behind sweep locks. Anything
-            # stale or terminal-looking falls through to the locked path,
-            # which stays authoritative.
-            terminal_guess = (
-                snapshot_job.state in {"done", "failed"}
-                if snapshot_job is not None
-                else upload.state == "aborted"
-            )
-            if not terminal_guess:
-                awaiting_guess = (
-                    snapshot_job is not None
-                    and snapshot_job.state == "awaiting_class_resolution"
-                )
-                guess_ttl = timedelta(
-                    days=resolution_ttl_days if awaiting_guess else 0,
-                    hours=0 if awaiting_guess else ttl_hours,
-                )
-                guess_mtimes = [
-                    await asyncio.to_thread(_latest_tree_mtime, path)
-                    for item in group_ids
-                    if (path := upload_root / str(item)).is_dir()
-                ]
-                latest_guess = max(
-                    guess_mtimes,
-                    default=observed_at.timestamp(),
-                )
-                if latest_guess >= (observed_at - guess_ttl).timestamp():
-                    processed_ids.update(group_ids)
-                    continue
             uploads = list(
                 (
                     await session.scalars(
                         select(UploadSession)
+                        .options(load_only(UploadSession.id, UploadSession.dataset_id,
+                                           UploadSession.state, UploadSession.upload_batch_id))
                         .where(upload_ids_match(group_ids))
                         .order_by(UploadSession.id)
                         .with_for_update()
-                        .execution_options(populate_existing=True)
                     )
                 ).all()
             )
@@ -234,6 +263,7 @@ async def sweep_upload_storage(
             if (
                 locked_ids != group_ids
                 or locked_upload is None
+                or locked_upload.dataset_id != upload.dataset_id
                 or any(
                     item.dataset_id != locked_upload.dataset_id
                     for item in uploads
@@ -242,72 +272,34 @@ async def sweep_upload_storage(
                 await session.rollback()
                 continue
 
-            dataset_jobs = list(
-                (
-                    await session.scalars(
-                        select(UploadJob)
-                        .where(
-                            UploadJob.dataset_id == locked_upload.dataset_id
-                        )
-                        .order_by(UploadJob.id.desc())
-                        .with_for_update()
-                        .execution_options(populate_existing=True)
-                    )
-                ).all()
-            )
-            job = next(
-                (
-                    candidate
-                    for candidate in dataset_jobs
-                    if upload_id in (candidate.upload_ids or [])
-                ),
-                None,
-            )
-            locked_group_ids = sorted(
-                {
-                    item
-                    for item in (
-                        (job.upload_ids or []) if job else [upload_id]
-                    )
-                    if isinstance(item, int) and item > 0
-                }
-            )
-            if (
-                locked_group_ids != group_ids
-                or (
-                    snapshot_job is not None
-                    and (job is None or job.id != snapshot_job.id)
+            # Recheck membership under the session locks. Only the newest
+            # matching job can change here, never lock unrelated ingests.
+            job = await session.scalar(
+                select(UploadJob)
+                .options(load_only(UploadJob.id, UploadJob.dataset_id, UploadJob.state,
+                                   UploadJob.phase, UploadJob.updated_at, UploadJob.upload_ids, UploadJob.failed))
+                .where(
+                    UploadJob.dataset_id == locked_upload.dataset_id,
+                    cast(UploadJob.upload_ids, JSONB).contains([upload_id]),
                 )
-            ):
-                await session.rollback()
+                .order_by(UploadJob.id.desc()).limit(1).with_for_update()
+            )
+            if ((job.id if job else None) != (snapshot_job.id if snapshot_job else None)
+                    or _group_ids(upload_id, job) != group_ids):
+                continue
+            if _preserve_lock_failure(job, cutoff):
+                continue
+            terminal = (job.state in {"done", "failed"} if job else locked_upload.state == "aborted")
+            deadline = resolution_cutoff if job and job.state == "awaiting_class_resolution" else cutoff
+            existing_paths = await asyncio.to_thread(
+                _reclaimable_upload_paths, upload_root, group_ids, None if terminal else deadline,
+            )
+            if not existing_paths:
                 continue
 
-            group_paths = [upload_root / str(item.id) for item in uploads]
-            existing_paths = [path for path in group_paths if path.is_dir()]
-            terminal = (
-                job is not None and job.state in {"done", "failed"}
-            ) or (job is None and locked_upload.state == "aborted")
-            awaiting_resolution = (
-                job is not None and job.state == "awaiting_class_resolution"
-            )
-            ttl = timedelta(
-                days=resolution_ttl_days
-                if awaiting_resolution
-                else 0,
-                hours=0 if awaiting_resolution else ttl_hours,
-            )
-            mtimes = [
-                await asyncio.to_thread(_latest_tree_mtime, path)
-                for path in existing_paths
-            ]
-            latest_mtime = max(mtimes, default=observed_at.timestamp())
-            stale = latest_mtime < (observed_at - ttl).timestamp()
-            if not terminal and not stale:
-                processed_ids.update(group_ids)
-                continue
-
-            staged = await _stage_upload_paths(storage_dir, existing_paths)
-            try:
+            # Already terminal inputs need no DB change or recovery journal.
+            staged = await _stage_upload_paths(storage_dir, existing_paths, None if terminal else session)
+            async with commit_deletions(session, staged):
                 if not terminal:
                     expired_upload_count = len(uploads)
                     for item in uploads:
@@ -332,35 +324,18 @@ async def sweep_upload_storage(
                         job.state = "failed"
                         job.phase = "failed"
                         job.failed += expired_upload_count
-                        has_active_sibling = any(
-                            candidate.id != job.id
-                            and candidate.state in ACTIVE_UPLOAD_JOB_STATES
-                            for candidate in dataset_jobs
-                        )
-                        if not has_active_sibling:
-                            dataset_id_to_fail = job.dataset_id
+                        # The conditional dataset update checks active siblings
+                        # after the upload transaction releases its locks.
+                        dataset_id_to_fail = job.dataset_id
                         failed_jobs += 1
                     expired += expired_upload_count
-                await session.commit()
-            except BaseException as error:
-                restore_staged_deletions(reversed(staged))
-                try:
-                    await session.rollback()
-                except BaseException as rollback_error:
-                    error.add_note(
-                        "upload sweep rollback also failed: "
-                        f"{type(rollback_error).__name__}"
-                    )
-                raise
 
         if dataset_id_to_fail is not None:
             await _fail_processing_dataset(
                 session_factory,
                 dataset_id_to_fail,
             )
-        await asyncio.to_thread(finalize_staged_deletions, staged)
         reclaimed += sum(item is not None for item in staged)
-        processed_ids.update(group_ids)
 
     return UploadGcResult(
         reclaimed_directories=reclaimed,
@@ -374,9 +349,9 @@ def _contained_run_root(
     root: Path,
     out_dir: str | Path,
 ) -> Path:
-    resolved_root = storage_root(root)
-    run_root = contained_storage_path(resolved_root, out_dir)
-    if run_root.parent != resolved_root / "training-runs":
+    paths = StoragePaths(root)
+    run_root = paths.contained(out_dir)
+    if run_root.parent != paths.root / "training-runs":
         raise StorageBoundaryError(
             "training run path is outside STORAGE_DIR/training-runs"
         )
@@ -414,19 +389,20 @@ async def _stage_run_subdirectory_async(
     root: Path,
     out_dir: str | Path,
     name: str,
+    session: AsyncSession,
 ) -> StagedDeletion | None:
     """Cancellation-safe async quarantine for one validated run child."""
 
-    resolved_root = storage_root(root)
-    run_root = _contained_run_root(resolved_root, out_dir)
-    return (await stage_deletions_async(resolved_root, [run_root / name]))[0]
+    run_root = await asyncio.to_thread(_contained_run_root, root, out_dir)
+    return (await stage_deletions_async(root, [run_root / name], session))[0]
 
 
 async def stage_run_workdir_async(
     root: Path,
     out_dir: str | Path,
+    session: AsyncSession,
 ) -> StagedDeletion | None:
-    return await _stage_run_subdirectory_async(root, out_dir, "workdir")
+    return await _stage_run_subdirectory_async(root, out_dir, "workdir", session)
 
 
 def stage_run_artifacts(
@@ -439,8 +415,9 @@ def stage_run_artifacts(
 async def stage_run_artifacts_async(
     root: Path,
     out_dir: str | Path,
+    session: AsyncSession,
 ) -> StagedDeletion | None:
-    return await _stage_run_subdirectory_async(root, out_dir, "artifacts")
+    return await _stage_run_subdirectory_async(root, out_dir, "artifacts", session)
 
 
 def stage_training_run_deletion(
@@ -456,12 +433,12 @@ def stage_training_run_deletion(
 async def stage_training_run_deletion_async(
     root: Path,
     out_dir: str | Path,
+    session: AsyncSession,
 ) -> StagedDeletion | None:
     """Cancellation-safe quarantine of one direct training-run directory."""
 
-    resolved_root = storage_root(root)
-    run_root = _contained_run_root(resolved_root, out_dir)
-    return (await stage_deletions_async(resolved_root, [run_root]))[0]
+    run_root = await asyncio.to_thread(_contained_run_root, root, out_dir)
+    return (await stage_deletions_async(root, [run_root], session))[0]
 
 
 def finalize_pending_deletions(root: Path) -> RetentionResult:
@@ -498,37 +475,6 @@ def finalize_pending_deletions(root: Path) -> RetentionResult:
     return RetentionResult(finalized_pending=finalized)
 
 
-def _retention_candidates(
-    runs: list[TrainingRun],
-    *,
-    keep_count: int,
-    keep_days: int,
-    now: datetime,
-) -> list[int]:
-    by_workspace: dict[int, list[TrainingRun]] = defaultdict(list)
-    for run in runs:
-        by_workspace[run.workspace_id].append(run)
-
-    cutoff = now - timedelta(days=keep_days)
-    candidates: list[int] = []
-    for workspace_runs in by_workspace.values():
-        workspace_runs.sort(
-            key=lambda run: (
-                run.finished_at
-                or run.created_at
-                or datetime.min.replace(tzinfo=timezone.utc),
-                run.id,
-            ),
-            reverse=True,
-        )
-        for index, run in enumerate(workspace_runs):
-            beyond_count = index >= keep_count
-            expired = run.finished_at is not None and run.finished_at < cutoff
-            if beyond_count or expired:
-                candidates.append(run.id)
-    return candidates
-
-
 async def retain_run_artifacts(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -542,23 +488,25 @@ async def retain_run_artifacts(
     if keep_count < 0 or keep_days < 0:
         raise ValueError("retention limits must be non-negative")
     observed_at = now or datetime.now(timezone.utc)
-    async with session_factory() as session:
-        runs = list(
-            (
-                await session.scalars(
-                    select(TrainingRun).where(
-                        TrainingRun.state.in_(TERMINAL_RUN_STATES),
-                        TrainingRun.artifacts_deleted_at.is_(None),
-                    )
-                )
-            ).all()
+    ranked = (
+        select(
+            TrainingRun.id, TrainingRun.finished_at,
+            func.row_number().over(
+                partition_by=TrainingRun.workspace_id,
+                order_by=(func.coalesce(TrainingRun.finished_at, TrainingRun.created_at).desc(),
+                          TrainingRun.id.desc()),
+            ).label("position"),
         )
-    candidate_ids = _retention_candidates(
-        runs,
-        keep_count=keep_count,
-        keep_days=keep_days,
-        now=observed_at,
+        .where(TrainingRun.state.in_(TERMINAL_RUN_STATES), TrainingRun.artifacts_deleted_at.is_(None))
+        .subquery()
     )
+    async with session_factory() as session:
+        candidate_ids = (await session.scalars(
+            select(ranked.c.id).where(
+                (ranked.c.position > keep_count)
+                | (ranked.c.finished_at < observed_at - timedelta(days=keep_days))
+            )
+        )).all()
 
     removed_runs = 0
     removed_bytes = 0
@@ -575,41 +523,13 @@ async def retain_run_artifacts(
             )
             if run is None:
                 continue
-            artifact_bytes = run.artifact_bytes
-            if artifact_bytes is None:
-                try:
-                    run_root = contained_storage_path(storage_dir, run.out_dir)
-                except StorageBoundaryError:
-                    artifact_bytes = 0
-                else:
-                    artifact_bytes = await asyncio.to_thread(
-                        path_tree_bytes,
-                        run_root / "artifacts",
-                    )
-            staged = await stage_run_artifacts_async(
-                storage_dir,
-                run.out_dir,
-            )
-            run.artifacts_deleted_at = observed_at
-            run.artifact_bytes = 0
-            workspace_id = run.workspace_id
-            try:
-                await session.commit()
-            except BaseException as error:
-                restore_staged_deletions([staged])
-                try:
-                    await session.rollback()
-                except BaseException as rollback_error:
-                    error.add_note(
-                        "retention rollback also failed: "
-                        f"{type(rollback_error).__name__}"
-                    )
-                raise
-
-        await asyncio.to_thread(finalize_staged_deletions, [staged])
-        async with session_factory() as session:
-            await decrease_bytes_used(session, workspace_id, artifact_bytes)
-            await session.commit()
+            artifact_bytes = await run_accounted_bytes(storage_dir, run)
+            staged = await stage_run_artifacts_async(storage_dir, run.out_dir, session)
+            async with commit_deletions(session, [staged]):
+                run.artifacts_deleted_at = observed_at
+                run.artifact_bytes = 0
+                if artifact_bytes:
+                    await decrease_bytes_used(session, run.workspace_id, artifact_bytes)
         removed_runs += 1
         removed_bytes += artifact_bytes
 

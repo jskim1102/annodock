@@ -16,10 +16,18 @@ from app.services.quota import (
     plan_dataset_storage_release,
 )
 from app.services.storage import (
-    finalize_staged_deletions,
-    restore_staged_deletions,
+    commit_deletions,
     stage_deletions_async,
 )
+from app.services.uploads import existing_upload_directories
+
+
+def dataset_deletion_path(dataset: Dataset) -> str:
+    # A merge reservation may have no published path but still own files
+    # left by an interrupted worker at its canonical dataset ID.
+    if dataset.is_merged and dataset.status in ("pending", "failed") and dataset.storage_path == "":
+        return f"datasets/{dataset.id}"
+    return dataset.storage_path
 
 
 async def delete_locked_datasets(
@@ -62,13 +70,10 @@ async def delete_locked_datasets(
             )
         ).all()
     )
-    deletion_paths = [item.storage_path for item in targets]
-    deletion_paths.extend(
-        storage_dir / "uploads" / str(upload_id)
-        for upload_id in upload_ids
-    )
+    deletion_paths: list[str | Path] = [dataset_deletion_path(item) for item in targets]
+    deletion_paths.extend(await asyncio.to_thread(existing_upload_directories, storage_dir, upload_ids))
     staged_list = await stage_deletions_async(storage_dir, deletion_paths, session)
-    try:
+    async with commit_deletions(session, staged_list):
         # A snapshot with a deleted source no longer represents its remaining
         # membership. Detach all its sources atomically with the deletion so
         # it cannot be reused as a snapshot of that smaller source set.
@@ -89,15 +94,3 @@ async def delete_locked_datasets(
             workspace_id,
             release_plan.released_bytes,
         )
-        await session.commit()
-    except BaseException as error:
-        restore_staged_deletions(reversed(staged_list))
-        try:
-            await session.rollback()
-        except BaseException as rollback_error:
-            error.add_note(
-                "dataset delete rollback also failed: "
-                f"{type(rollback_error).__name__}"
-            )
-        raise
-    await asyncio.to_thread(finalize_staged_deletions, staged_list)

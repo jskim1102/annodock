@@ -523,6 +523,7 @@ async function loadUploadHandler(api, unit) {
   const harness = {
     ...api,
     active: { id: 1, kind: "personal", role: "owner" },
+    lifetime: { current: new AbortController() },
     captureWorkspaceId: () => 1,
     project: { id: 9, datasets: [] },
     uploadPlan: [unit],
@@ -532,6 +533,10 @@ async function loadUploadHandler(api, unit) {
     uploadDatasetResults: {},
     completedBatchCounts: {},
     selectionLockedRef: { current: false },
+    uploadingRef: { current: false },
+    discardedRef: { current: false },
+    finishingRef: { current: false },
+    failedUnitKey: null,
     uploadWorkspaceRef: { current: undefined },
     unitTransfersRef: { current: {} },
     progressEstimateRef: { current: null },
@@ -646,6 +651,7 @@ test("the page only promises resumability for a transient failure", async () => 
     assert.equal(handler.states.progress.current, expected);
     assert.equal(handler.states.error, failure.message);
     assert.equal(handler.states.liveProgress.stage, "idle");
+    assert.equal(handler.states.liveProgress.etaSeconds, null);
   }
 });
 

@@ -1,10 +1,12 @@
 import httpx
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from app.models import Dataset, Image, MarketListing, Project
 from app.services.market_categories import scan_categories
-from tests.test_market_import import market_admin, picture, label, start_import
+from tests.test_market_import import market_admin as _market_admin, picture, label, start_import
+
+market_admin = _market_admin
 
 pytestmark = pytest.mark.asyncio
 
@@ -19,6 +21,27 @@ async def catalog(client, app, root):
     response = await client.get("/api/admin/market/listings")
     assert response.status_code == 200, response.text
     return response.json()["listings"][0]
+
+
+async def test_catalog_uses_persisted_counts_without_scanning_images(client, app, market_admin):
+    row = await catalog(client, app, market_admin)
+    publish = await client.patch(
+        f"/api/admin/market/listings/{row['id']}", json={"price": 10, "status": "published"},
+    )
+    assert publish.status_code == 200
+    statements = []
+
+    def observe(_conn, _cursor, sql, _params, _ctx, _many):
+        statements.append(sql.lower())
+
+    engine = app.state.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        response = await client.get("/api/market/listings")
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+    assert response.json()["listings"][0]["image_count"] == 8
+    assert all("from images" not in sql and "join images" not in sql for sql in statements)
 
 
 async def test_publish_preview_boundary_and_private_dataset(client, app, market_admin, auth_headers):

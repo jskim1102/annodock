@@ -134,6 +134,7 @@ test("both market pages draw inside the frame they are given, AppShell by defaul
       export const useState = initial => [typeof initial === "function" ? initial() : initial, () => {}], useEffect = () => {};
       export const useRef = current => ({ current });
       export const AppShell = "AppShell", Icon = "Icon", MarketPreviewDialog = "MarketPreviewDialog";
+      export const useMemo = factory => factory();
       export const useMarketCatalog = () => ({catalog:[],fields:[],previews:{},phase:"loading",error:""});
       export const getStoreCatalog = 0, getMarketListings = 0, getMarketPreview = 0, getMarketCover = 0, getLabelingStudioCatalog = 0, getLabelingMarketListings = 0, getLabelingMarketPreview = 0;
     `);

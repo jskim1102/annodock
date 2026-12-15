@@ -146,22 +146,43 @@ for (const role of ["owner", "editor"]) {
     assert.equal(view.context.calls.some(([n]) => n === "getDataset" || n === "clearUploadDatasetTarget"), false);
     view.button("업로드 완료").props.onClick();
     await view.flush();
+    const signal = finishingCalls(view)[1][3];
+    assert.ok(signal instanceof AbortSignal && !signal.aborted);
     assert.deepEqual(finishingCalls(view), [
-      ["commitUploadDatasets", [11, 12], 71, "합본"], ["waitForUploadMerge", reserved, 71],
+      ["commitUploadDatasets", [11, 12], 71, "합본"], ["waitForUploadMerge", reserved, 71, signal],
     ]);
     // 합치는 동안에는 떠나지 않고, 탭을 닫아도 초안을 지우지 않는다
     assert.deepEqual(view.context.navigated, []);
     assert.match(view.text(), /2개 항목을 데이터셋 하나로 합치는 중/);
     eventAllowed("pagehide");
     assert.equal(finishingCalls(view).length, 2);
+    const quotaRefreshes = () => view.context.calls.filter(([name]) => name === "invalidateStorageQuotaCache").length;
+    const beforeCommit = quotaRefreshes();
     finishMerge();
     await view.flush();
+    assert.equal(quotaRefreshes(), beforeCommit + 1);
     assert.deepEqual(view.context.navigated, ["/projects"]);
     assert.equal(eventAllowed("beforeunload"), true);
     eventAllowed("pagehide");
     assert.equal(finishingCalls(view).length, 2);
   });
 }
+
+test("unmount stops the upload poll and a late merge cannot navigate the next screen", async t => {
+  let finish;
+  const view = await finishedPage(t, { overrides: {
+    waitForUploadMerge: () => new Promise(resolve => { finish = resolve; }),
+  } });
+  view.button("업로드 완료").props.onClick();
+  await view.flush();
+  const signal = finishingCalls(view)[1][3];
+  assert.equal(view.context.calls.find(([name]) => name === "pollUploadJob")[4], signal);
+  view.unmount();
+  assert.equal(signal.aborted, true);
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(view.context.navigated, []);
+});
 
 test("one bundle is committed without a name and waits for no merge job", async t => {
   const view = await finishedPage(t, { names: ["a.zip"], overrides: {
@@ -326,4 +347,138 @@ test("클래스 설정 reports a project it could not load instead of opening th
   assert.equal(classDialog(view), undefined);
   assert.match(view.text(), /프로젝트를 찾을 수 없습니다\./);
   assert.equal(Boolean(view.button("클래스 설정").props.disabled), false);
+});
+
+const readyRow = id => ({
+  id, name: String(id), status: "ready", image_count: 1, annotation_count: 2, class_count: 1,
+});
+
+async function uploadingPage(t, overrides, names = ["one.zip"]) {
+  let nextId = 10;
+  const view = await harness(t, "UploadPage", "editor", {}, {
+    createDatasetForUpload: () => readyRow(++nextId),
+    rememberUploadDatasetTarget() {}, clearUploadDatasetTarget() {}, invalidateStorageQuotaCache() {},
+    beginUploadBatch: id => ({ knownJobId: id }),
+    withUploadBatchRestart: (_id, run) => run(),
+    pollUploadJob: id => ({ state: "done", datasets: [readyRow(id)] }),
+    getAllIssues: () => [],
+    ...overrides,
+  });
+  view.find(n => n.type === "input" && n.props.type === "file").props.onChange({
+    target: { files: names.map(name => new File([name], name)) },
+  });
+  await view.flush();
+  if (names.length > 1) {
+    view.find(n => n.props.id === "dataset-name").props.onChange({ target: { value: "합본" } });
+    const start = view.button("업로드 시작");
+    start.props.onClick();
+    start.props.onClick();
+    await view.flush();
+  }
+  return view;
+}
+
+test("only explicit retry replaces a failed draft, retaining the other completed unit and its issues", async t => {
+  let cleanups = 0;
+  const view = await uploadingPage(t, {
+    pollUploadJob: id => id === 12
+      ? { state: "failed", phase: "lock_retry_exhausted", datasets: [{ ...readyRow(id), status: "failed" }] }
+      : { state: "done", datasets: [readyRow(id)] },
+    discardUploadDatasets() { if (++cleanups === 1) throw new ApiError(409, "busy"); },
+    commitUploadDatasets: () => reserved, waitForUploadMerge() {},
+  }, ["one.zip", "two.zip"]);
+  const ids = name => view.context.calls.filter(([call]) => call === name).map(([, id]) => id);
+  assert.deepEqual(ids("beginUploadBatch"), [11, 12]);
+  assert.deepEqual(ids("discardUploadDatasets"), []);
+  assert.deepEqual(ids("clearUploadDatasetTarget"), []);
+  assert.match(view.text(), /1\/2개 완료/);
+  assert.equal(view.button("업로드 완료"), undefined);
+  view.button("실패 항목 다시 올리기").props.onClick();
+  await view.flush();
+  assert.deepEqual(ids("beginUploadBatch"), [11, 12], "failed discard must not trigger a new upload");
+  assert.deepEqual(ids("clearUploadDatasetTarget"), []);
+  view.button("실패 항목 다시 올리기").props.onClick();
+  await view.flush();
+  assert.deepEqual(ids("discardUploadDatasets"), [[12], [12]]);
+  const cleanup = view.context.calls.filter(([name]) =>
+    name === "discardUploadDatasets" || name === "clearUploadDatasetTarget");
+  assert.deepEqual(cleanup.map(([name]) => name), [
+    "discardUploadDatasets", "discardUploadDatasets", "clearUploadDatasetTarget",
+  ]);
+  const [, projectId, resumeName, failedId, files, workspaceId] = cleanup[2];
+  assert.deepEqual([projectId, resumeName, failedId, workspaceId], [project.id, null, 12, 71]);
+  assert.deepEqual(files.map(item => item.file.name), ["two.zip"]);
+  assert.deepEqual(ids("beginUploadBatch"), [11, 12, 13]);
+  assert.deepEqual(ids("getAllIssues"), [11, 13]);
+  view.button("업로드 완료").props.onClick();
+  await view.flush();
+  assert.deepEqual(ids("commitUploadDatasets"), [[11, 13]]);
+});
+
+test("a sealed manifest restores transfer progress while the job is still running", async t => {
+  let finish;
+  const view = await uploadingPage(t, {
+    pollUploadJob: () => new Promise(resolve => { finish = resolve; }),
+  });
+  assert.match(view.text(), /0\/1개 완료/);
+  assert.match(view.text(), /66\.6%/);
+  finish({ state: "done", datasets: [readyRow(11)] });
+  await view.flush();
+  assert.match(view.text(), /1\/1개 완료/);
+  assert.ok(view.button("업로드 완료"));
+});
+
+for (const stage of ["commit", "poll"]) {
+  test(`pagehide preserves merge sources after a lost ${stage} response`, async t => {
+    const view = await finishedPage(t, { overrides: {
+      commitUploadDatasets() {
+        if (stage === "commit") throw new TypeError("lost response");
+        return reserved;
+      },
+      waitForUploadMerge() { throw new TypeError("lost poll"); },
+    } });
+    view.button("업로드 완료").props.onClick();
+    await view.flush();
+    eventAllowed("pagehide");
+    assert.equal(finishingCalls(view).some(([name]) => name === "discardUploadDatasets"), false);
+  });
+}
+
+test("a lost class choice response rechecks the job before resuming and prevents duplicate submission", async t => {
+  let polls = 0;
+  const plan = { revision: "a", conflicts: [{ key: "class:1", class_id: 1,
+    source_path: "data.yaml", project_name: "cat", uploaded_name: "dog" }] };
+  const view = await uploadingPage(t, {
+    pollUploadJob: () => ++polls === 1
+      ? { state: "awaiting_class_resolution", class_resolution: plan }
+      : { state: "done", datasets: [readyRow(11)] },
+    resolveJobClassConflicts() { throw new TypeError("lost choice response"); },
+    getJob: () => ({ state: "queued" }),
+  });
+  const panel = view.find(n => n.type === "ClassConflictResolutionPanel");
+  const choices = [{ key: "class:1", action: "use_project" }];
+  panel.props.onSubmit(choices);
+  panel.props.onSubmit(choices);
+  await view.flush();
+  assert.equal(view.context.calls.filter(([name]) => name === "resolveJobClassConflicts").length, 1);
+  const signal = view.context.calls.find(([name]) => name === "pollUploadJob")[4];
+  assert.ok(signal instanceof AbortSignal && !signal.aborted);
+  const getJob = view.context.calls.find(([name]) => name === "getJob");
+  assert.deepEqual(getJob.slice(0, 3), ["getJob", 11, 71]);
+  assert.equal(getJob[3], signal);
+  assert.ok(view.button("업로드 완료"));
+});
+
+test("issue paths render only for the expanded category and in bounded groups", async t => {
+  const view = await uploadingPage(t, {
+    getAllIssues: () => Array.from({ length: 101 }, (_, i) => ({
+      path: `file-${i}.jpg`, kind: "broken_image", detail: "broken",
+    })),
+  });
+  assert.doesNotMatch(view.text(), /file-0.jpg/);
+  view.find(n => n.props.id === "upload-issue-trigger-broken_image").props.onClick();
+  assert.match(view.text(), /file-99.jpg/);
+  assert.doesNotMatch(view.text(), /file-100.jpg/);
+  view.button("더 보기 (100 / 101)").props.onClick();
+  assert.match(view.text(), /file-100.jpg/);
 });

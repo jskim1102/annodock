@@ -7,19 +7,20 @@ import logging
 import os
 import re
 import tempfile
+from contextlib import asynccontextmanager
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, text
+from sqlalchemy import select, text
 
 from app.models import (AdminUser, Dataset, DatasetClass, Image, LabelingImport, LabelingListing, MarketImportJob,
                         MarketListing, Project, UploadJob, Workspace)
 from app.services.adapter_coco import _normalized_box
 from app.services.adapter_labelme import adapt_labelme
 from app.services.adapter_voc import adapt_voc
-from app.services.annotations_ir import (IRBox, SourceClass, _decoded_dimensions, load_decoded_dimensions,
+from app.services.annotations_ir import (IRBox, ImageReferenceIndex, SourceClass, _decoded_dimensions, load_decoded_dimensions,
     normalize_pixel_points, normalize_source_classes, polygon_bounds, safe_image_reference)
 from app.services.collect import CollectedFile, collect_directory
 from app.services.format_detect import detect_formats, find_voc_annotation_documents, load_json_document, load_xml_document
@@ -27,7 +28,7 @@ from app.services.ingest import ingest_collected
 from app.services.jobs import fail_job
 from app.services.labels import load_classes_with_source, parse_yolo_label
 from app.services.quota import set_quota_limit
-from app.services.storage import create_dataset_storage, storage_relative_path
+from app.services.storage import create_dataset_storage, finish_file_write, storage_relative_path
 from app.services.workspaces import create_team_workspace
 
 logger = logging.getLogger(__name__)
@@ -158,38 +159,6 @@ def _shape(box, classes, source_id: int | None = None) -> NamedShape:
                       "polygon" if points is not None else "bbox", source_id)
 
 
-class _CocoImageIndex:
-    """Indexed equivalent of match_image_reference, including scoped ambiguity."""
-
-    def __init__(self, images: dict[str, CollectedFile]):
-        self.images = images
-        self.suffixes = {}
-        self.scoped = {}
-        for path, image in images.items():
-            parts = PurePosixPath(path).parts
-            for start in range(len(parts)):
-                suffix = "/".join(parts[start:])
-                self.suffixes[suffix] = None if suffix in self.suffixes else image
-                if start:
-                    for end in range(1, len(parts)):
-                        key = ("/".join(parts[:end]), suffix)
-                        self.scoped[key] = None if key in self.scoped else image
-
-    def match(self, reference: str, source: str) -> CollectedFile | None:
-        parent = PurePosixPath(source).parent
-        relative = self.images.get((parent / reference).as_posix())
-        if relative is not None:
-            return relative
-        rooted = self.images.get(reference)
-        if rooted is not None:
-            return rooted
-        for directory in (parent, *parent.parents):
-            key = (directory.as_posix(), reference)
-            if key in self.scoped:
-                return self.scoped[key]
-        return self.suffixes.get(reference) or self.suffixes.get(PurePosixPath(reference).name)
-
-
 async def _coco_candidates(item, index, result, decoded_images, invalid_images):
     """Resolve each reference once and select a single representation per object."""
     source = item.rel_path
@@ -209,7 +178,7 @@ async def _coco_candidates(item, index, result, decoded_images, invalid_images):
             continue
         reference = safe_image_reference(row.get("file_name"))
         if reference not in matches:
-            matches[reference] = index.match(reference, source) if reference is not None else None
+            matches[reference] = index.match(reference, source_path=source) if reference is not None else None
         image = matches[reference]
         if image is None:
             issue(f"COCO file_name did not match exactly one image: {row.get('file_name')!r}", "label_without_image")
@@ -240,10 +209,11 @@ async def _coco_candidates(item, index, result, decoded_images, invalid_images):
     # retain results so final mixed-format validation does not decode twice.
     for path, (image, _) in metadata.items():
         try:
-            dimensions[path] = _decoded_dimensions(image)
+            if path not in decoded_images:
+                decoded_images[path] = _decoded_dimensions(image)
+            dimensions[path] = decoded_images[path]
         except Exception as error:
             failures[path] = str(error)
-    decoded_images.update(dimensions)
     for path, detail in failures.items():
         issue(f"{path}: actual image dimensions unavailable: {detail}")
         result.excluded[path] = "broken_image"
@@ -305,12 +275,14 @@ async def _classify_market_source(folder: Path, settings) -> ClassifiedSource:
     return await classify_market_items(collect_directory(folder, settings.allowed_image_exts))
 
 
-async def classify_market_items(items: list[CollectedFile]) -> ClassifiedSource:
+async def classify_market_items(
+    items: list[CollectedFile], *, known_dimensions: dict[str, tuple[int, int]] | None = None,
+) -> ClassifiedSource:
     detection = await detect_formats(items)
     by_path = {item.rel_path: item for item in items}
     images = {item.rel_path: item for item in items if item.kind == "image"}
     result = ClassifiedSource()
-    decoded_images: set[str] = set()
+    decoded_images = dict(known_dimensions or {})
     invalid_images: set[str] = set()
     # One selected source per image, following the existing ingestion priority.
     candidates: dict[str, tuple[str, tuple[NamedShape, ...], bool]] = {}
@@ -363,7 +335,7 @@ async def classify_market_items(items: list[CollectedFile]) -> ClassifiedSource:
         if not paths:
             continue
         if annotation_format == "coco":
-            coco_index = _CocoImageIndex(images)
+            coco_index = ImageReferenceIndex(items)
             for path in sorted(paths):
                 coco = await _coco_candidates(by_path[path], coco_index, result, decoded_images, invalid_images)
                 for image, candidate in coco.items():
@@ -431,7 +403,7 @@ async def classify_market_items(items: list[CollectedFile]) -> ClassifiedSource:
         for kind in kinds:
             result.images[kind][path] = MarketImage(image, tuple(shape for shape in shapes if shape.label_type == kind))
     selected = set().union(*(rows.keys() for rows in result.images.values()))
-    _, failures = await load_decoded_dimensions([images[path] for path in sorted(selected - decoded_images)])
+    _, failures = await load_decoded_dimensions([images[path] for path in sorted(selected - decoded_images.keys())])
     for path in failures:
         result.excluded[path] = "broken_image"
         for rows in result.images.values():
@@ -533,6 +505,16 @@ def _normalized_items(rows, classes, temporary, *, with_labels=True):
     return items, origins
 
 
+@asynccontextmanager
+async def _label_directory():
+    directory = tempfile.TemporaryDirectory(prefix="annodock-market-")
+    try:
+        yield Path(directory.name)
+    finally:
+        # Removing one generated label per image can take seconds on large jobs.
+        await finish_file_write(asyncio.to_thread(directory.cleanup))
+
+
 async def _import_locked(application, job_id):
     factory = application.state.session_factory
     settings = application.state.settings
@@ -563,14 +545,18 @@ async def _import_locked(application, job_id):
             continue
         dataset_id = await _listing_dataset(factory, settings, job_id, kind, labeling=labeling is not None)
         async with factory() as session:
-            existing = set(await session.scalars(select(Image.rel_path).where(Image.dataset_id == dataset_id)))
+            stored_query = select(Image.rel_path, Image.box_count).where(Image.dataset_id == dataset_id)
+            stored = (await session.execute(stored_query)).all()
+            existing = {row.rel_path for row in stored}
             classes = dict((await session.execute(select(DatasetClass.class_id, DatasetClass.name).where(
                 DatasetClass.dataset_id == dataset_id))).all())
         pending = {path: entry for path, entry in rows.items() if path not in existing}
         if pending:
+            del stored
             known = set(classes.values())
-            for name in sorted({shape.name for entry in pending.values() for shape in entry.shapes} - known):
-                classes[max(classes, default=-1) + 1] = name
+            new_names = sorted({shape.name for entry in pending.values() for shape in entry.shapes} - known)
+            for class_id, name in enumerate(new_names, start=max(classes, default=-1) + 1):
+                classes[class_id] = name
             async with factory() as session:
                 upload = UploadJob(dataset_id=dataset_id, kind="market", state="queued", phase="queued")
                 session.add(upload)
@@ -579,17 +565,18 @@ async def _import_locked(application, job_id):
             await _update_job(factory, job_id, phase=f"importing_{kind}", upload_job_id=upload_id)
             # Only generated labels live here; original images are read directly
             # by ingest, which copies them into managed storage.
-            with tempfile.TemporaryDirectory(prefix="annodock-market-") as temp:
-                items, origins = await asyncio.to_thread(_normalized_items, pending, classes, Path(temp),
-                                                        with_labels=labeling is None)
+            async with _label_directory() as temp:
+                items, origins = await finish_file_write(asyncio.to_thread(
+                    _normalized_items, pending, classes, temp, with_labels=labeling is None,
+                ))
                 # Bound synchronous ORM/path preparation between checkpoints so
                 # a large market import also yields during the storage phase.
                 await ingest_collected(settings.model_copy(update={"dataset_max_images": 2**31 - 1,
                                        "ingest_batch_size": min(settings.ingest_batch_size, 256)}),
                                        factory, upload_id, items, source_rel_paths=origins)
-        async with factory() as session:
-            stored = (await session.execute(select(Image.rel_path, Image.box_count).where(Image.dataset_id == dataset_id))).all()
-        paths = {row.rel_path for row in stored}
+            async with factory() as session:
+                stored = (await session.execute(stored_query)).all()
+        paths = {row.rel_path for row in stored} if pending else existing
         for path in pending.keys() - paths:
             classified.excluded[path] = "broken_image"
         if labeling is not None:
@@ -605,7 +592,7 @@ async def _import_locked(application, job_id):
 async def run_market_import(application, job_id):
     # A transaction-scoped advisory lock is released by PostgreSQL even on a
     # process crash. Recovery may safely retry, using committed Image.rel_path.
-    async with application.state.engine.connect() as connection:
+    async with application.state.market_import_slots, application.state.engine.connect() as connection:
         async with connection.begin():
             acquired = await connection.scalar(text("SELECT pg_try_advisory_xact_lock(194282, :id)"), {"id": job_id})
             if not acquired:

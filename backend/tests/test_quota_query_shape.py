@@ -100,7 +100,7 @@ class StorageReleaseQueryShapeTests(unittest.IsolatedAsyncioTestCase):
             (upload_root / "unrelated").mkdir()
 
             paths = existing_upload_directories(
-                SimpleNamespace(storage_dir=storage_dir),  # type: ignore[arg-type]
+                storage_dir,
                 range(1, 40_001),
             )
 

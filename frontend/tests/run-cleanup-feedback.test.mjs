@@ -33,11 +33,11 @@ test("bulk cleanup refreshes canonical run state even after a partial failure", 
   )?.groups?.body ?? "";
 
   assert.match(cleanupHandler, /let cleanedCount = 0/);
-  assert.match(cleanupHandler, /finally \{[\s\S]*?await getRuns\(\)/);
+  assert.match(cleanupHandler, /finally \{\s*finishMutation\(completedIds, false\)/);
   assert.match(cleanupHandler, /completedIds\.add\(run\.id\)/);
   assert.match(
-    cleanupHandler,
-    /finally \{[\s\S]*?if \(completedIds\.size > 0\) invalidateStorageQuotaCache\(\)/,
+    runsPage,
+    /const finishMutation =[\s\S]*?if \(completedIds\.size > 0\) invalidateStorageQuotaCache\(\)/,
   );
   assert.match(runsPage, /cleaning \? "정리 중…" : "선택한 산출물 정리"/);
 });
@@ -50,6 +50,6 @@ test("single run artifact cleanup invalidates quota only after success", () => {
   assert.match(runDetailPage, /invalidateStorageQuotaCache/);
   assert.match(
     cleanupHandler,
-    /await deleteRunArtifacts\(runId\);\s*invalidateStorageQuotaCache\(\);/,
+    /await deleteRunArtifacts\(runId\);\s*statusRequest\.current\?\.abort\(\);\s*invalidateStorageQuotaCache\(\);/,
   );
 });

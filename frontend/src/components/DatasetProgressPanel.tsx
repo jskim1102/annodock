@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 
-import { getDatasetProgress, distributeDatasetAssignments, reclaimDatasetAssignments, type DatasetProgress } from "../api/client";
+import { getDatasetProgress, distributeDatasetAssignments, reclaimDatasetAssignments, type DatasetProgress, type DatasetProgressSummary } from "../api/client";
 import { getWorkspaceMembers, type WorkspaceMemberRow } from "../api/workspaces";
 import { WorkspaceDialog } from "./InviteLinkDialog";
 
-export function DatasetProgressBar({ progress }: { progress: DatasetProgress }) {
+export function DatasetProgressBar({ progress }: { progress: DatasetProgressSummary }) {
   const percent = (value: number) => progress.total ? Math.round(value / progress.total * 100) : 0;
   return <div className="bar-stack" role="img" aria-label={`완료 ${percent(progress.labeled)}%, 작업 중 ${percent(progress.in_progress)}%, 남음 ${percent(progress.unlabeled)}%`}>
     <span className="is-done" style={{ width: `${progress.total ? progress.labeled / progress.total * 100 : 0}%` }} />
@@ -12,16 +12,10 @@ export function DatasetProgressBar({ progress }: { progress: DatasetProgress }) 
   </div>;
 }
 
-export function DatasetProgressCell({ dataset, workspaceId, revision, onOpen }: {
-  dataset: {id: number; name: string}; workspaceId: number; revision: number; onOpen: () => void;
+export function DatasetProgressCell({ dataset, onOpen }: {
+  dataset: { name: string; progress: DatasetProgressSummary }; onOpen: () => void;
 }) {
-  const [progress, setProgress] = useState<DatasetProgress | null>(null);
-  useEffect(() => {
-    let active = true;
-    setProgress(null);
-    void getDatasetProgress(dataset.id, workspaceId).then((value) => { if (active) setProgress(value); }).catch(() => {});
-    return () => { active = false; };
-  }, [dataset.id, workspaceId, revision]);
+  const { progress } = dataset;
   const summary = progress ? `${progress.labeled}/${progress.total} · ${progress.total ? Math.round(progress.labeled / progress.total * 100) : 0}%` : "—";
   return <div className="dataset-progress-cell">
     <div className="dataset-progress-summary">
@@ -34,7 +28,8 @@ export function DatasetProgressCell({ dataset, workspaceId, revision, onOpen }: 
 
 export function DatasetProgressPanel({ dataset, workspaceId, canManage, onClose, onChanged }: {
   dataset: {id: number; name: string}; workspaceId: number; canManage: boolean;
-  onClose: () => void; onChanged?: () => void;
+  onClose: () => void;
+  onChanged?: (datasetId: number, fields: { progress: DatasetProgressSummary }) => void;
 }) {
   const [progress, setProgress] = useState<DatasetProgress | null>(null);
   const [members, setMembers] = useState<WorkspaceMemberRow[]>([]);
@@ -67,15 +62,19 @@ export function DatasetProgressPanel({ dataset, workspaceId, canManage, onClose,
       .then(([value, response]) => {
         if (!active) return;
         setProgress(value); setMembers(response.items);
+        if (revision > 0) {
+          const { total, unlabeled, in_progress, labeled } = value;
+          onChanged?.(dataset.id, { progress: { total, unlabeled, in_progress, labeled } });
+        }
         setSelected((ids) => ids.filter((id) => response.items.some((member) => member.user_id === id && ["owner", "admin", "editor"].includes(member.role))));
       }).catch((reason: unknown) => { if (active) setError(reason instanceof Error ? reason.message : "진행률을 불러오지 못했어요"); });
     return () => { active = false; };
-  }, [dataset.id, workspaceId, revision]);
+  }, [dataset.id, workspaceId, revision, onChanged]);
   useEffect(() => { setSelected([]); setReclaimUser(null); setToast(null); }, [dataset.id, workspaceId, canManage]);
   const mutate = async (operation: () => Promise<void>) => {
     if (!canManage || busyRef.current) return;
     busyRef.current = true; setBusy(true); setError(null); setToast(null);
-    try { await operation(); setRevision((value) => value + 1); onChanged?.(); }
+    try { await operation(); setRevision((value) => value + 1); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "요청하지 못했어요"); }
     finally { busyRef.current = false; setBusy(false); }
   };

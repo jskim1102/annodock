@@ -35,7 +35,7 @@ test("dataset rows expose a confirmed delete flow backed by the dataset DELETE A
   assert.match(projectsPage, /function DeleteDatasetDialog/);
   assert.match(
     projectsPage,
-    /await deleteDataset\(dataset\.id\)[\s\S]*?const response = await getProjects\(\)/,
+    /await deleteDataset\(dataset\.id\)[\s\S]*?reloadProjects\(\)/,
   );
   assert.match(projectsPage, /next\.delete\(dataset\.id\)/);
   assert.match(projectsPage, /const liveDatasetIds = new Set/);

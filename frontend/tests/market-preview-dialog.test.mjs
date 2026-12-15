@@ -121,3 +121,14 @@ test("Escape, the close button and the backdrop close the dialog; a failed load 
   backdrop.props.onMouseDown({ target: "backdrop", currentTarget: "backdrop" });
   assert.equal(h.context.closed, 3);
 });
+
+test("the selected folder is a no-op and changing folders clears the previous frame immediately", async t => {
+  const h = await harness(t, { id: 7, title: "볼트 부품", meta: "", published: true });
+  h.button("정상").props.onClick();
+  await h.settle();
+  assert.equal(h.context.calls.filter(([name]) => name === "getMarketBrowse").length, 1);
+  h.button("밀림").props.onClick();
+  assert.equal(h.find(node => node.props?.className === "preview-labeled").length, 0);
+  await h.settle();
+  assert.equal(h.find(node => node.props?.className === "preview-labeled").length, 3);
+});

@@ -62,6 +62,7 @@ interface UploadTargetResumeRecord {
 }
 
 export interface PreparedUploadOperation {
+  signal?: AbortSignal;
   workspaceId: number | null;
   datasetId: number;
   batchId: string;
@@ -186,12 +187,36 @@ function selectionFingerprint(files: readonly CollectedFile[]): string {
   return `${(first >>> 0).toString(16).padStart(8, "0")}${(second >>> 0).toString(16).padStart(8, "0")}`;
 }
 
+// The page freezes each selection once. Reuse the sorted-path fingerprint
+// when looking up its draft, recording a target and opening the manifest.
+const selections = new WeakMap<readonly CollectedFile[], Omit<UploadManifestResumeRecord, "batchId">>();
+
+function manifestSelection(collected: readonly CollectedFile[]) {
+  const cached = selections.get(collected);
+  if (cached) return cached;
+  const files = uniqueManifestFiles(collected);
+  const selection = {
+    fingerprint: selectionFingerprint(files),
+    fileCount: files.length,
+    totalSize: 0,
+    expectedExtractedSize: 0,
+    largestFileSize: 0,
+  };
+  for (const item of files) {
+    selection.totalSize += item.file.size;
+    selection.expectedExtractedSize += expectedExtractedSize(item);
+    selection.largestFileSize = Math.max(selection.largestFileSize, item.file.size);
+  }
+  if (Object.isFrozen(collected)) selections.set(collected, selection);
+  return selection;
+}
+
 function uploadTargetResumeKey(
   projectId: number,
   collected: readonly CollectedFile[],
   workspaceId: number | null,
 ) {
-  const fingerprint = selectionFingerprint(uniqueManifestFiles(collected));
+  const { fingerprint } = manifestSelection(collected);
   return {
     fingerprint,
     storageKey: `upload-target:${workspaceId ?? "personal"}:${projectId}:${fingerprint}`,
@@ -380,8 +405,8 @@ async function runConcurrent<T>(
       try {
         await callback(values[index], index);
       } catch (error) {
+        if (!failed || isExpiredUploadError(error)) failure = error;
         failed = true;
-        failure = error;
       }
     }
   };
@@ -412,8 +437,8 @@ async function runConcurrentIterable<T>(
       try {
         await callback(next.value, index);
       } catch (error) {
+        if (!failed || isExpiredUploadError(error)) failure = error;
         failed = true;
-        failure = error;
       }
     }
   };
@@ -474,25 +499,12 @@ export async function beginUploadBatch(
   datasetId: number,
   collected: readonly CollectedFile[],
   workspaceId: number | null = captureWorkspaceId(),
+  signal?: AbortSignal,
 ): Promise<PreparedUploadOperation> {
-  const accepted = uniqueManifestFiles(collected);
-  if (accepted.length === 0) {
-    throw new UploadError(422, "업로드할 파일이 없습니다.");
-  }
+  signal?.throwIfAborted();
+  const selection = manifestSelection(collected);
+  if (!selection.fileCount) throw new UploadError(422, "업로드할 파일이 없습니다.");
   const resumeKey = datasetResumeKey(datasetId);
-  const selection = {
-    fingerprint: selectionFingerprint(accepted),
-    fileCount: accepted.length,
-    totalSize: accepted.reduce((sum, item) => sum + item.file.size, 0),
-    expectedExtractedSize: accepted.reduce(
-      (sum, item) => sum + expectedExtractedSize(item),
-      0,
-    ),
-    largestFileSize: accepted.reduce(
-      (largest, item) => Math.max(largest, item.file.size),
-      0,
-    ),
-  };
   const inMemory = manifestMemory.get(datasetId);
   const stored = inMemory ?? parseManifestResume(readStoredJson(resumeKey));
   const resume = stored && sameManifestSelection(stored, selection)
@@ -509,7 +521,7 @@ export async function beginUploadBatch(
   const response = await requestJson<UploadBatchResponse>(
     `/api/datasets/${datasetId}/upload-batches/${resume.batchId}`,
     {
-      workspaceId,
+      workspaceId, signal,
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -524,7 +536,7 @@ export async function beginUploadBatch(
     throw new UploadError(502, "업로드 배치 식별자가 서버 응답과 다릅니다.");
   }
   const operation = {
-    workspaceId,
+    workspaceId, signal,
     datasetId,
     batchId: response.batch_id,
     knownJobId: response.job_id,
@@ -572,11 +584,12 @@ async function createUploadBatch(
   items: readonly CollectedFile[],
   batchId?: string,
   workspaceId: number | null = captureWorkspaceId(),
+  signal?: AbortSignal,
 ) {
   return requestJson<{ uploads: UploadCreated[] }>(
     `/api/datasets/${datasetId}/uploads/batch`,
     {
-      workspaceId,
+      workspaceId, signal,
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -594,27 +607,24 @@ async function createUploadBatch(
   );
 }
 
-async function putChunk(uploadId: number, index: number, chunk: Blob, workspaceId: number | null) {
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= MAX_CHUNK_ATTEMPTS; attempt += 1) {
+async function sendChunks(send: () => Promise<Response>): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
     try {
-      await responseOrThrow(await apiFetch(
-        `/api/uploads/${uploadId}/chunks/${index}`,
-        { method: "PUT", body: chunk, workspaceId },
-      ));
+      await responseOrThrow(await send());
       return;
     } catch (error) {
-      lastError = error;
-      const status = error && typeof error === "object" && "status" in error
-        ? Number(error.status)
-        : 0;
-      if (attempt === MAX_CHUNK_ATTEMPTS || (status > 0 && status < 500)) {
-        throw error;
-      }
-      await delay(250 * 2 ** (attempt - 1));
+      if (attempt >= MAX_CHUNK_ATTEMPTS || !isResumableUploadError(error)) throw error;
+      const limited = error && typeof error === "object" && "status" in error && error.status === 429;
+      await delay((limited ? 1000 : 250) * 2 ** (attempt - 1));
     }
   }
-  throw lastError;
+}
+
+function putChunk(uploadId: number, index: number, chunk: Blob, workspaceId: number | null, signal?: AbortSignal) {
+  return sendChunks(() => apiFetch(
+    `/api/uploads/${uploadId}/chunks/${index}`,
+    { method: "PUT", body: chunk, workspaceId, signal },
+  ));
 }
 
 interface PendingChunk {
@@ -673,6 +683,7 @@ async function putChunkBatch(
   datasetId: number,
   chunks: readonly PendingChunk[],
   workspaceId: number | null,
+  signal?: AbortSignal,
 ) {
   // Older resumable sessions can have a chunk size above the new envelope.
   // Keep their established single-chunk transport instead of invalidating the
@@ -683,46 +694,30 @@ async function putChunkBatch(
       chunk.upload.session.upload_id,
       chunk.chunkNumber,
       chunk.upload.item.file.slice(chunk.start, chunk.end),
-      workspaceId,
+      workspaceId, signal,
     );
     return;
   }
 
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= MAX_CHUNK_ATTEMPTS; attempt += 1) {
-    const body = new FormData();
-    body.append("metadata", JSON.stringify({
-      chunks: chunks.map((chunk) => ({
-        upload_id: chunk.upload.session.upload_id,
-        chunk_number: chunk.chunkNumber,
-        size: chunk.size,
-      })),
-    }));
-    chunks.forEach((chunk) => {
-      body.append(
-        "chunks",
-        chunk.upload.item.file.slice(chunk.start, chunk.end),
-        `${chunk.upload.session.upload_id}-${chunk.chunkNumber}.part`,
-      );
-    });
-    try {
-      await responseOrThrow(await apiFetch(
-        `/api/datasets/${datasetId}/uploads/chunks/batch`,
-        { method: "POST", body, workspaceId },
-      ));
-      return;
-    } catch (error) {
-      lastError = error;
-      const status = error && typeof error === "object" && "status" in error
-        ? Number(error.status)
-        : 0;
-      if (attempt === MAX_CHUNK_ATTEMPTS || (status > 0 && status < 500)) {
-        throw error;
-      }
-      await delay(250 * 2 ** (attempt - 1));
-    }
-  }
-  throw lastError;
+  const body = new FormData();
+  body.append("metadata", JSON.stringify({
+    chunks: chunks.map((chunk) => ({
+      upload_id: chunk.upload.session.upload_id,
+      chunk_number: chunk.chunkNumber,
+      size: chunk.size,
+    })),
+  }));
+  chunks.forEach((chunk) => {
+    body.append(
+      "chunks",
+      chunk.upload.item.file.slice(chunk.start, chunk.end),
+      `${chunk.upload.session.upload_id}-${chunk.chunkNumber}.part`,
+    );
+  });
+  await sendChunks(() => apiFetch(
+    `/api/datasets/${datasetId}/uploads/chunks/batch`,
+    { method: "POST", body, workspaceId, signal },
+  ));
 }
 
 export function createDatasetForUpload(
@@ -753,7 +748,7 @@ async function prepareManifestUploadBatch(
   const uploads: PreparedUpload[] = [];
   for (let offset = 0; offset < accepted.length; offset += MAX_SESSION_BATCH_SIZE) {
     const items = accepted.slice(offset, offset + MAX_SESSION_BATCH_SIZE);
-    const created = await createUploadBatch(datasetId, items, operation.batchId, operation.workspaceId);
+    const created = await createUploadBatch(datasetId, items, operation.batchId, operation.workspaceId, operation.signal);
     if (created.uploads.length !== items.length) {
       throw new UploadError(502, "업로드 준비 응답의 파일 수가 올바르지 않습니다.");
     }
@@ -1047,15 +1042,11 @@ export async function transferUploadBatch(
     pendingChunkBatches(openUploads),
     MAX_CONCURRENT_TRANSFERS,
     async (chunks) => {
-      await putChunkBatch(batch.datasetId, chunks, batch.workspaceId);
+      await putChunkBatch(batch.datasetId, chunks, batch.workspaceId, batch.operation?.signal);
       chunks.forEach((chunk) => {
-        const received = chunk.upload.session.received;
-        if (!received.includes(chunk.chunkNumber)) {
-          // Keep the live prepared batch as the retry checkpoint. A later
-          // failure must not make the next click resend chunks that this tab
-          // already received a success response for.
-          received.push(chunk.chunkNumber);
-        }
+        // pendingChunkBatches emits each missing index exactly once.
+        // Keep acknowledgements in the live batch for an in-tab retry.
+        chunk.upload.session.received.push(chunk.chunkNumber);
         uploadedBytes += chunk.size;
         const uploadId = chunk.upload.session.upload_id;
         const remaining = Math.max(
@@ -1108,7 +1099,7 @@ export async function completeUploadBatch(
 ): Promise<number> {
   const created = await requestJson<{ job_id: number }>(
     `/api/datasets/${operation.datasetId}/upload-batches/${operation.batchId}/complete`,
-    { method: "POST", workspaceId: operation.workspaceId },
+    { method: "POST", workspaceId: operation.workspaceId, signal: operation.signal },
   );
   operation.knownJobId = created.job_id;
   return created.job_id;
@@ -1133,9 +1124,11 @@ export async function pollUploadJob(
   jobId: number,
   onJob: (job: Job) => void,
   workspaceId: number | null = captureWorkspaceId(),
+  signal?: AbortSignal,
 ): Promise<Job> {
   while (true) {
-    const job = await requestJson<Job>(`/api/jobs/${jobId}`, { workspaceId });
+    const job = await requestJson<Job>(`/api/jobs/${jobId}`, { workspaceId, signal });
+    signal?.throwIfAborted();
     onJob(job);
     if (
       job.state === "awaiting_class_resolution"

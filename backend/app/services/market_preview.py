@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import threading
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
@@ -18,7 +19,7 @@ from app.services.annotations_ir import _decoded_dimensions, polygon_bounds
 from app.services.classify import is_class_file_candidate
 from app.services.collect import CollectedFile
 from app.services.derive import WEB_SAFE_EXTENSIONS, ImageDecodeError, _decoded_rgb
-from app.services.format_detect import load_json_document, load_xml_document
+from app.services.format_detect import _parse_json_document, _parse_xml_document
 from app.services.market_import import _directory, _source_roots, _visible_folder, classify_market_items
 
 
@@ -27,7 +28,7 @@ class PreviewIndex:
     images: list[str]
     related_images: dict[str, list[str]]
     documents: dict[str, list[str]]
-    classfiles: list[str]
+    classfiles: dict[PurePosixPath, list[str]]
     signature: str
 
 
@@ -41,13 +42,13 @@ def _file(folder: Path, relative: str) -> Path:
     raise HTTPException(404, "원본 파일이 이동했거나 삭제되었습니다. 폴더를 다시 열어 주세요.")
 
 
-async def _references(folder: Path, relative: str) -> set[str]:
+def _references(folder: Path, relative: str) -> set[str]:
     file = _file(folder, relative)
     if file.suffix.lower() == ".xml":
-        root = await load_xml_document(file)
+        root = _parse_xml_document(file)
         names = [root.findtext("filename")] if root is not None else []
     else:
-        doc = await load_json_document(file)
+        doc = _parse_json_document(file)
         if not isinstance(doc, dict):
             return set()
         rows = doc.get("images")
@@ -58,7 +59,7 @@ async def _references(folder: Path, relative: str) -> set[str]:
 @lru_cache(maxsize=4)
 def _scan(folder: Path, extensions: tuple[str, ...], view: str) -> PreviewIndex:
     # Each visit gets a fresh directory snapshot. Only names are needed to page through an unlabeled folder.
-    images, documents, classes = [], [], []
+    images, documents, classes = [], [], defaultdict(list)
     pending = [""]
     while pending:
         parent = pending.pop()
@@ -74,31 +75,47 @@ def _scan(folder: Path, extensions: tuple[str, ...], view: str) -> PreviewIndex:
                     if suffix[1:] in extensions:
                         images.append(relative)
                     elif is_class_file_candidate(entry.name):
-                        classes.append(relative)
+                        classes[PurePosixPath(parent)].append(relative)
                     elif suffix in {".txt", ".json", ".xml"}:
                         documents.append(relative)
     images.sort()
     by_stem, labels = defaultdict(list), defaultdict(list)
     if documents:
+        needs_bases = any(not name.lower().endswith(".txt") for name in documents)
+        image_bases = set()
         for name in images:
-            by_stem[PurePosixPath(name).stem].append(name)
+            base = os.path.splitext(name)[0]
+            if needs_bases:
+                image_bases.add(base)
+            by_stem[os.path.basename(base)].append(name)
         for name in sorted(documents):
             path = PurePosixPath(name)
-            if path.suffix.lower() == ".txt" or any(PurePosixPath(image).parent == path.parent for image in by_stem.get(path.stem, ())):
+            if path.suffix.lower() == ".txt" or os.path.splitext(name)[0] in image_bases:
                 labels[path.stem].append(name)
             else:
                 # A shared COCO file or separately named VOC/LabelMe file identifies images by reference.
-                for stem in asyncio.run(_references(folder, name)):
+                for stem in _references(folder, name):
                     labels[stem].append(name)
-    signature = hashlib.sha256(b"\0".join(map(os.fsencode, images))).hexdigest()[:24]
+    digest = hashlib.sha256()
+    for i, name in enumerate(images):
+        if i:
+            digest.update(b"\0")
+        digest.update(os.fsencode(name))
+    signature = digest.hexdigest()[:24]
     return PreviewIndex(images, by_stem, labels, classes, signature)
+
+
+# A page of simultaneous thumbnail requests can miss the same evicted
+# snapshot. Serialize identical scans without keeping one lock per visit.
+_SCAN_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 
 def _index(settings, path: str, visit: str) -> tuple[Path, PreviewIndex]:
     root, _ = _source_roots(settings)
     folder = _directory(root, path)
     try:
-        return folder, _scan(folder, settings.allowed_image_exts, visit)
+        with _SCAN_LOCKS[hash((folder, visit)) % len(_SCAN_LOCKS)]:
+            return folder, _scan(folder, settings.allowed_image_exts, visit)
     except OSError as error:
         raise HTTPException(503, "NAS 원본을 읽을 수 없습니다.") from error
 
@@ -120,10 +137,10 @@ def _annotations(folder: Path, index: PreviewIndex, relative: str, file: Path):
         items = [CollectedFile(p, _file(folder, p), "image", None) for p in index.related_images[stem]]
         parents = {parent for p in docs for parent in PurePosixPath(p).parents}
         items.extend(CollectedFile(p, _file(folder, p), "classfile", None)
-                     for p in index.classfiles if PurePosixPath(p).parent in parents)
+                     for parent in sorted(parents) for p in index.classfiles.get(parent, ()))
         items.extend(CollectedFile(p, _file(folder, p), "label" if p.lower().endswith(".txt") else "other", None) for p in docs)
         try:
-            result = asyncio.run(classify_market_items(items))
+            result = asyncio.run(classify_market_items(items, known_dimensions={relative: (width, height)}))
         except (KeyError, TypeError, ValueError, OverflowError):
             return {"path": relative, "width": width, "height": height, "state": "invalid", "shapes": []}
         for grouped in result.images.values():

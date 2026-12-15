@@ -29,8 +29,8 @@ const appStyles = await readFile(
 );
 
 test("admin API client exposes overview and users", () => {
-  assert.match(client, /export function getAdminOverview\(\)/);
-  assert.match(client, /export function getAdminUsers\(\)/);
+  assert.match(client, /export function getAdminOverview\(signal\?: AbortSignal\)/);
+  assert.match(client, /export function getAdminUsers\(signal\?: AbortSignal\)/);
   assert.match(client, /\/api\/admin\/overview/);
   assert.match(client, /\/api\/admin\/users/);
 });
@@ -181,7 +181,7 @@ test("bulk deletion refreshes canonical data and preserves failed selections", (
   assert.match(adminPage, /for \(const target of targets\)/);
   assert.match(adminPage, /await deleteAdminUser\(target\.user\.id, true\)/);
   assert.match(adminPage, /completedIds\.add\(target\.user\.id\)/);
-  assert.match(adminPage, /await refresh\(\)/);
+  assert.match(adminPage, /completedIds\.size[\s\S]*?refresh\(\)/);
   assert.match(adminPage, /for \(const id of completedIds\) next\.delete\(id\)/);
 });
 

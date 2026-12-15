@@ -4,6 +4,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -250,6 +251,19 @@ async def test_training_recommendation_can_use_only_labeled_images(
     assert body["labeled_images"] == 6
     assert body["unlabeled_images"] == 4
     assert body["train_images"] == 4
+
+
+@pytest.mark.parametrize("annotated,sources", [(0, 6), (6, 0), (6, 3)])
+async def test_recommendation_counts_empty_sources_and_manual_boxes_once(
+    client, app, annotated, sources,
+):
+    dataset_id = await _dataset(client, app, annotated_count=annotated, label_source_count=sources)
+    response = await client.get(
+        f"/api/datasets/{dataset_id}/training-recommendation", params={"weights": "yolo26s.pt"},
+    )
+    assert response.status_code == 200
+    assert response.json()["labeled_images"] == 6
+    assert response.json()["total_instances"] == 2 * annotated
 
 
 async def test_train_validation_rejects_invalid_payloads(
@@ -1355,6 +1369,21 @@ async def _same_project_datasets(client, app, **second) -> tuple[int, int]:
     return first, other
 
 
+async def test_training_inputs_preserve_selection_order_and_project_scope(client, app) -> None:
+    first, other = await _same_project_datasets(client, app)
+    foreign = await _dataset(client, app, count=10)
+    path = f"/api/datasets/{other}/training-inputs"
+    response = await client.get(path, params={"extra_dataset_ids": [first]})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["label_type"] == "bbox"
+    assert [row["id"] for row in body["datasets"]] == [other, first]
+    assert all(set(row) == {"id", "name", "image_count"} for row in body["datasets"])
+    assert (await client.get(path, params={"extra_dataset_ids": [foreign]})).status_code == 400
+    assert (await client.get(path, params={"extra_dataset_ids": [2**31 - 1]})).status_code == 404
+    assert (await client.get(path, params={"extra_dataset_ids": list(range(1, 201))})).status_code == 422
+
+
 async def test_training_several_datasets_rejects_bad_combinations(
     client: httpx.AsyncClient,
     app,
@@ -1377,6 +1406,8 @@ async def test_training_several_datasets_rejects_bad_combinations(
     assert mixed.json()["detail"] == "같은 프로젝트의 데이터셋만 함께 학습할 수 있습니다."
     recommendation = f"/api/datasets/{first}/training-recommendation"
     params = {"weights": "yolo26s.pt"}
+    overflow = {**params, "extra_dataset_ids": list(range(1000, 1200))}
+    assert (await client.get(recommendation, params=overflow)).status_code == 422
     assert (await client.get(recommendation, params={**params, "extra_dataset_ids": [foreign_project]})).status_code == 400
     assert (await client.get(recommendation, params={**params, "extra_dataset_ids": [2**31 - 1]})).status_code == 404
 
@@ -1521,3 +1552,56 @@ async def test_training_several_datasets_stays_behind_the_scenes(
     assert not out_dir.exists()
     async with app.state.session_factory() as session:
         assert await get_bytes_used(session, 1) == 0
+
+
+@pytest.mark.parametrize("change_catalog", [False, True])
+async def test_run_materialization_releases_dataset_and_publishes_only_a_valid_snapshot(
+    client, app, monkeypatch, change_catalog,
+):
+    _host_ready(monkeypatch)
+    monkeypatch.setattr(training, "_weight_is_available", lambda _: True)
+    dataset_id = await _dataset(client, app)
+    loop = asyncio.get_running_loop()
+    building = asyncio.Event()
+    resume = threading.Event()
+    build = training.build_run_directory
+
+    def paused_build(*args, **kwargs):
+        loop.call_soon_threadsafe(building.set)
+        assert resume.wait(10)
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(training, "build_run_directory", paused_build)
+    pending = asyncio.create_task(client.post(f"/api/datasets/{dataset_id}/train", json=_body()))
+    try:
+        await asyncio.wait_for(building.wait(), timeout=10)
+        async with app.state.session_factory() as other:
+            await other.execute(select(Dataset.id).where(
+                Dataset.id == dataset_id,
+            ).with_for_update(nowait=True))
+            if change_catalog:
+                await other.execute(update(DatasetClass).where(
+                    DatasetClass.dataset_id == dataset_id, DatasetClass.class_id == 0,
+                ).values(name="renamed"))
+            else:
+                await other.execute(update(Annotation).where(
+                    Annotation.image_id.in_(select(Image.id).where(Image.dataset_id == dataset_id)),
+                ).values(cx=0.25))
+            await other.commit()
+    finally:
+        resume.set()
+        response = await pending
+
+    root = app.state.settings.storage_dir / "training-runs"
+    if change_catalog:
+        assert response.status_code == 409
+        assert response.json()["detail"] == training.SNAPSHOT_CHANGED_DETAIL
+        assert not any(root.iterdir())
+        async with app.state.session_factory() as other:
+            assert await other.scalar(select(TrainingRun.id).where(TrainingRun.dataset_id == dataset_id)) is None
+    else:
+        assert response.status_code == 201
+        workdir = root / str(response.json()["run_id"]) / "workdir"
+        labels = list((workdir / "labels").rglob("*.txt"))
+        assert len(labels) == 10
+        assert all(float(label.read_text().split()[1]) == 0.5 for label in labels)

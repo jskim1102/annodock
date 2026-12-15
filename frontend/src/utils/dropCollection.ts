@@ -224,14 +224,16 @@ async function listLegacyFiles(
   entry: LegacyEntry,
   treeWeight: number,
   progress: CollectionProgressController,
+  files: LegacyEntry[] = [],
 ): Promise<LegacyEntry[]> {
   if (entry.isFile) {
     await progress.completeTreeWeight(treeWeight, entry.fullPath);
-    return [entry];
+    files.push(entry);
+    return files;
   }
   if (!entry.isDirectory || !entry.createReader) {
     await progress.completeTreeWeight(treeWeight, entry.fullPath);
-    return [];
+    return files;
   }
 
   progress.describeTree(`${entry.fullPath} 트리 검색 중`);
@@ -245,7 +247,7 @@ async function listLegacyFiles(
       );
     });
     if (batch.length === 0) break;
-    entries.push(...batch);
+    for (const child of batch) entries.push(child);
     await progress.discoverTreeEntries(
       batch.length,
       `${entry.fullPath} · ${entries.length.toLocaleString()}개 항목 발견`,
@@ -253,13 +255,12 @@ async function listLegacyFiles(
   }
   if (entries.length === 0) {
     await progress.completeTreeWeight(treeWeight, entry.fullPath);
-    return [];
+    return files;
   }
 
-  const files: LegacyEntry[] = [];
   const childWeight = treeWeight / entries.length;
   for (const child of entries) {
-    files.push(...await listLegacyFiles(child, childWeight, progress));
+    await listLegacyFiles(child, childWeight, progress, files);
   }
   return files;
 }
@@ -324,27 +325,29 @@ async function listHandleFiles(
   treeWeight: number,
   progress: CollectionProgressController,
   relPath = handle.name,
+  files: PendingHandleFile[] = [],
 ): Promise<PendingHandleFile[]> {
   if (handle.kind === "file") {
     await progress.completeTreeWeight(treeWeight, relPath);
-    return [{ handle, relPath }];
+    files.push({ handle, relPath });
+    return files;
   }
   progress.describeTree(`${relPath} 트리 검색 중`);
   const children = await directoryHandleChildren(handle, progress, relPath);
   if (children.length === 0) {
     await progress.completeTreeWeight(treeWeight, relPath);
-    return [];
+    return files;
   }
 
-  const files: PendingHandleFile[] = [];
   const childWeight = treeWeight / children.length;
   for (const child of children) {
-    files.push(...await listHandleFiles(
+    await listHandleFiles(
       child,
       childWeight,
       progress,
       `${relPath}/${child.name}`,
-    ));
+      files,
+    );
   }
   return files;
 }
@@ -445,11 +448,17 @@ export async function collectDroppedSources(
   // again once the drop callback returns.
   const items = Array.from(dataTransfer.items);
   const fallbackFiles = Array.from(dataTransfer.files);
-  const progress = createProgressController(onProgress);
+  let stopped = false;
+  const progress = createProgressController((value) => {
+    if (!stopped) onProgress?.(value);
+  });
   const rootWeight = items.length > 0 ? 100 / items.length : 0;
   let groups = await Promise.all(items.map((item) => (
     prepareItem(item, rootWeight, progress)
-  )));
+  ))).catch((error) => {
+    stopped = true;
+    throw error;
+  });
   const unsupportedDirectory = groups.some((group) => group.unsupportedDirectory);
 
   if (unsupportedDirectory) {
@@ -483,18 +492,26 @@ export async function collectDroppedSources(
     sourceName: group.sourceName,
     files: new Array<CollectedFile>(group.files.length),
   }));
-  const jobs = groups.flatMap((group, groupIndex) => (
-    group.files.map((pending, fileIndex) => ({ pending, groupIndex, fileIndex }))
-  ));
-  let nextJobIndex = 0;
-  const workerCount = Math.min(16, jobs.length);
-  await Promise.all(Array.from({ length: workerCount }, async () => {
-    while (nextJobIndex < jobs.length) {
-      const job = jobs[nextJobIndex];
-      nextJobIndex += 1;
-      const file = toCollectedFile(await job.pending.read(), job.pending.relPath);
-      collectedGroups[job.groupIndex].files[job.fileIndex] = file;
-      await progress.completeFile(file.relPath);
+  // Share a cursor across readers without allocating another list per file.
+  function* pendingFiles() {
+    for (const [groupIndex, group] of groups.entries()) {
+      for (const [fileIndex, pending] of group.files.entries()) {
+        yield { pending, groupIndex, fileIndex };
+      }
+    }
+  }
+  const jobs = pendingFiles();
+  await Promise.all(Array.from({ length: Math.min(16, total) }, async () => {
+    try {
+      for (const { pending, groupIndex, fileIndex } of jobs) {
+        const file = toCollectedFile(await pending.read(), pending.relPath);
+        if (stopped) return;
+        collectedGroups[groupIndex].files[fileIndex] = file;
+        await progress.completeFile(file.relPath);
+      }
+    } catch (error) {
+      stopped = true;
+      throw error;
     }
   }));
 

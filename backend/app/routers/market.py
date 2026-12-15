@@ -1,4 +1,6 @@
 """Public catalog with a strictly bounded thumbnail-only preview."""
+import asyncio
+import os
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -37,32 +39,51 @@ def cover_path(storage_dir: Path, listing_id: int) -> Path:
     return Path(storage_dir) / "market_covers" / f"{listing_id}.jpg"
 
 
+def _available_covers(storage_dir: Path, published: set[int]) -> set[int]:
+    if not published:
+        return set()
+    expected = {f"{listing_id}.jpg": listing_id for listing_id in published}
+    try:
+        with os.scandir(storage_dir / "market_covers") as entries:
+            return {expected[entry.name] for entry in entries if entry.name in expected and entry.is_file()}
+    except (FileNotFoundError, NotADirectoryError):
+        return set()
+
+
 async def listing_rows(session: AsyncSession, categories: MarketCategories, *, admin=False, listing_id=None,
                        storage_dir: Path | None = None):
-    query = select(MarketListing).join(Dataset).where(Dataset.is_placeholder.is_(False)).order_by(MarketListing.id.desc())
+    query = (
+        select(MarketListing, Dataset.image_count)
+        .join_from(MarketListing, Dataset, MarketListing.dataset_id == Dataset.id)
+        .where(Dataset.is_placeholder.is_(False)).order_by(MarketListing.id.desc())
+    )
     if not admin:
         query = query.where(MarketListing.status == "published")
     if listing_id is not None:
         query = query.where(MarketListing.id == listing_id)
-    listings = list(await session.scalars(query))
-    ids = [row.dataset_id for row in listings]
-    counts = dict((await session.execute(select(Image.dataset_id, func.count(Image.id))
-        .where(Image.dataset_id.in_(ids)).group_by(Image.dataset_id))).all()) if ids else {}
+    listings = (await session.execute(query)).all()
+    ids = {row.dataset_id for row, _ in listings}
     classes = {}
     if ids:
-        for row in await session.scalars(select(DatasetClass).where(DatasetClass.dataset_id.in_(ids))
-                                         .order_by(DatasetClass.class_id)):
+        for row in await session.execute(
+            select(DatasetClass.dataset_id, DatasetClass.name)
+            .where(DatasetClass.dataset_id.in_(ids)).order_by(DatasetClass.class_id)
+        ):
             classes.setdefault(row.dataset_id, []).append(row.name)
+    covers = set()
+    if storage_dir is not None:
+        published = {row.id for row, _ in listings if row.status == "published"}
+        await session.close()
+        covers = await asyncio.to_thread(_available_covers, storage_dir, published)
     result = []
-    for row in listings:
-        count = counts.get(row.dataset_id, 0)
+    for row, count in listings:
         source_field = categories.for_source(row.source_folder)
         payload = {"id": row.id, "title": row.title, "field": source_field or row.field, "price": row.price,
                    "label_type": row.label_type, "seller_name": row.seller_name,
                    "description": row.description, "image_count": count,
                    "class_names": classes.get(row.dataset_id, []), "preview_count": min(6, count)}
         if storage_dir is not None:
-            payload["has_cover"] = row.status == "published" and cover_path(storage_dir, row.id).is_file()
+            payload["has_cover"] = row.id in covers
         if admin:
             payload.update(field_from_source=source_field is not None, dataset_id=row.dataset_id, source_folder=row.source_folder, status=row.status,
                            updated_at=row.updated_at.isoformat())
@@ -83,10 +104,15 @@ async def market_preview(listing_id: int, n: int, request: Request, session: Ses
     path = await session.scalar(select(Image.thumb_path).join(MarketListing, MarketListing.dataset_id == Image.dataset_id)
         .join(Dataset, Dataset.id == Image.dataset_id)
         .where(MarketListing.id == listing_id, MarketListing.status == "published", Dataset.is_placeholder.is_(False)).order_by(Image.id).offset(n).limit(1))
-    return thumb_response(request.app.state.settings, path)
+    return await thumb_response(session, request.app.state.settings, path)
 
 
-def thumb_response(settings, path: str | None) -> FileResponse:
+async def thumb_response(session: AsyncSession, settings, path: str | None) -> FileResponse:
+    await session.close()
+    return await asyncio.to_thread(_thumb_file, settings, path)
+
+
+def _thumb_file(settings, path: str | None) -> FileResponse:
     if path is None:
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     try:
@@ -128,7 +154,7 @@ _FOLDER = case((Image.rel_path.contains("/"), func.split_part(Image.rel_path, "/
 Folder = Annotated[str | None, Query(max_length=1024)]
 
 
-def _folder_preview(dataset: Dataset, folder: str):
+def _folder_preview(dataset: Dataset, folder):
     """The preview set of one folder: its first PREVIEW_PER_FOLDER images by source path."""
     return (select(Image.id, Image.width, Image.height).where(Image.dataset_id == dataset.id, _FOLDER == folder)
             .order_by(Image.rel_path, Image.id).limit(PREVIEW_PER_FOLDER))
@@ -156,13 +182,17 @@ async def image_thumb(request: Request, session: AsyncSession, dataset: Dataset,
                       *, preview_only: bool) -> FileResponse:
     if not 0 < image_id <= 2**31 - 1:
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
-    path = await session.scalar(select(Image.thumb_path).where(Image.id == image_id, Image.dataset_id == dataset.id))
-    if path is not None and preview_only:
-        # Customers get only the images browse_page shows, never the rest of a paid dataset.
-        folder = await session.scalar(select(_FOLDER).where(Image.id == image_id))
-        if image_id not in set(await session.scalars(_folder_preview(dataset, folder).with_only_columns(Image.id))):
-            path = None
-    return thumb_response(request.app.state.settings, path)
+    if preview_only:
+        # Apply the id filter *outside* the limited folder query. Moving it
+        # inside would allow any image in a paid listing to pass the limit.
+        folder = (select(_FOLDER).where(Image.id == image_id, Image.dataset_id == dataset.id)
+                  .correlate(None).scalar_subquery())
+        visible = _folder_preview(dataset, folder).with_only_columns(Image.id, Image.thumb_path).subquery()
+        query = select(visible.c.thumb_path).where(visible.c.id == image_id)
+    else:
+        query = select(Image.thumb_path).where(Image.id == image_id, Image.dataset_id == dataset.id)
+    path = await session.scalar(query)
+    return await thumb_response(session, request.app.state.settings, path)
 
 
 async def _published_dataset(session: AsyncSession, listing_id: int) -> Dataset:
@@ -184,7 +214,8 @@ async def market_browse(listing_id: int, session: Session, folder: Folder = None
 async def market_cover(listing_id: int, request: Request, session: Session):
     await _published_dataset(session, listing_id)
     path = cover_path(request.app.state.settings.storage_dir, listing_id)
-    if not path.is_file():
+    await session.close()
+    if not await asyncio.to_thread(path.is_file):
         raise HTTPException(404, "미리보기를 찾을 수 없습니다.")
     return FileResponse(path, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 

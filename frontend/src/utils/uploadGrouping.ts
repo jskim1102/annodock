@@ -157,7 +157,7 @@ export function batchUploadFiles(
       continue;
     }
     if (payload.length + group.length > payloadCapacity) flush();
-    payload.push(...group);
+    for (const file of group) payload.push(file);
   }
   flush();
   return batches;

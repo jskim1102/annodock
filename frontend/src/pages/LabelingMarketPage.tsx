@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import { getLabelingMarketListings, getLabelingMarketPreview, getLabelingStudioCatalog, type AdminLabelingCatalog, type LabelingCard } from "../api/client";
 
@@ -15,15 +15,16 @@ export function LabelingMarketPage({ Shell = AppShell, loadStudio = getLabelingS
   Shell?: typeof AppShell;
   loadStudio?: ((signal: AbortSignal) => Promise<AdminLabelingCatalog | null>) | null;
 } = {}) {
-  const { catalog, previews, phase, error, retry } = useMarketCatalog<LabelingCard>(
+  const { catalog, previews, previewRefs, phase, error, retry } = useMarketCatalog<LabelingCard>(
     getLabelingMarketListings, loadStudio, getLabelingMarketPreview, "라벨링 항목",
   );
   const [search, setSearch] = useState("");
   const query = search.trim();
   const normalizedQuery = query.toLowerCase();
-  const datasets = catalog.filter(dataset => (
-    `${dataset.title} ${dataset.description} ${kindLabel(dataset)}`.toLowerCase().includes(normalizedQuery)
-  ));
+  const searchText = useMemo(() => catalog.map(dataset =>
+    `${dataset.title} ${dataset.description} ${kindLabel(dataset)}`.toLowerCase()), [catalog]);
+  const datasets = useMemo(() => catalog.filter((_, index) => searchText[index].includes(normalizedQuery)),
+    [catalog, normalizedQuery, searchText]);
   const summary = query
     ? `‘${query}’ 검색 결과 ${datasets.length}개`
     : `${catalog.some(item => item.status === "draft" || item.status === "unlisted") ? "라벨링 항목" : "공개된 라벨링 항목"} ${datasets.length}개`;
@@ -53,13 +54,14 @@ export function LabelingMarketPage({ Shell = AppShell, loadStudio = getLabelingS
         {phase === "ready" ? datasets.map(dataset => {
           const preview = dataset.thumbnail ?? previews[dataset.id];
           const unlisted = dataset.status === "unlisted";
-          return <article className="card market-item" key={dataset.id}>
+          return <article className="card market-item" key={dataset.id} ref={previewRefs?.get(dataset)}>
             {(dataset.status ?? "published") === "published" && <span className="market-published" role="img" aria-label="사용자에게 공개됨" title="사용자에게 공개됨"><Icon name="check" size={16} /></span>}
             {!preview ? <div className="market-thumb market-media-placeholder" aria-hidden={true}>
               {unlisted && dataset.media_type === "video" && <Icon name="film" size={32} />}
             </div> : null}
             <img
               className="market-thumb"
+              loading="lazy"
               src={preview}
               hidden={!preview}
               width={736}

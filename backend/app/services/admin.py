@@ -25,27 +25,43 @@ class WorkspaceUsageRow:
     id: int
     kind: str
     name: str
-    user_id: int | None
-    role: str | None
+    user_id: int
+    role: str
     bytes_used: int
     quota_limit_bytes: int | None
 
 
 async def load_workspace_usage(session: AsyncSession) -> list[WorkspaceUsageRow]:
-    """One joined read for both user memberships and workspace totals.
-
-    A missing storage row is a new, unused workspace; reporting must not
-    create it. Keep directory-orphan workspaces in the platform totals.
-    """
+    """Read memberships without creating storage for unused workspaces."""
     rows = await session.execute(select(
         Workspace.id, Workspace.kind, Workspace.name,
         WorkspaceMember.user_id, WorkspaceMember.role,
         func.coalesce(WorkspaceStorage.bytes_used, 0),
         WorkspaceStorage.quota_limit_bytes,
-    ).outerjoin(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
+    ).join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
      .outerjoin(WorkspaceStorage, WorkspaceStorage.workspace_id == Workspace.id)
      .order_by(Workspace.id, WorkspaceMember.user_id))
     return [WorkspaceUsageRow(*row) for row in rows]
+
+
+async def load_workspace_totals(session: AsyncSession, default_limit_bytes: int):
+    """One row per workspace, including empty and directory-orphan workspaces."""
+    used = func.coalesce(WorkspaceStorage.bytes_used, 0)
+    rows = await session.execute(
+        select(
+            Workspace.id, Workspace.kind, Workspace.name,
+            used.label("bytes_used"),
+            func.coalesce(WorkspaceStorage.quota_limit_bytes, default_limit_bytes).label("limit_bytes"),
+            WorkspaceStorage.quota_limit_bytes.is_not(None).label("quota_override"),
+            func.max(WorkspaceMember.user_id).filter(WorkspaceMember.role == "owner").label("owner_user_id"),
+            func.count(WorkspaceMember.user_id).label("member_count"),
+        )
+        .outerjoin(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
+        .outerjoin(WorkspaceStorage, WorkspaceStorage.workspace_id == Workspace.id)
+        .group_by(Workspace.id, WorkspaceStorage.bytes_used, WorkspaceStorage.quota_limit_bytes)
+        .order_by(used.desc(), Workspace.id)
+    )
+    return rows.mappings().all()
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +145,23 @@ async def load_auth_directory(
     except (SQLAlchemyError, OSError) as error:
         # A real outage (host down, bad credentials) must surface as the
         # documented 503, not an opaque 500 via the DBAPIError handler.
+        raise RuntimeError(f"auth directory unavailable: {error}") from error
+
+
+async def auth_directory_summary(
+    auth_database_url: str | None, *, count_users: bool,
+) -> int | None:
+    """Keep the directory availability gate on workspace reads and writes."""
+    if not auth_database_url:
+        raise RuntimeError("AUTH_DATABASE_URL is not configured")
+    sql = (
+        "SELECT count(*) FROM users" if count_users else
+        "SELECT u.id, ai.provider FROM users u LEFT JOIN auth_identities ai ON ai.user_id = u.id LIMIT 0"
+    )
+    try:
+        async with _engine_for(auth_database_url).connect() as connection:
+            return await connection.scalar(text(sql))
+    except (SQLAlchemyError, OSError) as error:
         raise RuntimeError(f"auth directory unavailable: {error}") from error
 
 

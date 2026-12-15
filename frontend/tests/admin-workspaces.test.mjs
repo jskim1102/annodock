@@ -212,7 +212,7 @@ test("pending and denied admin probes keep workspace management hidden", async t
 });
 
 test("a server 404 keeps admin user and workspace tables hidden", async t => {
-  const h = await harness(t, { api: { getAdminUsers: c => { throw new c.ApiError(404, "Not Found"); } } });
+  const h = await harness(t, { api: { getAdminUsers: (_signal, c) => { throw new c.ApiError(404, "Not Found"); } } });
   await h.flush();
   assert.match(h.text(), /페이지를 찾을 수 없습니다/);
   assert.equal(h.find(node => node.type === "table"), undefined);
@@ -220,7 +220,7 @@ test("a server 404 keeps admin user and workspace tables hidden", async t => {
 });
 
 test("directory 503 shows its error without invented usage values", async t => {
-  const h = await harness(t, { api: { getAdminUsers: c => { throw new c.ApiError(503, "인증 디렉터리를 불러올 수 없습니다."); } } });
+  const h = await harness(t, { api: { getAdminUsers: (_signal, c) => { throw new c.ApiError(503, "인증 디렉터리를 불러올 수 없습니다."); } } });
   await h.flush();
   assert.match(h.text(), /인증 디렉터리를 불러올 수 없습니다/);
   assert.equal(h.find(node => node.type === "table"), undefined);
@@ -280,7 +280,7 @@ test("missing workspace owner and capacity values render em dashes", async t => 
   assert.doesNotMatch(textOf(row), /NaN|undefined|null|0 B/);
 });
 
-test("workspace quota dialog writes workspace ID and refreshes its canonical override", async t => {
+test("workspace quota dialog applies the override without another directory read", async t => {
   const h = await harness(t); await h.flush(); await showWorkspaces(h);
   h.button("변경", rowContaining(h, "검수 팀")).props.onClick(); h.render();
   const dialog = h.find(node => node.props?.role === "dialog");
@@ -292,6 +292,13 @@ test("workspace quota dialog writes workspace ID and refreshes its canonical ove
   assert.equal(h.find(node => node.props?.role === "dialog"), undefined);
   assert.match(textOf(rowContaining(h, "검수 팀")), /7\.5 GB\s*\*/);
   assert.ok(h.context.calls.some(([name]) => name === "invalidateStorageQuotaCache"));
+  for (const api of ["getAdminUsers", "getAdminOverview", "getAdminWorkspaces"]) {
+    assert.equal(h.context.calls.filter(([name]) => name === api).length, 1);
+  }
+  h.button("사용자").props.onClick(); h.render();
+  const toggle = h.find(node => node.props?.["aria-expanded"] === false);
+  toggle.props.onClick(); h.render();
+  assert.match(textOf(rowContaining(h, "검수 팀")), /7\.5 GB/);
 });
 
 test("workspace quota failure keeps the draft and allows a retry", async t => {
@@ -309,6 +316,26 @@ test("workspace quota failure keeps the draft and allows a retry", async t => {
   submitQuota(h, "8"); await h.flush();
   assert.equal(attempts, 2);
   assert.equal(h.find(node => node.props?.role === "dialog"), undefined);
+});
+
+test("leaving the account page stops subsequent confirmed deletions", async t => {
+  const pending = deferred();
+  const h = await harness(t, { api: { deleteAdminUser: (_id, confirmed, context) => {
+    if (!context) throw new confirmed.ApiError(409, "confirmation", deletionConfirmation());
+    return pending.promise;
+  } } });
+  await h.flush();
+  selectUser(h, "alice@example.test");
+  selectUser(h, "bob@example.test");
+  h.find(node => node.props?.["aria-label"] === "선택한 사용자 삭제").props.onClick();
+  await h.flush();
+  h.button("2명 삭제").props.onClick();
+  await h.flush();
+  h.unmount();
+  pending.resolve();
+  await h.flush();
+  assert.equal(h.context.calls.filter(([name, , confirmed]) => name === "deleteAdminUser" && confirmed).length, 1);
+  assert.equal(h.context.updatesAfterUnmount, 0);
 });
 
 for (const confirmed of [false, true]) {
@@ -350,6 +377,7 @@ test("admin workspace client uses global authenticated endpoints and preserves r
     if (init.method === "DELETE") return Response.json({ detail: {
       code: "admin-user-team-owner", workspaces: ownedTeams,
     } }, { status: 409 });
+    if (path === "/api/admin/users/2/quota") return Response.json({ user_id: 2, limit_bytes: 6 * GiB });
     return Response.json(init.method === "PATCH"
       ? { workspace_id: 82, limit_bytes: 7 * GiB } : { workspaces: workspaceRows });
   };
@@ -375,14 +403,17 @@ test("admin workspace client uses global authenticated endpoints and preserves r
     assert.equal(error.detail.code, "admin-user-team-owner");
     assert.deepEqual(error.detail.workspaces, ownedTeams); return true;
   });
+  assert.deepEqual(await api.updateAdminUserQuota(2, 6 * GiB), { user_id: 2, limit_bytes: 6 * GiB });
   assert.deepEqual(calls.map(({ path, init }) => [path, init.method ?? "GET"]), [
     ["/api/admin/workspaces", "GET"], ["/api/admin/workspaces/82/quota", "PATCH"], ["/api/admin/users/2", "DELETE"],
+    ["/api/admin/users/2/quota", "PATCH"],
   ]);
   assert.deepEqual(JSON.parse(calls[1].init.body), { limit_bytes: 7 * GiB });
-  // The shared /api contract attaches the current workspace to every request;
-  // the global admin operation still addresses workspace 82 through its URL.
-  assert.deepEqual(calls.map(({ init }) => init.headers.get("X-Workspace-Id")), ["999", "555", "444"]);
+  assert.deepEqual(JSON.parse(calls[3].init.body), { limit_bytes: 6 * GiB });
+  // Global administration targets the URL's resource, independent of the
+  // workspace currently open in the administrator's other views.
   for (const { init } of calls) {
+    assert.equal(init.headers.has("X-Workspace-Id"), false);
     assert.equal(init.headers.get("Authorization"), "Bearer admin-token");
   }
 });
@@ -399,4 +430,28 @@ test("returning to account management keeps its shell while fresh statistics loa
   pending.resolve(overview);
   await h.flush();
   assert.ok(h.find(node => node.type === "table"));
+});
+
+test("a successful personal quota change survives a failed directory refresh and retry only reads", async t => {
+  let reads = 0;
+  const h = await harness(t, { api: {
+    getAdminUsers: (_signal, c) => {
+      if (++reads === 2) throw new Error("조회 실패");
+      return { users: structuredClone(c.users) };
+    },
+    updateAdminUserQuota: (id, limit, c) => {
+      c.users.find(user => user.id === id).limit_bytes = limit;
+      return { user_id: id, limit_bytes: limit };
+    },
+  } });
+  await h.flush();
+  h.button("변경", rowContaining(h, "bob@example.test")).props.onClick(); h.render();
+  submitQuota(h, "6"); await h.flush();
+  assert.equal(h.find(node => node.props?.role === "dialog"), undefined);
+  assert.match(textOf(rowContaining(h, "bob@example.test")), /6\.0 GB/);
+  assert.match(h.text(), /계정 목록과 통계를 새로고침하지 못했습니다/);
+  h.button("다시 시도").props.onClick(); await h.flush();
+  assert.equal(reads, 3);
+  assert.equal(h.context.calls.filter(([name]) => name === "updateAdminUserQuota").length, 1);
+  assert.doesNotMatch(h.text(), /계정 목록과 통계를 새로고침하지 못했습니다/);
 });

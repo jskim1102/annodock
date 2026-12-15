@@ -20,8 +20,7 @@ from app.services.rundir import collect_run_artifacts
 from app.services.storage import (
     StorageBoundaryError,
     contained_storage_path,
-    finalize_staged_deletion,
-    restore_staged_deletion,
+    commit_deletions,
 )
 
 
@@ -136,28 +135,13 @@ async def _finish_canceled(
                         out_dir / "artifacts",
                     )
                 else:
-                    staged = await stage_run_workdir_async(
-                        storage_dir,
-                        run.out_dir,
-                    )
-        run.state = "canceled"
-        if run.finished_at is None:
-            run.finished_at = datetime.now(timezone.utc)
-        run.artifact_bytes = artifact_bytes
-        await increase_bytes_used(session, workspace_id, artifact_bytes)
-        try:
-            await session.commit()
-        except BaseException as error:
-            restore_staged_deletion(staged)
-            try:
-                await session.rollback()
-            except BaseException as rollback_error:
-                error.add_note(
-                    "training cancellation rollback also failed: "
-                    f"{type(rollback_error).__name__}"
-                )
-            raise
-    await asyncio.to_thread(finalize_staged_deletion, staged)
+                    staged = await stage_run_workdir_async(storage_dir, run.out_dir, session)
+        async with commit_deletions(session, [staged]):
+            run.state = "canceled"
+            if run.finished_at is None:
+                run.finished_at = datetime.now(timezone.utc)
+            run.artifact_bytes = artifact_bytes
+            await increase_bytes_used(session, workspace_id, artifact_bytes)
     return CancelResult(run_id=run_id, state="canceled")
 
 

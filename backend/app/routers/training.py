@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import case, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
@@ -204,6 +204,55 @@ class CancelResponse(BaseModel):
     state: Literal["canceled"]
 
 
+class TrainingDatasetRow(BaseModel):
+    id: int
+    name: str
+    image_count: int
+
+
+class TrainingInputs(BaseModel):
+    project_id: int
+    label_type: Literal["bbox", "polygon"]
+    datasets: list[TrainingDatasetRow]
+
+
+async def _training_datasets(
+    session: AsyncSession, workspace_id: int, dataset_id: int, extra_dataset_ids: list[int],
+):
+    ids = list(dict.fromkeys([dataset_id, *extra_dataset_ids]))
+    rows = (await session.execute(
+        select(Dataset.id, Dataset.name, Dataset.project_id, Dataset.image_count, Project.label_type)
+        .join(Project, Project.id == Dataset.project_id)
+        .where(
+            Dataset.id.in_(ids),
+            Dataset.workspace_id == workspace_id,
+            Project.workspace_id == workspace_id,
+            Dataset.is_placeholder.is_(False),
+        )
+    )).all()
+    if len(rows) != len(ids):
+        raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
+    by_id = {row.id: row for row in rows}
+    if any(row.project_id != by_id[dataset_id].project_id for row in rows):
+        raise HTTPException(status_code=400, detail=MIXED_PROJECT_DETAIL)
+    return [by_id[key] for key in ids]
+
+
+@router.get("/{dataset_id}/training-inputs", response_model=TrainingInputs)
+async def training_inputs(
+    dataset_id: int,
+    current_workspace: AdminWorkspaceDep,
+    session: Session,
+    extra_dataset_ids: Annotated[list[int], Query(max_length=199)] = [],
+) -> TrainingInputs:
+    rows = await _training_datasets(session, current_workspace.id, dataset_id, extra_dataset_ids)
+    return TrainingInputs(
+        project_id=rows[0].project_id,
+        label_type=rows[0].label_type,
+        datasets=[TrainingDatasetRow(id=row.id, name=row.name, image_count=row.image_count) for row in rows],
+    )
+
+
 @router.get(
     "/{dataset_id}/training-recommendation",
     response_model=TrainingRecommendationResponse,
@@ -218,56 +267,36 @@ async def training_recommendation(
     train_ratio: float = Query(default=0.7, gt=0, le=1),
     exclude_unlabeled_images: bool = Query(default=False),
     include_unlabeled_images_in_test: bool = Query(default=False),
-    extra_dataset_ids: Annotated[list[int], Query()] = [],
+    extra_dataset_ids: Annotated[list[int], Query(max_length=199)] = [],
 ) -> TrainingRecommendationResponse:
     if not is_preset(weights):
         raise HTTPException(status_code=422, detail="허용된 preset이 아닙니다.")
     dataset_ids = {dataset_id, *extra_dataset_ids}
-    datasets = (await session.scalars(
-        select(Dataset).where(
-            Dataset.id.in_(dataset_ids),
-            Dataset.workspace_id == current_workspace.id,
-            Dataset.is_placeholder.is_(False),
-        )
-    )).all()
-    if len(datasets) != len(dataset_ids):
-        raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
-    dataset = next(row for row in datasets if row.id == dataset_id)
-    if any(row.project_id != dataset.project_id for row in datasets):
-        raise HTTPException(status_code=400, detail=MIXED_PROJECT_DETAIL)
+    datasets = await _training_datasets(session, current_workspace.id, dataset_id, extra_dataset_ids)
+    dataset = datasets[0]
     total_images = sum(row.image_count for row in datasets)
-    label_type = await session.scalar(select(Project.label_type).where(Project.id == dataset.project_id))
-    if not is_preset(weights, label_type):
+    if not is_preset(weights, dataset.label_type):
         raise HTTPException(status_code=422, detail="프로젝트 라벨 유형에 맞는 학습 모델을 선택하세요.")
 
+    # Count each image once, including empty label files and manual edits.
+    # Joining every box first would require a DISTINCT over all instances.
+    labeled = (
+        select(func.count()).select_from(Image)
+        .where(
+            Image.dataset_id.in_(dataset_ids),
+            Image.has_label_source.is_(True) | (Image.box_count > 0),
+        )
+        .correlate(None).scalar_subquery()
+    )
     annotation_count, small_count, labeled_image_count = (
         await session.execute(
             select(
-                func.count(Annotation.id),
-                func.coalesce(
-                    func.sum(
-                        case(
-                            (Annotation.w * Annotation.h <= 0.01, 1),
-                            else_=0,
-                        )
-                    ),
-                    0,
-                ),
-                func.count(
-                    func.distinct(
-                        case(
-                            (
-                                Image.has_label_source.is_(True)
-                                | Annotation.id.is_not(None),
-                                Image.id,
-                            ),
-                            else_=None,
-                        )
-                    )
-                ),
+                func.count(),
+                func.count().filter(Annotation.w * Annotation.h <= 0.01),
+                labeled,
             )
-            .select_from(Image)
-            .outerjoin(Annotation, Annotation.image_id == Image.id)
+            .select_from(Annotation)
+            .join(Image, Image.id == Annotation.image_id)
             .where(Image.dataset_id.in_(dataset_ids))
         )
     ).one()

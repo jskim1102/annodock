@@ -183,6 +183,28 @@ async def test_runs_api_list_aggregates_epoch_without_n_plus_one(
     assert len(filtered.json()["items"]) == 1
 
 
+async def test_run_paging_filters_before_limiting_and_counts_both_groups(
+    client, app, tmp_path: Path,
+) -> None:
+    active = await _persist_run(app, _run(tmp_path / "queued", state="queued"))
+    closed = {
+        await _persist_run(app, _run(tmp_path / "failed", state="failed")),
+        await _persist_run(app, _run(tmp_path / "done")),
+    }
+    running = await client.get("/api/runs?group=running&limit=1")
+    assert running.status_code == 200
+    assert running.json()["total"] == 1
+    assert running.json()["other_total"] == 2
+    assert [row["id"] for row in running.json()["items"]] == [active]
+    seen = []
+    for offset in (0, 1):
+        page = await client.get(f"/api/runs?group=ended&limit=1&offset={offset}")
+        assert page.status_code == 200
+        assert page.json()["total"] == 2 and page.json()["other_total"] == 1
+        seen.append(page.json()["items"][0]["id"])
+    assert set(seen) == closed
+
+
 async def test_runs_api_detail_and_metrics_preserve_contract_order(
     client,
     app,
@@ -197,6 +219,16 @@ async def test_runs_api_detail_and_metrics_preserve_contract_order(
 
     detail = await client.get(f"/api/runs/{run_id}")
     metrics = await client.get(f"/api/runs/{run_id}/metrics")
+
+    status = await client.get(f"/api/runs/{run_id}/status")
+    assert status.status_code == 200
+    assert status.json()["epoch"] == 3
+    assert status.json()["error"] == "test failure"
+    assert "image_counts" not in status.json()
+    tail = await client.get(f"/api/runs/{run_id}/metrics?from_epoch=2")
+    assert tail.status_code == 200
+    assert [metric["epoch"] for metric in tail.json()] == [2, 3]
+    assert (await client.get(f"/api/runs/{run_id}/metrics?from_epoch=-1")).status_code == 422
 
     assert detail.status_code == 200
     assert detail.json() == {

@@ -305,3 +305,27 @@ test("large legacy directory enumeration advances above zero before the final ba
   assert.equal(progress.at(-1).treePercentage, 100);
   assert.equal(progress.at(-1).filePercentage, 100);
 });
+
+test("a failed file read stops remaining work and cannot report progress into the next drop", async () => {
+  const { collectDroppedSources } = await loadDropCollection();
+  const progress = [];
+  const pending = [];
+  let reads = 0;
+  const files = Array.from({ length: 60 }, (_, index) => ({
+    kind: "file", name: `photo-${index}.jpg`,
+    getFile() {
+      reads += 1;
+      if (!index) return Promise.reject(new Error("file disappeared"));
+      return new Promise(resolve => pending.push(() => resolve(fakeFile(this.name, "image/jpeg"))));
+    },
+  }));
+  await assert.rejects(collectDroppedSources({
+    items: [{ getAsFileSystemHandle: async () => modernDirectory("images", files) }],
+    files: [],
+  }, value => progress.push(value)), /file disappeared/);
+  const before = progress.length;
+  for (const finish of pending) finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(reads <= 16);
+  assert.equal(progress.length, before);
+});

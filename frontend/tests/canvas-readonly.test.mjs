@@ -107,11 +107,28 @@ test("writable canvas gesture harness creates a real box and dispatches undo", a
   h.click(h.labeled("박스 생성"));
   h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 60, clientY: 60 });
   h.pointer(h.stage(), "Move", { clientX: 90, clientY: 90 });
-  assert.ok(h.find((node) => node.props.className === "editor-box draft-box"));
+  const draft = h.find((node) => node.props.className === "editor-box draft-box");
+  assert.ok(draft);
+  // 그리는 중 상자는 left/top 으로 놓여야 보인다 — x/y 는 HTML 요소의 위치가 아니라 이미지 아래(잘림)로 빠진다
+  const { left, top, width, height } = draft.props.style;
+  assert.deepEqual({ left, top, width, height }, { left: 60, top: 60, width: 30, height: 30 });
   h.pointer(h.stage(), "Up");
   assert.equal(h.calls.changes.length, 1);
   assert.deepEqual(h.calls.changes[0][1], { id: 2, classId: 0, x: 60, y: 60, width: 30, height: 30 });
   h.click(h.button("실행취소")); assert.equal(h.calls.undos, 1);
+});
+
+test("box tool: pressing an existing box selects it (select tool) so Delete removes it", async (t) => {
+  const h = await harness(t);
+  h.click(h.labeled("박스 생성"));
+  // 상자는 <button> 이라 스테이지가 무시했다 — 상자 도구에서 누르면 고르지도 그리지도 않아 Delete 가 아무것도 지우지 않았다
+  h.pointer(h.box(), "Down", { clientX: 30, clientY: 30 });
+  h.pointer(h.stage(), "Up");
+  assert.match(h.box().props.className, /is-selected/);
+  assert.equal(h.labeled("선택·팬").props["aria-pressed"], true);
+  assert.equal(h.calls.changes.length, 0, "pressing without moving changes nothing");
+  h.keydown("Delete");
+  assert.deepEqual(h.calls.changes, [[]]);
 });
 
 test("readonly background pan keeps its position on pointerup without changing boxes", async (t) => {

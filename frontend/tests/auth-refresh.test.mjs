@@ -316,6 +316,7 @@ test("a refresh fetch that never answers is aborted and surfaces a resumable err
   assert.equal(outcome.state, "rejected");
   assert.match(outcome.error.message, /인증 갱신.*시간/);
   assert.equal(refreshSignal.aborted, true);
+  assert.equal(outcome.error.status, 0, "an upload can resume after a refresh timeout");
   assert.equal(harness.clearCalls, 0);
   assert.equal(harness.snapshot.refreshToken, "refresh-old");
 });
@@ -432,6 +433,58 @@ test("an invalid refresh cookie clears the expired session", async (t) => {
   assert.equal(harness.clearCalls, 1);
   assert.equal(harness.snapshot.accessToken, null);
 });
+
+for (const status of [200, 401]) {
+  test(`late refresh (${status}) cannot replace or clear a different account`, async (t) => {
+    const harness = {
+      snapshot: { accessToken: "first", refreshToken: "refresh", user: { id: 1 } },
+      clearCalls: 0, setTokenCalls: 0,
+    };
+    const replacement = { accessToken: "second", refreshToken: "other", user: { id: 2 } };
+    installBrowserGlobals(t, { fetchImpl: async () => {
+      harness.snapshot = replacement;
+      return status === 200 ? tokenResponse() : new Response(null, { status });
+    } });
+    const auth = await loadAuthApi(harness);
+    await assert.rejects(auth.refreshAuthSession("first"), { name: "AbortError" });
+    assert.equal(harness.snapshot, replacement);
+    assert.equal(harness.clearCalls, 0);
+    assert.equal(harness.setTokenCalls, 0);
+  });
+}
+
+test("an account lookup finishing with the original token keeps the in-flight request valid", async t => {
+  const harness = { snapshot: { accessToken: "first", user: null } };
+  installBrowserGlobals(t, { fetchImpl: async () => {
+    harness.snapshot = { accessToken: "first", user: { id: 1 } };
+    return new Response(null, { status: 204 });
+  } });
+  const client = await loadApiClient(harness);
+  assert.equal((await client.apiFetch("/api/admin/access")).status, 204);
+});
+
+for (const phase of ["request", "refresh"]) {
+  test(`account change during ${phase} stops a pending API write before retry`, async (t) => {
+    const replacement = { accessToken: "second", user: { id: 2 } };
+    const harness = {
+      snapshot: { accessToken: "first", user: { id: 1 } },
+      refreshAuthSession: async () => {
+        assert.equal(phase, "refresh");
+        harness.snapshot = replacement;
+        return replacement.accessToken;
+      },
+    };
+    let calls = 0;
+    installBrowserGlobals(t, { fetchImpl: async () => {
+      calls += 1;
+      if (phase === "request") harness.snapshot = replacement;
+      return new Response(null, { status: 401 });
+    } });
+    const client = await loadApiClient(harness);
+    await assert.rejects(client.apiFetch("/api/projects", { method: "POST" }), { name: "AbortError" });
+    assert.equal(calls, 1);
+  });
+}
 
 test("apiFetch refreshes from the cookie even when the JavaScript refresh copy is missing", async (t) => {
   const authorization = [];
@@ -660,11 +713,10 @@ test("an interrupted upload is labeled as paused instead of keeping an active ET
     new URL("../src/pages/UploadPage.tsx", import.meta.url),
     "utf8",
   );
-  const messageStart = source.indexOf(
-    'const message = reason instanceof Error ? reason.message : "업로드에 실패했습니다.";',
-  );
-  const catchStart = source.lastIndexOf("} catch (reason: unknown) {", messageStart);
+  const startUpload = source.indexOf("const startUpload = async");
+  const catchStart = source.indexOf("const resumable = isResumableUploadError(reason)", startUpload);
   const finallyStart = source.indexOf("} finally {", catchStart);
+  assert.ok(startUpload >= 0 && catchStart > startUpload && finallyStart > catchStart);
   const failurePath = source.slice(catchStart, finallyStart);
 
   assert.match(

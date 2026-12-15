@@ -359,3 +359,69 @@ async def test_kept_run_remains_compatible_with_manual_artifact_delete(
     assert usage is not None and usage.bytes_used == retained_bytes
     assert not (out_dir / "artifacts").exists()
     assert (out_dir / "workdir" / "source-link.bin").is_file()
+
+
+@pytest.mark.parametrize("action", ["artifacts", "run", "retention"])
+async def test_quota_failure_rolls_back_record_and_restores_staged_files(
+    app, client, auth_headers, monkeypatch, action,
+):
+    from app.routers import runs
+
+    run_id, out_dir, size = await _persist_run(
+        app, _run(OWNER_A, state="done", finished_at=RETENTION_NOW - timedelta(days=10)),
+        artifact_parts=(b"checkpoints",),
+    )
+    await _set_usage(app, OWNER_A, size + 37)
+    original = cleanup.decrease_bytes_used
+
+    async def fail_after_debit(session, workspace_id, amount):
+        await original(session, workspace_id, amount)
+        raise RuntimeError("forced quota failure")
+
+    monkeypatch.setattr(cleanup if action == "retention" else runs, "decrease_bytes_used", fail_after_debit)
+    with pytest.raises(RuntimeError, match="forced quota failure"):
+        if action == "retention":
+            await cleanup.retain_run_artifacts(
+                app.state.session_factory, storage_dir=app.state.settings.storage_dir,
+                keep_count=0, keep_days=1, now=RETENTION_NOW,
+            )
+        else:
+            suffix = "/artifacts" if action == "artifacts" else "?confirm=true"
+            await client.delete(f"/api/runs/{run_id}{suffix}", headers=auth_headers(OWNER_A))
+    run, usage = await _run_and_usage(app, run_id, OWNER_A)
+    assert run is not None and run.artifacts_deleted_at is None
+    assert usage.bytes_used == size + 37
+    assert (out_dir / "artifacts" / "artifact-0.bin").read_bytes() == b"checkpoints"
+
+
+async def test_retention_cancellation_after_commit_does_not_restore_debited_artifacts(app, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.services.storage import recover_dataset_deletions
+
+    run_id, out_dir, size = await _persist_run(
+        app, _run(OWNER_A, state="done", finished_at=RETENTION_NOW - timedelta(days=10)),
+        artifact_parts=(b"checkpoint",),
+    )
+    await _set_usage(app, OWNER_A, size + 37)
+    factory = app.state.session_factory
+    storage_dir = app.state.settings.storage_dir
+    commit = AsyncSession.commit
+
+    async def commit_then_cancel(session):
+        await commit(session)
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSession, "commit", commit_then_cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await cleanup.retain_run_artifacts(
+                factory, storage_dir=storage_dir, keep_count=0, keep_days=1, now=RETENTION_NOW,
+            )
+
+    await recover_dataset_deletions(storage_dir, factory, periodic=True)
+    run, usage = await _run_and_usage(app, run_id, OWNER_A)
+    assert run.artifacts_deleted_at == RETENTION_NOW and run.artifact_bytes == 0
+    assert usage.bytes_used == 37
+    assert not (out_dir / "artifacts").exists()
+    assert not list((storage_dir / ".delete-pending").glob("tx-*"))

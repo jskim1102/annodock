@@ -550,3 +550,49 @@ async def test_classes_registered_by_an_upload_reach_every_dataset_of_the_projec
     for dataset_id in (direct, waiting, older):
         assert (await client.get(f"/api/datasets/{dataset_id}/classes")).json()["classes"] == expected
     assert (await client.get(f"/api/datasets/{older}")).json()["class_count"] == 3
+
+
+async def test_absorbed_merge_is_done_even_when_worker_stops_at_publication(client, app, tmp_path, monkeypatch):
+    from app.services.storage import FileCommit, recover_dataset_deletions
+
+    pid = (await project(client))["id"]
+    sources = [await draft(client, pid) for _ in range(2)]
+    for source_id in sources:
+        await process(app, tmp_path, source_id)
+    response = await client.post(COMMIT, json={"dataset_ids": sources, "name": f"test-atomic-{uuid4().hex}"})
+    assert response.status_code == 200, response.text
+    job_id = response.json()["job_id"]
+    target_id = response.json()["datasets"][0]["id"]
+    factory = app.state.session_factory
+    root = app.state.settings.storage_dir
+    original_commit = FileCommit.commit
+
+    async def cancel_after_publication(files, session, staged):
+        commit = session.commit
+
+        async def commit_then_cancel():
+            await commit()
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(session, "commit", commit_then_cancel)
+        await original_commit(files, session, staged)
+
+    monkeypatch.setattr(FileCommit, "commit", cancel_after_publication)
+    with pytest.raises(asyncio.CancelledError):
+        await dataset_merge.run_dataset_merge_job(app.state.settings, factory, job_id)
+    await recover_dataset_deletions(root, factory, periodic=True)
+
+    async with factory() as session:
+        job = await session.get(UploadJob, job_id)
+        assert (job.state, job.phase, job.image_processed, job.image_total) == ("done", "done", 2, 2)
+        assert await session.scalar(select(Dataset.id).where(Dataset.id.in_(sources))) is None
+        images = list(await session.scalars(select(Image).where(Image.dataset_id == target_id)))
+        assert len(images) == 2
+        assert all((root / image.file_path).is_file() and (root / image.thumb_path).is_file() for image in images)
+        # Simulate a restart with the old worker's gap between commit and completion.
+        job.state = job.phase = "queued"
+        await session.commit()
+    await dataset_merge.run_dataset_merge_job(app.state.settings, factory, job_id)
+    async with factory() as session:
+        assert (await session.get(UploadJob, job_id)).state == "done"
+        assert (await session.get(Dataset, target_id)).image_count == 2

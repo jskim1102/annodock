@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import shutil
+from contextlib import asynccontextmanager
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import Row, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import selectinload
 
 from app.class_colors import class_color
 from app.services.labels import yolo_line
 from app.config import Settings
+from app.db import set_local_lock_timeout
+from app.services.assignments import lock_actor_workspace
 from app.models import (
     Annotation,
     Dataset,
@@ -26,12 +30,14 @@ from app.models import (
     MediaObject,
     Project,
     ProjectClass,
+    RunImage,
     TrainingRun,
     UploadJob,
     UploadSession,
 )
 from app.services.image_names import (
     PairKey,
+    SuffixOffsets,
     available_pair_key,
     replace_filename_stem,
 )
@@ -42,14 +48,19 @@ from app.services.quota import (
     plan_dataset_storage_release,
 )
 from app.services.storage import (
+    FileCommit,
+    StoragePaths,
     contained_storage_path,
     create_dataset_storage,
     dataset_storage_path,
     finalize_staged_deletions,
+    finish_file_write,
+    merge_staging_directory,
     restore_staged_deletions,
     stage_deletions_async,
     storage_relative_path,
 )
+from app.services.uploads import existing_upload_directories
 from app.services.split import (
     training_group_key as build_training_group_key,
     training_source_key as build_training_source_key,
@@ -60,6 +71,7 @@ from app.services.split import (
 # roughly two minutes. Keep only predictably small snapshots inline; larger
 # work is persisted as a job and polled through /api/jobs/{id}.
 DATASET_MERGE_INLINE_WORK_LIMIT = 10_000
+MERGE_BATCH_SIZE = 256
 MergePurpose = Literal["merge", "train"]
 
 
@@ -86,7 +98,13 @@ class _CopiedImages:
     images: list[Image]
     annotation_count: int
     accounted_bytes: int
-    created_files: list[Path]
+
+
+@dataclass
+class _MergeTotals:
+    image_count: int = 0
+    annotation_count: int = 0
+    accounted_bytes: int = 0
 
 
 def _promote_merge_purpose(
@@ -170,220 +188,413 @@ def _safe_filename(value: str) -> str:
     return filename
 
 
+MEDIA_CHANGED = "파일 준비 중 병합 원본이 변경되었습니다. 새로고침 후 다시 시도하세요."
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedMedia:
+    identity: bytes
+    hardlinked: bool
+    original_bytes: int
+    thumb_bytes: int
+    display_bytes: int
+
+
+@dataclass(frozen=True)
+class _MergeFiles:
+    staging: Path
+    media: dict[int, _PreparedMedia]
+
+    @property
+    def directory_name(self) -> str:
+        return self.staging.name.removeprefix(".")
+
+    def publish(self, target: Path) -> Path:
+        destination = target / self.directory_name
+        if destination.exists():
+            raise DatasetMergeConflict("병합 파일 경로가 이미 존재합니다.")
+        (self.staging / "files").rename(destination)
+        return destination
+
+
+def _media_identity(row: Row) -> bytes:
+    # Retain a fixed-size key per file instead of all source path strings.
+    # Label edits are intentionally absent: we read them in the final transaction.
+    values = (
+        row.dataset_id, row.media_object_id, row.media_workspace, row.filename,
+        row.file_path, row.thumb_path, row.display_path,
+    )
+    return hashlib.sha256(repr(values).encode()).digest()
+
+
+def _stage_batch(
+    root: Path, directory: Path, workspace_id: int, rows: list[Row],
+) -> dict[int, _PreparedMedia]:
+    paths = StoragePaths(root)
+    result = {}
+    for row in rows:
+        suffix = Path(_safe_filename(row.filename)).suffix
+        original = paths.contained(row.file_path)
+        thumb = paths.contained(row.thumb_path)
+        pairs = [
+            (original, directory / "original" / f"{row.id}{suffix}"),
+            (thumb, directory / "thumbs" / f"{row.id}.jpg"),
+        ]
+        display_bytes = 0
+        if row.display_path is not None:
+            display = paths.contained(row.display_path)
+            pairs.append((display, directory / "display" / f"{row.id}.jpg"))
+            display_bytes = row.display_bytes or display.stat().st_size
+        if row.media_workspace == workspace_id:
+            linked = _link_bundle_or_copy(pairs)
+        else:
+            linked = False
+            for source, target in pairs:
+                _link_or_copy(source, target)
+        result[row.id] = _PreparedMedia(
+            _media_identity(row), linked, row.original_bytes or original.stat().st_size,
+            row.thumb_bytes or thumb.stat().st_size, display_bytes,
+        )
+    return result
+
+
+@asynccontextmanager
+async def _stage_merge_files(
+    settings: Settings, session: AsyncSession, dataset_ids: list[int], workspace_id: int,
+    *, draft_owner: int | None = None,
+):
+    """Copy immutable media without holding a transaction across filesystem work."""
+    async with merge_staging_directory(settings.storage_dir) as staging:
+        files = _MergeFiles(staging, {})
+        directory = staging / "files"
+        directory.mkdir()
+        statement = (
+            select(
+                Image.id, Image.dataset_id, Image.filename, Image.media_object_id,
+                Image.file_path, Image.thumb_path, Image.display_path,
+                Image.original_bytes, Image.thumb_bytes, Image.display_bytes,
+                MediaObject.workspace_id.label("media_workspace"),
+            )
+            .select_from(Image)
+            .join(Dataset, Dataset.id == Image.dataset_id)
+            .outerjoin(MediaObject, MediaObject.id == Image.media_object_id)
+            .where(Image.dataset_id.in_(dataset_ids), Dataset.workspace_id == workspace_id)
+            .order_by(Image.id).limit(MERGE_BATCH_SIZE)
+        )
+        if draft_owner is None:
+            statement = statement.where(Dataset.is_placeholder.is_(False))
+        else:
+            statement = statement.where(
+                Dataset.is_placeholder.is_(True), Dataset.created_by == draft_owner,
+            )
+        cursor = None
+        while True:
+            page = statement if cursor is None else statement.where(Image.id > cursor)
+            async with AsyncSession(session.bind) as reader:
+                rows = list(await reader.execute(page))
+            if not rows:
+                break
+            try:
+                batch = await finish_file_write(asyncio.to_thread(
+                    _stage_batch, settings.storage_dir, directory, workspace_id, rows,
+                ))
+            except FileNotFoundError as error:
+                raise DatasetMergeConflict(MEDIA_CHANGED) from error
+            files.media.update(batch)
+            if len(rows) < MERGE_BATCH_SIZE:
+                break
+            cursor = rows[-1].id
+        try:
+            yield files
+        except BaseException as error:
+            # Release publication locks before reclaiming a potentially large tree.
+            if session.in_transaction():
+                try:
+                    await session.rollback()
+                except Exception as rollback_error:
+                    error.add_note(f"merge rollback failed: {type(rollback_error).__name__}")
+            raise
+
+
 def copy_source_images(
+    files: _MergeFiles,
+    *,
+    target_dataset_id: int,
+    workspace_id: int,
+    relative_directory: Path,
+    images: list[Row],
+    annotations_by_image: dict[int, list[Row]],
+    source_keys: dict[int, str],
+    offsets: SuffixOffsets,
+    class_remap: dict[tuple[int, int], int],
+    occupied_keys: set[PairKey],
+    reserved_keys: set[PairKey],
+) -> _CopiedImages:
+    copied_images: list[Image] = []
+    annotation_count = 0
+    accounted_bytes = 0
+
+    for source_image in images:
+        image_source_key = source_keys[source_image.dataset_id]
+        annotations = []
+        for annotation in annotations_by_image.get(source_image.id, ()):
+            target_class_id = class_remap[
+                (source_image.dataset_id, annotation.class_id)
+            ]
+            annotations.append(
+                Annotation(
+                    class_id=target_class_id,
+                    cx=annotation.cx,
+                    cy=annotation.cy,
+                    w=annotation.w,
+                    h=annotation.h,
+                    points=list(annotation.points) if annotation.points is not None else None,
+                    serialized_bytes=(
+                        len(yolo_line(target_class_id, annotation.points).encode())
+                        if annotation.points is not None else annotation.serialized_bytes
+                    ),
+                )
+            )
+
+        filename = _safe_filename(source_image.filename)
+        key = (source_image.split, source_image.stem)
+        storage_key = key
+        if key in occupied_keys:
+            storage_key = available_pair_key(
+                key,
+                occupied_keys,
+                Path(filename).suffix,
+                offsets=offsets,
+                reserved=reserved_keys,
+            )
+        occupied_keys.add(storage_key)
+        stem = storage_key[1]
+        merged_filename = replace_filename_stem(filename, stem)
+        split_directory = (
+            source_image.split
+            if source_image.split in {"train", "val", "test"}
+            else "unsplit"
+        )
+        prepared = files.media.get(source_image.id)
+        if prepared is None or prepared.identity != _media_identity(source_image):
+            raise DatasetMergeConflict(MEDIA_CHANGED)
+        original_bytes = prepared.original_bytes
+        thumb_bytes = prepared.thumb_bytes
+        display_bytes = prepared.display_bytes
+        # Physical paths use immutable source IDs. The visible filename and
+        # split still follow the collision rules of the locked target.
+        original_target = relative_directory / "original" / f"{source_image.id}{Path(filename).suffix}"
+        thumb_target = relative_directory / "thumbs" / f"{source_image.id}.jpg"
+        display_target = relative_directory / "display" / f"{source_image.id}.jpg"
+        if prepared.hardlinked:
+            media = {"media_object_id": source_image.media_object_id}
+        else:
+            accounted_bytes += original_bytes + display_bytes + thumb_bytes
+            media = {"media_object": MediaObject(
+                workspace_id=workspace_id,
+                created_by_dataset_id=target_dataset_id,
+                original_bytes=original_bytes,
+                display_bytes=display_bytes,
+                thumb_bytes=thumb_bytes,
+            )}
+
+        annotation_count += len(annotations)
+        copied_images.append(
+            Image(
+                dataset_id=target_dataset_id,
+                **media,
+                stem=stem,
+                filename=merged_filename,
+                rel_path=f"images/{split_directory}/{merged_filename}",
+                training_source_key=image_source_key,
+                training_group_key=(
+                    source_image.training_group_key
+                    or build_training_group_key(
+                        image_source_key,
+                        filename=source_image.filename,
+                        rel_path=source_image.rel_path,
+                        media_object_id=source_image.media_object_id,
+                    )
+                ),
+                split=source_image.split,
+                width=source_image.width,
+                height=source_image.height,
+                file_path=original_target.as_posix(),
+                display_path=(
+                    display_target.as_posix()
+                    if source_image.display_path is not None
+                    else None
+                ),
+                thumb_path=thumb_target.as_posix(),
+                original_bytes=original_bytes,
+                display_bytes=display_bytes,
+                thumb_bytes=thumb_bytes,
+                box_count=len(annotations),
+                has_label_source=source_image.has_label_source,
+                # A snapshot imports label content (including an explicit
+                # empty completion), not the source team's active work.
+                label_status="labeled" if (
+                    source_image.label_status == "labeled"
+                    or source_image.has_label_source or annotations
+                ) else "unlabeled",
+                is_modified=source_image.is_modified,
+                annotations=annotations,
+            )
+        )
+
+    return _CopiedImages(
+        images=copied_images,
+        annotation_count=annotation_count,
+        accounted_bytes=accounted_bytes,
+    )
+
+
+async def _merge_classes(
+    session: AsyncSession, project: Project, dataset_ids: list[int],
+) -> tuple[list[ProjectClass], dict[tuple[int, int], int]]:
+    project_id = project.id
+    source_class_name = {
+        (dataset_id, class_id): name
+        for dataset_id, class_id, name in await session.execute(
+            select(DatasetClass.dataset_id, DatasetClass.class_id, DatasetClass.name)
+            .where(DatasetClass.dataset_id.in_(dataset_ids))
+        )
+    }
+    # Legacy annotations may refer to IDs missing from the source catalog.
+    used = await session.execute(
+        select(Image.dataset_id, Annotation.class_id)
+        .join(Annotation, Annotation.image_id == Image.id)
+        .where(Image.dataset_id.in_(dataset_ids))
+        .distinct()
+    )
+    for dataset_id, class_id in used:
+        source_class_name.setdefault((dataset_id, class_id), f"class_{class_id}")
+
+    project_class_rows = list(
+        (
+            await session.scalars(
+                select(ProjectClass)
+                .where(ProjectClass.project_id == project_id, ProjectClass.upload_dataset_id.is_(None))
+                .order_by(ProjectClass.class_id)
+                .with_for_update()
+            )
+        ).all()
+    )
+    project_class_id_by_name = {
+        row.name: row.class_id for row in project_class_rows
+    }
+    missing_names = sorted(
+        set(source_class_name.values()) - set(project_class_id_by_name)
+    )
+    next_class_id = max(
+        (row.class_id for row in project_class_rows),
+        default=-1,
+    ) + 1
+    for class_name in missing_names:
+        project_class = ProjectClass(
+            project_id=project_id,
+            class_id=next_class_id,
+            name=class_name,
+            color=class_color(next_class_id),
+        )
+        session.add(project_class)
+        project_class_rows.append(project_class)
+        project_class_id_by_name[class_name] = next_class_id
+        next_class_id += 1
+    if missing_names:
+        project.updated_at = func.now()
+
+    class_remap = {
+        key: project_class_id_by_name[class_name]
+        for key, class_name in source_class_name.items()
+    }
+
+    return project_class_rows, class_remap
+
+
+async def _copy_in_batches(
+    session: AsyncSession,
     settings: Settings,
     *,
     target_dataset_id: int,
     workspace_id: int,
     target_storage: Path,
     sources: list[Dataset],
-    images_by_dataset: dict[int, list[Image]],
     class_remap: dict[tuple[int, int], int],
     occupied_keys: set[PairKey],
-    reserved_keys: set[PairKey],
-    created_files: list[Path] | None = None,
-) -> _CopiedImages:
-    copied_images: list[Image] = []
-    annotation_count = 0
-    accounted_bytes = 0
-    recorded_files = created_files if created_files is not None else []
-
-    for source in sources:
-        image_source_key = build_training_source_key(
-            source.id,
-            source.upload_group_id,
-        )
-        for source_image in images_by_dataset[source.id]:
-            annotations = []
-            for annotation in source_image.annotations:
-                target_class_id = class_remap[
-                    (source.id, annotation.class_id)
-                ]
-                annotations.append(
-                    Annotation(
-                        class_id=target_class_id,
-                        cx=annotation.cx,
-                        cy=annotation.cy,
-                        w=annotation.w,
-                        h=annotation.h,
-                        points=list(annotation.points) if annotation.points is not None else None,
-                        serialized_bytes=(
-                            len(yolo_line(target_class_id, annotation.points).encode())
-                            if annotation.points is not None else annotation.serialized_bytes
-                        ),
-                    )
-                )
-
-            filename = _safe_filename(source_image.filename)
-            key = (source_image.split, source_image.stem)
-            storage_key = key
-            if key in occupied_keys:
-                storage_key = available_pair_key(
-                    key,
-                    occupied_keys | reserved_keys,
-                    Path(filename).suffix,
-                )
-            occupied_keys.add(storage_key)
-            stem = storage_key[1]
-            merged_filename = replace_filename_stem(filename, stem)
-            split_directory = (
-                source_image.split
-                if source_image.split in {"train", "val", "test"}
-                else "unsplit"
-            )
-            original_target = (
-                target_storage
-                / "merged"
-                / "original"
-                / split_directory
-                / merged_filename
-            )
-            thumb_target = (
-                target_storage
-                / "merged"
-                / "thumbs"
-                / split_directory
-                / f"{stem}.jpg"
-            )
-            source_original = contained_storage_path(
-                settings.storage_dir,
-                source_image.file_path,
-            )
-            source_thumb = contained_storage_path(
-                settings.storage_dir,
-                source_image.thumb_path,
-            )
-            original_bytes = (
-                source_image.original_bytes or source_original.stat().st_size
-            )
-            thumb_bytes = source_image.thumb_bytes or source_thumb.stat().st_size
-
-            display_target: Path | None = None
-            display_bytes = 0
-            if source_image.display_path is not None:
-                source_display = contained_storage_path(
-                    settings.storage_dir,
-                    source_image.display_path,
-                )
-                display_target = (
-                    target_storage
-                    / "merged"
-                    / "display"
-                    / split_directory
-                    / f"{stem}.jpg"
-                )
-                display_bytes = (
-                    source_image.display_bytes or source_display.stat().st_size
-                )
-
-            path_pairs = [
-                (source_original, original_target),
-                (source_thumb, thumb_target),
-            ]
-            if display_target is not None:
-                path_pairs.append((source_display, display_target))
-
-            source_media = source_image.media_object
-            can_share_media = (
-                source_media is not None and source_media.workspace_id == workspace_id
-            )
-            if can_share_media:
-                hardlinked = _link_bundle_or_copy(path_pairs)
-            else:
-                hardlinked = False
-                for source_path, target_path in path_pairs:
-                    _link_or_copy(source_path, target_path)
-            recorded_files.extend(target for _source, target in path_pairs)
-
-            media_object: MediaObject | None = None
-            physical_bytes = original_bytes + display_bytes + thumb_bytes
-            if can_share_media and hardlinked:
-                media_object = source_media
-            elif can_share_media:
-                media_object = MediaObject(
-                    workspace_id=workspace_id,
-                    created_by_dataset_id=target_dataset_id,
-                    original_bytes=original_bytes,
-                    display_bytes=display_bytes,
-                    thumb_bytes=thumb_bytes,
-                )
-                accounted_bytes += physical_bytes
-            else:
-                # Nullable legacy rows keep their established accounting until
-                # a dedicated reconciliation migrates their physical inodes.
-                accounted_bytes += physical_bytes
-
-            annotation_count += len(annotations)
-            copied_images.append(
-                Image(
-                    dataset_id=target_dataset_id,
-                    media_object=media_object,
-                    stem=stem,
-                    filename=merged_filename,
-                    rel_path=f"images/{split_directory}/{merged_filename}",
-                    training_source_key=image_source_key,
-                    training_group_key=(
-                        source_image.training_group_key
-                        or build_training_group_key(
-                            image_source_key,
-                            filename=source_image.filename,
-                            rel_path=source_image.rel_path,
-                            media_object_id=source_image.media_object_id,
-                        )
-                    ),
-                    split=source_image.split,
-                    width=source_image.width,
-                    height=source_image.height,
-                    file_path=storage_relative_path(
-                        settings.storage_dir,
-                        original_target,
-                    ),
-                    display_path=(
-                        storage_relative_path(
-                            settings.storage_dir,
-                            display_target,
-                        )
-                        if display_target
-                        else None
-                    ),
-                    thumb_path=storage_relative_path(
-                        settings.storage_dir,
-                        thumb_target,
-                    ),
-                    original_bytes=original_bytes,
-                    display_bytes=display_bytes,
-                    thumb_bytes=thumb_bytes,
-                    box_count=len(annotations),
-                    has_label_source=source_image.has_label_source,
-                    # A snapshot imports label content (including an explicit
-                    # empty completion), not the source team's active work.
-                    label_status="labeled" if (
-                        source_image.label_status == "labeled"
-                        or source_image.has_label_source or annotations
-                    ) else "unlabeled",
-                    is_modified=source_image.is_modified,
-                    annotations=annotations,
-                )
-            )
-
-    return _CopiedImages(
-        images=copied_images,
-        annotation_count=annotation_count,
-        accounted_bytes=accounted_bytes,
-        created_files=recorded_files,
+    files: _MergeFiles,
+) -> _MergeTotals:
+    # Reserve original names across all batches before assigning any suffix.
+    # Only IDs and names are kept for the entire merge, in caller source order.
+    source_keys = {
+        source.id: build_training_source_key(source.id, source.upload_group_id)
+        for source in sources
+    }
+    reserved_keys: set[PairKey] = set()
+    offsets: SuffixOffsets = {}
+    ids_by_source: dict[int, list[int]] = defaultdict(list)
+    keys = await session.stream(
+        select(Image.dataset_id, Image.id, Image.split, Image.stem)
+        .where(Image.dataset_id.in_(list(source_keys)))
+        .order_by(Image.dataset_id, Image.id)
+        .execution_options(yield_per=1000)
     )
+    async for dataset_id, image_id, split, stem in keys:
+        ids_by_source[dataset_id].append(image_id)
+        reserved_keys.add((split, stem))
 
-
-def _remove_created_files(paths: list[Path], *, stop_at: Path) -> None:
-    for path in reversed(paths):
-        path.unlink(missing_ok=True)
-        parent = path.parent
-        while parent != stop_at and stop_at in parent.parents:
-            try:
-                parent.rmdir()
-            except OSError:
-                break
-            parent = parent.parent
+    if sum(map(len, ids_by_source.values())) != len(files.media):
+        raise DatasetMergeConflict(MEDIA_CHANGED)
+    relative_directory = Path(storage_relative_path(settings.storage_dir, target_storage)) / files.directory_name
+    totals = _MergeTotals()
+    ordered_ids = chain.from_iterable(ids_by_source[source.id] for source in sources)
+    while ids := list(islice(ordered_ids, MERGE_BATCH_SIZE)):
+        rows = await session.execute(
+            select(
+                Image.id, Image.dataset_id, Image.filename, Image.rel_path, Image.stem,
+                Image.split, Image.width, Image.height, Image.training_group_key,
+                Image.file_path, Image.thumb_path, Image.display_path, Image.original_bytes,
+                Image.thumb_bytes, Image.display_bytes, Image.has_label_source,
+                Image.label_status, Image.is_modified, Image.media_object_id,
+                MediaObject.workspace_id.label("media_workspace"),
+            )
+            .select_from(Image)
+            .outerjoin(MediaObject, MediaObject.id == Image.media_object_id)
+            .where(Image.id.in_(ids))
+        )
+        by_id = {row.id: row for row in rows}
+        annotations_by_image: dict[int, list[Row]] = defaultdict(list)
+        for annotation in await session.execute(
+            select(
+                Annotation.image_id, Annotation.class_id, Annotation.cx, Annotation.cy,
+                Annotation.w, Annotation.h, Annotation.points, Annotation.serialized_bytes,
+            )
+            .where(Annotation.image_id.in_(ids))
+            .order_by(Annotation.image_id, Annotation.id)
+        ):
+            annotations_by_image[annotation.image_id].append(annotation)
+        copied = await finish_file_write(asyncio.to_thread(
+            copy_source_images,
+            files,
+            target_dataset_id=target_dataset_id,
+            workspace_id=workspace_id,
+            relative_directory=relative_directory,
+            images=[by_id[image_id] for image_id in ids],
+            annotations_by_image=annotations_by_image,
+            source_keys=source_keys,
+            offsets=offsets,
+            class_remap=class_remap,
+            occupied_keys=occupied_keys,
+            reserved_keys=reserved_keys,
+        ))
+        session.add_all(copied.images)
+        # Flush releases pending ORM objects without committing a partial merge.
+        await session.flush()
+        totals.image_count += len(copied.images)
+        totals.annotation_count += copied.annotation_count
+        totals.accounted_bytes += copied.accounted_bytes
+        del copied
+    return totals
 
 
 async def merge_datasets(
@@ -394,12 +605,44 @@ async def merge_datasets(
     dataset_ids: list[int],
     workspace_id: int,
     purpose: MergePurpose = "merge",
-    target_dataset_id: int | None = None,
-    absorb_sources: bool = False,
+    actor_id: int | None = None,
 ) -> DatasetMergeResult:
-    """``absorb_sources`` deletes the sources in the same transaction and leaves
-    an ordinary (not merged) dataset: several upload bundles become one dataset."""
+    # Resolve reuse, conflicts and background reservations without copying.
+    # An inline merge repeats the same checks after releasing all locks.
+    await set_local_lock_timeout(session)
+    result = await _merge_locked(
+        settings, session, name=name, dataset_ids=dataset_ids,
+        workspace_id=workspace_id, purpose=purpose, files=None,
+    )
+    if result is not None:
+        return result
+    await session.rollback()
+    async with _stage_merge_files(settings, session, dataset_ids, workspace_id) as files:
+        await set_local_lock_timeout(session)
+        if actor_id is not None:
+            await lock_actor_workspace(session, workspace_id, actor_id, "admin")
+        result = await _merge_locked(
+            settings, session, name=name, dataset_ids=dataset_ids,
+            workspace_id=workspace_id, purpose=purpose, files=files,
+        )
+        assert result is not None
+        return result
 
+
+async def _merge_locked(
+    settings: Settings,
+    session: AsyncSession,
+    *,
+    name: str,
+    dataset_ids: list[int],
+    workspace_id: int,
+    purpose: MergePurpose,
+    files: _MergeFiles | None,
+    target_dataset_id: int | None = None,
+    merge_job_id: int | None = None,
+    absorb_sources: bool = False,
+) -> DatasetMergeResult | None:
+    """Return None only when a new inline merge needs its media prepared."""
     # Parent first: ingestion and catalog triggers can touch sibling datasets.
     references = (await session.execute(select(Dataset.id, Dataset.project_id).where(
         Dataset.id.in_(dataset_ids), Dataset.workspace_id == workspace_id,
@@ -467,6 +710,8 @@ async def merge_datasets(
                         Dataset.is_placeholder.is_(False),
                     )
                     .order_by(Dataset.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             ).all()
         }
@@ -658,90 +903,10 @@ async def merge_datasets(
             job=job,
         )
 
-    class_rows = (
-        await session.scalars(
-            select(DatasetClass)
-            .where(DatasetClass.dataset_id.in_(dataset_ids))
-            .order_by(DatasetClass.dataset_id, DatasetClass.class_id)
-        )
-    ).all()
-    classes_by_dataset: dict[int, list[DatasetClass]] = defaultdict(list)
-    for row in class_rows:
-        classes_by_dataset[row.dataset_id].append(row)
+    if files is None:
+        return None
 
-    image_rows = (
-        await session.scalars(
-            select(Image)
-            .options(
-                selectinload(Image.annotations),
-                selectinload(Image.media_object),
-            )
-            .where(Image.dataset_id.in_(dataset_ids))
-            .order_by(Image.dataset_id, Image.id)
-        )
-    ).all()
-    images_by_dataset: dict[int, list[Image]] = defaultdict(list)
-    for image in image_rows:
-        images_by_dataset[image.dataset_id].append(image)
-
-    project_class_rows = list(
-        (
-            await session.scalars(
-                select(ProjectClass)
-                .where(ProjectClass.project_id == project_id, ProjectClass.upload_dataset_id.is_(None))
-                .order_by(ProjectClass.class_id)
-                .with_for_update()
-            )
-        ).all()
-    )
-    source_class_name: dict[tuple[int, int], str] = {}
-
-    for source in sources:
-        for source_class in classes_by_dataset[source.id]:
-            source_class_name[(source.id, source_class.class_id)] = (
-                source_class.name
-            )
-        for image in images_by_dataset[source.id]:
-            for annotation in image.annotations:
-                key = (source.id, annotation.class_id)
-                source_class_name.setdefault(
-                    key,
-                    f"class_{annotation.class_id}",
-                )
-
-    project_class_id_by_name = {
-        row.name: row.class_id for row in project_class_rows
-    }
-    missing_names = sorted(
-        set(source_class_name.values()) - set(project_class_id_by_name)
-    )
-    next_class_id = max(
-        (row.class_id for row in project_class_rows),
-        default=-1,
-    ) + 1
-    for class_name in missing_names:
-        project_class = ProjectClass(
-            project_id=project_id,
-            class_id=next_class_id,
-            name=class_name,
-            color=class_color(next_class_id),
-        )
-        session.add(project_class)
-        project_class_rows.append(project_class)
-        project_class_id_by_name[class_name] = next_class_id
-        next_class_id += 1
-    if missing_names:
-        project.updated_at = func.now()
-
-    class_remap = {
-        key: project_class_id_by_name[class_name]
-        for key, class_name in source_class_name.items()
-    }
-
-    reserved_keys: set[PairKey] = {
-        (image.split, image.stem) for image in image_rows
-    }
-    occupied_keys: set[PairKey] = set()
+    project_class_rows, class_remap = await _merge_classes(session, project, dataset_ids)
     dataset = reserved_target
     if dataset is None:
         dataset = Dataset(
@@ -758,6 +923,7 @@ async def merge_datasets(
         dataset.status = "processing"
         dataset.storage_path = ""
     storage_path: Path | None = None
+    publication = FileCommit()
     staged_deletions: list = []
     try:
         await session.flush()
@@ -767,22 +933,23 @@ async def merge_datasets(
                 dataset.id,
             )
             if stale_storage.is_dir():
-                shutil.rmtree(stale_storage)
+                # Remove an interrupted reservation with one rename. The
+                # staging context reclaims its tree after the transaction.
+                stale_storage.rename(files.staging / "stale")
         storage_path = create_dataset_storage(settings.storage_dir, dataset.id)
         dataset.storage_path = storage_relative_path(
             settings.storage_dir,
             storage_path,
         )
-        copied = copy_source_images(
-            settings,
+        copied = await _copy_in_batches(
+            session, settings,
             target_dataset_id=dataset.id,
             workspace_id=workspace_id,
             target_storage=storage_path,
             sources=sources,
-            images_by_dataset=images_by_dataset,
             class_remap=class_remap,
-            occupied_keys=occupied_keys,
-            reserved_keys=reserved_keys,
+            occupied_keys=set(),
+            files=files,
         )
 
         session.add_all(
@@ -795,7 +962,6 @@ async def merge_datasets(
                 for project_class in project_class_rows
             ]
         )
-        session.add_all(copied.images)
         if reserved_target is None:
             session.add_all(
                 [
@@ -807,13 +973,13 @@ async def merge_datasets(
                     for position, source in enumerate(sources)
                 ]
             )
-        dataset.image_count = len(copied.images)
+        dataset.image_count = copied.image_count
         dataset.annotation_count = copied.annotation_count
         dataset.class_count = len(project_class_rows)
-        dataset.status = "ready" if copied.images else "failed"
+        dataset.status = "ready" if copied.image_count else "failed"
         quota_delta = copied.accounted_bytes
         if absorb_sources:
-            if not copied.images:
+            if not copied.image_count:
                 raise DatasetMergeConflict("병합할 이미지가 없습니다.")
             # Flush first: the release plan must see the surviving copies, or
             # hardlinked media shared with the sources would be released whole.
@@ -823,9 +989,11 @@ async def merge_datasets(
                 select(UploadSession.id).where(UploadSession.dataset_id.in_(dataset_ids))
                 .order_by(UploadSession.id).with_for_update()
             )).all()
+            remaining_uploads = await asyncio.to_thread(
+                existing_upload_directories, settings.storage_dir, upload_ids,
+            )
             staged_deletions = await stage_deletions_async(settings.storage_dir, [
-                *(source.storage_path for source in sources),
-                *(settings.storage_dir / "uploads" / str(upload_id) for upload_id in upload_ids),
+                *(source.storage_path for source in sources), *remaining_uploads,
             ], session)
             await session.execute(delete(DatasetMergeSource).where(
                 DatasetMergeSource.merged_dataset_id == dataset.id,
@@ -843,15 +1011,33 @@ async def merge_datasets(
             await increase_bytes_used(session, workspace_id, quota_delta)
         else:
             await decrease_bytes_used(session, workspace_id, -quota_delta)
-        await session.commit()
+        if merge_job_id is not None and copied.image_count:
+            # A crash after publication must not replay an absorbed merge:
+            # its source rows and membership disappear in this transaction.
+            finished = await session.scalar(
+                update(UploadJob).where(
+                    UploadJob.id == merge_job_id, UploadJob.dataset_id == dataset.id,
+                    UploadJob.kind == "dataset_merge", UploadJob.state == "running",
+                ).values(
+                    state="done", phase="done", processed=copied.image_count, total=copied.image_count,
+                    image_processed=copied.image_count, image_total=copied.image_count,
+                ).returning(UploadJob.id)
+            )
+            if finished is None:
+                raise DatasetMergeConflict("병합 작업 상태가 변경되었습니다.")
+        await session.flush()
+        files.publish(storage_path)
+        await publication.commit(session, staged_deletions)
     except BaseException as error:
-        if not absorb_sources and not isinstance(error, Exception):
+        if not publication.restore_on_error:
             raise
         if not restore_staged_deletions(reversed(staged_deletions)):
             error.add_note("one or more absorbed dataset paths could not be restored")
-        await session.rollback()
+        # Detach this attempt while the reservation is still locked. A retry
+        # may reuse the same dataset directory immediately after rollback.
         if storage_path is not None and storage_path.is_dir():
-            shutil.rmtree(storage_path)
+            storage_path.rename(files.staging / "uncommitted")
+        await session.rollback()
         raise
     await asyncio.to_thread(finalize_staged_deletions, staged_deletions)
     await session.refresh(dataset)
@@ -877,6 +1063,13 @@ async def run_dataset_merge_job(
             target = await lookup_session.get(Dataset, job.dataset_id)
             if target is None:
                 raise LookupError("dataset merge target does not exist")
+            # Recover the commit-to-status gap left by older workers. Absorbed
+            # uploads no longer have source links once the target is visible.
+            if target.status == "ready" and target.image_count and not target.is_placeholder:
+                job.state = job.phase = "done"
+                job.processed = job.total = job.image_processed = job.image_total = target.image_count
+                await lookup_session.commit()
+                return
             dataset_ids = list(
                 (
                     await lookup_session.scalars(
@@ -904,17 +1097,33 @@ async def run_dataset_merge_job(
             "merging",
             state="running",
         )
-        async with session_factory() as merge_session:
+        async with session_factory() as merge_session, _stage_merge_files(
+            settings, merge_session, dataset_ids, workspace_id,
+            draft_owner=user_id if absorb else None,
+        ) as files:
+            # Draft publication, class synchronization, absorption and quota
+            # updates remain in one transaction after the files are ready.
             if absorb:
                 from app.services.upload_drafts import commit_uploads  # circular import
 
                 # The drafts and the target are published only inside this
                 # transaction: on failure everything stays an unpublished draft.
-                await commit_uploads(merge_session, workspace_id, user_id, dataset_ids, commit=False)
-                await merge_session.execute(
-                    update(Dataset).where(Dataset.id == target_dataset_id).values(is_placeholder=False)
+                await commit_uploads(
+                    merge_session, workspace_id, user_id, dataset_ids,
+                    commit=False, require_drafts=True,
                 )
-            result = await merge_datasets(
+                published = await merge_session.scalar(
+                    update(Dataset).where(
+                        Dataset.id == target_dataset_id,
+                        Dataset.workspace_id == workspace_id,
+                        Dataset.created_by == user_id,
+                        Dataset.is_placeholder.is_(True),
+                        Dataset.status == "pending",
+                    ).values(is_placeholder=False).returning(Dataset.id)
+                )
+                if published is None:
+                    raise DatasetMergeConflict(MEDIA_CHANGED)
+            result = await _merge_locked(
                 settings,
                 merge_session,
                 name=name,
@@ -922,20 +1131,13 @@ async def run_dataset_merge_job(
                 workspace_id=workspace_id,
                 purpose=purpose,
                 target_dataset_id=target_dataset_id,
+                merge_job_id=job_id,
                 absorb_sources=absorb,
+                files=files,
             )
+            assert result is not None
         if result.dataset.status != "ready":
             raise DatasetMergeConflict("병합할 이미지가 없습니다.")
-        await transition_job(
-            session_factory,
-            job_id,
-            "done",
-            state="done",
-            total=result.dataset.image_count,
-            processed=result.dataset.image_count,
-            image_total=result.dataset.image_count,
-            image_processed=result.dataset.image_count,
-        )
     except asyncio.CancelledError:
         # A running job is intentionally left durable. Startup recovery resets
         # it to queued and removes any uncommitted filesystem leftovers.
@@ -952,7 +1154,40 @@ async def extend_merged_dataset(
     dataset_ids: list[int],
     workspace_id: int,
     purpose: MergePurpose = "merge",
+    actor_id: int | None = None,
 ) -> DatasetMergeResult:
+    # This request owns its transaction. Release the workspace lookup before
+    # validating the merge graph in a disposable preflight session.
+    if session.in_transaction():
+        await session.rollback()
+    async with AsyncSession(session.bind) as preflight:
+        await set_local_lock_timeout(preflight)
+        await _extend_locked(
+            settings, preflight, merged_dataset_id=merged_dataset_id,
+            dataset_ids=dataset_ids, workspace_id=workspace_id, purpose=purpose, files=None,
+        )
+    async with _stage_merge_files(settings, session, dataset_ids, workspace_id) as files:
+        await set_local_lock_timeout(session)
+        if actor_id is not None:
+            await lock_actor_workspace(session, workspace_id, actor_id, "admin")
+        result = await _extend_locked(
+            settings, session, merged_dataset_id=merged_dataset_id,
+            dataset_ids=dataset_ids, workspace_id=workspace_id, purpose=purpose, files=files,
+        )
+        assert result is not None
+        return result
+
+
+async def _extend_locked(
+    settings: Settings,
+    session: AsyncSession,
+    *,
+    merged_dataset_id: int,
+    dataset_ids: list[int],
+    workspace_id: int,
+    purpose: MergePurpose,
+    files: _MergeFiles | None,
+) -> DatasetMergeResult | None:
     requested_ids = [merged_dataset_id, *dataset_ids]
     # Parent first: ingestion and catalog triggers can touch sibling datasets.
     references = (await session.execute(select(Dataset.id, Dataset.project_id).where(
@@ -1108,7 +1343,12 @@ async def extend_merged_dataset(
     active_run = await session.scalar(
         select(TrainingRun.id)
         .where(
-            TrainingRun.dataset_id.in_(losing_ids),
+            or_(
+                TrainingRun.dataset_id.in_(losing_ids),
+                select(RunImage.id).join(Image, Image.id == RunImage.image_id).where(
+                    RunImage.run_id == TrainingRun.id, Image.dataset_id.in_(losing_ids),
+                ).exists(),
+            ),
             TrainingRun.workspace_id == workspace_id,
             TrainingRun.state.in_(("running", "canceling")),
         )
@@ -1119,79 +1359,10 @@ async def extend_merged_dataset(
             "진행 중인 학습이 참조하는 병합 데이터셋은 통합할 수 없습니다."
         )
 
-    incoming_ids = [source.id for source in sources]
-    class_rows = (
-        await session.scalars(
-            select(DatasetClass)
-            .where(DatasetClass.dataset_id.in_(incoming_ids))
-            .order_by(DatasetClass.dataset_id, DatasetClass.class_id)
-        )
-    ).all()
-    classes_by_dataset: dict[int, list[DatasetClass]] = defaultdict(list)
-    for row in class_rows:
-        classes_by_dataset[row.dataset_id].append(row)
-    image_rows = (
-        await session.scalars(
-            select(Image)
-            .options(
-                selectinload(Image.annotations),
-                selectinload(Image.media_object),
-            )
-            .where(Image.dataset_id.in_(incoming_ids))
-            .order_by(Image.dataset_id, Image.id)
-        )
-    ).all()
-    images_by_dataset: dict[int, list[Image]] = defaultdict(list)
-    for image in image_rows:
-        images_by_dataset[image.dataset_id].append(image)
+    if files is None:
+        return None
 
-    project_class_rows = list(
-        (
-            await session.scalars(
-                select(ProjectClass)
-                .where(ProjectClass.project_id == target.project_id, ProjectClass.upload_dataset_id.is_(None))
-                .order_by(ProjectClass.class_id)
-                .with_for_update()
-            )
-        ).all()
-    )
-    source_class_name: dict[tuple[int, int], str] = {}
-    for source in sources:
-        for source_class in classes_by_dataset[source.id]:
-            source_class_name[(source.id, source_class.class_id)] = source_class.name
-        for image in images_by_dataset[source.id]:
-            for annotation in image.annotations:
-                source_class_name.setdefault(
-                    (source.id, annotation.class_id),
-                    f"class_{annotation.class_id}",
-                )
-
-    project_class_id_by_name = {
-        row.name: row.class_id for row in project_class_rows
-    }
-    missing_names = sorted(
-        set(source_class_name.values()) - set(project_class_id_by_name)
-    )
-    next_class_id = max(
-        (row.class_id for row in project_class_rows),
-        default=-1,
-    ) + 1
-    for class_name in missing_names:
-        project_class = ProjectClass(
-            project_id=target.project_id,
-            class_id=next_class_id,
-            name=class_name,
-            color=class_color(next_class_id),
-        )
-        session.add(project_class)
-        project_class_rows.append(project_class)
-        project_class_id_by_name[class_name] = next_class_id
-        next_class_id += 1
-    class_remap = {
-        key: project_class_id_by_name[class_name]
-        for key, class_name in source_class_name.items()
-    }
-
+    project_class_rows, class_remap = await _merge_classes(session, project, dataset_ids)
     existing_keys = set(
         (
             await session.execute(
@@ -1201,9 +1372,6 @@ async def extend_merged_dataset(
             )
         ).all()
     )
-    reserved_keys = existing_keys | {
-        (image.split, image.stem) for image in image_rows
-    }
     target_storage = contained_storage_path(
         settings.storage_dir,
         target.storage_path,
@@ -1211,22 +1379,20 @@ async def extend_merged_dataset(
     if not target_storage.is_dir():
         raise DatasetMergeConflict("대상 병합 데이터셋의 저장소가 없습니다.")
 
-    copied_files: list[Path] = []
+    publication = FileCommit()
+    published_files: Path | None = None
     staged_deletions = []
     try:
-        copied = copy_source_images(
-            settings,
+        copied = await _copy_in_batches(
+            session, settings,
             target_dataset_id=target.id,
             workspace_id=workspace_id,
             target_storage=target_storage,
             sources=sources,
-            images_by_dataset=images_by_dataset,
             class_remap=class_remap,
-            occupied_keys=set(existing_keys),
-            reserved_keys=reserved_keys,
-            created_files=copied_files,
+            occupied_keys=existing_keys,
+            files=files,
         )
-        session.add_all(copied.images)
 
         target_class_ids = set(
             (
@@ -1293,7 +1459,7 @@ async def extend_merged_dataset(
         await session.flush()
         await apply_dataset_storage_release(session, release_plan)
 
-        target.image_count += len(copied.images)
+        target.image_count += copied.image_count
         target.annotation_count += copied.annotation_count
         target.class_count = len(project_class_rows)
         _promote_merge_purpose(target, purpose)
@@ -1303,8 +1469,12 @@ async def extend_merged_dataset(
             await increase_bytes_used(session, workspace_id, quota_delta)
         elif quota_delta < 0:
             await decrease_bytes_used(session, workspace_id, -quota_delta)
-        await session.commit()
+        await session.flush()
+        published_files = files.publish(target_storage)
+        await publication.commit(session, staged_deletions)
     except BaseException as error:
+        if not publication.restore_on_error:
+            raise
         try:
             restored = restore_staged_deletions(reversed(staged_deletions))
             if not restored:
@@ -1315,7 +1485,8 @@ async def extend_merged_dataset(
                 f"{type(restore_error).__name__}"
             )
         try:
-            _remove_created_files(copied_files, stop_at=target_storage)
+            if published_files is not None:
+                published_files.rename(files.staging / "files")
         except BaseException as cleanup_error:
             error.add_note(
                 "merged dataset copied-file cleanup also failed: "

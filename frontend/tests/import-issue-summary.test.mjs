@@ -93,10 +93,11 @@ test("issue rows expand accessible file details below the selected category", ()
 
   assert.match(uploadPage, /groupImportIssueDetails/);
   assert.match(uploadPage, /const \[expandedIssueKind, setExpandedIssueKind\] = useState<IssueKind \| null>\(null\)/);
-  assert.match(issueSection, /const detailGroups = groupImportIssueDetails\(issues, kind\)/);
+  assert.match(uploadPage, /expandedIssueKind === null \? \[\] : groupImportIssueDetails\(issues, expandedIssueKind\)/);
+  assert.match(issueSection, /expanded && expandedIssues\.slice\(0, issueLimit\)/);
   assert.match(issueSection, /aria-expanded=\{expanded\}/);
   assert.match(issueSection, /aria-controls=\{detailsId\}/);
-  assert.match(issueSection, /disabled=\{detailGroups\.length === 0\}/);
+  assert.match(issueSection, /disabled=\{!issueSummary\.counts\.has\(kind\)\}/);
   assert.match(issueSection, /setExpandedIssueKind\(expanded \? null : kind\)/);
   assert.match(issueSection, /id=\{detailsId\}/);
   assert.match(issueSection, /role="region"/);

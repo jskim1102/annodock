@@ -25,9 +25,11 @@ test("the API client no longer creates or extends merged datasets", () => {
 test("project actions send one or many selected datasets straight to training", () => {
   assert.match(
     projectsPage,
-    /const selectedRows = getProjectSelectionRows\(project\.datasets\)[\s\S]*?dataset\.status === "ready"/,
+    /const selectedRows = isExpanded && selected\.size\s*\? getProjectSelectionRows\(project\.datasets\)[\s\S]*?dataset\.status === "ready"/,
   );
-  assert.match(projectsPage, /selectedRows\.length === 0/);
+  assert.match(projectsPage, /selectedRows\.length === 0 \|\| tooManySelected/);
+  assert.match(projectsPage, /const MAX_SELECTED_DATASETS = 200/);
+  assert.match(projectsPage, /const selectedDatasetKey = tooManySelected \? ""/);
   assert.ok(projectsPage.includes(
     'href={appHref(`/datasets/${selectedRows[0].id}/train${selectedRows.length > 1 ? `?with=${selectedRows.slice(1).map((row) => row.id).join(",")}` : ""}`)}',
   ));

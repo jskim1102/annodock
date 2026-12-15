@@ -119,7 +119,7 @@ async function harness(t, { canManage = true, progress = initialProgress } = {})
   });
   const { DatasetProgressPanel } = await import(moduleUrl(compiled));
   const props = { dataset: { id: 91, name: "도로 표지판" }, workspaceId: 71, canManage,
-    onClose: () => { state.closed++; }, onChanged: () => { state.changed++; } };
+    onClose: () => { state.closed++; }, onChanged: (id, fields) => { state.changed++; state.update = { id, ...fields }; } };
   const render = () => {
     cursor = 0;
     const tree = DatasetProgressPanel(props);
@@ -213,6 +213,9 @@ test("distribution shows actual server counts and refreshes the original dataset
   assert.match(view.text(), /민수\s*1장.*서연\s*3장.*배정했어요/);
   assert.match(view.text(), /남은\s*3장을 나눠 맡기기/);
   assert.equal(view.state.changed, 1);
+  assert.deepEqual(view.state.update, {
+    id: 91, progress: { total: 20, unlabeled: 3, in_progress: 12, labeled: 5 },
+  });
   assert.equal(view.state.calls.filter(([name]) => name === "getDatasetProgress").length, 2);
   assert.ok(view.state.calls.filter(([name]) => name === "getDatasetProgress")
     .every((call) => call[1] === 91 && call[2] === 71));

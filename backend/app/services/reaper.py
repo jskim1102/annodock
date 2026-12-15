@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -21,11 +22,13 @@ from app.services.cleanup import (
 from app.services.proc_identity import ProcessIdentity, read_process_identity
 from app.services.upload_drafts import sweep_upload_drafts
 from app.services.training import mark_training_failed
-from app.services.storage import contained_storage_path, recover_dataset_deletions
+from app.services.storage import contained_storage_path, recover_dataset_deletions, recover_merge_staging
 from app.worker.failure import FailureReport, classify_failure
 
 
+logger = logging.getLogger(__name__)
 REAPER_INTERVAL_SECONDS = 5.0
+STORAGE_SWEEP_INTERVAL_SECONDS = 60.0
 SPAWN_IDENTITY_GRACE_SECONDS = 15.0
 
 
@@ -161,49 +164,50 @@ async def reconcile_training_runs(
     )
 
 
+async def _periodic(operation, interval_seconds: float) -> None:
+    while True:
+        try:
+            await operation()
+        except Exception:
+            logger.exception("Reaper operation %s failed", operation.__name__)
+        await asyncio.sleep(interval_seconds)
+
+
 async def run_reaper_loop(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     storage_dir: Path,
     interval_seconds: float = REAPER_INTERVAL_SECONDS,
+    storage_interval_seconds: float = STORAGE_SWEEP_INTERVAL_SECONDS,
     spawn_grace_seconds: float = SPAWN_IDENTITY_GRACE_SECONDS,
     keep_count: int = 10,
     keep_days: int = 30,
     upload_ttl_hours: int = 24,
     resolution_ttl_days: int = 7,
 ) -> None:
-    """Run reconciliation without blocking the FastAPI event loop."""
-    while True:
-        try:
-            await reconcile_training_runs(
-                session_factory,
-                storage_dir=storage_dir,
-                spawn_grace_seconds=spawn_grace_seconds,
-            )
-            await retain_run_artifacts(
-                session_factory,
-                storage_dir=storage_dir,
-                keep_count=keep_count,
-                keep_days=keep_days,
-            )
-            await sweep_upload_storage(
-                session_factory,
-                storage_dir=storage_dir,
-                ttl_hours=upload_ttl_hours,
-                resolution_ttl_days=resolution_ttl_days,
-            )
-            await sweep_upload_drafts(
-                session_factory, storage_dir=storage_dir, ttl_hours=upload_ttl_hours,
-                resolution_ttl_days=resolution_ttl_days,
-            )
-            # A delete still in progress at startup can end later; settle it without a restart.
-            await recover_dataset_deletions(storage_dir, session_factory, periodic=True)
-            await asyncio.to_thread(
-                finalize_pending_deletions,
-                storage_dir,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            print(f"training reaper iteration failed: {error}", flush=True)
-        await asyncio.sleep(interval_seconds)
+    """A slow storage pass must never delay detection of a dead trainer."""
+    async def reconcile():
+        await reconcile_training_runs(
+            session_factory, storage_dir=storage_dir, spawn_grace_seconds=spawn_grace_seconds,
+        )
+
+    async def clean_storage():
+        await asyncio.to_thread(recover_merge_staging, storage_dir)
+        await retain_run_artifacts(
+            session_factory, storage_dir=storage_dir, keep_count=keep_count, keep_days=keep_days,
+        )
+        await sweep_upload_storage(
+            session_factory, storage_dir=storage_dir, ttl_hours=upload_ttl_hours,
+            resolution_ttl_days=resolution_ttl_days,
+        )
+        await sweep_upload_drafts(
+            session_factory, storage_dir=storage_dir, ttl_hours=upload_ttl_hours,
+            resolution_ttl_days=resolution_ttl_days,
+        )
+        # A delete still in progress at startup can end later.
+        await recover_dataset_deletions(storage_dir, session_factory, periodic=True)
+        await asyncio.to_thread(finalize_pending_deletions, storage_dir)
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(_periodic(reconcile, interval_seconds))
+        group.create_task(_periodic(clean_storage, storage_interval_seconds))

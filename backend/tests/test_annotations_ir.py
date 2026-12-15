@@ -7,6 +7,7 @@ import pytest
 from app.services.annotations_ir import (
     IRBox,
     IRImage,
+    ImageReferenceIndex,
     SourceClass,
     match_image_reference,
     normalize_source_classes,
@@ -82,6 +83,18 @@ def test_ir_uses_normalized_cxcywh_and_rejects_out_of_range_values() -> None:
     ("reference", "source_path", "image_paths", "expected"),
     [
         (
+            "frame.jpg", "train/metadata/labels.xml",
+            ["train/images/frame.jpg", "valid/images/frame.jpg"], "train/images/frame.jpg",
+        ),
+        (
+            "images/frame.jpg", "metadata/labels.json",
+            ["train/images/frame.jpg", "valid/photos/frame.jpg"], "train/images/frame.jpg",
+        ),
+        (
+            "frame.jpg", "train/labels.json",
+            ["train/frame.jpg", "train/frame.jpg"], None,
+        ),
+        (
             "frame.jpg", "train/annotations.json",
             ["train/frame.jpg", "valid/frame.jpg"], "train/frame.jpg",
         ),
@@ -113,5 +126,6 @@ def test_image_reference_uses_document_context_without_guessing_ambiguous_images
         CollectedFile(path, Path(path), "image", None)
         for path in image_paths
     ]
-    result = match_image_reference(reference, images, source_path=source_path)
+    result = ImageReferenceIndex(images).match(reference, source_path=source_path)
     assert (result.rel_path if result is not None else None) == expected
+    assert match_image_reference(reference, images, source_path=source_path) is result

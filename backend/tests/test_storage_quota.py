@@ -4,7 +4,8 @@ import httpx
 import pytest
 
 from app.deps import ensure_personal_workspace
-from app.services.quota import increase_bytes_used, set_quota_limit
+from app.models import WorkspaceStorage
+from app.services.quota import decrease_bytes_used, increase_bytes_used, set_quota_limit
 
 
 pytestmark = pytest.mark.asyncio
@@ -104,3 +105,21 @@ async def test_storage_quota_returns_the_users_persisted_override(
         "referenced_bytes": 0,
         "limit_bytes": override,
     }
+
+
+async def test_counter_adjustments_use_latest_database_value_and_preserve_quota(app):
+    async with app.state.session_factory() as first:
+        workspace = await ensure_personal_workspace(first, 61_004)
+        await set_quota_limit(first, workspace.id, QUOTA_LIMIT_BYTES)
+        await first.commit()
+        cached = await first.get(WorkspaceStorage, workspace.id)
+        assert cached.bytes_used == 0
+        async with app.state.session_factory() as second:
+            await increase_bytes_used(second, workspace.id, 100)
+            await second.commit()
+        assert await decrease_bytes_used(first, workspace.id, 30) == 70
+        assert cached.bytes_used == 70
+        assert await increase_bytes_used(first, workspace.id, 5) == 75
+        assert await decrease_bytes_used(first, workspace.id, 100) == 0
+        assert cached.quota_limit_bytes == QUOTA_LIMIT_BYTES
+        await first.commit()

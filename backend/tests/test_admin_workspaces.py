@@ -49,7 +49,17 @@ def directory(monkeypatch):
         state["calls"] += 1
         return list(state["users"])
 
+    async def summary(_url, *, count_users):
+        state["calls"] += 1
+        return len(state["users"]) if count_users else None
+
+    async def identities(_url, ids):
+        state["calls"] += 1
+        return {u.id: (u.email, u.username) for u in state["users"] if u.id in ids}
+
     monkeypatch.setattr("app.routers.admin.load_auth_directory", load)
+    monkeypatch.setattr("app.routers.admin.auth_directory_summary", summary)
+    monkeypatch.setattr("app.routers.admin.load_member_identities", identities)
     return state
 
 
@@ -278,10 +288,11 @@ async def test_unknown_workspace_override_is_404_without_write(app, client, samp
 
 @pytest.mark.parametrize("path", ["/api/admin/users", "/api/admin/workspaces", "/api/admin/overview"])
 async def test_directory_outage_remains_503(client, sample, monkeypatch, path):
-    async def unavailable(_url):
+    async def unavailable(_url, **kwargs):
         raise RuntimeError("auth directory unavailable")
 
     monkeypatch.setattr("app.routers.admin.load_auth_directory", unavailable)
+    monkeypatch.setattr("app.routers.admin.auth_directory_summary", unavailable)
     response = await client.get(path)
     assert response.status_code == 503, response.text
 
@@ -289,10 +300,11 @@ async def test_directory_outage_remains_503(client, sample, monkeypatch, path):
 async def test_workspace_override_directory_outage_is_503_without_write(
     app, client, sample, monkeypatch,
 ):
-    async def unavailable(_url):
+    async def unavailable(_url, **kwargs):
         raise RuntimeError("auth directory unavailable")
 
     monkeypatch.setattr("app.routers.admin.load_auth_directory", unavailable)
+    monkeypatch.setattr("app.routers.admin.auth_directory_summary", unavailable)
     before = await _storage_snapshot(app)
     response = await client.patch(
         f"/api/admin/workspaces/{sample['team']}/quota", json={"limit_bytes": 1_000},

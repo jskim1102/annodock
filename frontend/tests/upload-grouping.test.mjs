@@ -452,9 +452,11 @@ test("the upload page chooses grouping automatically and uploads each source seq
   assert.match(uploadPage, /unit\.batches\.slice\(batchStartIndex\)/);
   assert.match(uploadPage, /setCompletedBatchCounts/);
   assert.match(uploadPage, /const completedUploadItemCount = uploadPlan\.reduce/);
-  assert.match(uploadPage, /\(completedBatchCounts\[unit\.key\] \?\? 0\) >= unit\.batches\.length/);
+  assert.match(uploadPage, /uploadDatasetResults\[unit\.key\] \? 1 : 0/);
   assert.match(uploadPage, /\{completedUploadItemCount\}\/\{uploadPlan\.length\}개 완료/);
-  assert.match(uploadPage, /clearUploadBatchResume\(transferState\.operation\)/);
+  // The retry test in upload-completion-navigation verifies the cleanup order
+  // for both a failed discard and a successful one.
+  assert.doesNotMatch(uploadPage, /clearUploadBatchResume\(transferState\.operation\)/);
   assert.match(uploadApi, /export function clearUploadBatchResume/);
   assert.match(uploadApi, /removeStoredValue\(batch\.resumeKey\)/);
   assert.match(uploadPage, /selectionLockedRef\.current = true/);
@@ -473,7 +475,7 @@ test("the upload page chooses grouping automatically and uploads each source seq
   // 묶음이 둘 이상이면 이름을 실어 한 번만 공개를 부르고, 서버의 합치기 작업을 기다린다
   assert.match(uploadPage, /const name = uploadPlan\.length > 1 \? datasetName\.trim\(\) : undefined;/);
   assert.match(uploadPage, /mergeJobRef\.current \?\? await commitUploadDatasets\(Object\.values\(targetsRef\.current\), workspaceId, name\)/);
-  assert.match(uploadPage, /await waitForUploadMerge\(reserved, workspaceId\);/);
+  assert.match(uploadPage, /await waitForUploadMerge\(reserved, workspaceId, signal\);/);
   assert.match(uploadPage, /await waitForUploadMerge[\s\S]*?committedRef\.current = reserved\.datasets;[\s\S]*?navigateWithinApp\(appHref\("\/projects"\)\)/);
   assert.doesNotMatch(uploadPage, /mergeDatasets|extendMergedDataset|forMerge|for_merge/);
   assert.match(apiClient, /const body = name === undefined \? \{ dataset_ids: ids \} : \{ dataset_ids: ids, name \};/);

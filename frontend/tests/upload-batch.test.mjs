@@ -392,3 +392,35 @@ test("the upload page renders preparation counts while sessions are created", as
   assert.match(uploadPage, /transferState\.pendingBatch = \{ index: batchIndex, batch \}/);
   assert.match(uploadPage, /transferState\.pendingBatch = undefined/);
 });
+
+for (const status of [408, 429, 507]) {
+  test(`chunk transfer handles HTTP ${status} consistently with resumability`, async (t) => {
+    let requests = 0;
+    const { api } = await loadUploadApi({
+      apiFetch: async () => {
+        if (++requests === 1) throw Object.assign(new Error("transfer failed"), { status });
+        return {};
+      },
+    });
+    const original = window.setTimeout;
+    const delays = [];
+    window.setTimeout = (fn, ms) => { delays.push(ms); queueMicrotask(fn); };
+    t.after(() => { window.setTimeout = original; });
+    const session = { upload_id: 90, chunk_size: 1024, received: [], state: "open" };
+    const uploading = api.transferUploadBatch({
+      datasetId: 12, workspaceId: 1, totalBytes: 1,
+      uploads: [{ item: item(0), session }],
+    }, () => {});
+    if (status === 507) {
+      await assert.rejects(uploading, { status });
+      assert.equal(requests, 1);
+      assert.deepEqual(session.received, []);
+      assert.deepEqual(delays, []);
+    } else {
+      await uploading;
+      assert.equal(requests, 2);
+      assert.deepEqual(session.received, [0]);
+      assert.deepEqual(delays, [status === 429 ? 1000 : 250]);
+    }
+  });
+}

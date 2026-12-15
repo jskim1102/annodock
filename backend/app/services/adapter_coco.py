@@ -11,9 +11,9 @@ from app.services.annotations_ir import (
     AnnotationIR,
     IRBox,
     IRImage,
+    ImageReferenceIndex,
     SourceClass,
     load_decoded_dimensions,
-    match_image_reference,
     normalize_source_classes,
     normalize_pixel_points,
     polygon_bounds,
@@ -84,12 +84,8 @@ async def adapt_coco(
     label_type: str = "bbox",
     convert_polygons: bool = True,
 ) -> CocoAdapterResult:
-    documents = tuple(
-        sorted(path for path in coco_paths if any(
-            item.rel_path == path for item in items
-        ))
-    )
     item_by_path = {item.rel_path: item for item in items}
+    documents = tuple(sorted(coco_paths & item_by_path.keys()))
     payloads: list[tuple[str, dict[str, Any]]] = []
     issues: list[IssueData] = []
     for path in documents:
@@ -139,7 +135,7 @@ async def adapt_coco(
         mapping.source_id: mapping.class_id
         for mapping in normalized.mappings
     }
-    image_files = [item for item in items if item.kind == "image"]
+    image_index = ImageReferenceIndex(items)
     metadata_by_source_id: dict[tuple[str, Any], tuple[CollectedFile, dict[str, Any]]] = {}
     source_by_image: dict[str, str] = {}
     matched_images: dict[str, CollectedFile] = {}
@@ -154,8 +150,8 @@ async def adapt_coco(
                 continue
             reference = safe_image_reference(metadata.get("file_name"))
             matched = (
-                match_image_reference(
-                    reference, image_files, source_path=source_path
+                image_index.match(
+                    reference, source_path=source_path
                 )
                 if reference is not None
                 else None

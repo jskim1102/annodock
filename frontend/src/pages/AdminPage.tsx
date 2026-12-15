@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 
 import {
   ApiError,
@@ -39,20 +39,18 @@ import { Icon } from "../components/Icon";
 import { appHref, followAppLink } from "../navigation";
 import { cachedAdminAccess, probeAdminAccess } from "../utils/adminAccess";
 import { PreviewLabels } from "../components/PreviewLabels";
+import { useNearViewport } from "../utils/useNearViewport";
 import { formatBytes } from "../utils/formatBytes";
 import { quotaBytesFromGiB, quotaGiBFromBytes } from "../utils/quotaLimit";
 import { WORKSPACE_ROLE_LABELS } from "../store/workspace";
 
+const adminDate = new Intl.DateTimeFormat("ko-KR", {
+  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+});
+
 function formatDate(iso: string): string {
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString("ko-KR", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  return Number.isNaN(date.getTime()) ? iso : adminDate.format(date);
 }
 
 function displayName(user: AdminUserRow): string {
@@ -154,6 +152,11 @@ const STAT_ROW_STYLE = {
 const STAT_CARD_STYLE = { flex: "1 1 220px" } as const;
 
 export function AdminPage() {
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [state, setState] = useState<AdminState>({ phase: "loading" });
   const [selectedUserIds, setSelectedUserIds] = useState<Set<number>>(
     new Set(),
@@ -170,48 +173,55 @@ export function AdminPage() {
   const [updatingQuota, setUpdatingQuota] = useState(false);
   const [quotaError, setQuotaError] = useState<string | null>(null);
 
+  const [revision, setRevision] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState(false);
+
+  const refresh = () => {
+    if (state.phase === "error") setState({ phase: "loading" });
+    setRefreshError(false);
+    setRefreshing(true);
+    setRevision(current => current + 1);
+  };
+
   useEffect(() => {
-    let alive = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     (async () => {
       try {
         const granted = await probeAdminAccess();
-        if (!alive) return;
+        if (signal.aborted) return;
         if (!granted) {
           setState({ phase: "denied" });
           return;
         }
-        const [overview, { users }, { workspaces }] = await Promise.all([getAdminOverview(), getAdminUsers(), getAdminWorkspaces()]);
-        if (!alive) return;
+        const [overview, { users }, { workspaces }] = await Promise.all([
+          getAdminOverview(signal), getAdminUsers(signal), getAdminWorkspaces(signal),
+        ]);
+        if (signal.aborted) return;
         setState({ phase: "ready", overview, users, workspaces });
+        const available = new Set(users.map(user => user.id));
+        setSelectedUserIds(current => new Set([...current].filter(id => available.has(id))));
       } catch (error) {
-        if (!alive) return;
+        if (signal.aborted) return;
         if (error instanceof ApiError && error.status === 404) {
           setState({ phase: "denied" });
+          return;
+        }
+        if (state.phase === "ready") {
+          setRefreshError(true);
           return;
         }
         const message = error instanceof Error
           ? error.message
           : "계정 관리 정보를 불러오지 못했습니다.";
         setState({ phase: "error", message });
+      } finally {
+        if (!signal.aborted) setRefreshing(false);
       }
     })();
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  const refresh = async () => {
-    const [overview, { users }, { workspaces }] = await Promise.all([
-      getAdminOverview(),
-      getAdminUsers(),
-      getAdminWorkspaces(),
-    ]);
-    setState({ phase: "ready", overview, users, workspaces });
-    const availableUserIds = new Set(users.map((user) => user.id));
-    setSelectedUserIds((current) => new Set(
-      [...current].filter((userId) => availableUserIds.has(userId)),
-    ));
-  };
+    return () => controller.abort();
+  }, [revision]);
 
   const toggleUserSelected = (userId: number) => {
     setSelectedUserIds((current) => {
@@ -227,18 +237,43 @@ export function AdminPage() {
     setUpdatingQuota(true);
     setQuotaError(null);
     try {
-      if ("kind" in quotaTarget) await updateAdminWorkspaceQuota(quotaTarget.id, limitBytes);
-      else await updateAdminUserQuota(quotaTarget.id, limitBytes);
+      const result = "kind" in quotaTarget
+        ? await updateAdminWorkspaceQuota(quotaTarget.id, limitBytes)
+        : await updateAdminUserQuota(quotaTarget.id, limitBytes);
       invalidateStorageQuotaCache();
-      await refresh();
+      if (!mounted.current) return;
+      const workspaceId = "kind" in quotaTarget
+        ? quotaTarget.id
+        : quotaTarget.workspaces.find(row => row.kind === "personal")?.id;
+      const userId = "user_id" in result ? result.user_id : null;
+      const quota = { limit_bytes: result.limit_bytes, quota_override: true };
+      setState(current => {
+        if (current.phase !== "ready") return current;
+        return {
+          ...current,
+          workspaces: current.workspaces.map(row => row.id === workspaceId ? { ...row, ...quota } : row),
+          users: current.users.map(user => {
+            const membership = user.workspaces.find(row => row.id === workspaceId);
+            if (!membership && user.id !== userId) return user;
+            return {
+              ...user,
+              limit_bytes: membership?.kind === "personal" || user.id === userId ? quota.limit_bytes : user.limit_bytes,
+              workspaces: user.workspaces.map(row => row.id === workspaceId ? { ...row, ...quota } : row),
+            };
+          }),
+        };
+      });
       setQuotaTarget(null);
+      // Updating a user can create a personal workspace absent from the previous list.
+      if (workspaceId === undefined) refresh();
     } catch (error) {
+      if (!mounted.current) return;
       setQuotaError(actionErrorMessage(
         error,
         "할당 용량을 변경하지 못했습니다.",
       ));
     } finally {
-      setUpdatingQuota(false);
+      if (mounted.current) setUpdatingQuota(false);
     }
   };
 
@@ -249,10 +284,12 @@ export function AdminPage() {
     try {
       const pending: PendingAdminUserDeletion[] = [];
       for (const user of targets) {
+        if (!mounted.current) return;
         try {
           await deleteAdminUser(user.id);
           throw new Error("삭제 확인 정보를 불러오지 못했습니다.");
         } catch (error) {
+          if (!mounted.current) return;
           const teams = ownedTeamsFrom(error);
           if (teams) {
             setOwnershipBlock({ user, workspaces: teams });
@@ -264,14 +301,15 @@ export function AdminPage() {
           pending.push({ user, detail });
         }
       }
-      setConfirmations(pending);
+      if (mounted.current) setConfirmations(pending);
     } catch (error) {
+      if (!mounted.current) return;
       setDeleteError(actionErrorMessage(
         error,
         "사용자를 삭제하지 못했습니다.",
       ));
     } finally {
-      setDeleting(false);
+      if (mounted.current) setDeleting(false);
     }
   };
 
@@ -285,9 +323,11 @@ export function AdminPage() {
     setDeleteError(null);
     try {
       for (const target of targets) {
+        if (!mounted.current) break;
         try {
           await deleteAdminUser(target.user.id, true);
         } catch (error) {
+          if (!mounted.current) break;
           const teams = ownedTeamsFrom(error);
           if (!teams) throw error;
           blockedByOwnership = true;
@@ -305,26 +345,27 @@ export function AdminPage() {
       setDeleteError(deletedCount > 0
         ? `${deletedCount}명은 삭제했지만 나머지는 처리하지 못했습니다. ${message}`
         : message);
-    } finally {
-      try {
-        await refresh();
-      } catch (error) {
-        setDeleteError((current) => current ?? actionErrorMessage(
-          error,
-          "사용자 목록을 새로고침하지 못했습니다.",
-        ));
-      }
-      setSelectedUserIds((current) => {
-        const next = new Set(current);
-        for (const id of completedIds) next.delete(id);
-        return next;
-      });
-      const remaining = targets.filter(
-        (target) => !completedIds.has(target.user.id),
-      );
-      setConfirmations(!blockedByOwnership && remaining.length > 0 ? remaining : null);
-      setDeleting(false);
     }
+    if (!mounted.current) return;
+    if (completedIds.size) {
+      setState(current => current.phase !== "ready" ? current : {
+        ...current,
+        users: current.users.filter(user => !completedIds.has(user.id)),
+        workspaces: current.workspaces.filter(row =>
+          row.kind !== "personal" || row.owner_user_id === null || !completedIds.has(row.owner_user_id)),
+      });
+    }
+    refresh();
+    setSelectedUserIds((current) => {
+      const next = new Set(current);
+      for (const id of completedIds) next.delete(id);
+      return next;
+    });
+    const remaining = targets.filter(
+      (target) => !completedIds.has(target.user.id),
+    );
+    setConfirmations(!blockedByOwnership && remaining.length > 0 ? remaining : null);
+    setDeleting(false);
   };
 
   if (state.phase === "denied") return <NotFoundScreen />;
@@ -337,6 +378,7 @@ export function AdminPage() {
     return (
       <AppShell active="admin" breadcrumb="계정 관리">
         <p className="card-meta" role="alert">{state.message}</p>
+        <button className="btn btn-secondary" type="button" onClick={refresh}>다시 시도</button>
       </AppShell>
     );
   }
@@ -347,10 +389,14 @@ export function AdminPage() {
   const allUsersSelected = users.length > 0
     && selectedUsers.length === users.length;
   const someUsersSelected = selectedUsers.length > 0 && !allUsersSelected;
-  const operationBusy = deleting || updatingQuota;
+  const operationBusy = deleting || updatingQuota || refreshing;
   return (
     <AppShell active="admin" breadcrumb="계정 관리">
       <div style={STACK_STYLE}>
+        {refreshError ? <div className="error-text" role="alert">
+          계정 목록과 통계를 새로고침하지 못했습니다. 일부 정보가 이전 값일 수 있습니다.
+          <button type="button" className="btn btn-ghost btn-sm" onClick={refresh}>다시 시도</button>
+        </div> : null}
         <section style={STAT_ROW_STYLE} aria-label="서비스 현황">
           <div className="card" style={STAT_CARD_STYLE}>
             <div className="card-meta">전체 가입자</div>
@@ -504,7 +550,7 @@ export function AdminPage() {
       {confirmations ? (
         <DeleteUsersDialog
           targets={confirmations}
-          busy={deleting}
+          busy={deleting || refreshing}
           error={deleteError}
           onClose={() => {
             if (!deleting) {
@@ -855,10 +901,12 @@ function MarketLock() {
   // The lock glyph from the approved screen, without extending the shared icon set.
   return <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>;
 }
-function MarketPreview({ kind, id, n = 0, className, labels }: { kind: ListingKind; id: number; n?: number; className?: string;
+function MarketPreview({ kind, id, n = 0, className, labels, lazy = false }: { kind: ListingKind; id: number; n?: number; className?: string; lazy?: boolean;
   labels?: { image: MarketPreviewImage; classes: MarketPreviewLabels["classes"] } }) {
   const [url, setUrl] = useState("");
+  const { ref, ready } = useNearViewport<HTMLDivElement>(lazy);
   useEffect(() => {
+    if (!ready) return;
     let alive = true, created = "";
     const controller = new AbortController();
     setUrl("");
@@ -868,10 +916,10 @@ function MarketPreview({ kind, id, n = 0, className, labels }: { kind: ListingKi
       created = URL.createObjectURL(blob); setUrl(created);
     }).catch(() => { /* A missing thumbnail leaves the same sized placeholder. */ });
     return () => { alive = false; controller.abort(); if (created) URL.revokeObjectURL(created); };
-  }, [kind, id, n]);
+  }, [kind, id, n, ready]);
   if (url && labels) return <div className={className ? `${className} preview-labeled` : "preview-labeled"} aria-hidden="true">
     <img src={url} alt="" /><PreviewLabels image={labels.image} classes={labels.classes} /></div>;
-  return url ? <img className={className} src={url} alt="" aria-hidden="true" /> : <div className={className} aria-hidden="true" />;
+  return url ? <img className={className} src={url} alt="" aria-hidden="true" /> : <div ref={ref} className={className} aria-hidden="true" />;
 }
 function MarketProgress({ job }: { job: MarketImportJob }) {
   return <div className="admin-market-progress" role="status"><span>{job.kind === "labeling"
@@ -916,6 +964,19 @@ interface SourceColumn {
   error?: string;
 }
 
+// Folder reads can finish after an import started or its final status arrived.
+function latestJob(previous: MarketImportJob | null, incoming: MarketImportJob | null) {
+  if (!previous) return incoming;
+  if (!incoming || previous.id > incoming.id) return previous;
+  if (previous.id === incoming.id) {
+    if (!jobActive(previous) || previous.updated_at > incoming.updated_at) return previous;
+    if (jobActive(incoming) && previous.progress && !incoming.progress) {
+      return { ...incoming, progress: previous.progress };
+    }
+  }
+  return incoming;
+}
+
 function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   const [columns, setColumns] = useState<Record<string, SourceColumn>>({});
   const [selectedPath, setSelectedPath] = useState(inspectPath ?? "");
@@ -928,7 +989,9 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   const [fields, setFields] = useState<string[]>([]);
   const [listings, setListings] = useState<AdminMarketListing[]>([]);
   const [labelings, setLabelings] = useState<AdminLabelingCard[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState({ dataset: true, labeling: true });
+  const listRequests = useRef<Partial<Record<ListingKind, AbortController>>>({});
+  const [pollError, setPollError] = useState("");
   const [errors, setErrors] = useState<Record<MarketTab, string>>({ sources: "", dataset: "", labeling: "" });
   const [actionError, setActionError] = useState("");
   const [reload, setReload] = useState(0);
@@ -972,12 +1035,23 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   }, [dialogName, editor, dirty]);
 
   useEffect(() => {
+    if (inspectPath) return;
     const controller = new AbortController();
     for (const path of parents) {
       if (columns[path]?.revision === reload) continue;
       void getAdminMarketSources(path, controller.signal).then(result => {
         if (controller.signal.aborted) return;
-        setColumns(current => ({ ...current, [path]: { ...result, revision: reload } }));
+        setColumns(current => {
+          const previous = new Map(current[path]?.sources.map(source => [source.name, source]));
+          const sources = result.sources.map(source => {
+            const old = previous.get(source.name);
+            return !old ? source : { ...source,
+              last_import: latestJob(old.last_import, source.last_import),
+              last_labeling_import: latestJob(old.last_labeling_import, source.last_labeling_import),
+            };
+          });
+          return { ...current, [path]: { ...result, sources, revision: reload } };
+        });
         // A refresh may remove a selected folder or one of its ancestors.
         const child = parents[parents.indexOf(path) + 1];
         if (child && !result.sources.some(source => source.path === child)) {
@@ -991,7 +1065,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
       });
     }
     return () => controller.abort();
-  }, [selectedPath, reload]);
+  }, [selectedPath, reload, inspectPath]);
   useEffect(() => {
     if (rail.current) rail.current.scrollLeft = rail.current.scrollWidth;
   }, [selectedPath, tab, inspectPath]);
@@ -1004,44 +1078,96 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
 
   const updateSources = (update: (source: MarketSource) => MarketSource) => setColumns(current =>
     Object.fromEntries(Object.entries(current).map(([path, column]) => [path, { ...column, sources: column.sources.map(update) }])));
-  const readLists = () => Promise.allSettled([getAdminMarketListings(), getAdminLabelingListings()]);
-  const applyLists = ([dataset, labeling]: Awaited<ReturnType<typeof readLists>>) => {
-    if (dataset.status === "fulfilled") {
-      setFields(dataset.value.fields ?? []);
-      setListings(dataset.value.listings);
+  const loadListings = async (kind: ListingKind) => {
+    listRequests.current[kind]?.abort();
+    const controller = new AbortController();
+    listRequests.current[kind] = controller;
+    const { signal } = controller;
+    setLoading(current => ({ ...current, [kind]: true }));
+    try {
+      if (kind === "dataset") {
+        const result = await getAdminMarketListings(signal);
+        if (signal.aborted) return;
+        setFields(result.fields ?? []);
+        setListings(result.listings);
+      } else {
+        const result = await getAdminLabelingListings(signal);
+        if (signal.aborted) return;
+        setLabelings(result.listings);
+      }
+      setErrors(current => ({ ...current, [kind]: "" }));
+    } catch (error) {
+      if (signal.aborted) return;
+      const message = kind === "dataset" ? "데이터셋 상품을 불러오지 못했습니다." : "라벨링 항목을 불러오지 못했습니다.";
+      setErrors(current => ({ ...current, [kind]: actionErrorMessage(error, message) }));
+    } finally {
+      if (!signal.aborted) {
+        delete listRequests.current[kind];
+        setLoading(current => ({ ...current, [kind]: false }));
+      }
     }
-    if (labeling.status === "fulfilled") setLabelings(labeling.value.listings);
-    setErrors({ sources: "",
-      dataset: dataset.status === "rejected" ? actionErrorMessage(dataset.reason, "데이터셋 상품을 불러오지 못했습니다.") : "",
-      labeling: labeling.status === "rejected" ? actionErrorMessage(labeling.reason, "라벨링 항목을 불러오지 못했습니다.") : "" });
   };
   useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    void readLists().then(results => { if (alive) { applyLists(results); setLoading(false); } });
-    return () => { alive = false; };
-  }, [reload]);
-  const activeIds = Object.values(columns).flatMap(column => column.sources)
-    .flatMap(source => [source.last_import, source.last_labeling_import]).filter(jobActive).map(job => job!.id).join(",");
+    if (inspectPath) return;
+    void loadListings("dataset");
+    void loadListings("labeling");
+    return () => {
+      listRequests.current.dataset?.abort();
+      listRequests.current.labeling?.abort();
+      listRequests.current = {};
+    };
+  }, [reload, inspectPath]);
+
+  const activeIds = useMemo(() => {
+    const ids = new Set<number>();
+    for (const column of Object.values(columns)) {
+      for (const source of column.sources) {
+        for (const job of [source.last_import, source.last_labeling_import]) {
+          if (job && jobActive(job)) ids.add(job.id);
+        }
+      }
+    }
+    return [...ids].sort((a, b) => a - b).join(",");
+  }, [columns]);
   useEffect(() => {
-    if (!activeIds) return;
-    let alive = true, timer: number | undefined;
+    if (inspectPath || !activeIds) {
+      setPollError("");
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number | undefined;
     const poll = async () => {
-      try {
-        const jobs = await Promise.all(activeIds.split(",").map(id => getAdminMarketImport(Number(id))));
-        if (!alive) return;
+      const ids = activeIds.split(",").map(Number);
+      const pending = ids.values();
+      const jobs = new Map<number, MarketImportJob>();
+      let message = "";
+      const worker = async () => {
+        for (const id of pending) {
+          if (signal.aborted) return;
+          try {
+            jobs.set(id, await getAdminMarketImport(id, signal));
+          } catch (error) {
+            message ||= actionErrorMessage(error, "불러오기 상태를 확인하지 못했습니다.");
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, ids.length) }, worker));
+      if (signal.aborted) return;
+      setPollError(message);
+      if (jobs.size) {
+        const updated = (job: MarketImportJob | null) => job && latestJob(job, jobs.get(job.id) ?? job);
         updateSources(source => ({ ...source,
-          last_import: jobs.find(job => job.id === source.last_import?.id) ?? source.last_import,
-          last_labeling_import: jobs.find(job => job.id === source.last_labeling_import?.id) ?? source.last_labeling_import,
+          last_import: updated(source.last_import),
+          last_labeling_import: updated(source.last_labeling_import),
         }));
-        if (jobs.some(job => !jobActive(job))) setReload(value => value + 1);
-        setActionError("");
-      } catch (error) { if (alive) setActionError(actionErrorMessage(error, "불러오기 상태를 확인하지 못했습니다.")); }
-      finally { if (alive) timer = window.setTimeout(() => void poll(), 1000); }
+        if ([...jobs.values()].some(job => !jobActive(job))) setReload(value => value + 1);
+      }
+      timer = window.setTimeout(() => void poll(), message ? 4000 : 1000);
     };
     void poll();
-    return () => { alive = false; window.clearTimeout(timer); };
-  }, [activeIds, reload]);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [activeIds, inspectPath]);
 
   const start = async (name: string, labelType?: "bbox" | "polygon") => {
     if (startingRef.current.has(name) || sources.some(source => source.name === name && importActive(source))) return;
@@ -1078,6 +1204,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
         if (mounted.current) setLabelings(current => current.map(item => item.id === result.id ? result : item));
       }
       if (mounted.current) {
+        if (listRequests.current[editor.kind]) void loadListings(editor.kind);
         setEditor(marketEdit(editor.kind, saved)); setPending(null);
         setSaveMessage(status === editor.listing.status ? "저장했습니다" : status === "published" ? "공개했습니다 — 이제 손님에게 보입니다" : "비공개로 바꿨습니다 — 초안으로 돌아갔습니다");
       }
@@ -1117,7 +1244,11 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   </>;
   const dialog = sources.find(source => source.name === dialogName);
   const rows: (MarketEntry | NasLabelingSource)[] = tab === "dataset" ? listings : labelings;
-  const filtered = rows.filter(item => filter === "all" || item.status === filter);
+  const { filtered, counts } = useMemo(() => {
+    const counts = { all: rows.length, draft: 0, published: 0, unlisted: 0 };
+    for (const item of rows) counts[item.status]++;
+    return { counts, filtered: filter === "all" ? rows : rows.filter(item => item.status === filter) };
+  }, [rows, filter]);
   const filters: (typeof filter)[] = ["all", "draft", "published"];
   const lengths = { sources: columns[""]?.sources.length ?? 0, dataset: listings.length, labeling: labelings.length };
   const empty = { dataset: ["아직 데이터셋 상품이 없습니다", "원본 폴더 탭에서 “데이터셋 마켓으로 불러오기”를 누르면 초안 상품이 생깁니다."],
@@ -1132,7 +1263,8 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
           const count = MARKET_TABS.length;
           const next = event.key === "ArrowRight" ? (index + 1) % count : event.key === "ArrowLeft" ? (index + count - 1) % count : event.key === "Home" ? 0 : event.key === "End" ? count - 1 : null;
           if (next !== null) { event.preventDefault(); guard(() => { closeSheet(); setTab(MARKET_TABS[next].id); setFilter("all"); document.getElementById?.(`amk-tab-${MARKET_TABS[next].id}`)?.focus(); }); }
-        }}>{item.title} <span className="admin-market-count">{(item.id === "sources" ? !columns[""] || columns[""].revision !== reload || columns[""].error : loading || errors[item.id]) ? "–" : lengths[item.id]}</span></button>)}</div>
+        }}>{item.title} <span className="admin-market-count">{(item.id === "sources" ? !columns[""] || columns[""].revision !== reload || columns[""].error : loading[item.id] || errors[item.id]) ? "–" : lengths[item.id]}</span></button>)}</div>
+      {pollError ? <div className="banner-danger" role="alert">{pollError}</div> : null}
       {actionError ? <div className="banner-danger" role="alert">{actionError}</div> : null}
       <section role="tabpanel" id="amk-panel" aria-labelledby={`amk-tab-${tab}`}>
         {tab === "sources" ? <div className="nas-browser" aria-label="NAS 원본 폴더 탐색기">
@@ -1195,17 +1327,17 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
                   <span className="error-text" role="alert" key={job.id}>{job.error || "불러오기에 실패했습니다."}</span>)}
               </div></> : <span className="hint">불러올 폴더를 선택하세요.</span>}
           </div>
-        </div> : loading ? <><span className="sr-only" role="status">불러오는 중…</span><table className="table admin-market-table" aria-busy="true"><tbody>{[0, 1, 2, 3].map(i => <tr className="admin-market-skeleton" key={i}>{[0, 1, 2, 3, 4].map(j => <td key={j}><i /></td>)}</tr>)}</tbody></table></>
-        : errors[tab] ? <div className="banner-danger" role="alert">{errors[tab]} <button className="btn btn-ghost btn-sm" type="button" onClick={() => setReload(value => value + 1)}>다시 시도</button></div>
+        </div> : loading[tab] && !lengths[tab] ? <><span className="sr-only" role="status">불러오는 중…</span><table className="table admin-market-table" aria-busy="true"><tbody>{[0, 1, 2, 3].map(i => <tr className="admin-market-skeleton" key={i}>{[0, 1, 2, 3, 4].map(j => <td key={j}><i /></td>)}</tr>)}</tbody></table></>
+        : errors[tab] ? <div className="banner-danger" role="alert">{errors[tab]} <button className="btn btn-ghost btn-sm" type="button" onClick={() => void loadListings(tab)}>다시 시도</button></div>
         : lengths[tab] === 0 ? <div className="empty admin-market-empty"><b>{empty[tab][0]}</b><span>{empty[tab][1]}</span></div>
         : <><div className="admin-market-toolbar" role="group" aria-label="상태">{filters.map(value => <button className="chip" type="button" key={value} aria-pressed={filter === value} onClick={() => guard(() => { closeSheet(); setFilter(value); })}>
-          {{all: "전체", unlisted: "미등록", draft: "초안", published: "공개"}[value]} <span className="mono">{value === "all" ? rows.length : rows.filter(item => item.status === value).length}</span></button>)}<p className="hint">초안은 손님에게 보이지 않습니다. 줄을 눌러 다듬고 공개하세요.</p></div>
-          <table className="table admin-market-table" aria-label={`${tab === "dataset" ? "데이터셋 상품" : "라벨링 항목"} 목록`}>
+          {{all: "전체", unlisted: "미등록", draft: "초안", published: "공개"}[value]} <span className="mono">{counts[value]}</span></button>)}<p className="hint">초안은 손님에게 보이지 않습니다. 줄을 눌러 다듬고 공개하세요.</p></div>
+          <table className="table admin-market-table" aria-busy={loading[tab]} aria-label={`${tab === "dataset" ? "데이터셋 상품" : "라벨링 항목"} 목록`}>
             <colgroup><col />{[90, 110, ...(tab === "dataset" ? [110] : []), 96, 260, 100].map((width, i) => <col key={i} style={{ width }} />)}</colgroup>
             <thead><tr><th>{tab === "dataset" ? "상품" : "항목"}</th><th>종류</th><th className="num">장수</th>{tab === "dataset" ? <th className="num">가격</th> : null}<th>상태</th><th>출처 폴더</th><th className="num">수정</th></tr></thead>
-            <tbody>{filtered.map(item => <tr key={item.id} tabIndex={0} aria-selected={editor?.kind === tab && editor.listing.id === item.id} onClick={() => openRow(tab, item)} onKeyDown={event => rowKey(event, () => openRow(tab, item))}>
+            <tbody>{filtered.map(item => <tr key={`${tab}:${item.id}`} tabIndex={0} aria-selected={editor?.kind === tab && editor.listing.id === item.id} onClick={() => openRow(tab, item)} onKeyDown={event => rowKey(event, () => openRow(tab, item))}>
               <td><div className="admin-market-item">{item.status === "unlisted" && item.thumbnail ? <img className="admin-market-thumb" src={item.thumbnail} alt="" />
-                : item.status !== "unlisted" && item.preview_count ? <MarketPreview kind={tab} id={item.id} className="admin-market-thumb" /> : <div className="admin-market-thumb" aria-hidden="true" />}
+                : item.status !== "unlisted" && item.preview_count ? <MarketPreview key={item.updated_at} lazy kind={tab} id={item.id} className="admin-market-thumb" /> : <div className="admin-market-thumb" aria-hidden="true" />}
                 <div style={{ minWidth: 0 }}><strong>{item.title || "제목 없음"}</strong><span className="admin-market-sub">{item.status === "unlisted" ? "NAS 원본" : tab === "labeling" ? "라벨 없는 그림" : "field" in item ? item.field || "분야 미지정" : "분야 미지정"}</span></div></div></td>
               <td>{item.status === "unlisted" ? (item.media_type === "video" ? "영상" : "이미지") : marketKind(item.label_type)}</td><td className="num">{item.image_count === null ? "—" : `${marketNumber(item.image_count)}장`}</td>{tab === "dataset" ? <td className="num">{"price" in item && item.price !== null ? marketPrice(item.price) : <span className="is-faint">미정</span>}</td> : null}
               <td><MarketTag status={item.status} /></td><td><MarketFolder path={item.status === "unlisted" ? item.id : item.source_folder} /></td><td className="num">{item.status === "unlisted" ? "—" : marketDate(item.updated_at)}</td>
@@ -1234,7 +1366,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
           {editor.kind === "labeling" ? <div className="field is-wide"><label htmlFor="amk-description">설명</label><textarea className="input" id="amk-description" maxLength={20000} placeholder="손님이 카드 아래에서 읽는 소개 글" value={editor.description} disabled={saving} onChange={event => edit("description", event.currentTarget.value)} /></div> : null}
         </form></section>
         <section className="admin-market-section"><h3>손님에게 이렇게 보입니다 · {editor.kind === "dataset" ? "데이터셋 마켓" : "라벨링 스튜디오"}</h3><div className="admin-market-customer"><article className="card market-item">
-          {editor.listing.preview_count ? <MarketPreview kind={editor.kind} id={editor.listing.id} className="market-thumb" /> : <div className="market-thumb" aria-hidden="true" />}
+          {editor.listing.preview_count ? <MarketPreview key={`${editor.kind}:${editor.listing.id}`} kind={editor.kind} id={editor.listing.id} className="market-thumb" /> : <div className="market-thumb" aria-hidden="true" />}
           <div className="market-item-body"><h3>{editor.title || "제목 없음"}</h3><p className="market-item-meta"><span>{marketNumber(editor.listing.image_count)}장 · {marketKind(editor.listing.label_type)}</span>{editor.kind === "dataset" ? <b className="mono">{marketPrice(editor.price.trim() === "" ? null : Number(editor.price))}</b> : null}</p>
             {editor.kind === "labeling" && editor.description ? <p className="labeling-market-description">{editor.description}</p> : null}</div>
         </article></div></section>

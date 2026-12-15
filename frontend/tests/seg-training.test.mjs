@@ -12,10 +12,10 @@ for (const labelType of ["bbox", "polygon"]) {
   test(`${labelType} training kind stays hidden until project type arrives`, async t => {
     const pending = deferred();
     const h = await harness(t, "TrainPage", "owner", { datasetId: 91 }, {
-      getProject: () => pending.promise,
+      getTrainingInputs: () => pending.promise,
     });
     assert.doesNotMatch(h.text(), /박스 · 객체 탐지 학습|다각형 · 세그멘테이션 학습/);
-    pending.resolve({ ...project, label_type: labelType });
+    pending.resolve({ ...project, project_id: project.id, label_type: labelType });
     await h.flush();
     assert.ok(h.text().includes(labelType === "polygon" ? "다각형 · 세그멘테이션 학습" : "박스 · 객체 탐지 학습"));
   });
@@ -25,13 +25,13 @@ for (const labelType of ["bbox", "polygon"]) {
     const next = deferred();
     let requests = 0;
     const h = await harness(t, "TrainPage", "owner", props, {
-      getProject: () => ++requests === 1 ? { ...project, label_type: labelType } : next.promise,
+      getTrainingInputs: () => ++requests === 1 ? { ...project, project_id: project.id, label_type: labelType } : next.promise,
     });
     assert.match(h.text(), /박스 · 객체 탐지 학습|다각형 · 세그멘테이션 학습/);
     props.datasetId = 92;
     await h.flush();
     assert.doesNotMatch(h.text(), /박스 · 객체 탐지 학습|다각형 · 세그멘테이션 학습/);
-    next.resolve({ ...project, label_type: labelType === "bbox" ? "polygon" : "bbox" });
+    next.resolve({ project_id: project.id, datasets: [{ ...project.datasets[0], id: 92 }], label_type: labelType === "bbox" ? "polygon" : "bbox" });
     await h.flush();
     assert.ok(h.text().includes(labelType === "bbox" ? "다각형 · 세그멘테이션 학습" : "박스 · 객체 탐지 학습"));
   });
@@ -43,8 +43,8 @@ for (const afterDatasetChange of [false, true]) {
     const failed = deferred();
     let requests = 0;
     const h = await harness(t, "TrainPage", "owner", props, {
-      getProject: () => afterDatasetChange && ++requests === 1
-        ? { ...project, label_type: "polygon" } : failed.promise,
+      getTrainingInputs: () => afterDatasetChange && ++requests === 1
+        ? { ...project, project_id: project.id, label_type: "polygon" } : failed.promise,
     });
     if (afterDatasetChange) {
       props.datasetId = 92;
@@ -78,10 +78,10 @@ for (const labelType of ["bbox", "polygon"]) {
     const suffix = labelType === "polygon" ? "-seg" : "";
     const models = [..."nsmlx"].map(size => ({ name: `yolo26${size}${suffix}.pt`, type: "preset", size_mb: null }));
     const h = await harness(t, "TrainPage", "owner", { datasetId: 91 }, {
-      getProject: { ...project, label_type: labelType }, getModels: models,
+      getTrainingInputs: { ...project, project_id: project.id, label_type: labelType }, getModels: models,
     });
     assert.match(h.text(), labelType === "polygon" ? /세그멘테이션/ : /객체 탐지/);
-    assert.deepEqual(h.context.calls.find(([name]) => name === "getModels"), ["getModels", labelType]);
+    assert.deepEqual(h.context.calls.find(([name]) => name === "getModels").slice(0, 2), ["getModels", labelType]);
     const select = h.find(node => node.type === "SelectMenu" && node.props.value === `yolo26s${suffix}.pt`);
     assert.ok(select);
     assert.deepEqual(select.props.options.map(option => option.value), models.map(model => model.name));
@@ -97,7 +97,7 @@ for (const segment of [false, true]) {
     const metric = { epoch: 1, box_loss: 0.6, cls_loss: 0.4, dfl_loss: 0.2, map50: 0.8, map5095: 0.5,
       seg_loss: segment ? 0.7 : null, mask_map50: segment ? 0.75 : null, mask_map5095: segment ? 0.45 : null, lr: {} };
     const h = await harness(t, "RunDetailPage", "owner", { runId: 77 }, {
-      getRun: { id: 77, state: "done", artifacts_deleted_at: null, weights: `yolo26n${segment ? "-seg" : ""}.pt`, dataset_name: "shapes",
+      getRunStatus: { id: 77, state: "done", artifacts_deleted_at: null, weights: `yolo26n${segment ? "-seg" : ""}.pt`, dataset_name: "shapes",
         epoch: 1, epochs: 1, split_mode: "2way", ratios: {train: 0.8, valid: 0.2}, training_args: {}, image_counts: {train: 8, valid: 2, test: 0} },
       getRunMetrics: [metric], getRunLog: "done", getRunInferenceImages: {items: [], total: 0, next_cursor: null},
     });

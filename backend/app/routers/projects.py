@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.db import get_session, is_lock_not_available, set_local_lock_timeout
 from app.deps import AdminWorkspaceDep, CurrentUserDep, CurrentWorkspaceDep, OwnerWorkspaceDep
@@ -28,12 +29,14 @@ from app.models import (
     UploadJob,
     UploadSession,
 )
+from app.services.assignments import image_order
 from app.services.cleanup import contained_training_run_path
+from app.services.dataset_deletion import dataset_deletion_path
 from app.services.quota import (
     apply_dataset_storage_release,
     decrease_bytes_used,
-    path_tree_bytes,
     plan_dataset_storage_release,
+    run_accounted_bytes,
 )
 from app.services.project_merge import (
     ProjectMergeClassPlan,
@@ -44,10 +47,7 @@ from app.services.project_merge import (
 )
 from app.services.project_transfer import transfer_project
 from app.services.storage import (
-    StorageBoundaryError,
-    contained_storage_path,
-    finalize_staged_deletions,
-    restore_staged_deletions,
+    commit_deletions,
     stage_deletions_async,
 )
 from app.services.uploads import existing_upload_directories
@@ -56,6 +56,7 @@ from app.services.uploads import existing_upload_directories
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 Session = Annotated[AsyncSession, Depends(get_session)]
 DatasetStatus = Literal["pending", "processing", "ready", "failed"]
+ACTIVE_JOB_STATES = ("queued", "running", "awaiting_class_resolution")
 
 
 class ProjectClassCreate(BaseModel):
@@ -220,6 +221,13 @@ class ActiveJobRow(BaseModel):
     failed: int
 
 
+class DatasetProgressSummary(BaseModel):
+    total: int
+    unlabeled: int
+    in_progress: int
+    labeled: int
+
+
 class ProjectDatasetSourceRow(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -228,6 +236,7 @@ class ProjectDatasetSourceRow(BaseModel):
     name: str
     image_count: int
     labeled_image_count: int
+    progress: DatasetProgressSummary
     annotation_count: int
     class_count: int
     storage_bytes: int
@@ -240,7 +249,14 @@ class ProjectDatasetSourceRow(BaseModel):
 
 
 class ProjectDatasetRow(ProjectDatasetSourceRow):
+    thumbnail_image_id: int | None
     source_datasets: list[ProjectDatasetSourceRow]
+
+
+class ProjectSummary(BaseModel):
+    name: str
+    label_type: Literal["bbox", "polygon"]
+    classes: list[ProjectClassRow]
 
 
 class ProjectRow(BaseModel):
@@ -274,6 +290,7 @@ class ProjectClassImageCountPage(BaseModel):
 class ProjectRenamed(BaseModel):
     id: int
     name: str
+    updated_at: datetime
 
 
 class ProjectClassUpdate(BaseModel):
@@ -346,17 +363,32 @@ async def _project_rows(
         select(func.max(UploadJob.id))
         .where(
             UploadJob.dataset_id == Dataset.id,
-            UploadJob.state.in_(
-                ("queued", "running", "awaiting_class_resolution")
-            ),
+            UploadJob.state.in_(ACTIVE_JOB_STATES),
         )
+        .correlate(Dataset)
+        .scalar_subquery()
+    )
+    # Avoid loading the upload manifest when only job counters are displayed.
+    job_fields = load_only(
+        UploadJob.id, UploadJob.state, UploadJob.phase,
+        UploadJob.total, UploadJob.processed, UploadJob.failed,
+    )
+    first_image_id = (
+        select(Image.id)
+        .where(Image.dataset_id == Dataset.id)
+        .order_by(*image_order())
+        .limit(1)
         .correlate(Dataset)
         .scalar_subquery()
     )
     source_dataset_ids = select(DatasetMergeSource.source_dataset_id)
     dataset_rows = (
         await session.execute(
-            select(Dataset, UploadJob)
+            select(
+                Dataset, UploadJob,
+                case((Dataset.status == "ready", first_image_id)).label("thumbnail_image_id"),
+            )
+            .options(job_fields)
             .outerjoin(UploadJob, UploadJob.id == latest_active_job_id)
             .where(
                 Dataset.project_id.in_(project_ids),
@@ -372,7 +404,7 @@ async def _project_rows(
             )
         )
     ).all()
-    visible_dataset_ids = [dataset.id for dataset, _ in dataset_rows]
+    visible_dataset_ids = [dataset.id for dataset, _, _ in dataset_rows]
     source_rows = (
         (
             await session.execute(
@@ -385,6 +417,7 @@ async def _project_rows(
                     Dataset,
                     Dataset.id == DatasetMergeSource.source_dataset_id,
                 )
+                .options(job_fields)
                 .outerjoin(UploadJob, UploadJob.id == latest_active_job_id)
                 .where(
                     DatasetMergeSource.merged_dataset_id.in_(
@@ -412,72 +445,26 @@ async def _project_rows(
     counted_dataset_ids = visible_dataset_ids + [
         source_dataset.id for _, source_dataset, _ in source_rows
     ]
-    labeled_image_counts: dict[int, int] = (
-        dict(
-            (
-                await session.execute(
-                    select(
-                        Image.dataset_id,
-                        func.count(func.distinct(Annotation.image_id)),
-                    )
-                    .join(Annotation, Annotation.image_id == Image.id)
-                    .where(Image.dataset_id.in_(counted_dataset_ids))
-                    .group_by(Image.dataset_id)
-                )
-            ).all()
+    # An empty image can be marked complete, and a draft can already have boxes.
+    # Keep annotation coverage independent of the assignment workflow.
+    image_bytes = Image.original_bytes + Image.display_bytes + Image.thumb_bytes
+    image_stats = {}
+    if counted_dataset_ids:
+        stats = await session.execute(
+            select(
+                Image.dataset_id,
+                func.count().filter(Image.box_count > 0).label("with_boxes"),
+                func.count().label("total"),
+                func.count().filter(Image.label_status == "unlabeled").label("unlabeled"),
+                func.count().filter(Image.label_status == "in_progress").label("in_progress"),
+                func.count().filter(Image.label_status == "labeled").label("labeled"),
+                func.sum(image_bytes).label("image_bytes"),
+                func.sum(image_bytes).filter(Image.media_object_id.is_(None)).label("legacy_bytes"),
+            )
+            .where(Image.dataset_id.in_(counted_dataset_ids))
+            .group_by(Image.dataset_id)
         )
-        if counted_dataset_ids
-        else {}
-    )
-    image_storage_bytes: dict[int, int] = (
-        dict(
-            (
-                await session.execute(
-                    select(
-                        Image.dataset_id,
-                        func.coalesce(
-                            func.sum(
-                                Image.original_bytes
-                                + Image.display_bytes
-                                + Image.thumb_bytes
-                            ),
-                            0,
-                        ),
-                    )
-                    .where(Image.dataset_id.in_(counted_dataset_ids))
-                    .group_by(Image.dataset_id)
-                )
-            ).all()
-        )
-        if counted_dataset_ids
-        else {}
-    )
-    legacy_image_storage_bytes: dict[int, int] = (
-        dict(
-            (
-                await session.execute(
-                    select(
-                        Image.dataset_id,
-                        func.coalesce(
-                            func.sum(
-                                Image.original_bytes
-                                + Image.display_bytes
-                                + Image.thumb_bytes
-                            ),
-                            0,
-                        ),
-                    )
-                    .where(
-                        Image.dataset_id.in_(counted_dataset_ids),
-                        Image.media_object_id.is_(None),
-                    )
-                    .group_by(Image.dataset_id)
-                )
-            ).all()
-        )
-        if counted_dataset_ids
-        else {}
-    )
+        image_stats = {row.dataset_id: row for row in stats}
     media_storage_bytes: dict[int, int] = (
         dict(
             (
@@ -527,61 +514,48 @@ async def _project_rows(
         else {}
     )
 
-    def storage_bytes(dataset_id: int) -> int:
-        return int(image_storage_bytes.get(dataset_id, 0)) + int(
-            export_storage_bytes.get(dataset_id, 0)
-        )
-
-    def physical_storage_bytes(dataset_id: int) -> int:
-        return (
-            int(legacy_image_storage_bytes.get(dataset_id, 0))
-            + int(media_storage_bytes.get(dataset_id, 0))
-            + int(export_storage_bytes.get(dataset_id, 0))
+    def dataset_fields(dataset: Dataset, job: UploadJob | None) -> dict:
+        stats = image_stats.get(dataset.id)
+        export_bytes = int(export_storage_bytes.get(dataset.id, 0))
+        return dict(
+            id=dataset.id,
+            project_id=dataset.project_id,
+            name=dataset.name,
+            image_count=dataset.image_count,
+            labeled_image_count=stats.with_boxes if stats else 0,
+            progress=DatasetProgressSummary(
+                total=stats.total if stats else 0,
+                unlabeled=stats.unlabeled if stats else 0,
+                in_progress=stats.in_progress if stats else 0,
+                labeled=stats.labeled if stats else 0,
+            ),
+            annotation_count=dataset.annotation_count,
+            class_count=dataset.class_count,
+            storage_bytes=(int(stats.image_bytes) if stats else 0) + export_bytes,
+            physical_storage_bytes=(
+                (int(stats.legacy_bytes or 0) if stats else 0)
+                + int(media_storage_bytes.get(dataset.id, 0))
+                + export_bytes
+            ),
+            created_at=dataset.created_at,
+            status=dataset.status,
+            is_merged=dataset.is_merged,
+            merge_purpose=dataset.merge_purpose,
+            active_job=_active_job(job),
         )
 
     sources_by_merged_id: dict[int, list[ProjectDatasetSourceRow]] = {}
     for merged_dataset_id, source_dataset, source_job in source_rows:
         sources_by_merged_id.setdefault(merged_dataset_id, []).append(
-            ProjectDatasetSourceRow(
-                id=source_dataset.id,
-                project_id=source_dataset.project_id,
-                name=source_dataset.name,
-                image_count=source_dataset.image_count,
-                labeled_image_count=labeled_image_counts.get(
-                    source_dataset.id, 0
-                ),
-                annotation_count=source_dataset.annotation_count,
-                class_count=source_dataset.class_count,
-                storage_bytes=storage_bytes(source_dataset.id),
-                physical_storage_bytes=physical_storage_bytes(
-                    source_dataset.id
-                ),
-                created_at=source_dataset.created_at,
-                status=source_dataset.status,
-                is_merged=source_dataset.is_merged,
-                merge_purpose=source_dataset.merge_purpose,
-                active_job=_active_job(source_job),
-            )
+            ProjectDatasetSourceRow(**dataset_fields(source_dataset, source_job))
         )
 
     datasets_by_project: dict[int, list[ProjectDatasetRow]] = {}
-    for dataset, job in dataset_rows:
+    for dataset, job, thumbnail_image_id in dataset_rows:
         datasets_by_project.setdefault(dataset.project_id, []).append(
             ProjectDatasetRow(
-                id=dataset.id,
-                project_id=dataset.project_id,
-                name=dataset.name,
-                image_count=dataset.image_count,
-                labeled_image_count=labeled_image_counts.get(dataset.id, 0),
-                annotation_count=dataset.annotation_count,
-                class_count=dataset.class_count,
-                storage_bytes=storage_bytes(dataset.id),
-                physical_storage_bytes=physical_storage_bytes(dataset.id),
-                created_at=dataset.created_at,
-                status=dataset.status,
-                is_merged=dataset.is_merged,
-                merge_purpose=dataset.merge_purpose,
-                active_job=_active_job(job),
+                **dataset_fields(dataset, job),
+                thumbnail_image_id=thumbnail_image_id,
                 source_datasets=sources_by_merged_id.get(dataset.id, []),
             )
         )
@@ -640,24 +614,6 @@ async def _owned_project_or_404(
     return project
 
 
-async def _run_accounted_bytes(
-    request: Request,
-    run: TrainingRun,
-) -> int:
-    if run.artifacts_deleted_at is not None:
-        return 0
-    if run.artifact_bytes is not None:
-        return int(run.artifact_bytes)
-    try:
-        run_root = contained_storage_path(
-            request.app.state.settings.storage_dir,
-            run.out_dir,
-        )
-    except StorageBoundaryError:
-        return 0
-    return await asyncio.to_thread(path_tree_bytes, run_root / "artifacts")
-
-
 @router.post("", status_code=201, response_model=ProjectRow)
 async def create_project(
     body: ProjectCreate,
@@ -707,6 +663,7 @@ async def move_project(
     result = await transfer_project(
         session, project_id=project_id, source_workspace_id=current_workspace.id,
         target_workspace_id=body.target_workspace_id, user_id=current_user.id,
+        storage_dir=request.app.state.settings.storage_dir,
         limit_bytes=request.app.state.settings.quota_bytes_per_user,
     )
     await session.commit()
@@ -772,6 +729,24 @@ async def list_projects(
     return ProjectPage(items=rows, total=len(rows))
 
 
+@router.get("/active-jobs")
+async def active_project_jobs(
+    session: Session,
+    current_workspace: CurrentWorkspaceDep,
+) -> dict[int, str]:
+    """Check visible job transitions without aggregating the workspace's images."""
+    rows = await session.execute(
+        select(UploadJob.id, UploadJob.state)
+        .join(Dataset, Dataset.id == UploadJob.dataset_id)
+        .where(
+            Dataset.workspace_id == current_workspace.id,
+            Dataset.is_placeholder.is_(False),
+            UploadJob.state.in_(ACTIVE_JOB_STATES),
+        )
+    )
+    return dict(rows.all())
+
+
 @router.get(
     "/{project_id}/class-image-counts",
     response_model=ProjectClassImageCountPage,
@@ -833,6 +808,28 @@ async def get_project_class_image_counts(
     )
 
 
+@router.get("/{project_id}/summary", response_model=ProjectSummary)
+async def get_project_summary(
+    project_id: int,
+    session: Session,
+    current_workspace: CurrentWorkspaceDep,
+) -> ProjectSummary:
+    project = await _owned_project_or_404(session, project_id, current_workspace.id)
+    classes = await session.execute(
+        select(ProjectClass.class_id, ProjectClass.name, ProjectClass.color)
+        .where(
+            ProjectClass.project_id == project.id,
+            ProjectClass.upload_dataset_id.is_(None),
+        )
+        .order_by(ProjectClass.class_id)
+    )
+    return ProjectSummary(
+        name=project.name,
+        label_type=project.label_type,
+        classes=[ProjectClassRow(**row) for row in classes.mappings()],
+    )
+
+
 @router.get("/{project_id}", response_model=ProjectRow)
 async def get_project(
     project_id: int,
@@ -862,8 +859,16 @@ async def rename_project(
         current_workspace.id,
         for_update=True,
     )
-    project.name = body.name
+    updated_at = project.updated_at
     try:
+        if project.name != body.name:
+            # Return the same version required by the next class edit or merge.
+            updated_at = (await session.execute(
+                update(Project)
+                .where(Project.id == project.id, Project.workspace_id == current_workspace.id)
+                .values(name=body.name)
+                .returning(Project.updated_at)
+            )).scalar_one()
         await session.commit()
     except IntegrityError as error:
         await session.rollback()
@@ -871,7 +876,7 @@ async def rename_project(
             status_code=409,
             detail="이미 있는 프로젝트 이름입니다.",
         ) from error
-    return ProjectRenamed(id=project_id, name=body.name)
+    return ProjectRenamed(id=project_id, name=body.name, updated_at=updated_at)
 
 
 async def _catalog_versions(session: AsyncSession, project_id: int) -> list[DatasetCatalogVersion]:
@@ -978,9 +983,7 @@ async def replace_project_classes(
         .where(
             Dataset.project_id == project_id,
             Dataset.workspace_id == current_workspace.id,
-            UploadJob.state.in_(
-                ("queued", "running", "awaiting_class_resolution")
-            ),
+            UploadJob.state.in_(ACTIVE_JOB_STATES),
         )
         .limit(1)
     )
@@ -1368,19 +1371,10 @@ async def delete_project(
     storage_dir = request.app.state.settings.storage_dir
     release_plan = await plan_dataset_storage_release(session, dataset_ids)
     accounted_bytes = release_plan.released_bytes
-    deletion_paths = []
-    for dataset in datasets:
-        if dataset.storage_path:
-            deletion_paths.append(dataset.storage_path)
-    deletion_paths.extend(
-        await asyncio.to_thread(
-            existing_upload_directories,
-            request.app.state.settings,
-            upload_ids,
-        )
-    )
+    deletion_paths = [path for dataset in datasets if (path := dataset_deletion_path(dataset))]
+    deletion_paths.extend(await asyncio.to_thread(existing_upload_directories, storage_dir, upload_ids))
     for run in runs:
-        accounted_bytes += await _run_accounted_bytes(request, run)
+        accounted_bytes += await run_accounted_bytes(storage_dir, run)
         deletion_paths.append(
             contained_training_run_path(storage_dir, run.out_dir)
         )
@@ -1389,7 +1383,7 @@ async def delete_project(
         storage_dir,
         deletion_paths, session,
     )
-    try:
+    async with commit_deletions(session, staged_deletions):
         for run in runs:
             await session.delete(run)
         await session.flush()
@@ -1404,17 +1398,4 @@ async def delete_project(
                 current_workspace.id,
                 accounted_bytes,
             )
-        await session.commit()
-    except BaseException as error:
-        restore_staged_deletions(reversed(staged_deletions))
-        try:
-            await session.rollback()
-        except BaseException as rollback_error:
-            error.add_note(
-                "project delete rollback also failed: "
-                f"{type(rollback_error).__name__}"
-            )
-        raise
-
-    await asyncio.to_thread(finalize_staged_deletions, staged_deletions)
     return Response(status_code=204)

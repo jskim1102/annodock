@@ -1,5 +1,6 @@
 import { useEffect, useState, type ImgHTMLAttributes } from "react";
 
+import { useNearViewport } from "../utils/useNearViewport";
 import { downloadResponse } from "../api/client";
 import {
   acquireAuthenticatedResource,
@@ -28,8 +29,39 @@ function loadAuthenticatedResource(resourcePath: string, signal: AbortSignal) {
   return downloadResponse(resourcePath, { signal });
 }
 
-export function prefetchAuthenticatedResource(resourcePath: string): Promise<void> {
-  return prefetchCachedAuthenticatedResource(resourcePath, loadAuthenticatedResource);
+export function prefetchAuthenticatedResource(resourcePath: string, signal?: AbortSignal): Promise<void> {
+  return prefetchCachedAuthenticatedResource(resourcePath, loadAuthenticatedResource, signal);
+}
+
+export interface DecodedImage {
+  image: HTMLImageElement;
+  release: () => void;
+}
+
+export async function prepareAuthenticatedImage(
+  path: string, signal: AbortSignal,
+): Promise<DecodedImage> {
+  const lease = await acquireAuthenticatedResource(path, loadAuthenticatedResource, signal);
+  const image = new Image();
+  const cancel = () => image.removeAttribute("src");
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    signal.throwIfAborted();
+    image.src = lease.url;
+    await image.decode();
+    signal.throwIfAborted();
+    return { image, release: lease.release };
+  } catch (error) {
+    if (signal.aborted) {
+      lease.release();
+      throw error;
+    }
+    // A retry after a decode error should download a fresh file.
+    lease.discard();
+    throw new Error("이미지를 표시할 수 없습니다.");
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
 }
 
 export function useAuthenticatedObjectUrl(
@@ -48,6 +80,7 @@ export function useAuthenticatedObjectUrl(
     }
 
     let active = true;
+    const controller = new AbortController();
     let release: (() => void) | null = null;
     const immediateUrl = peekAuthenticatedResource(normalizedPath);
     setState({
@@ -56,7 +89,7 @@ export function useAuthenticatedObjectUrl(
       loading: immediateUrl === null,
       error: null,
     });
-    void acquireAuthenticatedResource(normalizedPath, loadAuthenticatedResource)
+    void acquireAuthenticatedResource(normalizedPath, loadAuthenticatedResource, controller.signal)
       .then((lease) => {
         if (!active) {
           lease.release();
@@ -82,6 +115,7 @@ export function useAuthenticatedObjectUrl(
 
     return () => {
       active = false;
+      controller.abort();
       release?.();
     };
   }, [normalizedPath]);
@@ -99,10 +133,12 @@ export function AuthenticatedImage({
   resourcePath,
   ...props
 }: AuthenticatedImageProps) {
-  const resource = useAuthenticatedObjectUrl(resourcePath);
+  const { ref, ready } = useNearViewport<HTMLImageElement>(props.loading === "lazy");
+  const resource = useAuthenticatedObjectUrl(ready ? resourcePath : null);
   return (
     <img
       {...props}
+      ref={ref}
       src={resource.url ?? undefined}
       aria-busy={resource.loading || undefined}
       data-load-error={resource.error ?? undefined}

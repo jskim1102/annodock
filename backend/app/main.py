@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
@@ -13,7 +14,7 @@ from sqlalchemy.exc import DBAPIError
 from app.auth.jwks import JWKSVerifier
 from app.auth.middleware import AuthenticationMiddleware
 from app.config import Settings, get_settings
-from app.db import create_engine, create_session_factory, is_lock_not_available
+from app.db import create_engine, create_session_factory, is_retryable_lock_error
 from app.routers.admin import router as admin_router
 from app.services.admin import dispose_auth_engine
 from app.routers.annotations import router as annotations_router
@@ -32,7 +33,8 @@ from app.routers.training import router as training_router
 from app.routers.training import runs_router as training_runs_router
 from app.routers.uploads import router as uploads_router
 from app.routers.workspaces import router as workspaces_router
-from app.services.storage import recover_dataset_deletions
+from app.services.storage import recover_dataset_deletions, recover_merge_staging
+from app.services.preparation import shutdown_preparation
 from app.services.reaper import run_reaper_loop
 from app.services.jobs import recover_upload_jobs
 from app.services.market_import import recover_market_imports
@@ -55,6 +57,7 @@ def create_app(
             await recover_market_imports(application)
         elif application.state.auto_start_jobs:
             await recover_dataset_deletions(runtime.storage_dir, application.state.session_factory)
+            await asyncio.to_thread(recover_merge_staging, runtime.storage_dir)
             await recover_upload_jobs(application)
             await recover_market_imports(application)
             reaper_task = asyncio.create_task(
@@ -85,6 +88,8 @@ def create_app(
                     await reaper_task
             if owns_verifier:
                 await verifier.aclose()
+            await asyncio.to_thread(application.state.inference_executor.shutdown, cancel_futures=True)
+            await shutdown_preparation()
             await dispose_auth_engine()
 
     application = FastAPI(title="dataset-viewer", lifespan=lifespan)
@@ -95,6 +100,17 @@ def create_app(
     )
     application.state.auto_start_jobs = auto_start_jobs
     application.state.job_tasks = set()
+    application.state.dataset_jobs = {}
+    # Leave room for interactive queries during a backlog or startup recovery.
+    application.state.dataset_job_slots = asyncio.Semaphore(2)
+    # Each import holds a PostgreSQL advisory lock connection and needs a
+    # second connection for ingest. Wait outside the pool, including recovery.
+    application.state.market_import_slots = asyncio.Semaphore(2)
+    # The model is serialized already. Queue paths here, before decoding,
+    # instead of blocking shared file-I/O threads on the model lock.
+    application.state.inference_executor = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="run-inference",
+    )
     application.state.jwks_verifier = verifier
 
     @application.exception_handler(DBAPIError)
@@ -102,7 +118,7 @@ def create_app(
         _request: Request,
         error: DBAPIError,
     ) -> JSONResponse:
-        if not is_lock_not_available(error):
+        if not is_retryable_lock_error(error):
             raise error
         return JSONResponse(
             status_code=503,

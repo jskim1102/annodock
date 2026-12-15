@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.db import get_session
 from app.deps import CurrentUserDep, CurrentWorkspaceDep, EditorWorkspaceDep
@@ -143,7 +144,8 @@ class IssueResponse(BaseModel):
 
 class IssuePage(BaseModel):
     items: list[IssueResponse]
-    total: int
+    total: int | None
+    next_after_id: int | None = None
 
 
 def _upload_readable_by(user_id: int):
@@ -164,6 +166,13 @@ async def get_job(
     result = await session.execute(
         select(UploadJob, Dataset)
         .join(Dataset, Dataset.id == UploadJob.dataset_id)
+        # The polling response never needs the potentially large upload_ids
+        # manifest or previously submitted class resolutions.
+        .options(load_only(
+            UploadJob.id, UploadJob.state, UploadJob.phase, UploadJob.total,
+            UploadJob.processed, UploadJob.failed, UploadJob.image_total,
+            UploadJob.image_processed, UploadJob.class_resolution_plan,
+        ))
         .where(
             UploadJob.id == job_id,
             Dataset.workspace_id == current_workspace.id,
@@ -365,13 +374,14 @@ async def resolve_class_conflicts(
     await session.commit()
 
     if request.app.state.auto_start_jobs:
-        enqueue_upload_batch_job(request.app, job.id, upload_ids)
+        enqueue_upload_batch_job(request.app, job.id, upload_ids, resume=True)
     return JobAccepted(job_id=job.id)
 
 
 @router.get(
     "/api/datasets/{dataset_id}/issues",
     response_model=IssuePage,
+    response_model_exclude_unset=True,
 )
 async def get_issues(
     dataset_id: int,
@@ -380,6 +390,7 @@ async def get_issues(
     current_user: CurrentUserDep,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    after_id: Annotated[int | None, Query(ge=0)] = None,
 ) -> IssuePage:
     dataset_exists = await session.scalar(
         select(Dataset.id).where(
@@ -391,21 +402,29 @@ async def get_issues(
     if dataset_exists is None:
         raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
     predicate = UploadJob.dataset_id == dataset_id
+    query = (
+        select(ImportIssue)
+        .join(UploadJob, UploadJob.id == ImportIssue.job_id)
+        .where(predicate)
+        .order_by(ImportIssue.id)
+    )
+    # Upload completion reads all pages sequentially. Seek past the last
+    # issue and fetch one extra row instead of counting every page again.
+    if after_id is not None:
+        if offset:
+            raise HTTPException(status_code=422, detail="offset과 after_id를 함께 사용할 수 없습니다.")
+        rows = (await session.scalars(query.where(ImportIssue.id > after_id).limit(limit + 1))).all()
+        return IssuePage(
+            items=[IssueResponse.from_row(row) for row in rows[:limit]],
+            total=None,
+            next_after_id=rows[limit - 1].id if len(rows) > limit else None,
+        )
     total = await session.scalar(
         select(func.count(ImportIssue.id))
         .join(UploadJob, UploadJob.id == ImportIssue.job_id)
         .where(predicate)
     )
-    rows = (
-        await session.scalars(
-            select(ImportIssue)
-            .join(UploadJob, UploadJob.id == ImportIssue.job_id)
-            .where(predicate)
-            .order_by(ImportIssue.id)
-            .offset(offset)
-            .limit(limit)
-        )
-    ).all()
+    rows = (await session.scalars(query.offset(offset).limit(limit))).all()
     return IssuePage(
         items=[IssueResponse.from_row(row) for row in rows],
         total=total or 0,

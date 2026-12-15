@@ -164,7 +164,7 @@ async function harness(t, options = {}) {
   const render = () => {
     if (disposed) return null;
     seen = new Set();
-    const tree = evaluate(AdminMarketPage, {}, "root");
+    const tree = evaluate(AdminMarketPage, { inspectPath: options.inspectPath }, "root");
     for (const [path, frame] of frames) if (!seen.has(path)) { cleanup(frame); frames.delete(path); }
     effects.splice(0).forEach(effect => effect());
     return tree;
@@ -402,3 +402,38 @@ test('dirty close and tab switching require a choice and resume the requested ac
 test('failed save preserves edits and successful save keeps the sheet open',async t=>{let fail=true;const h=await market(t,{updateAdminMarketListing:(id,body)=>{if(fail)throw Error('저장 실패');return {...listing,...body};}});open(h);input(h,'amk-title','보존');h.button('저장').props.onClick();await h.flush();assert.match(h.text(),/저장 실패/);assert.equal(h.find(n=>n.props?.id==='amk-title').props.value,'보존');fail=false;h.button('저장').props.onClick();await h.flush();assert.match(h.text(),/저장했습니다/);assert.ok(sheet(h));});
 test('polling does not overwrite an unsaved editor',async t=>{const h=await market(t);open(h);input(h,'amk-title','미저장');h.button('새로고침').props.onClick();await h.flush();assert.equal(h.find(n=>n.props?.id==='amk-title').props.value,'미저장');});
 test('keyboard row activation ignores nested controls and opens the focused row',async t=>{const h=await market(t);tab(h,'데이터셋 마켓');const r=row(h,listing.title);const tr={};r.props.onKeyDown({key:'Enter',target:{},currentTarget:tr,preventDefault(){}});assert.equal(sheet(h),undefined);r.props.onKeyDown({key:' ',target:tr,currentTarget:tr,preventDefault(){}});assert.ok(sheet(h));});
+
+test("the inspection screen skips directory and catalog reads", async t => {
+  const h = await harness(t, { inspectPath: source.path });
+  await h.flush();
+  assert.ok(h.find(node => node.type === "source-viewer"));
+  assert.deepEqual(h.context.calls.map(([name]) => name), ["probeAdminAccess"]);
+});
+
+test("the dataset catalog opens while labeling items are pending", async t => {
+  const pending = deferred();
+  const h = await market(t, { getAdminLabelingListings: () => pending.promise });
+  tab(h, "데이터셋 마켓");
+  assert.ok(row(h, listing.title));
+  pending.resolve({ listings: [labeling] });
+  await h.flush();
+  tab(h, "라벨링 스튜디오");
+  assert.ok(row(h, labeling.title));
+});
+
+test("one failed import read leaves the other job's latest progress visible", async t => {
+  const running = { ...source.last_import, state: "running", phase: "copying", report: null };
+  const h = await market(t, {
+    getAdminMarketSources: path => ({ sources: path ? [] : [
+      { ...source, last_import: running },
+      { ...source, path: "second", name: "second", last_import: { ...running, id: 15 } },
+    ] }),
+    getAdminMarketImport: id => {
+      if (id === 15) throw new Error("작업 상태 조회 오류");
+      return { ...running, progress: { processed: 6, total: 11 } };
+    },
+  });
+  selectSource(h);
+  assert.match(h.text(), /작업 상태 조회 오류/);
+  assert.match(h.text(), /6 \/ 11/);
+});

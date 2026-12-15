@@ -94,7 +94,7 @@ test("selected datasets expose an on-demand per-class image breakdown", () => {
   assert.match(client, /export interface ProjectClassImageCount/);
   assert.match(client, /getProjectClassImageCounts/);
   assert.match(client, /query\.append\("dataset_ids", String\(datasetId\)\)/);
-  assert.match(projectsPage, /getProjectClassImageCounts\(project\.id, datasetIds\)/);
+  assert.match(projectsPage, /getProjectClassImageCounts\(project\.id, datasetIds, controller\.signal\)/);
   assert.match(
     projectsPage,
     /project-chip-strip[\s\S]*\{selectionSummary \? \([\s\S]*project-class-image-content/,

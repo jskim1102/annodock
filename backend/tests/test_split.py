@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models import Dataset, Image, Project, RunImage, TrainingRun
+from app.services import split as split_service
 from app.services.split import (
     AnnotationSnapshot,
     ImageSnapshot,
@@ -350,7 +351,8 @@ def test_test_only_image_forces_its_whole_sequence_into_test() -> None:
 
 
 @pytest.mark.asyncio
-async def test_split_persists_run_images_without_modifying_image_split(app) -> None:
+async def test_split_persists_run_images_without_modifying_image_split(app, monkeypatch) -> None:
+    monkeypatch.setattr(split_service, "SNAPSHOT_BATCH_SIZE", 2)
     name = f"test-split-persist-{uuid4().hex}"
     dataset_root = app.state.settings.storage_dir / "datasets" / uuid4().hex
     dataset_root.mkdir(parents=True)
@@ -428,7 +430,9 @@ async def test_split_persists_run_images_without_modifying_image_split(app) -> N
             {"train": 0.8, "valid": 0.2},
             seed=1,
         )
-        persist_run_images(session, run.id, result.assignments)
+        archive_ids = await persist_run_images(
+            session, run.id, result.assignments, inference_split="valid",
+        )
         await session.commit()
 
         rows = (
@@ -447,5 +451,28 @@ async def test_split_persists_run_images_without_modifying_image_split(app) -> N
         ).all()
 
     assert len(rows) == 5
+    assert archive_ids == {row.image_id: row.id for row in rows if row.split == "valid"}
     assert Counter(row.split for row in rows) == Counter(train=4, valid=1)
     assert original_splits == ["train", None, None, None, None]
+
+
+@pytest.mark.asyncio
+async def test_large_split_worker_preserves_order_warnings_and_original_snapshots(monkeypatch):
+    from app.services.preparation import shutdown_preparation
+
+    images = [_snapshot(index, (index % 3,)) for index in range(30)]
+    test_only = [_snapshot(100, ())]
+    ratios = {"train": .7, "valid": .2, "test": .1}
+    expected = allocate_splits(images, ratios, seed=42, test_only_images=test_only)
+    monkeypatch.setattr(split_service, "SPLIT_PROCESS_THRESHOLD", 1)
+    try:
+        result = await split_service.prepare_splits(
+            images, ratios, seed=42, test_only_images=test_only,
+        )
+    finally:
+        await shutdown_preparation()
+
+    assert result == expected
+    originals = {image.id: image for image in [*images, *test_only]}
+    for rows in result.assignments.values():
+        assert all(image is originals[image.id] for image in rows)

@@ -23,8 +23,8 @@ from app.config import Settings
 from app.models import Dataset, UploadBatch, UploadJob, UploadSession
 from app.services.storage import (
     StorageBoundaryError,
-    finalize_staged_deletion,
-    restore_staged_deletion,
+    commit_deletions,
+    finish_file_write,
     stage_dataset_deletion_async,
     storage_root,
 )
@@ -38,7 +38,7 @@ def upload_directory(settings: Settings, upload_id: int) -> Path:
 
 
 def existing_upload_directories(
-    settings: Settings,
+    storage_dir: Path,
     upload_ids: Iterable[int],
 ) -> list[Path]:
     """Resolve only upload directories which actually remain on disk.
@@ -52,19 +52,15 @@ def existing_upload_directories(
     target_names = {str(upload_id) for upload_id in upload_ids}
     if not target_names:
         return []
-    upload_root = storage_root(settings.storage_dir) / "uploads"
+    upload_root = storage_root(storage_dir) / "uploads"
     if not upload_root.exists():
         return []
     if upload_root.is_symlink() or not upload_root.is_dir():
         raise StorageBoundaryError("uploads must be a real directory")
-    return sorted(
-        (
-            entry
-            for entry in upload_root.iterdir()
-            if entry.name in target_names
-        ),
-        key=lambda entry: int(entry.name),
-    )
+    targets = [entry for entry in upload_root.iterdir() if entry.name in target_names]
+    if any(entry.is_symlink() for entry in targets):
+        raise StorageBoundaryError("upload session directories cannot be symlinks")
+    return sorted(targets, key=lambda entry: int(entry.name))
 
 
 def assembled_upload_path(settings: Settings, upload_id: int) -> Path:
@@ -83,7 +79,16 @@ def upload_file_key(filename: str) -> str:
     return hashlib.sha256(filename.encode("utf-8")).hexdigest()
 
 
-def expected_chunk_count(upload: UploadSession) -> int:
+@dataclass(frozen=True, slots=True)
+class UploadSource:
+    id: int
+    filename: str
+    kind: str
+    size: int
+    chunk_size: int
+
+
+def expected_chunk_count(upload: UploadSession | UploadSource) -> int:
     if upload.size == 0:
         return 0
     return math.ceil(upload.size / upload.chunk_size)
@@ -168,24 +173,11 @@ async def abort_upload(
             detail="이미 처리 중이거나 완료된 업로드는 중단할 수 없습니다.",
         )
     staged = await stage_dataset_deletion_async(
-        settings.storage_dir,
-        upload_directory(settings, upload_id),
+        settings.storage_dir, upload_directory(settings, upload_id), session,
     )
-    try:
+    async with commit_deletions(session, [staged]):
         if upload.state == "open":
             upload.state = "aborted"
-            await session.commit()
-    except BaseException as error:
-        restore_staged_deletion(staged)
-        try:
-            await session.rollback()
-        except BaseException as rollback_error:
-            error.add_note(
-                "upload abort rollback also failed: "
-                f"{type(rollback_error).__name__}"
-            )
-        raise
-    await asyncio.to_thread(finalize_staged_deletion, staged)
 
 
 def _publish_chunk(temporary: Path, target: Path) -> None:
@@ -311,7 +303,7 @@ async def store_chunk_files(
         upload_id: upload_directory(settings, upload_id) / "chunks"
         for upload_id in upload_ids
     }
-    await asyncio.to_thread(_create_chunk_directories, list(directories.values()))
+    await finish_file_write(asyncio.to_thread(_create_chunk_directories, list(directories.values())))
     staged = [
         _StagedChunk(
             upload=chunk,
@@ -324,8 +316,8 @@ async def store_chunk_files(
         for chunk in chunks
     ]
     try:
-        await asyncio.to_thread(_stage_chunk_files, staged)
-        await asyncio.to_thread(_publish_chunk_files, staged)
+        await finish_file_write(asyncio.to_thread(_stage_chunk_files, staged))
+        await finish_file_write(asyncio.to_thread(_publish_chunk_files, staged))
         received_by_upload = {
             upload.id: set(upload.received_chunks)
             for upload in uploads
@@ -338,7 +330,7 @@ async def store_chunk_files(
         # replay accepts their identical bytes and restores the row state.
         await session.commit()
     finally:
-        await asyncio.to_thread(_remove_staged_chunks, staged)
+        await finish_file_write(asyncio.to_thread(_remove_staged_chunks, staged))
 
 
 async def inspect_chunk(
@@ -387,7 +379,7 @@ async def store_chunk_stream(
                     status_code=413,
                     detail="청크 본문이 허용 크기를 초과했습니다.",
                 )
-            await asyncio.to_thread(output.write, content)
+            await finish_file_write(asyncio.to_thread(output.write, content))
             received_size += len(content)
             await asyncio.to_thread(_refresh_upload_activity, temporary)
         if not output.closed:
@@ -407,7 +399,7 @@ async def store_chunk_stream(
                 status_code=409,
                 detail="업로드 세션의 청크 크기가 변경되었습니다.",
             )
-        await asyncio.to_thread(_publish_chunk, temporary, target)
+        await finish_file_write(asyncio.to_thread(_publish_chunk, temporary, target))
         upload.received_chunks = sorted(
             {*upload.received_chunks, chunk_number}
         )
@@ -420,7 +412,7 @@ async def store_chunk_stream(
 
 def _assemble_chunks(
     settings: Settings,
-    upload: UploadSession,
+    upload: UploadSession | UploadSource,
 ) -> Path:
     directory = upload_directory(settings, upload.id)
     # Session rows are the durable checkpoint and are intentionally committed
@@ -466,12 +458,15 @@ def _assemble_chunks(
 
 async def assemble_uploads(
     settings: Settings,
-    uploads: list[UploadSession],
+    uploads: Sequence[UploadSource | UploadSession],
 ) -> None:
-    """Publish immutable upload sources outside the completion request."""
+    """Publish a batch of immutable sources in one executor submission."""
 
-    for upload in uploads:
-        await asyncio.to_thread(_assemble_chunks, settings, upload)
+    def assemble_batch() -> None:
+        for upload in uploads:
+            _assemble_chunks(settings, upload)
+
+    await asyncio.to_thread(assemble_batch)
 
 
 def shutil_copyfileobj(source, destination, length: int = 1024 * 1024) -> None:

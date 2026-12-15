@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -13,12 +14,14 @@ from pathlib import Path
 from typing import Sequence
 
 import torch
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from ultralytics.utils import is_online
 
 from app.config import Settings
+from app.db import set_local_lock_timeout
+from app.services.assignments import lock_actor_workspace
 from app.models import Annotation, Dataset, DatasetClass, Image, Project, TrainingRun
 from app.inference.models_dir import is_preset
 from app.services.cleanup import stage_run_workdir_async
@@ -32,14 +35,15 @@ from app.services.quota import (
 from app.services.rundir import collect_run_artifacts
 from app.services.storage import (
     contained_storage_path,
-    finalize_staged_deletion,
-    restore_staged_deletion,
+    commit_deletions,
+    finish_file_write,
     storage_relative_path,
 )
 from app.services.proc_identity import read_process_identity
 from app.services.split import (
-    allocate_splits,
-    load_dataset_images,
+    prepare_splits,
+    read_dataset_images,
+    resolve_snapshot_paths,
     persist_run_images,
     validate_split_size,
 )
@@ -248,31 +252,55 @@ async def mark_training_failed(
                 out_dir / "artifacts",
             )
         else:
-            staged = await stage_run_workdir_async(
-                storage_dir,
-                run.out_dir,
-            )
-    run.state = "failed"
-    if run.finished_at is None:
-        run.finished_at = datetime.now(timezone.utc)
-    if run.error is None:
-        run.error = reason
-    run.artifact_bytes = artifact_bytes
-    await increase_bytes_used(session, run.workspace_id, artifact_bytes)
-    try:
-        await session.commit()
-    except BaseException as error:
-        restore_staged_deletion(staged)
-        try:
-            await session.rollback()
-        except BaseException as rollback_error:
-            error.add_note(
-                "training failure rollback also failed: "
-                f"{type(rollback_error).__name__}"
-            )
-        raise
-    await asyncio.to_thread(finalize_staged_deletion, staged)
+            staged = await stage_run_workdir_async(storage_dir, run.out_dir, session)
+    async with commit_deletions(session, [staged]):
+        run.state = "failed"
+        if run.finished_at is None:
+            run.finished_at = datetime.now(timezone.utc)
+        if run.error is None:
+            run.error = reason
+        run.artifact_bytes = artifact_bytes
+        await increase_bytes_used(session, run.workspace_id, artifact_bytes)
     return True
+
+
+SNAPSHOT_CHANGED_DETAIL = "학습 준비 중 데이터셋 구성이 변경되었습니다. 새로고침 후 다시 시도하세요."
+
+
+def _dataset_state(datasets: Sequence[Dataset]) -> tuple:
+    # Box edits after submission belong to the next run. A changed catalog,
+    # membership or storage location must not be attached to the old snapshot.
+    return tuple(
+        (row.id, row.project_id, row.storage_path, row.image_count, row.class_catalog_version,
+         row.is_merged, row.is_extracted, row.upload_group_id)
+        for row in datasets
+    )
+
+
+async def _reserve_training_ids(
+    session: AsyncSession, inference_ids: Sequence[int],
+) -> tuple[int, dict[int, int]]:
+    # PostgreSQL sequence values survive rollback. This lets the final files
+    # use their stable names before any run or GPU reservation is visible.
+    run_id = await session.scalar(text(
+        "SELECT nextval(pg_get_serial_sequence('training_runs', 'id'))"
+    ))
+    ids = await session.scalars(text(
+        "SELECT nextval(pg_get_serial_sequence('run_images', 'id')) "
+        "FROM generate_series(1, :count)"
+    ), {"count": len(inference_ids)})
+    return run_id, dict(zip(inference_ids, ids, strict=True))
+
+
+async def _check_run_quota(
+    session: AsyncSession, settings: Settings, workspace_id: int, required_bytes: int,
+) -> None:
+    status = await quota_status(
+        session, workspace_id, limit_bytes=settings.quota_bytes_per_user,
+        required_bytes=required_bytes,
+    )
+    if not status.allowed:
+        raise TrainingRequestError(413, status.detail)
 
 
 async def start_training(
@@ -285,26 +313,23 @@ async def start_training(
     created_by: int,
     extra_dataset_ids: Sequence[int] = (),
 ) -> StartTrainingResult:
-    """Validate, atomically claim the GPU slot, split, and materialize a run.
+    """Prepare a consistent snapshot, then atomically publish it and claim the GPU.
 
     ``extra_dataset_ids`` are trained together with ``dataset_id``. No dataset
     row is created for the combination: it only exists as the run's workdir.
     """
-    # Serialize run submission with dataset deletion and class rename. This
-    # makes the generated data.yaml a coherent submit-time snapshot.
     dataset_ids = [dataset_id, *extra_dataset_ids]
-    datasets = (
-        await session.scalars(
-            select(Dataset)
-            .where(
-                Dataset.id.in_(dataset_ids),
-                Dataset.workspace_id == workspace_id,
-                Dataset.is_placeholder.is_(False),
-            )
-            .order_by(Dataset.id)
-            .with_for_update()
+    scope = (
+        select(Dataset)
+        .where(
+            Dataset.id.in_(dataset_ids),
+            Dataset.workspace_id == workspace_id,
+            Dataset.is_placeholder.is_(False),
         )
-    ).all()
+        .order_by(Dataset.id)
+        .execution_options(populate_existing=True)
+    )
+    datasets = (await session.scalars(scope)).all()
     if len(datasets) != len(set(dataset_ids)):
         raise TrainingRequestError(404, DATASET_NOT_FOUND_DETAIL)
     dataset = next(row for row in datasets if row.id == dataset_id)
@@ -320,16 +345,28 @@ async def start_training(
         weight_bytes=(weights_path.stat().st_size if weights_path.is_file() else 0),
         epochs=config.epochs,
     )
-    status = await quota_status(
-        session,
-        workspace_id,
-        limit_bytes=settings.quota_bytes_per_user,
-        required_bytes=expected_artifact_bytes,
-    )
-    if not status.allowed:
-        raise TrainingRequestError(413, status.detail)
-    if not torch.cuda.is_available():
+    await _check_run_quota(session, settings, workspace_id, expected_artifact_bytes)
+    project_id = dataset.project_id
+    # End the request's read-only preflight (including workspace resolution).
+    await session.rollback()
+    if not await asyncio.to_thread(torch.cuda.is_available):
         raise TrainingRequestError(400, GPU_DETAIL)
+
+    # One consistent view across class and paged image queries. No writer
+    # waits on this snapshot, including edits that change the box count.
+    await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    datasets = (await session.scalars(scope)).all()
+    if len(datasets) != len(set(dataset_ids)) or any(row.project_id != project_id for row in datasets):
+        raise TrainingRequestError(409, SNAPSHOT_CHANGED_DETAIL)
+    snapshot_state = _dataset_state(datasets)
+
+    # Avoid a full dataset read for an already occupied GPU. The partial
+    # unique index still arbitrates concurrent submissions at flush time.
+    active = await session.scalar(
+        select(TrainingRun.id).where(TrainingRun.state.in_(("running", "canceling"))).limit(1)
+    )
+    if active is not None:
+        raise TrainingRequestError(409, ACTIVE_RUN_DETAIL)
 
     class_names: dict[int, str] = {}
     for row in (
@@ -364,96 +401,117 @@ async def start_training(
     ):
         raise TrainingRequestError(400, GAPPED_CLASS_DETAIL)
 
-    all_images = await load_dataset_images(
-        session,
-        dataset_ids,
-        settings.storage_dir,
+    all_images = await read_dataset_images(
+        session, dataset_ids,
+        exclude_unlabeled_images=(
+            config.exclude_unlabeled_images and not config.include_unlabeled_images_in_test
+        ),
     )
+    await session.rollback()
+    await asyncio.to_thread(resolve_snapshot_paths, settings.storage_dir, all_images)
     if any((annotation.points is not None) != (label_type == "polygon")
            for image in all_images for annotation in image.annotations):
         raise TrainingRequestError(422, "프로젝트 라벨 유형과 저장된 라벨이 다릅니다.")
-    missing_label_images = [image for image in all_images if image.is_unlabeled]
-    images = (
-        [image for image in all_images if not image.is_unlabeled]
-        if (
-            config.exclude_unlabeled_images
-            or config.include_unlabeled_images_in_test
-        )
-        else all_images
-    )
+    images = all_images
+    missing_label_images = []
+    if config.include_unlabeled_images_in_test:
+        images = []
+        for image in all_images:
+            if image.is_unlabeled:
+                missing_label_images.append(image)
+            else:
+                images.append(image)
     try:
         validate_split_size(len(images), config.ratios)
     except ValueError as error:
         raise TrainingRequestError(400, SMALL_DATASET_DETAIL) from error
-    if not _weight_is_available(config.weights) and not is_online():
+    weights_available = await asyncio.to_thread(_weight_is_available, config.weights)
+    if not weights_available and not await asyncio.to_thread(is_online):
         raise TrainingRequestError(400, OFFLINE_DETAIL)
 
     seed = config.seed if config.seed is not None else secrets.randbits(31)
     try:
-        split_result = allocate_splits(
+        split_result = await prepare_splits(
             images,
             config.ratios,
             seed=seed,
-            test_only_images=(
-                missing_label_images
-                if config.include_unlabeled_images_in_test
-                else ()
-            ),
+            test_only_images=missing_label_images,
         )
     except ValueError as error:
         raise TrainingRequestError(400, GROUPED_SPLIT_DETAIL) from error
-    warnings = [*_vram_warnings(), *split_result.warnings]
-    if dataset.is_merged:
-        dataset.merge_purpose = "train"
-    run = TrainingRun(
-        workspace_id=workspace_id,
-        created_by=created_by,
-        dataset_id=dataset.id,
-        dataset_name=(
-            f"{dataset.name[:240]} 외 {len(datasets) - 1}개"
-            if len(datasets) > 1 else dataset.name
-        ),
-        weights=config.weights,
-        epochs=config.epochs,
-        imgsz=config.imgsz,
-        batch=config.batch,
-        split_mode=config.split_mode,
-        ratios=dict(config.ratios),
-        seed=seed,
-        training_args=dict(config.training_args),
-        state="running",
-        started_at=datetime.now(timezone.utc),
-        out_dir="",
+    warnings = await asyncio.to_thread(_vram_warnings)
+    warnings.extend(split_result.warnings)
+    inference_split = "test" if config.split_mode == "3way" else "valid"
+    run_id, archive_ids = await _reserve_training_ids(
+        session, [image.id for image in split_result.assignments.get(inference_split, ())],
     )
-    session.add(run)
-    try:
-        await session.flush()
-    except IntegrityError as error:
-        await session.rollback()
-        raise TrainingRequestError(409, ACTIVE_RUN_DETAIL) from error
+    await session.rollback()
 
-    out_dir = (
-        settings.storage_dir.resolve() / "training-runs" / str(run.id)
-    )
-    run.out_dir = storage_relative_path(settings.storage_dir, out_dir)
-    run_images = persist_run_images(session, run.id, split_result.assignments)
+    out_dir = settings.storage_dir.resolve() / "training-runs" / str(run_id)
+    relative_dir = storage_relative_path(settings.storage_dir, out_dir)
+    # Only remove a directory this submission exclusively created. Once COMMIT
+    # starts the outcome can be unknown on disconnect, so leave it intact.
+    out_dir.mkdir(parents=True, exist_ok=False)
+    committing = False
     try:
-        await session.flush()
-        inference_split = "test" if config.split_mode == "3way" else "valid"
-        await asyncio.to_thread(
-            build_run_directory,
-            out_dir,
-            split_result.assignments,
-            class_names,
+        try:
+            await finish_file_write(asyncio.to_thread(
+                build_run_directory, out_dir, split_result.assignments, class_names,
+                split_mode=config.split_mode, archive_ids=archive_ids,
+            ))
+        except FileNotFoundError as error:
+            raise TrainingRequestError(409, SNAPSHOT_CHANGED_DETAIL) from error
+
+        await set_local_lock_timeout(session)
+        await lock_actor_workspace(session, workspace_id, created_by, "admin")
+        datasets = (await session.scalars(scope.with_for_update(
+            read=True, key_share=True,
+        ))).all()
+        if _dataset_state(datasets) != snapshot_state:
+            raise TrainingRequestError(409, SNAPSHOT_CHANGED_DETAIL)
+        await _check_run_quota(session, settings, workspace_id, expected_artifact_bytes)
+        dataset = next(row for row in datasets if row.id == dataset_id)
+        run = TrainingRun(
+            id=run_id,
+            workspace_id=workspace_id,
+            created_by=created_by,
+            dataset_id=dataset.id,
+            dataset_name=(
+                f"{dataset.name[:240]} 외 {len(datasets) - 1}개"
+                if len(datasets) > 1 else dataset.name
+            ),
+            weights=config.weights,
+            epochs=config.epochs,
+            imgsz=config.imgsz,
+            batch=config.batch,
             split_mode=config.split_mode,
-            archive_ids={
-                row.image_id: row.id
-                for row in run_images if row.split == inference_split
-            },
+            ratios=dict(config.ratios),
+            seed=seed,
+            training_args=dict(config.training_args),
+            state="running",
+            started_at=datetime.now(timezone.utc),
+            out_dir=relative_dir,
         )
+        session.add(run)
+        try:
+            await session.flush()
+        except IntegrityError as error:
+            raise TrainingRequestError(409, ACTIVE_RUN_DETAIL) from error
+        await persist_run_images(
+            session, run_id, split_result.assignments,
+            inference_split=inference_split, reserved_ids=archive_ids,
+        )
+        if dataset.is_merged:
+            dataset.merge_purpose = "train"
+        await session.flush()
+        committing = True
         await session.commit()
-    except Exception:
-        await session.rollback()
+    except BaseException:
+        try:
+            await session.rollback()
+        finally:
+            if not committing:
+                await finish_file_write(asyncio.to_thread(shutil.rmtree, out_dir, ignore_errors=True))
         raise
     try:
         spawned = await asyncio.to_thread(

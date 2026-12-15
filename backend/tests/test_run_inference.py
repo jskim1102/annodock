@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -231,9 +232,13 @@ async def test_run_image_inference_uses_selected_split_image_and_best_artifact(
     )
     selected_id, _image_id, source = rows["valid"][0]
     observed: dict[str, object] = {}
+    pool = app.state.engine.sync_engine.pool
+    idle = pool.checkedout()
 
     def fake_render(model_path: Path, image_path: Path, imgsz: int) -> bytes:
         observed.update(
+            connections=pool.checkedout(),
+            dedicated_worker=threading.current_thread().name.startswith("run-inference"),
             model_path=model_path,
             image_path=image_path,
             imgsz=imgsz,
@@ -252,6 +257,8 @@ async def test_run_image_inference_uses_selected_split_image_and_best_artifact(
     assert response.headers["content-type"] == "image/png"
     assert response.content == b"rendered-png"
     assert observed == {
+        "connections": idle,
+        "dedicated_worker": True,
         "model_path": best_path.resolve(),
         "image_path": source.resolve(),
         "imgsz": 640,

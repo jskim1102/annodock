@@ -20,6 +20,7 @@ from app.models import (
     Image,
     ImportIssue,
     MediaObject,
+    Project,
     ProjectClass,
     UploadJob,
     UploadSession,
@@ -252,6 +253,20 @@ async def test_ingest_matches_stems_reports_issues_and_updates_progress(
     )
     assert issue_response.status_code == 200
     assert issue_response.json()["total"] == 5
+    assert "next_after_id" not in issue_response.json()
+    collected_issues = []
+    cursor = 0
+    for _ in range(3):
+        page = await client.get(f"/api/datasets/{dataset_id}/issues?after_id={cursor}&limit=2")
+        assert page.status_code == 200, page.text
+        payload = page.json()
+        assert payload["total"] is None
+        collected_issues.extend(payload["items"])
+        cursor = payload["next_after_id"]
+        if cursor is None:
+            break
+    assert cursor is None
+    assert collected_issues == issue_response.json()["items"]
 
 
 async def test_empty_yolo_label_is_separate_from_missing_label(
@@ -1398,3 +1413,149 @@ async def test_enqueued_upload_retries_lock_failures_and_releases_mutation_guard
     assert merged.status_code == 201, merged.text
     if exhaust_retries:
         assert assembled_upload_path(app.state.settings, upload_id).read_bytes() == original_bytes
+
+
+async def test_yolo_batches_preserve_label_order_and_unknown_class_issues(tmp_path, monkeypatch):
+    from app.services import ingest
+    from app.services.preparation import shutdown_preparation
+
+    labels = {}
+    for index in range(5):
+        path = tmp_path / f"batch-{index}.txt"
+        path.write_text(f"{index} 0.5 0.5 0.2 0.4\n", encoding="utf-8")
+        labels[("train", path.stem)] = collected(path, f"labels/{path.name}", "label", "train")
+
+    monkeypatch.setattr(ingest, "YOLO_PARSE_BATCH_SIZE", 2)
+    try:
+        results = await ingest._parse_yolo_files(labels, frozenset(range(4)), "bbox", True)
+    finally:
+        await shutdown_preparation()
+
+    assert list(results) == list(labels)
+    assert [box.class_id for result in results.values() for box in result.boxes] == [0, 1, 2, 3]
+    assert [(issue.kind, issue.path) for result in results.values() for issue in result.issues] == [
+        ("broken_label", "labels/batch-4.txt"),
+    ]
+
+
+async def test_ingest_rechecks_class_membership_after_parsing(client, app, tmp_path, monkeypatch):
+    from app.services import ingest
+
+    dataset_id, job_id = await create_dataset_and_job(client, app)
+    classes = tmp_path / "classes.txt"
+    classes.write_text("person\n", encoding="utf-8")
+    image = tmp_path / "a.jpg"
+    make_jpeg(image, (255, 0, 0))
+    label = tmp_path / "a.txt"
+    label.write_text("9 0.5 0.5 0.2 0.4\n", encoding="utf-8")
+
+    async def stale_catalog(*args):
+        return frozenset({0, 9})
+
+    monkeypatch.setattr(ingest, "_known_yolo_ids", stale_catalog)
+    await ingest_collected(
+        app.state.settings, app.state.session_factory, job_id, [
+            collected(classes, classes.name, "classfile"),
+            collected(image, image.name, "image"),
+            collected(label, label.name, "label"),
+        ],
+    )
+    async with app.state.session_factory() as session:
+        assert await session.scalar(select(Image.box_count).where(Image.dataset_id == dataset_id)) == 0
+        assert await session.scalar(select(ImportIssue.path).where(
+            ImportIssue.job_id == job_id, ImportIssue.kind == "broken_label",
+        )) == label.name
+
+
+async def test_assembly_batches_isolate_multi_chunk_files_and_keep_order(monkeypatch):
+    from app.services import ingest
+    from app.services.uploads import UploadSource
+
+    monkeypatch.setattr(ingest, "ASSEMBLY_BATCH_SIZE", 2)
+    uploads = [
+        UploadSource(index, f"file-{index}", "file", size, 4)
+        for index, size in enumerate([0, 4, 3, 12, 5, 1])
+    ]
+    assert [[row.id for row in batch] for batch in ingest._assembly_batches(uploads)] == [
+        [0, 1], [2], [3], [4], [5],
+    ]
+
+
+async def test_upload_replans_after_concurrent_dataset_change_without_duplicate_writes(
+    client, app, tmp_path, monkeypatch,
+):
+    from app.services import ingest
+
+    dataset_id, job_id = await create_dataset_and_job(client, app)
+    source = tmp_path / "frame.jpg"
+    make_jpeg(source, (0, 0, 255))
+    lock_plan = ingest._lock_upload_plan
+    attempts = 0
+
+    async def change_plan(session, project, *args):
+        nonlocal attempts
+        attempts += 1
+        assert not session.in_transaction()
+        if attempts == 1:
+            async with app.state.session_factory() as other:
+                await other.execute(select(Project.id).where(
+                    Project.id == project.id,
+                ).with_for_update(nowait=True))
+                dataset = await other.scalar(select(Dataset).where(
+                    Dataset.id == dataset_id,
+                ).with_for_update(nowait=True))
+                dataset.name = f"test-ingest-renamed-{uuid4().hex}"
+                await other.commit()
+        await lock_plan(session, project, *args)
+
+    monkeypatch.setattr(ingest, "_lock_upload_plan", change_plan)
+    await ingest_collected(
+        app.state.settings, app.state.session_factory, job_id,
+        [collected(source, source.name, "image")],
+    )
+    assert attempts == 2
+    async with app.state.session_factory() as session:
+        assert await session.scalar(select(func.count(Image.id)).where(Image.dataset_id == dataset_id)) == 1
+        job = await session.get(UploadJob, job_id)
+        assert job.state == "done" and job.ingest_cursor == 1
+
+
+async def test_image_only_checkpoint_keeps_a_concurrent_annotation_delta(
+    client, app, tmp_path, monkeypatch,
+):
+    from app.services import ingest
+
+    dataset_id, job_id = await create_dataset_and_job(client, app, status="ready")
+    source = tmp_path / "before.jpg"
+    make_jpeg(source, (0, 0, 255))
+    await ingest_collected(app.state.settings, app.state.session_factory, job_id, [
+        collected(source, source.name, "image"),
+    ])
+    async with app.state.session_factory() as session:
+        job = UploadJob(dataset_id=dataset_id, kind="file", state="queued", phase="uploading")
+        session.add(job)
+        await session.commit()
+        next_job_id = job.id
+
+    apply_counts = ingest._apply_chunk_counts
+
+    async def concurrent_edit(session, part_id, **deltas):
+        async with app.state.session_factory() as other:
+            dataset = await other.scalar(select(Dataset).where(
+                Dataset.id == part_id,
+            ).with_for_update(key_share=True, nowait=True))
+            image = await other.scalar(select(Image).where(Image.dataset_id == part_id))
+            other.add(Annotation(image_id=image.id, class_id=0, cx=.5, cy=.5, w=.2, h=.2))
+            image.box_count += 1
+            image.version += 1
+            dataset.annotation_count += 1
+            await other.commit()
+        await apply_counts(session, part_id, **deltas)
+
+    monkeypatch.setattr(ingest, "_apply_chunk_counts", concurrent_edit)
+    await ingest_collected(app.state.settings, app.state.session_factory, next_job_id, [
+        collected(source, "after.jpg", "image"),
+    ])
+    async with app.state.session_factory() as session:
+        dataset = await session.get(Dataset, dataset_id)
+        assert (dataset.image_count, dataset.annotation_count) == (2, 1)
