@@ -163,6 +163,7 @@ async function harness(t, options = {}) {
     export class AuthApiError extends Error {
       constructor(status, message) { super(message); this.status = status; }
     }
+    export const authErrorCode = () => undefined;
     export const login = async (identifier, password) => {
       h.authCalls.push(["login", identifier, password]);
       return { access_token: "login-access" };

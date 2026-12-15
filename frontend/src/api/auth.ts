@@ -27,6 +27,12 @@ export class AuthApiError extends Error {
   }
 }
 
+// Rejections the UI must tell apart carry {detail: {code, message}}.
+export function authErrorCode(error: unknown): string | undefined {
+  if (!(error instanceof AuthApiError)) return undefined;
+  return (error.detail as { code?: string } | null | undefined)?.code;
+}
+
 export class AuthRefreshTimeoutError extends Error {
   readonly status = 0;
   constructor() {
@@ -115,10 +121,11 @@ export async function verifyEmail(token: string, accessToken: string): Promise<v
 export async function login(
   identifier: string,
   password: string,
+  verificationToken?: string,
 ): Promise<AuthTokens> {
   return assertTokens(await authJson<AuthTokens>(
     "/auth/login",
-    jsonPost({ identifier, password }),
+    jsonPost({ identifier, password, verification_token: verificationToken }),
   ));
 }
 

@@ -2,6 +2,7 @@ import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "rea
 
 import {
   AuthApiError,
+  authErrorCode,
   establishAuthSession,
   exchangeOAuthCodeOnce,
   login,
@@ -113,6 +114,7 @@ function clearStoredOAuthReturnPath(): void {
 export function LoginPage() {
   const { theme } = useTheme();
   const [error, setError] = useState<string | null>(null);
+  const [unverified, setUnverified] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => { clearStoredOAuthReturnPath(); }, []);
@@ -123,6 +125,7 @@ export function LoginPage() {
     const password = formValue(event.currentTarget, "password");
     setSubmitting(true);
     setError(null);
+    setUnverified(null);
     try {
       const tokens = await login(identifier, password);
       await establishAuthSession(tokens);
@@ -130,7 +133,8 @@ export function LoginPage() {
       if (market) window.location.assign(market);
       else navigate(await destinationAfterLogin());
     } catch (reason: unknown) {
-      setError(reason instanceof AuthApiError && reason.status === 401
+      if (authErrorCode(reason) === "email_not_verified") setUnverified(identifier);
+      else setError(reason instanceof AuthApiError && reason.status === 401
         ? "아이디 또는 비밀번호가 올바르지 않습니다."
         : authErrorMessage(reason, "로그인하지 못했습니다."));
     } finally {
@@ -215,6 +219,10 @@ export function LoginPage() {
           </form>
 
           {error ? <div className="banner-danger auth-banner" role="alert">{error}</div> : null}
+          {unverified !== null ? <>
+            <div className="banner-info auth-banner" role="status">이메일 인증이 필요해요. 가입할 때 받은 메일의 링크로 인증하세요.</div>
+            <ResendVerification email={unverified.includes("@") ? unverified : undefined} />
+          </> : null}
 
           <div className="auth-links">
             <span>계정이 없으신가요? <a href={appHref(authPathWithNext("/signup"))}>회원가입</a></span>
@@ -275,6 +283,8 @@ function ResendVerification({ email }: { email?: string }) {
 function VerifyToken({ token }: { token: string }) {
   const [step, setStep] = useState<"ready" | "verifying" | "login" | "logging-in" | "invalid" | "verified">("ready");
   const [error, setError] = useState<string | null>(null);
+  // The token works once, so a retry after a later failure must not send it again.
+  const tokenUsedRef = useRef(false);
 
   useEffect(() => {
     if (step !== "verified") return;
@@ -325,10 +335,27 @@ function VerifyToken({ token }: { token: string }) {
     setStep("logging-in");
     setError(null);
     try {
-      const tokens = await login(identifier, password);
-      await establishAuthSession(tokens);
-      await verify(tokens.access_token, false);
+      const tokens = await login(identifier, password).catch((reason: unknown) => {
+        if (authErrorCode(reason) !== "email_not_verified") throw reason;
+        return null;
+      });
+      if (tokens) {
+        await establishAuthSession(tokens);
+        if (tokenUsedRef.current) setStep("verified");
+        else await verify(tokens.access_token, false);
+        return;
+      }
+      // New accounts get no session before verification, so verify while logging in.
+      // The token is sent only after the 403: auth-service v1.3.0 ignores it and returns 200.
+      const verifiedTokens = await login(identifier, password, token);
+      tokenUsedRef.current = true;
+      await establishAuthSession(verifiedTokens);
+      setStep("verified");
     } catch (reason) {
+      if (reason instanceof AuthApiError && reason.status === 400) {
+        setStep("invalid");
+        return;
+      }
       setStep("login");
       setError(requestFailure(reason, "로그인 실패 — 아이디 또는 비밀번호를 확인하세요."));
     }
@@ -342,6 +369,7 @@ function VerifyToken({ token }: { token: string }) {
     {step === "invalid" && <>
       <div className="banner-danger auth-lead" role="alert">링크가 만료됐거나 이미 사용됐거나 다른 계정으로 로그인했어요.</div>
       <ResendVerification />
+      <button className="btn btn-secondary auth-submit" type="button" onClick={() => setStep("login")}>가입한 계정으로 로그인하기</button>
     </>}
     {(step === "login" || step === "logging-in") && <form onSubmit={loginAndVerify}>
       <div className="field">
@@ -416,7 +444,7 @@ export function SignupPage() {
       <Brand />
       <h1 tabIndex={-1} ref={doneHeadingRef}>가입 완료</h1>
       <div className="banner-info auth-lead" role="status">
-        <strong>{registeredEmail}</strong>로 보낸 메일의 링크로 인증하세요. 인증 전에도 아이디 · 비밀번호 로그인은 됩니다.
+        <strong>{registeredEmail}</strong>로 보낸 메일의 링크로 인증하세요. 인증을 마치면 로그인할 수 있어요. 7일 안에 인증하지 않으면 가입이 취소돼요.
       </div>
       <ResendVerification email={registeredEmail} />
       <p className="auth-card-link"><a href={appHref(authPathWithNext("/login"))}>로그인하기</a></p>
