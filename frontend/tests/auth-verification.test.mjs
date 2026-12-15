@@ -90,6 +90,24 @@ for (const [name, failure, message] of [
   });
 }
 
+for (const [code, message] of [
+  ["password_breached", "유출된 적이 있는 비밀번호예요. 다른 비밀번호를 사용하세요."],
+  ["password_contains_identity", "비밀번호에 아이디나 이메일 앞부분을 넣을 수 없어요."],
+]) {
+  const rejected = () => response({ detail: { code, message: "password rejected" } }, 422);
+  test("signup and reset explain why the password was rejected: " + code, async (t) => {
+    const h = await harness(t, "/signup", (url) => url === signup || url === reset ? rejected() : undefined);
+    await h.submit(h.mount("SignupPage"), signupFields);
+    assert.equal(textOf(byRole(h.render(), "alert")), message);
+
+    h.visit("/reset?token=t");
+    const form = formWith(h.mount("PasswordResetPage"), "변경");
+    await h.submit(form, { token: "t", "new-password": "password1", confirmation: "password1" });
+    assert.equal(textOf(byRole(h.render(), "alert")), message);
+    assert.deepEqual(h.destinations, []);
+  });
+}
+
 test("a verification link without a token only offers resend and disables it during delivery", async (t) => {
   let finish;
   const pending = new Promise((resolve) => { finish = resolve; });

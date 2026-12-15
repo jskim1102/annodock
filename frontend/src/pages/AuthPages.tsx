@@ -57,6 +57,15 @@ function requestFailure(error: unknown, fallback: string, messages: Record<numbe
   return messages[error.status] ?? fallback;
 }
 
+const PASSWORD_REJECTIONS: Record<string, string> = {
+  password_breached: "유출된 적이 있는 비밀번호예요. 다른 비밀번호를 사용하세요.",
+  password_contains_identity: "비밀번호에 아이디나 이메일 앞부분을 넣을 수 없어요.",
+};
+
+function passwordRejection(error: unknown): string | undefined {
+  return PASSWORD_REJECTIONS[authErrorCode(error) ?? ""];
+}
+
 function pathAfterLogin(
   candidate: string | null = new URLSearchParams(window.location.search).get("next"),
   fallback = "/projects",
@@ -430,7 +439,7 @@ export function SignupPage() {
       const registered = await signup(username, email, password);
       setRegisteredEmail(registered.email);
     } catch (reason: unknown) {
-      setError(requestFailure(reason, "가입하지 못했어요. 잠시 후 다시 시도하세요.", {
+      setError(passwordRejection(reason) ?? requestFailure(reason, "가입하지 못했어요. 잠시 후 다시 시도하세요.", {
         409: "가입 실패 — 아이디/이메일이 이미 사용 중일 수 있습니다.",
         422: "아이디(3 ~ 64자, @ 없이) · 이메일 · 비밀번호(8 ~ 128자)를 확인하세요.",
       }));
@@ -550,7 +559,7 @@ export function PasswordResetPage() {
       await resetPassword(token, password);
       navigate("/login");
     } catch (reason: unknown) {
-      setError(requestFailure(reason, "비밀번호를 변경하지 못했어요. 잠시 후 다시 시도하세요.", {
+      setError(passwordRejection(reason) ?? requestFailure(reason, "비밀번호를 변경하지 못했어요. 잠시 후 다시 시도하세요.", {
         400: "재설정 실패 — 토큰이 만료되었거나 이미 사용되었습니다.",
         422: "새 비밀번호는 8 ~ 128자로 입력하세요.",
       }));
