@@ -2841,6 +2841,10 @@ form + .auth-submit {
   cursor: crosshair;
 }
 
+.viewer-stage.is-placing-box button.editor-box {
+  pointer-events: none;
+}
+
 .viewer-stage.is-pan-ready,
 .viewer-stage.is-pan-ready .image-frame,
 .viewer-stage.is-pan-ready .editor-box {
@@ -2854,13 +2858,13 @@ form + .auth-submit {
 }
 
 .image-frame {
+  --box-stroke: 2.35px;
   position: relative;
   flex: none;
   overflow: hidden;
   background: #0b0d12;
   box-shadow: 0 12px 34px rgba(0, 0, 0, .45);
   touch-action: none;
-  transform-origin: center;
   will-change: transform;
 }
 
@@ -2883,9 +2887,14 @@ form + .auth-submit {
   padding: 0;
   color: var(--color-class-0);
   background: rgba(0, 0, 0, .03);
-  border: 3px solid currentColor;
+  border: 0;
   cursor: move;
   touch-action: none;
+}
+
+/* Keep the fractional stroke inside even very small boxes without enlarging their hit area. */
+button.editor-box {
+  box-shadow: inset 0 0 0 var(--box-stroke) currentColor;
 }
 
 /* hover·선택 시 박스를 클래스 색으로 반투명 채움 */
@@ -2905,7 +2914,7 @@ form + .auth-submit {
 /* 클래스 명칭은 상시 표기하지 않는다 — hover(또는 선택) 시 박스 우측에 표시 */
 .box-label {
   position: absolute;
-  top: -3px;
+  top: 0;
   left: 100%;
   display: none;
   min-width: max-content;
@@ -2937,18 +2946,18 @@ form + .auth-submit {
   touch-action: none;
 }
 
-.handle-nw { top: -5px; left: -5px; cursor: nwse-resize; }
-.handle-n { top: -5px; left: calc(50% - 4px); cursor: ns-resize; }
-.handle-ne { top: -5px; right: -5px; cursor: nesw-resize; }
-.handle-e { top: calc(50% - 4px); right: -5px; cursor: ew-resize; }
-.handle-se { right: -5px; bottom: -5px; cursor: nwse-resize; }
-.handle-s { bottom: -5px; left: calc(50% - 4px); cursor: ns-resize; }
-.handle-sw { bottom: -5px; left: -5px; cursor: nesw-resize; }
-.handle-w { top: calc(50% - 4px); left: -5px; cursor: ew-resize; }
+.handle-nw { top: -4px; left: -4px; cursor: nwse-resize; }
+.handle-n { top: -4px; left: calc(50% - 4px); cursor: ns-resize; }
+.handle-ne { top: -4px; right: -4px; cursor: nesw-resize; }
+.handle-e { top: calc(50% - 4px); right: -4px; cursor: ew-resize; }
+.handle-se { right: -4px; bottom: -4px; cursor: nwse-resize; }
+.handle-s { bottom: -4px; left: calc(50% - 4px); cursor: ns-resize; }
+.handle-sw { bottom: -4px; left: -4px; cursor: nesw-resize; }
+.handle-w { top: calc(50% - 4px); left: -4px; cursor: ew-resize; }
 
 .draft-box {
   pointer-events: none;
-  border-style: dashed;
+  border: var(--box-stroke) dashed currentColor;
   cursor: crosshair;
 }
 
@@ -2956,6 +2965,8 @@ form + .auth-submit {
 .polygon-draft {
   position: absolute;
   inset: 0;
+  width: 100%;
+  height: 100%;
   overflow: visible;
   pointer-events: none;
 }

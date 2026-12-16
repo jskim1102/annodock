@@ -3,6 +3,98 @@ import test from "node:test";
 
 import { BOX, harness } from "./helpers/canvas-harness.mjs";
 
+function startCorner(h, x = 80, y = 70) {
+  h.click(h.labeled("박스 생성"));
+  h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: x, clientY: y });
+  h.pointer(h.stage(), "Up", { clientX: x + 1, clientY: y + 2 });
+  h.stage().props.onLostPointerCapture({ pointerId: 7 });
+}
+
+const draft = h => h.find(node => node.props.className === "editor-box draft-box");
+
+test("a click anchors a box, hover previews it, and a second click over another box commits once", async t => {
+  const h = await harness(t);
+  startCorner(h);
+  assert.equal(h.stage().host.hasPointerCapture(7), false);
+  h.pointer(h.stage(), "Move", { buttons: 0, clientX: 55, clientY: 60 });
+  const { left, top, width, height } = draft(h).props.style;
+  assert.deepEqual([left, top, width, height], [55, 60, 25, 10]);
+  assert.deepEqual(h.calls.changes, []);
+  h.pointer(h.stage(), "Move", { buttons: 0, clientX: 35, clientY: 45 }, false);
+  h.pointer(h.stage(), "Down", { target: h.box().host, clientX: 30, clientY: 25 });
+  assert.deepEqual(h.calls.changes, [[BOX, { ...BOX, id: 2, x: 30, y: 25, width: 50, height: 45 }]]);
+  h.pointer(h.stage(), "Up", { clientX: 32, clientY: 27 });
+  assert.equal(h.calls.changes.length, 1);
+  assert.equal(draft(h), undefined);
+  assert.equal(h.labeled("선택·팬").props["aria-pressed"], true);
+});
+
+test("a tiny or off-image second click keeps the anchor and the next valid click uses the visible class", async t => {
+  const h = await harness(t, { boxes: [], imageWidth: 4000, imageHeight: 4000 });
+  startCorner(h, 10, 20);
+  for (const input of [
+    { target: h.frame().host, clientX: 11, clientY: 60 },
+    { target: h.stage().host, clientX: 110, clientY: 110 },
+    { target: h.frame().host, clientX: 50, clientY: 60, isPrimary: false },
+  ]) {
+    h.pointer(h.stage(), "Down", input);
+    h.pointer(h.stage(), "Up");
+  }
+  assert.deepEqual(h.calls.changes, []);
+  h.keydown("1", "Digit1");
+  h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 40, clientY: 60, pointerId: 9 });
+  assert.deepEqual(h.calls.changes, [[{ ...BOX, classId: 1, x: 400, y: 800, width: 1200, height: 1600 }]]);
+});
+
+for (const reason of ["Escape", "select", "image", "read-only", "undo"]) {
+  test(`discard an unfinished two-click box on ${reason}`, async t => {
+    const h = await harness(t);
+    startCorner(h);
+    h.pointer(h.stage(), "Move", { buttons: 0, clientX: 90, clientY: 95 }, false);
+    if (reason === "Escape") h.keydown("Escape");
+    if (reason === "select") h.click(h.labeled("선택·팬"));
+    if (reason === "image") h.setProps({ imageSrc: "another.jpg" });
+    if (reason === "read-only") h.setProps({ readOnly: true });
+    if (reason === "undo") h.setProps({ boxes: [] });
+    assert.equal(h.frames.size, 0);
+    h.pointer(h.stage(), "Move", { buttons: 0, clientX: 10, clientY: 10 });
+    assert.equal(draft(h), undefined);
+    assert.deepEqual(h.calls.changes, []);
+  });
+}
+
+test("fit and zoom scale box geometry without scaling the stroke or changing image coordinates", async (t) => {
+  const h = await harness(t);
+  for (const size of [64, 1920, 8192]) {
+    const box = { ...BOX, x: size / 4, y: size / 8, width: size / 2, height: size / 4 };
+    h.setProps({ imageWidth: size, imageHeight: size, boxes: [box] });
+    for (const zoomIn of [false, true]) {
+      if (zoomIn) h.click(h.labeled("확대"));
+      const frame = h.frame().props.style;
+      const style = h.box().props.style;
+      assert.doesNotMatch(frame.transform, /scale/);
+      if (zoomIn) assert.ok(frame.width > 100);
+      else assert.equal(frame.width, 100);
+      assert.equal(style.left, frame.width / 4);
+      assert.equal(style.top, frame.height / 8);
+      assert.equal(style.width, frame.width / 2);
+      assert.equal(style.height, frame.height / 4);
+    }
+  }
+  assert.deepEqual(h.calls.changes, []);
+});
+
+test("drawing on a downscaled image previews screen pixels and saves image pixels", async (t) => {
+  const h = await harness(t, { imageWidth: 4000, imageHeight: 4000, boxes: [] });
+  h.click(h.labeled("박스 생성"));
+  h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 10, clientY: 20 });
+  h.pointer(h.stage(), "Move", { clientX: 40, clientY: 60 });
+  const { left, top, width, height } = h.find(node => node.props.className === "editor-box draft-box").props.style;
+  assert.deepEqual([left, top, width, height], [10, 20, 30, 40]);
+  h.pointer(h.stage(), "Up");
+  assert.deepEqual(h.calls.changes[0], [{ ...BOX, x: 400, y: 800, width: 1200, height: 1600 }]);
+});
+
 test("a burst of moves paints once and pointerup uses the final coordinates before the next paint", async (t) => {
   const h = await harness(t);
   h.pointer(h.box(), "Down");
