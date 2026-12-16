@@ -18,14 +18,23 @@ VIDEO_EXTENSIONS = ("mp4", "avi", "mov", "mkv", "webm", "m4v", "mpg", "mpeg", "w
 
 
 @lru_cache(maxsize=256)
-def _first_media(folder: Path, extensions: tuple[str, ...], modified_ns: int) -> str | None:
+def _first_media(folder: Path, extensions: tuple[str, ...], modified_ns: int, nested: bool = False) -> str | None:
     # Some folders have hundreds of thousands of entries. One direct media file is enough.
+    subfolders = []
     with os.scandir(folder) as entries:
         for entry in entries:
-            if (_visible_folder(entry.name) and "\\" not in entry.name
-                    and os.path.splitext(entry.name)[1][1:].lower() in extensions
-                    and entry.is_file(follow_symlinks=False)):
+            if not _visible_folder(entry.name) or "\\" in entry.name:
+                continue
+            if os.path.splitext(entry.name)[1][1:].lower() in extensions and entry.is_file(follow_symlinks=False):
                 return entry.name
+            if nested and entry.is_dir(follow_symlinks=False):
+                subfolders.append(entry.name)
+    # A registered listing whose images sit only in class subfolders still needs a card picture.
+    for name in sorted(subfolders):
+        child = folder / name
+        found = _first_media(child, extensions, child.stat().st_mtime_ns, True)
+        if found is not None:
+            return f"{name}/{found}"
     return None
 
 
@@ -53,11 +62,15 @@ def store_cards(settings, listings, *, labeling=False):
                 continue
             for path, key in source_folders(settings, f"{category}/{section}")[1]:
                 folder = _directory(root, path)
-                first = _first_media(folder, extensions, folder.stat().st_mtime_ns)
-                if first is None:
-                    continue
-                is_image = Path(first).suffix[1:].lower() in settings.allowed_image_exts
+                modified_ns = folder.stat().st_mtime_ns
+                first = _first_media(folder, extensions, modified_ns)
                 rows = by_source.get(key)
+                if first is None:
+                    # An unregistered folder needs direct media; a registered listing is always shown.
+                    if not rows:
+                        continue
+                    first = _first_media(folder, extensions, modified_ns, True)
+                is_image = first is not None and Path(first).suffix[1:].lower() in settings.allowed_image_exts
                 if not rows:
                     original = {"id": path, "title": source_key(folder.name), "image_count": None,
                                 "status": "unlisted", "preview_count": 0, "label_type": None,

@@ -95,9 +95,11 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
           return <article className={clickable ? "card market-item is-clickable" : "card market-item"} key={dataset.id} ref={previewRefs?.get(dataset)}
             role={clickable ? "button" : undefined} tabIndex={clickable ? 0 : undefined} aria-haspopup={clickable ? "dialog" : undefined}
             onClick={clickable ? event => open(event.currentTarget) : undefined} onKeyDown={clickable ? openKey : undefined}>
-            {published && <span className="market-published" role="img" aria-label="사용자에게 공개됨" title="사용자에게 공개됨">
+            {published ? <span className="market-published" role="img" aria-label="사용자에게 공개됨" title="사용자에게 공개됨">
               <Icon name="check" size={16} />
-            </span>}
+            </span> : dataset.status === "draft" ? <span className="market-published is-draft" role="img" aria-label="초안 · 사용자에게 보이지 않음" title="초안 · 사용자에게 보이지 않음">
+              <Icon name="check" size={16} />
+            </span> : null}
             {!preview ? <div className="market-thumb" aria-hidden={true} /> : null}
             <img
               className="market-thumb"
