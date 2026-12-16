@@ -19,6 +19,7 @@ import { getAuthSnapshot, setAuthSession, useAuthSession } from "./store/auth";
 import { dismissWorkspaceMessage, getWorkspaceSnapshot, initializeWorkspaces, resetWorkspaces, selectKnownWorkspace, useWorkspace } from "./store/workspace";
 import { resetAdminProbe } from "./utils/adminAccess";
 import { ThemeProvider } from "./theme";
+import { MarketImportPage } from "./pages/MarketImportPage";
 
 type RouteSection = ComponentProps<typeof AppShell>["active"] | "viewer" | "invite";
 type AppRoute = { section?: RouteSection; page: ReactNode };
@@ -176,6 +177,8 @@ function matchRoute(path: string, search: URLSearchParams): AppRoute {
   if (path === "/members") return { section: "members", page: <MembersPage /> };
   if (path === "/market") return { section: "market", page: <MarketPage /> };
   if (path === "/labeling-market") return { section: "labeling-market", page: <LabelingMarketPage /> };
+  const importMatch = path.match(/^\/market\/import\/(\d{1,9})$/);
+  if (importMatch) return { section: "market", page: <MarketImportPage key={importMatch[1]} listingId={Number(importMatch[1])} /> };
   const inviteMatch = path.match(/^\/invites\/([^/]+)$/);
   if (inviteMatch) return { section: "invite", page: <InviteAcceptPage token={inviteMatch[1]} /> };
   const datasetMatch = path.match(/^\/datasets\/(\d+)\/(viewer|train)$/);

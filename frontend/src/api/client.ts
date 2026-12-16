@@ -1033,6 +1033,11 @@ export function getMarketImage(id: number, imageId: number, signal?: AbortSignal
 export function getAdminMarketImage(id: number, imageId: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/admin/market/listings/${id}/images/${imageId}`, { workspaceId: null, signal });
 }
+export type MarketImportTarget = ({ project_id: number } | { project_name: string }) & { dataset_name: string };
+/** Copies a published listing's dataset, under the given name, into a project of the active workspace: an existing one, or a new one of that name. */
+export function importMarketListing(id: number, target: MarketImportTarget): Promise<{ project_id: number; dataset_id: number; name: string; image_count: number }> {
+  return requestJson(`/api/market/listings/${id}/import`, jsonInit("POST", target));
+}
 /** A folder's subfolders, and how many images sit directly in it. */
 export function getAdminMarketSources(path = "", signal?: AbortSignal): Promise<{ root: string; sources: MarketSource[]; image_count: number }> {
   return requestJson(`/api/admin/market/sources?${new URLSearchParams({ path })}`, { workspaceId: null, signal });

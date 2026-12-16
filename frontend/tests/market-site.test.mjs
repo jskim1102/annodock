@@ -63,6 +63,17 @@ for (const host of ["market.example.com", ""]) {
   });
 }
 
+for (const [from, expected] of [
+  ["https://market.example.com/market", ["assign", "https://app.example.com/market/import/17"]],
+  ["https://app.example.com/projects?ws=3", ["push", "/market/import/17?ws=3"]],
+]) test(`openAppPage from ${new URL(from).hostname}: the market address leaves for the app address, the app stays inside`, t => {
+  globalThis.__APP_URL__ = "https://app.example.com";
+  t.after(() => { delete globalThis.__APP_URL__; });
+  const calls = at(t, from, "market.example.com");
+  nav.openAppPage("/market/import/17");
+  assert.deepEqual(calls, [expected]);
+});
+
 // --- market address screens: rendered with stubbed dependencies, as in market-page.test.mjs ---
 const moduleUrl = text => `data:text/javascript;base64,${Buffer.from(text).toString("base64")}`;
 const jsxOptions = { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } };

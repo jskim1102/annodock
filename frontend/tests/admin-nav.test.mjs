@@ -227,7 +227,7 @@ async function harness(t, options = {}) {
       ProjectsPage = page("ProjectsPage"), RunDetailPage = page("RunDetailPage"),
       RunsPage = page("RunsPage"), TrainPage = page("TrainPage"), UploadPage = page("UploadPage"),
       ViewerPage = page("ViewerPage"), AdminPage = page("AdminPage"), AdminMarketPage = page("AdminMarketPage"),
-      InviteAcceptPage = page("InviteAcceptPage"), MembersPage = page("MembersPage"), MarketPage = page("MarketPage"), LabelingMarketPage = page("LabelingMarketPage");
+      InviteAcceptPage = page("InviteAcceptPage"), MembersPage = page("MembersPage"), MarketPage = page("MarketPage"), LabelingMarketPage = page("LabelingMarketPage"), MarketImportPage = page("MarketImportPage");
   `);
   let navModule, workspaceModule, switcherModule;
   const compile = async (path, adminModule = dependency, appShellModule = dependency) => {
@@ -455,6 +455,21 @@ for (const [path, expected] of [["/labeling-market", "LabelingMarketPage"], ["/l
     assert.deepEqual(h.destinations, []);
   });
 }
+
+// One harness per test: a bought listing's import page is an app route of its own.
+for (const [path, expected] of [["/market/import/17", true], ["/market/import", false], ["/market/import/x", false], ["/market/import/17/more", false]]) {
+  test(`${path} ${expected ? "opens" : "is not"} the market import page`, async t => {
+    const h = await harness(t, { path, granted: false });
+    await h.settle();
+    assert.equal(pageName(h) === "MarketImportPage", expected);
+  });
+}
+
+test("the market import page keeps its listing id through login", async t => {
+  const h = await harness(t, { path: "/market/import/17", session: anonymous });
+  await h.settle();
+  assert.deepEqual(h.destinations, ["/login?next=%2Fmarket%2Fimport%2F17"]);
+});
 
 test("unauthenticated market management navigation preserves its login destination", async t => {
   const h = await harness(t, { path: "/admin/market", session: anonymous });
