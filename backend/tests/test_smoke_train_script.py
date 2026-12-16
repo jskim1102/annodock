@@ -61,7 +61,10 @@ def _auth_handler(
                 return httpx.Response(401, json={"detail": "no such account"})
             return httpx.Response(
                 200,
-                json={"access_token": "access-token", "refresh_token": "refresh-token"},
+                json={"access_token": "access-token"},
+                headers={
+                    "Set-Cookie": "refresh_token=refresh-token; HttpOnly; Path=/auth; Secure",
+                },
             )
         if request.url.path == "/auth/me":
             assert request.headers["authorization"] == "Bearer access-token"

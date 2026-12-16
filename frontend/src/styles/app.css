@@ -510,7 +510,9 @@
   width: 100%;
 }
 
-.auth-banner {
+.auth-banner,
+.auth-banner + form,
+form + .auth-submit {
   margin-top: var(--space-5);
 }
 

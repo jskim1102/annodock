@@ -21,7 +21,7 @@ async function harness(t, handle) {
   const h = {
     workspaceId: 11,
     kinds: new Map([[11, "personal"], [22, "team"]]),
-    snapshot: { accessToken: "old-token", refreshToken: "refresh-token", user: { id: 1 } },
+    snapshot: { accessToken: "old-token", user: { id: 1 } },
     storage: new Map(), calls: [], events: [],
     refresh: async () => "new-token",
   };

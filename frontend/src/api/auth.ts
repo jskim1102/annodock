@@ -29,6 +29,12 @@ export class AuthApiError extends Error {
   }
 }
 
+// Rejections the UI must tell apart carry {detail: {code, message}}.
+export function authErrorCode(error: unknown): string | undefined {
+  if (!(error instanceof AuthApiError)) return undefined;
+  return (error.detail as { code?: string } | null | undefined)?.code;
+}
+
 export class AuthRefreshTimeoutError extends Error {
   readonly status = 0;
   constructor() {
@@ -90,12 +96,10 @@ function jsonPost(body: unknown, headers: Record<string, string> = {}): RequestI
   };
 }
 
-function assertTokenPair(value: AuthTokens): AuthTokens {
+function assertTokens(value: AuthTokens): AuthTokens {
   if (typeof value.access_token !== "string"
-    || value.access_token.length === 0
-    || typeof value.refresh_token !== "string"
-    || value.refresh_token.length === 0) {
-    throw new AuthApiError(0, "인증 서버가 올바른 토큰쌍을 반환하지 않았습니다.");
+    || value.access_token.length === 0) {
+    throw new AuthApiError(0, "인증 서버가 올바른 토큰을 반환하지 않았습니다.");
   }
   return value;
 }
@@ -119,15 +123,16 @@ export async function verifyEmail(token: string, accessToken: string): Promise<v
 export async function login(
   identifier: string,
   password: string,
+  verificationToken?: string,
 ): Promise<AuthTokens> {
-  return assertTokenPair(await authJson<AuthTokens>(
+  return assertTokens(await authJson<AuthTokens>(
     "/auth/login",
-    jsonPost({ identifier, password }),
+    jsonPost({ identifier, password, verification_token: verificationToken }),
   ));
 }
 
 export async function refreshTokens(signal?: AbortSignal): Promise<AuthTokens> {
-  return assertTokenPair(await authJson<AuthTokens>(
+  return assertTokens(await authJson<AuthTokens>(
     "/auth/token/refresh",
     { method: "POST", signal },
   ));
@@ -141,7 +146,7 @@ export async function getCurrentUser(accessToken: string): Promise<AuthUser> {
 }
 
 export async function establishAuthSession(tokens: AuthTokens, resumeUserId?: number): Promise<AuthUser> {
-  const validTokens = assertTokenPair(tokens);
+  const validTokens = assertTokens(tokens);
   const user = await getCurrentUser(validTokens.access_token);
   if (resumeUserId !== undefined && user.id !== resumeUserId) {
     throw new Error("작업하던 계정과 다릅니다. 원래 계정으로 다시 로그인해 주세요.");
@@ -221,36 +226,6 @@ function isTerminalRefreshError(error: unknown): boolean {
     && (error.detail === "no refresh token" || error.detail === "invalid refresh token");
 }
 
-// Prefer the HttpOnly cookie. If the browser lost it, the auth service
-// explicitly reports that *no* credential was presented. Only then may the
-// lock holder use the latest synchronized pair once. Never replay a rejected
-// credential, a stale tab's copy, or an ambiguous timeout.
-async function rotateSession(
-  signal: AbortSignal,
-  session: ReturnType<typeof getAuthSnapshot>,
-  readSession: typeof getAuthSnapshot,
-): Promise<AuthTokens> {
-  try {
-    return await refreshTokens(signal);
-  } catch (error) {
-    if (!(error instanceof AuthApiError) || error.status !== 401) throw error;
-    const absent = error.detail === "no refresh token";
-    if (isTerminalRefreshError(error)) {
-      console.warn("[annodock] refresh", absent ? "cookie_missing" : "credential_rejected");
-    }
-    const latest = readSession();
-    if (!absent || !latest.refreshToken || !latest.user || typeof navigator === "undefined" || !navigator.locks
-      || !window.location.origin.startsWith("https://")
-      || latest.accessToken !== session.accessToken || latest.refreshToken !== session.refreshToken) {
-      throw error;
-    }
-    signal.throwIfAborted();
-    return assertTokenPair(await authJson<AuthTokens>("/auth/token/refresh", {
-      ...jsonPost({ refresh_token: latest.refreshToken }), signal, redirect: "error",
-    }));
-  }
-}
-
 export async function refreshAuthSession(
   staleAccessToken?: string | null,
   signal?: AbortSignal | null,
@@ -276,7 +251,7 @@ function rotateAccess(
     : staleAccessToken;
 
   // A storage event can replace the account while a tab waits for the lock
-  // or the refresh response. Only the same account may adopt a rotated pair.
+  // or the refresh response. Only the same account may adopt a renewed token.
   const readSession = () => {
     const current = syncAuthSessionFromStorage(true);
     if (!initial.user && initial.accessToken && current.accessToken === initial.accessToken) return current;
@@ -296,10 +271,12 @@ function rotateAccess(
 
       let tokens: AuthTokens;
       try {
-        tokens = await rotateSession(signal, synchronized, readSession);
+        // The auth service owns refresh rotation in an httpOnly cookie, so no
+        // JavaScript copy exists that a stale tab could replay.
+        tokens = await refreshTokens(signal);
       } catch (error: unknown) {
         // A different tab may have completed rotation while this request was in
-        // flight. Adopt that pair before treating the refresh as a real failure.
+        // flight. Adopt that token before treating the refresh as a real failure.
         signal.throwIfAborted();
         const latest = readSession();
         if (latest.accessToken && latest.accessToken !== observedAccessToken) {
@@ -307,6 +284,7 @@ function rotateAccess(
         }
         if (latest.needsLogin) return null;
         if (isTerminalRefreshError(error)) {
+          console.warn("[annodock] refresh", (error as AuthApiError).detail === "no refresh token" ? "cookie_missing" : "credential_rejected");
           if (latest.user) {
             requireSignIn();
             return null;
@@ -355,9 +333,8 @@ function rotateAccess(
 }
 
 export async function logoutCurrentSession(): Promise<void> {
-  const refreshToken = getAuthSnapshot().refreshToken;
   try {
-    await authRequest("/auth/logout", jsonPost({ refresh_token: refreshToken }), 204);
+    await authRequest("/auth/logout", { method: "POST" }, 204);
   } finally {
     clearAuthSession();
   }

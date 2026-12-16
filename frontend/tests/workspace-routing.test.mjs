@@ -22,7 +22,7 @@ function text(tree) {
 
 async function harness(t, { path = "/projects", authUser = user, bootstrap, hydrate } = {}) {
   const h = {
-    session: { accessToken: "access", refreshToken: "refresh", user: authUser },
+    session: { accessToken: "access", user: authUser },
     workspace: { userId: 1, active: personal, items: [personal, team], status: "ready", notFound: false, error: null, message: null },
     bootstrapCalls: [], hydrateCalls: 0, mounted: [], unmounted: [], redirects: [],
   };
@@ -76,11 +76,11 @@ async function harness(t, { path = "/projects", authUser = user, bootstrap, hydr
     export const useAdminNavigation = () => false, resetAdminProbe = () => {};
     export const selectKnownWorkspace = () => false;
     export const useAuthSession = () => h.session, getAuthSnapshot = () => h.session;
-    export const setAuthSession = (tokens,user) => {h.session = {accessToken:tokens.access_token,refreshToken:tokens.refresh_token,user};};
-    export const clearAuthSession = () => {h.session = {accessToken:null,refreshToken:null,user:null};};
+    export const setAuthSession = (tokens,user) => {h.session = {accessToken:tokens.access_token,user};};
+    export const clearAuthSession = () => {h.session = {accessToken:null,user:null};};
     export class AuthApiError extends Error {constructor(status,message){super(message);this.status=status;}}
     export const SessionGuard = () => null;
-    export const refreshAuthSession = async () => ({access_token:h.session.accessToken,refresh_token:h.session.refreshToken});
+    export const refreshAuthSession = async () => ({access_token:h.session.accessToken});
     export const getCurrentUser = async (...args) => {h.hydrateCalls++; return h.hydrate(...args);};
     export const useWorkspace = () => h.workspace, getWorkspaceSnapshot = () => h.workspace;
     export const initializeWorkspaces = async (...args) => {h.bootstrapCalls.push(args); await h.bootstrap(h,...args);};
@@ -224,9 +224,9 @@ for (const [path, frame] of [["/invites/token", "auth-card-screen"], ["/datasets
 
 test("email verification stays mounted when a visitor establishes a session", async (t) => {
   const h = await harness(t, { path: "/verify-email?token=t" });
-  h.session = { accessToken: null, refreshToken: null, user: null };
+  h.session = { accessToken: null, user: null };
   h.render();
-  h.session = { accessToken: "access", refreshToken: "refresh", user };
+  h.session = { accessToken: "access", user };
   h.render();
   assert.deepEqual(h.mounted, ["VerifyEmailPage"]);
   assert.deepEqual(h.unmounted, []);

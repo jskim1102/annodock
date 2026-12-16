@@ -46,6 +46,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.db import get_session
 from app.main import app
+from app.routes import auth_local
 from app.tokens import verify_access
 
 
@@ -63,6 +64,12 @@ async def main():
             yield session
 
     app.dependency_overrides[get_session] = isolated_session
+    mailed_tokens = []
+
+    async def capture_verification(_to, token):
+        mailed_tokens.append(token)
+
+    auth_local.send_verification_email = capture_verification
     tag = uuid.uuid4().hex[:12]
     credentials = {
         "username": f"e2e-{tag}",
@@ -76,17 +83,23 @@ async def main():
         ) as client:
             signup = await client.post("/auth/signup", json=credentials)
             assert signup.status_code == 201, signup.text
-            login = await client.post(
-                "/auth/login",
-                json={
-                    "identifier": credentials["username"],
-                    "password": credentials["password"],
-                },
-            )
+            login_payload = {
+                "identifier": credentials["username"],
+                "password": credentials["password"],
+            }
+            login = await client.post("/auth/login", json=login_payload)
+            # auth-service v1.3.0 lets an unverified account in; later versions need the mailed token.
+            if login.status_code == 403:
+                assert login.json()["detail"]["code"] == "email_not_verified"
+                assert login.cookies.get("refresh_token") is None
+                login = await client.post(
+                    "/auth/login",
+                    json={**login_payload, "verification_token": mailed_tokens[-1]},
+                )
             assert login.status_code == 200, login.text
             body = login.json()
-            assert body["access_token"] and body["refresh_token"]
-            assert login.cookies.get("refresh_token") == body["refresh_token"]
+            assert body["access_token"]
+            assert login.cookies.get("refresh_token")
             assert "httponly" in login.headers.get("set-cookie", "").lower()
             claims = verify_access(body["access_token"])
             assert claims["sub"] == str(signup.json()["id"])
@@ -147,7 +160,6 @@ class _AuthServiceContract:
                 200,
                 json={
                     "access_token": self._issuer.token(account.user_id),
-                    "refresh_token": f"test-refresh-{account.user_id}",
                 },
             )
         return httpx.Response(404)
@@ -171,7 +183,6 @@ async def _signup_and_login(
         json={"identifier": username, "password": password},
     )
     assert login.status_code == 200, login.text
-    assert login.json()["refresh_token"]
     return int(signup.json()["id"]), str(login.json()["access_token"])
 
 

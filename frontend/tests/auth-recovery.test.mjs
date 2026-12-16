@@ -5,7 +5,7 @@ import { textOf } from "./helpers/page-harness.mjs";
 
 const user = { ...member, identities: ["local"] };
 const key = "annodock:auth:session";
-const newTokens = { access_token: "new-access", refresh_token: "new-refresh" };
+const newTokens = { access_token: "new-access" };
 const invalid = () => response({ detail: "invalid refresh token" }, 401);
 const jwt = (sub, seconds) => {
   const exp = Math.floor(Date.now() / 1000) + seconds;
@@ -27,7 +27,7 @@ for (const status of [200, 400, 401, 403, 422]) {
       if (url === "/auth/token/refresh") return new Response("<h1>proxy</h1>", { status });
     });
     await assert.rejects(h.client.apiFetch("/api/projects"), { status: 0 });
-    assert.equal(h.store.getAuthSnapshot().refreshToken, tokens.refresh_token);
+    assert.equal(h.store.getAuthSnapshot().accessToken, tokens.access_token);
     assert.equal(h.requests.length, 2);
   });
 }
@@ -60,7 +60,7 @@ test("pending annotations keep their body, versions and workspace across same-ac
   controller.abort();
   await assert.rejects(later, { name: "AbortError" });
   assert.equal(h.requests.length, 2);
-  window.localStorage.setItem(key, JSON.stringify({ user, accessToken: "new-access", refreshToken: "new-refresh" }));
+  window.localStorage.setItem(key, JSON.stringify({ user, accessToken: "new-access" }));
   h.store.syncAuthSessionFromStorage();
   assert.deepEqual(await saving, { version: 13 });
   assert.equal(h.requests.length, 3);

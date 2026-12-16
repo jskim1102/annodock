@@ -4,6 +4,8 @@ import test from "node:test";
 
 import ts from "typescript";
 
+import { harness as pageHarness, member, response } from "./helpers/auth-page-harness.mjs";
+
 function moduleUrl(source) {
   return `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 }
@@ -60,18 +62,17 @@ async function loadAuthApi(harness) {
   const storeModule = moduleUrl(`
     const harness = globalThis[${JSON.stringify(harnessKey)}];
     export const requireSignIn = () => {
-      harness.snapshot = { user: harness.snapshot.user, accessToken: null, refreshToken: null, needsLogin: true };
+      harness.snapshot = { user: harness.snapshot.user, accessToken: null, needsLogin: true };
     };
     export const waitForSignIn = (...args) => harness.waitForSignIn(...args);
     export const clearAuthSession = () => {
       harness.clearCalls += 1;
-      harness.snapshot = { accessToken: null, refreshToken: null, user: null };
+      harness.snapshot = { accessToken: null, user: null };
     };
     export const getAuthSnapshot = () => harness.snapshot;
     export const setAuthSession = (tokens, user) => {
       harness.snapshot = {
         accessToken: tokens.access_token,
-        refreshToken: tokens.refresh_token,
         user,
       };
     };
@@ -79,7 +80,6 @@ async function loadAuthApi(harness) {
       harness.snapshot = {
         ...harness.snapshot,
         accessToken: tokens.access_token,
-        refreshToken: tokens.refresh_token,
       };
       if (harness.persistTokens) {
         harness.storedSnapshot = { ...harness.snapshot };
@@ -159,10 +159,9 @@ async function loadAuthStore(harness) {
   return import(`${moduleUrl(javascript)}#${Math.random()}`);
 }
 
-function tokenResponse(accessToken = "access-new", refreshToken = "refresh-new") {
+function tokenResponse(accessToken = "access-new") {
   return new Response(JSON.stringify({
     access_token: accessToken,
-    refresh_token: refreshToken,
   }), {
     status: 200,
     headers: { "Content-Type": "application/json" },
@@ -182,7 +181,7 @@ test("refresh uses the shared httpOnly cookie and coalesces concurrent callers",
     },
   });
   const harness = {
-    snapshot: { accessToken: "access-old", refreshToken: "refresh-old", user: null },
+    snapshot: { accessToken: "access-old", user: null },
     storedSnapshot: null,
     clearCalls: 0,
     setTokenCalls: 0,
@@ -224,7 +223,6 @@ test("the browser refresh lock prevents two tabs from replaying one rotating coo
   });
   const oldSnapshot = {
     accessToken: "access-old",
-    refreshToken: "refresh-old",
     user: { id: 129, email: null, username: null, identities: [] },
   };
   const harness = {
@@ -263,7 +261,7 @@ test("a refresh lock that is never granted fails within a bounded deadline", asy
     setTimeoutImpl: (callback) => setTimeout(callback, 0),
   });
   const harness = {
-    snapshot: { accessToken: "access-old", refreshToken: "refresh-old", user: null },
+    snapshot: { accessToken: "access-old", user: null },
     storedSnapshot: null,
     clearCalls: 0,
     setTokenCalls: 0,
@@ -302,7 +300,7 @@ test("a refresh fetch that never answers is aborted and surfaces a resumable err
     setTimeoutImpl: (callback) => setTimeout(callback, 0),
   });
   const harness = {
-    snapshot: { accessToken: "access-old", refreshToken: "refresh-old", user: null },
+    snapshot: { accessToken: "access-old", user: null },
     storedSnapshot: null,
     clearCalls: 0,
     setTokenCalls: 0,
@@ -325,7 +323,7 @@ test("a refresh fetch that never answers is aborted and surfaces a resumable err
   assert.equal(refreshSignal.aborted, true);
   assert.equal(outcome.error.status, 0, "an upload can resume after a refresh timeout");
   assert.equal(harness.clearCalls, 0);
-  assert.equal(harness.snapshot.refreshToken, "refresh-old");
+  assert.equal(harness.snapshot.accessToken, "access-old");
 });
 
 test("a timed-out refresh flight is cleared so the next attempt can recover", async (t) => {
@@ -346,7 +344,7 @@ test("a timed-out refresh flight is cleared so the next attempt can recover", as
     setTimeoutImpl: (callback) => setTimeout(callback, 0),
   });
   const harness = {
-    snapshot: { accessToken: "access-old", refreshToken: "refresh-old", user: null },
+    snapshot: { accessToken: "access-old", user: null },
     storedSnapshot: null,
     clearCalls: 0,
     setTokenCalls: 0,
@@ -370,18 +368,15 @@ test("four consecutive token expiries each refresh and release the flight", asyn
   installBrowserGlobals(t, {
     fetchImpl: async () => {
       refreshRequests += 1;
-      return tokenResponse(
-        `access-${refreshRequests}`,
-        `refresh-${refreshRequests}`,
-      );
+      return tokenResponse(`access-${refreshRequests}`);
     },
     locks: {
       request: async (_name, _options, callback) => callback(),
     },
   });
   const harness = {
-    snapshot: { accessToken: "access-0", refreshToken: "refresh-0", user: null },
-    storedSnapshot: { accessToken: "access-0", refreshToken: "refresh-0", user: null },
+    snapshot: { accessToken: "access-0", user: null },
+    storedSnapshot: { accessToken: "access-0", user: null },
     persistTokens: true,
     clearCalls: 0,
     setTokenCalls: 0,
@@ -406,7 +401,7 @@ test("a transient refresh failure preserves the resumable session and surfaces t
     fetchImpl: async () => new Response("temporary outage", { status: 503 }),
   });
   const harness = {
-    snapshot: { accessToken: "access-old", refreshToken: "refresh-old", user: null },
+    snapshot: { accessToken: "access-old", user: null },
     storedSnapshot: null,
     clearCalls: 0,
     setTokenCalls: 0,
@@ -418,7 +413,7 @@ test("a transient refresh failure preserves the resumable session and surfaces t
     (error) => error?.status === 503,
   );
   assert.equal(harness.clearCalls, 0);
-  assert.equal(harness.snapshot.refreshToken, "refresh-old");
+  assert.equal(harness.snapshot.accessToken, "access-old");
 });
 
 test("an invalid refresh cookie clears the expired session", async (t) => {
@@ -429,7 +424,7 @@ test("an invalid refresh cookie clears the expired session", async (t) => {
     ),
   });
   const harness = {
-    snapshot: { accessToken: "access-old", refreshToken: "refresh-old", user: null },
+    snapshot: { accessToken: "access-old", user: null },
     storedSnapshot: null,
     clearCalls: 0,
     setTokenCalls: 0,
@@ -444,10 +439,10 @@ test("an invalid refresh cookie clears the expired session", async (t) => {
 for (const status of [200, 401]) {
   test(`late refresh (${status}) cannot replace or clear a different account`, async (t) => {
     const harness = {
-      snapshot: { accessToken: "first", refreshToken: "refresh", user: { id: 1 } },
+      snapshot: { accessToken: "first", user: { id: 1 } },
       clearCalls: 0, setTokenCalls: 0,
     };
-    const replacement = { accessToken: "second", refreshToken: "other", user: { id: 2 } };
+    const replacement = { accessToken: "second", user: { id: 2 } };
     installBrowserGlobals(t, { fetchImpl: async () => {
       harness.snapshot = replacement;
       return status === 200 ? tokenResponse() : new Response(null, { status });
@@ -493,7 +488,7 @@ for (const phase of ["request", "refresh"]) {
   });
 }
 
-test("apiFetch refreshes from the cookie even when the JavaScript refresh copy is missing", async (t) => {
+test("apiFetch refreshes from the cookie and retries the request once", async (t) => {
   const authorization = [];
   const responses = [new Response(null, { status: 401 }), new Response(null, { status: 204 })];
   installBrowserGlobals(t, {
@@ -503,13 +498,13 @@ test("apiFetch refreshes from the cookie even when the JavaScript refresh copy i
     },
   });
   const harness = {
-    snapshot: { accessToken: "access-old", refreshToken: null, user: null },
+    snapshot: { accessToken: "access-old", user: null },
     clearCalls: 0,
     refreshCalls: 0,
     refreshAuthSession: async (staleAccessToken) => {
       harness.refreshCalls += 1;
       assert.equal(staleAccessToken, "access-old");
-      harness.snapshot = { accessToken: "access-new", refreshToken: "refresh-new", user: null };
+      harness.snapshot = { accessToken: "access-new", user: null };
       return "access-new";
     },
   };
@@ -532,7 +527,7 @@ test("apiFetch does not hide a refresh failure behind the original 401", async (
   });
   const refreshFailure = Object.assign(new Error("인증 서버 연결 실패"), { status: 503 });
   const harness = {
-    snapshot: { accessToken: "access-old", refreshToken: "refresh-old", user: null },
+    snapshot: { accessToken: "access-old", user: null },
     clearCalls: 0,
     refreshAuthSession: async () => {
       throw refreshFailure;
@@ -557,7 +552,7 @@ test("apiFetch aborts an API request that never answers", async (t) => {
     setTimeoutImpl: (callback) => setTimeout(callback, 0),
   });
   const harness = {
-    snapshot: { accessToken: "access-old", refreshToken: "refresh-old", user: null },
+    snapshot: { accessToken: "access-old", user: null },
     clearCalls: 0,
     refreshCalls: 0,
     refreshAuthSession: async () => {
@@ -630,7 +625,7 @@ test("a multi-bundle upload follows its durable merge job instead of extending o
     },
   });
   const harness = {
-    snapshot: { accessToken: "access-old", refreshToken: "refresh-old", user: null },
+    snapshot: { accessToken: "access-old", user: null },
     clearCalls: 0,
     refreshCalls: 0,
     refreshAuthSession: async () => {
@@ -661,7 +656,7 @@ test("apiFetch preserves an explicit caller cancellation", async (t) => {
     },
   });
   const harness = {
-    snapshot: { accessToken: "access-old", refreshToken: "refresh-old", user: null },
+    snapshot: { accessToken: "access-old", user: null },
     clearCalls: 0,
     refreshCalls: 0,
     refreshAuthSession: async () => {
@@ -686,7 +681,7 @@ test("apiFetch preserves an explicit caller cancellation", async (t) => {
   assert.equal(harness.clearCalls, 0);
 });
 
-test("a storage event adopts a token pair rotated by another tab", async (t) => {
+test("a storage event adopts the access token renewed by another tab", async (t) => {
   const storageListeners = [];
   installBrowserGlobals(t, { fetchImpl: async () => new Response(null, { status: 500 }) });
   globalThis.window.addEventListener = (type, listener) => {
@@ -695,7 +690,6 @@ test("a storage event adopts a token pair rotated by another tab", async (t) => 
   const harness = {
     stored: {
       accessToken: "access-old",
-      refreshToken: "refresh-old",
       user: { id: 129, email: null, username: null, identities: [] },
     },
     cacheClearCalls: 0,
@@ -706,13 +700,65 @@ test("a storage event adopts a token pair rotated by another tab", async (t) => 
   harness.stored = {
     ...harness.stored,
     accessToken: "access-new",
-    refreshToken: "refresh-new",
   };
   assert.equal(storageListeners.length, 1);
   storageListeners[0](new Event("storage"));
 
   assert.equal(store.getAuthSnapshot().accessToken, "access-new");
-  assert.equal(store.getAuthSnapshot().refreshToken, "refresh-new");
+});
+
+// auth-service v1.3.0 still returns refresh_token in the body; later versions only set the cookie.
+for (const [server, body] of [
+  ["cookie only", { access_token: "access-1" }],
+  ["cookie and body", { access_token: "access-1", refresh_token: "private-refresh" }],
+]) {
+  test("login, refresh and logout never keep a refresh token in JavaScript: " + server, async (t) => {
+    const h = await pageHarness(t, "/login?next=%2Fmembers", (url) => {
+      if (url === "/auth/login") return response(body);
+      if (url === "/auth/token/refresh") return response({ ...body, access_token: "access-2" });
+      if (url === "/auth/logout") return response(null, 204);
+    });
+    await h.submit(h.mount("LoginPage"), { identifier: "member", password: "pass1234" });
+    assert.deepEqual(h.destinations, ["/members"]);
+    assert.deepEqual(h.store.getAuthSnapshot(), {
+      accessToken: "access-1", user: { ...member, identities: ["local"] },
+    });
+
+    assert.equal(await h.auth.refreshAuthSession("access-1"), "access-2");
+    const stored = [...h.local.values()].join();
+    assert.match(stored, /access-2/);
+    assert.doesNotMatch(stored, /refresh/i);
+
+    await h.auth.logoutCurrentSession();
+    const logout = h.requests.at(-1);
+    assert.equal(logout.url, "/auth/logout");
+    assert.equal(logout.init.method, "POST");
+    assert.equal(logout.init.body, undefined);
+    assert.equal(h.store.getAuthSnapshot().accessToken, null);
+  });
+
+  test("OAuth login completes without a refresh token in JavaScript: " + server, async (t) => {
+    const h = await pageHarness(t, "/auth/callback?code=one-time", (url) => (
+      url === "/auth/oauth/exchange" ? response(body) : undefined));
+    await h.auth.exchangeOAuthCodeOnce("one-time");
+    assert.equal(h.store.getAuthSnapshot().accessToken, "access-1");
+    assert.doesNotMatch([...h.local.values()].join(), /refresh/i);
+  });
+}
+
+test("a session saved by the previous release stays signed in and drops its refresh token", async (t) => {
+  installBrowserGlobals(t, { fetchImpl: async () => new Response(null, { status: 500 }) });
+  globalThis.window.addEventListener = () => {};
+  const user = { id: 129, email: null, username: null, identities: [] };
+  const harness = {
+    stored: { accessToken: "access-old", refreshToken: "refresh-old", user },
+    cacheClearCalls: 0,
+  };
+  const store = await loadAuthStore(harness);
+
+  assert.deepEqual(store.getAuthSnapshot(), { accessToken: "access-old", user });
+  assert.deepEqual(harness.stored, { accessToken: "access-old", user });
+  assert.equal(harness.cacheClearCalls, 0);
 });
 
 test("an interrupted upload is labeled as paused instead of keeping an active ETA", async () => {
@@ -758,50 +804,40 @@ test("upload refreshes a soon-expiring JWT before sending the request body", asy
   assert.deepEqual(calls, ["Bearer rotated"]);
 });
 
+// No JavaScript copy of the refresh token exists, so a missing cookie also needs a new sign-in.
 for (const absent of [true, false]) {
-  test("a synchronized token is used only for a missing cookie, absent=" + absent, async t => {
+  test("a rejected or missing refresh cookie waits for sign-in without replaying a token, absent=" + absent, async t => {
     const requests = [];
     installBrowserGlobals(t, {
       fetchImpl: async (_, init) => {
         requests.push(init);
-        if (requests.length === 1) return Response.json({
+        return Response.json({
           detail: absent ? "no refresh token" : "invalid refresh token",
         }, { status: 401 });
-        return tokenResponse();
       },
       locks: { request: async (_name, _opts, run) => run() },
     });
     const harness = {
-      snapshot: { accessToken: "access-old", refreshToken: "refresh-old", user: { id: 18 } },
+      snapshot: { accessToken: "access-old", user: { id: 18 } },
       storedSnapshot: null, clearCalls: 0, setTokenCalls: 0,
     };
     const auth = await loadAuthApi(harness);
-    if (absent) {
-      const results = await Promise.all([auth.refreshAuthSession(), auth.refreshAuthSession()]);
-      assert.deepEqual(results, ["access-new", "access-new"]);
-      assert.equal(requests.length, 2);
-      assert.deepEqual(JSON.parse(requests[1].body), { refresh_token: "refresh-old" });
-      assert.equal(requests[1].redirect, "error");
-      assert.equal(harness.clearCalls, 0);
-    } else {
-      let resume;
-      const ready = new Promise(resolve => {
-        harness.waitForSignIn = id => new Promise(done => {
-          assert.equal(id, 18);
-          resume = done;
-          resolve();
-        });
+    let resume;
+    const ready = new Promise(resolve => {
+      harness.waitForSignIn = id => new Promise(done => {
+        assert.equal(id, 18);
+        resume = done;
+        resolve();
       });
-      const pending = auth.refreshAuthSession();
-      await ready;
-      assert.equal(requests.length, 1);
-      assert.equal(harness.clearCalls, 0);
-      assert.equal(harness.snapshot.needsLogin, true);
-      assert.equal(harness.snapshot.refreshToken, null);
-      resume("access-recovered");
-      assert.equal(await pending, "access-recovered");
-    }
+    });
+    const pending = auth.refreshAuthSession();
+    await ready;
+    assert.equal(requests.length, 1);
     assert.equal(requests[0].body, undefined);
+    assert.equal(harness.clearCalls, 0);
+    assert.equal(harness.snapshot.needsLogin, true);
+    resume("access-recovered");
+    assert.equal(await pending, "access-recovered");
   });
 }
 

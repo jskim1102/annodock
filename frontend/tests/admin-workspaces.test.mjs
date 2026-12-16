@@ -383,7 +383,7 @@ test("admin workspace client uses global authenticated endpoints and preserves r
   };
   t.after(() => { globalThis.window = oldWindow; globalThis.fetch = oldFetch; });
   const bridge = moduleUrl(`
-    export const getAuthSnapshot=()=>({accessToken:"admin-token",refreshToken:"refresh"});
+    export const getAuthSnapshot=()=>({accessToken:"admin-token"});
     export const getActiveWorkspaceId=()=>window.activeWorkspaceId;
     export const accessRefreshDelay = () => null; export const refreshAuthSession=async()=>{throw new Error("unexpected refresh");};
   `);

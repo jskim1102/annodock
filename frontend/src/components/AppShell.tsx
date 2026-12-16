@@ -35,13 +35,13 @@ interface AppShellProps extends PropsWithChildren {
 const STORAGE_QUOTA_RETRY_MS = 3_000;
 
 export function useAdminNavigation(enabled = true) {
-  const { accessToken, refreshToken, user } = useAuthSession();
+  const { accessToken, user } = useAuthSession();
   const granted = useSyncExternalStore(subscribeAdminAccess, cachedAdminAccess, cachedAdminAccess);
   useEffect(() => {
-    if (enabled && accessToken && refreshToken) {
+    if (enabled && accessToken) {
       void probeAdminAccess().catch(() => { /* The menu falls back to ordinary navigation. */ });
     }
-  }, [enabled, accessToken, refreshToken, user?.id]);
+  }, [enabled, accessToken, user?.id]);
   return enabled ? granted : null;
 }
 
@@ -105,9 +105,7 @@ export function AppShell({
   const [loggingOut, setLoggingOut] = useState(false);
   const verdict = useAdminNavigation();
   const adminVisible = verdict === "unavailable" ? false : verdict;
-  const storageTokenKey = session.accessToken && session.refreshToken
-    ? session.accessToken
-    : null;
+  const storageTokenKey = session.accessToken;
   const [loadedQuota, setStorageQuota] = useState<{ token: string; workspaceId: number; quota: StorageQuota } | null>(null);
   const storageQuota = loadedQuota && loadedQuota.token === storageTokenKey && loadedQuota.workspaceId === workspaceId
     ? loadedQuota.quota : workspaceId === null ? null : getCachedStorageQuota(storageTokenKey, workspaceId);

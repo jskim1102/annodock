@@ -35,7 +35,7 @@ function Screen() {
   const [accountRetry, setAccountRetry] = useState(0);
   const path = location.pathname.replace(/\/+$/, "") || "/";
   const session = useAuthSession();
-  const authenticated = Boolean(session.needsLogin || (session.accessToken && session.refreshToken));
+  const authenticated = Boolean(session.needsLogin || session.accessToken);
   // auth-service currently sends reset emails to /reset?token=... while the
   // public product route is /password-reset. Accept both without exposing a
   // second navigation link or changing the read-only auth module.
@@ -73,8 +73,8 @@ function Screen() {
       try {
         const user = await getCurrentUser(token);
         const current = getAuthSnapshot();
-        if (alive && current.accessToken === token && current.refreshToken) {
-          setAuthSession({ access_token: token, refresh_token: current.refreshToken }, user);
+        if (alive && current.accessToken === token) {
+          setAuthSession({ access_token: token }, user);
         }
       } catch (error: unknown) {
         if (!alive) return;

@@ -68,7 +68,7 @@ test("OAuth callback clears its stored return path before the exchange resolves"
     assert.equal(h.session.has("annodock:oauth-return"), false);
     assert.deepEqual(h.destinations, []);
   } finally {
-    finish(response({ access_token: "access", refresh_token: "refresh" }));
+    finish(response({ access_token: "access" }));
     await settle();
   }
   assert.equal(h.destinations.at(-1), invite, "return path survives in component state after the key is cleared");
@@ -109,7 +109,7 @@ test("StrictMode callback render and effect replay preserve the invitation and e
     assert.deepEqual(h.storageReads.filter(({ key }) => key === "annodock:oauth-return").map(({ value }) => value), [invite, invite]);
     assert.equal(h.session.has("annodock:oauth-return"), false);
   } finally {
-    finish(response({ access_token: "access", refresh_token: "refresh" }));
+    finish(response({ access_token: "access" }));
     await settle();
   }
   assert.equal(h.requests.filter(({ url }) => url === "/auth/oauth/exchange").length, 1);
@@ -149,7 +149,7 @@ test("an OAuth response arriving after unmount cannot navigate", async (t) => {
     (url) => url === "/auth/oauth/exchange" ? pending : undefined);
   h.mount("OAuthCallbackPage");
   h.unmount();
-  finish(response({ access_token: "access", refresh_token: "refresh" }));
+  finish(response({ access_token: "access" }));
   await settle();
   assert.deepEqual(h.destinations, []);
 });

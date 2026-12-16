@@ -14,18 +14,18 @@ export function subscribeAdminAccess(listener: () => void): () => void {
 }
 
 export function cachedAdminAccess(): AdminVerdict | null {
-  const { accessToken, refreshToken, user, needsLogin } = getAuthSnapshot();
+  const { accessToken, user, needsLogin } = getAuthSnapshot();
   // Preserve a mounted admin page behind the blocking sign-in dialog.
   if (needsLogin && user && answer?.userId === user.id) return answer.verdict;
-  if (!accessToken || !refreshToken) return false;
+  if (!accessToken) return false;
   if (!answer) return null;
   if (answer.userId !== undefined && user && answer.userId !== user.id) return null;
   return answer.token === accessToken || (user && answer.userId === user.id) ? answer.verdict : null;
 }
 
 export function probeAdminAccess(): Promise<boolean> {
-  const { accessToken, refreshToken, user } = getAuthSnapshot();
-  if (!accessToken || !refreshToken) return Promise.resolve(false);
+  const { accessToken, user } = getAuthSnapshot();
+  if (!accessToken) return Promise.resolve(false);
   if (probe?.token === accessToken && (probe.userId === undefined || probe.userId === user?.id)) {
     probe.userId = user?.id;
     if (answer?.token === accessToken) answer.userId = user?.id;

@@ -16,6 +16,8 @@ const resetValidation = { detail: [{ type: "string_too_short", loc: ["body", "ne
 const noContent = () => response(null, 204);
 const unauthorized = () => response({ detail: "invalid token" }, 401);
 const accepted = () => response({ message: "If this address needs verification, a verification email will be sent." }, 202);
+const unverified = () => response({ detail: { code: "email_not_verified", message: "email verification required" } }, 403);
+const invalidToken = () => response({ detail: "invalid or expired verification token" }, 400);
 const networkFailure = () => { throw new TypeError("Failed to fetch"); };
 const serverError = () => new Response("Internal Server Error", { status: 500 });
 const byRole = (tree, role) => find(tree, (node) => node.props.role === role);
@@ -60,7 +62,7 @@ test("signup completes in place and resends to the address returned by auth-serv
   assert.equal(h.focusedElement, heading);
   const notice = byRole(tree, "status");
   assert.equal(textOf(find(notice, (node) => node.type === "strong")), member.email);
-  assert.equal(textOf(notice), member.email + "로 보낸 메일의 링크로 인증하세요. 인증 전에도 아이디 · 비밀번호 로그인은 됩니다.");
+  assert.equal(textOf(notice), member.email + "로 보낸 메일의 링크로 인증하세요. 인증을 마치면 로그인할 수 있어요. 7일 안에 인증하지 않으면 가입이 취소돼요.");
   assert.equal(authLink(tree, "/login"), "/login?next=%2Fmembers");
   assert.equal(textOf(find(tree, (node) => node.type === "a")), "로그인하기");
   assert.equal(find(tree, (node) => node.type === "input"), null);
@@ -83,6 +85,24 @@ for (const [name, failure, message] of [
     const h = await harness(t, "/signup", (url) => url === signup ? failure() : undefined);
     await h.submit(h.mount("SignupPage"), { ...signupFields, username: name === "422" ? "a@b" : "member" });
     assert.deepEqual(urls(h), [signup]);
+    assert.equal(textOf(byRole(h.render(), "alert")), message);
+    assert.deepEqual(h.destinations, []);
+  });
+}
+
+for (const [code, message] of [
+  ["password_breached", "유출된 적이 있는 비밀번호예요. 다른 비밀번호를 사용하세요."],
+  ["password_contains_identity", "비밀번호에 아이디나 이메일 앞부분을 넣을 수 없어요."],
+]) {
+  const rejected = () => response({ detail: { code, message: "password rejected" } }, 422);
+  test("signup and reset explain why the password was rejected: " + code, async (t) => {
+    const h = await harness(t, "/signup", (url) => url === signup || url === reset ? rejected() : undefined);
+    await h.submit(h.mount("SignupPage"), signupFields);
+    assert.equal(textOf(byRole(h.render(), "alert")), message);
+
+    h.visit("/reset?token=t");
+    const form = formWith(h.mount("PasswordResetPage"), "변경");
+    await h.submit(form, { token: "t", "new-password": "password1", confirmation: "password1" });
     assert.equal(textOf(byRole(h.render(), "alert")), message);
     assert.deepEqual(h.destinations, []);
   });
@@ -178,7 +198,7 @@ for (const result of ["verified", "refresh rejected", "second 401"]) {
       if (url === verify) return new Headers(init.headers).get("Authorization") === "Bearer access" || result === "second 401"
         ? unauthorized() : noContent();
       if (url === refresh) return result === "refresh rejected"
-        ? response({ detail: "invalid refresh token" }, 401) : response({ access_token: "renewed", refresh_token: "rotated" });
+        ? response({ detail: "invalid refresh token" }, 401) : response({ access_token: "renewed" });
     });
     h.store.setAuthSession(tokens, user);
     h.mount("VerifyEmailPage");
@@ -254,6 +274,99 @@ for (const [name, failure, message] of [
     assert.deepEqual(urls(h), [verify]);
   });
 }
+
+for (const identifier of ["member", "member@example.test"]) {
+  test("an unverified login explains the next step and resends the email: " + identifier, async (t) => {
+    const h = await harness(t, "/login", (url) => {
+      if (url === "/auth/login") return unverified();
+      if (url === resend) return accepted();
+    });
+    await h.submit(h.mount("LoginPage"), { identifier, password: "pass1234" });
+    const tree = h.render();
+    assert.equal(byRole(tree, "alert"), null);
+    assert.match(textOf(tree), /이메일 인증이 필요해요\. 가입할 때 받은 메일의 링크로 인증하세요\./);
+    assert.equal(h.store.getAuthSnapshot().accessToken, null);
+    assert.deepEqual(h.destinations, []);
+
+    const known = identifier.includes("@");
+    assert.equal(Boolean(input(tree, "email")), !known);
+    const label = known ? "인증 메일 다시 보내기" : "인증 메일 다시 받기";
+    await h.submit(formWith(tree, label), known ? {} : { email: member.email });
+    checkPost(h.requests.at(-1), resend, { email: member.email });
+    assert.match(textOf(h.render()), /받을 수 있는 주소면 메일을 보냈어요\./);
+  });
+}
+
+test("a 403 without the verification code stays an ordinary login failure", async (t) => {
+  const h = await harness(t, "/login", (url) => url === "/auth/login" ? response({ detail: "blocked" }, 403) : undefined);
+  await h.submit(h.mount("LoginPage"), credentials);
+  assert.equal(textOf(byRole(h.render(), "alert")), "blocked");
+  assert.doesNotMatch(textOf(h.render()), /이메일 인증이 필요해요/);
+});
+
+test("the verification link signs a new account in and verifies it with one password entry", async (t) => {
+  const h = await harness(t, tokenPath, (url, init) => {
+    if (url === "/auth/login") return JSON.parse(init.body).verification_token ? undefined : unverified();
+  });
+  h.mount("VerifyEmailPage");
+  await clickVerify(h);
+  await h.submit(h.render(), credentials);
+  assert.deepEqual(urls(h), ["/auth/login", "/auth/login", "/auth/me"]);
+  checkPost(h.requests[0], "/auth/login", credentials);
+  checkPost(h.requests[1], "/auth/login", { ...credentials, verification_token: "mail-token" });
+  assert.equal(h.store.getAuthSnapshot().accessToken, "access");
+  assert.equal(textOf(byRole(h.render(), "status")), "이메일 인증이 완료됐어요. 잠시 뒤 이동해요.");
+});
+
+test("retrying after the account lookup fails completes an already used link", async (t) => {
+  let verified = false;
+  let lookups = 0;
+  const h = await harness(t, tokenPath, (url, init) => {
+    if (url === verify) return invalidToken();
+    if (url === "/auth/me" && ++lookups === 1) return response({ detail: "unavailable" }, 503);
+    if (url === "/auth/login" && !verified) {
+      verified = Boolean(JSON.parse(init.body).verification_token);
+      return verified ? undefined : unverified();
+    }
+  });
+  h.mount("VerifyEmailPage");
+  await clickVerify(h);
+  await h.submit(h.render(), credentials);
+  assert.ok(byRole(h.render(), "alert"));
+  await h.submit(h.render(), credentials);
+  assert.equal(textOf(byRole(h.render(), "status")), "이메일 인증이 완료됐어요. 잠시 뒤 이동해요.");
+  assert.equal(h.store.getAuthSnapshot().accessToken, "access");
+});
+
+test("an expired link keeps a new account signed out and offers resend", async (t) => {
+  const h = await harness(t, tokenPath, (url, init) => {
+    if (url === "/auth/login") return JSON.parse(init.body).verification_token ? invalidToken() : unverified();
+  });
+  h.mount("VerifyEmailPage");
+  await clickVerify(h);
+  await h.submit(h.render(), credentials);
+  const tree = h.render();
+  assert.equal(textOf(byRole(tree, "alert")), "링크가 만료됐거나 이미 사용됐거나 다른 계정으로 로그인했어요.");
+  assert.ok(button(tree, "인증 메일 다시 받기"));
+  assert.equal(h.store.getAuthSnapshot().accessToken, null);
+});
+
+test("a browser signed in to another account can switch to the new account and verify it", async (t) => {
+  const other = { id: 9, email: "other@example.test", username: "other", identities: ["local"] };
+  const h = await harness(t, tokenPath, (url, init) => {
+    if (url === verify) return invalidToken();
+    if (url === "/auth/login") return JSON.parse(init.body).verification_token ? response({ access_token: "new-access" }) : unverified();
+  });
+  h.store.setAuthSession(tokens, other);
+  h.mount("VerifyEmailPage");
+  await clickVerify(h);
+  button(h.render(), "가입한 계정으로 로그인하기").props.onClick();
+  const loginForm = h.render();
+  assert.equal(byRole(loginForm, "alert"), null);
+  await h.submit(loginForm, credentials);
+  assert.deepEqual(h.store.getAuthSnapshot(), { accessToken: "new-access", user });
+  assert.equal(textOf(byRole(h.render(), "status")), "이메일 인증이 완료됐어요. 잠시 뒤 이동해요.");
+});
 
 for (const [error, query] of [
   ["account_exists_unverified", "?error=account_exists_unverified"],

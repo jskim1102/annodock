@@ -5,10 +5,9 @@ import test from "node:test";
 import ts from "typescript";
 
 const moduleUrl = (source) => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
-const anonymous = { accessToken: null, refreshToken: null, user: null };
+const anonymous = { accessToken: null, user: null };
 const account = (id) => ({
   accessToken: `access-${id}`,
-  refreshToken: `refresh-${id}`,
   user: { id, email: null, username: `user-${id}`, identities: [] },
 });
 
@@ -149,7 +148,7 @@ async function harness(t, options = {}) {
     export const useAuthSession = () => h.session;
     export const getAuthSnapshot = () => h.session;
     export const setAuthSession = (tokens, user) => {
-      h.session = { accessToken: tokens.access_token, refreshToken: tokens.refresh_token, user };
+      h.session = { accessToken: tokens.access_token, user };
     };
     export const getCurrentUser = async () => { h.meCalls++; return h.profile ? h.profile() : {id: 1}; };
     export const refreshAuthSession = async () => h.session;
@@ -164,13 +163,14 @@ async function harness(t, options = {}) {
     export class AuthApiError extends Error {
       constructor(status, message) { super(message); this.status = status; }
     }
+    export const authErrorCode = () => undefined;
     export const login = async (identifier, password) => {
       h.authCalls.push(["login", identifier, password]);
-      return { access_token: "login-access", refresh_token: "login-refresh" };
+      return { access_token: "login-access" };
     };
     export const establishAuthSession = async (tokens) => {
       h.authCalls.push(["establish", tokens]);
-      h.session = { ...h.session, accessToken: tokens.access_token, refreshToken: tokens.refresh_token };
+      h.session = { ...h.session, accessToken: tokens.access_token };
     };
     export const exchangeOAuthCodeOnce = async (code) => {
       h.authCalls.push(["exchange", code]);
@@ -599,7 +599,7 @@ test("a locked session keeps the current admin page mounted until reauthenticati
   const h = await harness(t, { path: "/admin/market", granted: true });
   await h.settle();
   assert.equal(pageName(h), "AdminMarketPage");
-  h.setSession({ user: account(1).user, accessToken: null, refreshToken: null, needsLogin: true });
+  h.setSession({ user: account(1).user, accessToken: null, needsLogin: true });
   await h.settle();
   assert.equal(pageName(h), "AdminMarketPage");
   assert.equal(h.probeCalls.length, 1);
@@ -613,7 +613,7 @@ test("a rotating token keeps the same user’s menu until the new server verdict
   });
   await h.settle();
   assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market"]);
-  h.setSession({ ...account(1), accessToken: "refreshed-access", refreshToken: "refreshed-refresh" });
+  h.setSession({ ...account(1), accessToken: "refreshed-access" });
   assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market"]);
   h.navigation.navigateWithinApp("/projects");
   await h.settle();

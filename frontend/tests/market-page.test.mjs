@@ -39,7 +39,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
   const context = {
     calls: [], rows, storeRows, fields: fields.slice(1), error, pending,
     workspace: { active: { id: 71, kind, role } },
-    session: { accessToken: "access", refreshToken: "refresh", user: { id: 1 } },
+    session: { accessToken: "access", user: { id: 1 } },
     useState(initial) {
       const slot = index++;
       if (!(slot in slots)) slots[slot] = typeof initial === "function" ? initial() : initial;
