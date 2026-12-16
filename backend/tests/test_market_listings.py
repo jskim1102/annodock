@@ -279,7 +279,7 @@ async def test_store_catalog_is_admin_only_and_skips_nested_data(client, app, ma
 
 async def test_store_catalog_shows_registered_listing_with_class_subfolders(client, app, market_admin):
     store = market_admin / "[1]_산업·안전" / "[1]_store"
-    bolt = store / "[2]_볼트부품_bbox"
+    bolt = store / "[2]_test-볼트부품_bbox"
     for name in ("[2]_찍힘", "[1]_정상"):
         picture(bolt / name, "one.jpg")
         label(bolt / name, "one.txt", "0 .5 .5 .2 .2\n")
