@@ -58,7 +58,7 @@ test("class conflicts pause the same upload job before dataset writes", () => {
   const pauseIndex = uploadPage.indexOf(
     'while (terminal.state === "awaiting_class_resolution")',
   );
-  const completionIndex = uploadPage.indexOf("completedWork += unitBytes;");
+  const completionIndex = uploadPage.indexOf("datasetResultsByUnit[unit.key] = terminal.datasets;");
   assert.ok(pauseIndex >= 0 && pauseIndex < completionIndex);
   assert.match(uploadPage.slice(pauseIndex, completionIndex), /return;/);
   assert.doesNotMatch(uploadPage.slice(pauseIndex, completionIndex), /setDone\(true\)/);

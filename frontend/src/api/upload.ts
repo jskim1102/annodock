@@ -7,7 +7,7 @@ import {
   responseOrThrow,
 } from "./client";
 import { getWorkspaceKind } from "../store/workspace";
-import { runTransferQueue, type TransferControl, type TransferStats } from "./uploadFlow";
+import { runTransferQueue, TransferRate, type TransferControl, type TransferStats } from "./uploadFlow";
 export { isResumableUploadError } from "./uploadFlow";
 import {
   readStoredJson,
@@ -709,6 +709,7 @@ export async function transferUploadBatch(
     reportProgress(batch.uploads[0].item.relPath);
   }
 
+  const rate = new TransferRate();
   await runTransferQueue(
     pendingChunkBatches(batch.uploads),
     batch.operation,
@@ -728,7 +729,10 @@ export async function transferUploadBatch(
       });
       reportProgress(chunks[chunks.length - 1].upload.item.relPath);
     }),
-    onStats,
+    onStats ? stats => onStats({
+      ...stats,
+      bytesPerSecond: rate.read(performance.now(), uploadedBytes),
+    }) : undefined,
   );
 }
 

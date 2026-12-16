@@ -529,7 +529,8 @@ test("the page restarts all unit files after a later transfer batch expires", as
   assert.deepEqual(sessions.get(completedId), files.map((file) => file.relPath));
   assert.ok(handler.progressLabels.includes("이전 업로드 기록이 만료되어 새로 시작합니다"));
   assert.deepEqual(handler.batchCounts.map((counts) => counts.unit), [1, 0, 1, 2]);
-  assert.equal(handler.states.progress.processed, files.length * 3);
+  assert.equal(handler.states.progress.processed, files.length);
+  assert.equal(handler.states.progress.total, files.length);
 });
 
 
@@ -664,7 +665,8 @@ for (const stage of ["single_chunk", "batch_chunk", "page", "complete"]) {
     assert.notEqual(fixture.batchIds[0], fixture.batchIds[1]);
     assert.deepEqual(fixture.targetAtManifest, [51, 51]);
     assert.equal(fixture.handler.progressLabels.filter((label) => label === "이전 업로드 기록이 만료되어 새로 시작합니다").length, 1);
-    assert.equal(fixture.handler.states.progress.processed, fixture.files[0].file.size * 3);
+    assert.equal(fixture.handler.states.progress.processed, fixture.files[0].file.size);
+    assert.equal(fixture.handler.states.progress.total, fixture.files[0].file.size);
     assert.deepEqual(fixture.calls.at(-1), { stage: "poll", batchId: fixture.batchIds[1] });
   });
 }

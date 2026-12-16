@@ -97,7 +97,7 @@ test("ETA waits for a representative window and keeps its last estimate through 
   );
 });
 
-test("one overall ETA survives several short ZIP phases without reporting completion early", async () => {
+test("server processing ETA stays positive until every image is processed", async () => {
   const { updateProgressEstimate } = await loadUploadProgress();
   const samples = [
     [0, 0],
@@ -106,8 +106,6 @@ test("one overall ETA survives several short ZIP phases without reporting comple
     [3_000, 150],
     [4_000, 200],
     [5_000, 250],
-    // The first ZIP ends at 300 work units. The same aggregate key and total
-    // continue through the next ZIP instead of restarting a phase-local ETA.
     [6_000, 300],
     [7_000, 350],
     [8_000, 400],
@@ -126,7 +124,7 @@ test("one overall ETA survives several short ZIP phases without reporting comple
 
   for (const [atMs, completed] of samples) {
     const estimate = updateProgressEstimate(state, {
-      key: "overall-upload",
+      key: "processing:1",
       completed,
       total: 900,
       atMs,
@@ -137,7 +135,7 @@ test("one overall ETA survives several short ZIP phases without reporting comple
 
   assert.ok(observed.every((remaining) => remaining !== null && remaining > 0));
   const done = updateProgressEstimate(state, {
-    key: "overall-upload",
+    key: "processing:1",
     completed: 900,
     total: 900,
     atMs: 18_000,
@@ -174,13 +172,13 @@ test("server processing progress ignores phase-local counters that reset between
 test("ETA corrections are gradual when work changes from a fast phase to a slow phase", async () => {
   const { updateProgressEstimate } = await loadUploadProgress();
   let estimate = updateProgressEstimate(null, {
-    key: "overall-upload",
+    key: "processing:1",
     completed: 0,
     total: 3_000,
     atMs: 0,
   });
   estimate = updateProgressEstimate(estimate.state, {
-    key: "overall-upload",
+    key: "processing:1",
     completed: 500,
     total: 3_000,
     atMs: 5_000,
@@ -189,7 +187,7 @@ test("ETA corrections are gradual when work changes from a fast phase to a slow 
   assert.equal(fastPhaseEta, 25);
 
   estimate = updateProgressEstimate(estimate.state, {
-    key: "overall-upload",
+    key: "processing:1",
     completed: 510,
     total: 3_000,
     atMs: 10_000,
@@ -201,7 +199,7 @@ test("ETA corrections are gradual when work changes from a fast phase to a slow 
   );
 
   const stalled = updateProgressEstimate(estimate.state, {
-    key: "overall-upload",
+    key: "processing:1",
     completed: 510,
     total: 3_000,
     atMs: 30_000,
@@ -264,22 +262,36 @@ test("upload and ingestion expose image counts at sub-second polling cadence", (
   assert.match(uploadApi, /await delay\(500\)/);
   assert.match(uploadPage, /이미지 \$\{liveProgress\.imageTotal\.toLocaleString\(\)\}장 중/);
   assert.match(uploadPage, /liveProgress\.imageProcessed\.toLocaleString\(\)/);
-  assert.match(uploadPage, /예상 남은 시간/);
+  assert.match(uploadPage, /전송 남은 시간/);
+  assert.match(uploadPage, /서버 처리 남은 시간/);
   assert.match(uploadPage, /formatRemainingTime\(liveProgress\.etaSeconds\)/);
   assert.match(appCss, /\.upload-progress-detail/);
   assert.match(appCss, /transition:\s*width 500ms linear/);
 });
 
-test("the upload page feeds one aggregate ETA across preparation, transfer, and server jobs", () => {
-  assert.match(uploadPage, /const updateOverallEstimate = \(processedWork: number\) =>/);
-  assert.match(uploadPage, /key: "overall-upload"/);
-  assert.match(uploadPage, /updateOverallEstimate\(preparationWork\)/);
-  assert.match(uploadPage, /updateOverallEstimate\(transferStart \+ uploadedBytes\)/);
-  assert.match(
-    uploadPage,
-    /updateOverallEstimate\(\s*unitProcessStart \+ unitBytes \* ratio,?\s*\)/,
-  );
-  assert.doesNotMatch(uploadPage, /transferProgressKey/);
-  assert.doesNotMatch(uploadPage, /key: `processing:\$\{activeJobId\}`/);
-  assert.doesNotMatch(uploadPage, /job\.processed \/ job\.total/);
+test("the displayed percentage and transfer ETA use the same remaining bytes as the speed", async () => {
+  const { transferSummary } = await loadUploadProgress();
+  const gb = 1024 ** 3;
+  assert.deepEqual(transferSummary(7.5 * gb, 16 * gb, 6.94 * 1024 ** 2), {
+    percentage: 46.9, complete: false, etaSeconds: Math.ceil(8.5 * 1024 / 6.94),
+  });
+  assert.deepEqual(transferSummary(0, 16 * gb, null), { percentage: 0, complete: false, etaSeconds: null });
+  assert.deepEqual(transferSummary(0, 0, 0), { percentage: 0, complete: false, etaSeconds: null });
+  assert.deepEqual(transferSummary(16 * gb - 1, 16 * gb, 100), { percentage: 99.9, complete: false, etaSeconds: 1 });
+  assert.deepEqual(transferSummary(16 * gb, 16 * gb, 100), { percentage: 100, complete: true, etaSeconds: null });
+});
+
+test("repeated metadata counts once in a manifest and paths in other units count separately", async () => {
+  const { measureUpload } = await loadUploadProgress();
+  const file = (relPath, kind, size) => ({ relPath, kind, file: { size } });
+  const classes = file("classes.txt", "classfile", 30);
+  const first = [classes, file("train/a.jpg", "image", 100), file("train/a.txt", "label", 10)];
+  const second = [classes, file("train/b.jpg", "image", 200), file("notes", "other", 40)];
+  const next = [classes, file("train/a.jpg", "image", 250)];
+  const { totalBytes, totalImages, batches } = measureUpload([{ batches: [first, second] }, { batches: [next] }]);
+  assert.equal(totalBytes, 620);
+  assert.equal(totalImages, 3);
+  assert.deepEqual(batches.get(first), { bytes: 140, images: 1 });
+  assert.deepEqual(batches.get(second), { bytes: 200, images: 1 });
+  assert.deepEqual(batches.get(next), { bytes: 280, images: 1 });
 });

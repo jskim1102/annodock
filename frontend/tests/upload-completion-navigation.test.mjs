@@ -26,13 +26,6 @@ test("a finished upload leaves one 업로드 완료 button that returns to the p
   assert.doesNotMatch(uploadPage, /어떤 페이지로 이동하시겠습니까\?/);
 });
 
-test("the progress bar reaches 100% only after the whole upload completes", () => {
-  assert.match(
-    uploadPage,
-    /const percentage = done[\s\S]*?\? 100[\s\S]*?: Math\.min\(99\.9, measuredPercentage\)/,
-  );
-});
-
 test("the drop zone shows live collection and upload progress", () => {
   assert.match(uploadPage, /collectDroppedSources\(event\.dataTransfer, setCollectionProgress\)/);
   assert.match(uploadPage, /collectionProgress\.treePercentage/);
@@ -420,11 +413,13 @@ test("a sealed manifest restores transfer progress while the job is still runnin
   const view = await uploadingPage(t, {
     pollUploadJob: () => new Promise(resolve => { finish = resolve; }),
   });
-  assert.match(view.text(), /0\/1개 완료/);
-  assert.match(view.text(), /66\.6%/);
+  assert.match(view.text(), /전송 완료/);
+  assert.match(view.text(), /서버 처리 중/);
+  assert.doesNotMatch(view.text(), /100%|0\/1개 완료|남은 시간/);
+  assert.equal(view.find(n => n.props["aria-label"] === "파일 전송률").props["aria-valuenow"], 100);
   finish({ state: "done", datasets: [readyRow(11)] });
   await view.flush();
-  assert.match(view.text(), /1\/1개 완료/);
+  assert.match(view.text(), /처리 완료100%/);
   assert.ok(view.button("업로드 완료"));
 });
 
@@ -560,4 +555,50 @@ test("manual pause finishes outstanding work, ignores online, and cancels once",
   await view.flush();
   assert.deepEqual(finishingCalls(view), [["discardUploadDatasets", [11], 71]]);
   assert.deepEqual(view.context.navigated, ["/projects"]);
+});
+
+test("preparation, transfer and processing never share a percentage or a clock", async t => {
+  let prepared, transferred, progress, tick, poll, finish;
+  const view = await uploadingPage(t, {
+    beginUploadBatch: () => ({ knownJobId: null }),
+    prepareUploadBatch: (_id, files, _operation, onPrepare) => {
+      onPrepare({ preparedFiles: files.length, totalFiles: files.length });
+      return new Promise(resolve => { prepared = () => resolve({ totalBytes: 8 }); });
+    },
+    transferUploadBatch: (_batch, onProgress, onStats) => {
+      progress = (bytes, images) => onProgress({ uploadedBytes: bytes, uploadedImages: images, totalImages: 1, currentPath: "demo.jpg" });
+      tick = onStats;
+      return new Promise(resolve => { transferred = resolve; });
+    },
+    completeUploadBatch: () => 99,
+    pollUploadJob: (_id, onJob) => {
+      poll = onJob;
+      return new Promise(resolve => { finish = resolve; });
+    },
+  }, ["demo.jpg"]);
+  const meter = () => view.find(n => n.props["aria-label"] === "파일 전송률").props["aria-valuenow"];
+  assert.equal(meter(), 0);
+  assert.match(view.text(), /준비 중/);
+  assert.doesNotMatch(view.text(), /남은 시간/);
+  prepared();
+  await view.flush();
+  progress(3, 0);
+  tick({ bytesPerSecond: 1, stalled: false, retryInSeconds: 0 });
+  assert.equal(meter(), 37.5);
+  assert.equal(view.text().match(/37\.5%/g).length, 2, "main and tray agree");
+  assert.equal(view.text().match(/서버 수신 확인 3 B \/ 8 B/g).length, 2);
+  assert.equal(view.text().match(/전송 남은 시간 약 5초/g).length, 2);
+  tick({ bytesPerSecond: 1, stalled: true, retryInSeconds: 0 });
+  assert.doesNotMatch(view.text(), /남은 시간/);
+  progress(8, 1);
+  transferred();
+  await view.flush();
+  poll({ phase: "storing", state: "running", image_total: 200, image_processed: 50 });
+  assert.equal(meter(), 100);
+  assert.equal(view.find(n => n.props["aria-label"] === "서버 이미지 처리율").props["aria-valuenow"], 25);
+  assert.match(view.text(), /이미지 200장 중 50장 처리/);
+  assert.doesNotMatch(view.text(), /전송 남은 시간|속도 측정|100%/);
+  finish({ state: "done", datasets: [readyRow(11)] });
+  await view.flush();
+  assert.match(view.text(), /처리 완료100%/);
 });

@@ -22,15 +22,14 @@ function clock(t) {
   return { advance: time => { ms += time; sample?.(); }, now: () => ms, active: () => !!sample };
 }
 
-test("speed counts recent bytes sent and goes to zero after five idle seconds", () => {
+test("speed uses newly confirmed bytes only, with a warm-up and a bounded window", () => {
   const rate = new TransferRate();
-  assert.equal(rate.read(100), null);
-  rate.sent += 800_000;
-  assert.equal(rate.read(200), null);
-  assert.equal(rate.read(1100), 800_000);
-  rate.sent += 200_000;
-  assert.equal(rate.read(2100), 500_000);
-  assert.equal(rate.read(7100), 0);
+  const resumed = 8_000_000_000;
+  assert.equal(rate.read(0, resumed), null);
+  assert.equal(rate.read(4000, resumed + 20_000_000), null);
+  assert.equal(rate.read(5000, resumed + 25_000_000), 5_000_000);
+  assert.equal(rate.read(10000, resumed + 25_000_000), 2_500_000);
+  assert.equal(rate.read(25000, resumed + 25_000_000), null);
 });
 
 test("stable responses grow the window from two to four without losing any work", async () => {

@@ -1,3 +1,42 @@
+import type { UploadUnit } from "./uploadGrouping";
+
+// The manifest is unique by path within a unit. Batches may repeat class
+// metadata, while the same relative path in another unit is a separate file.
+export function measureUpload(units: readonly UploadUnit[]) {
+  const batches = new Map<UploadUnit["batches"][number], { bytes: number; images: number }>();
+  let totalBytes = 0;
+  let totalImages = 0;
+  for (const unit of units) {
+    const seen = new Set<string>();
+    for (const files of unit.batches) {
+      let bytes = 0;
+      let images = 0;
+      for (const file of files) {
+        if (file.kind === "other" || seen.has(file.relPath)) continue;
+        seen.add(file.relPath);
+        bytes += file.file.size;
+        if (file.kind === "image") images++;
+      }
+      batches.set(files, { bytes, images });
+      totalBytes += bytes;
+      totalImages += images;
+    }
+  }
+  return { totalBytes, totalImages, batches };
+}
+
+// Both views use the server's acknowledged byte count, including resumed data.
+// Time covers the remaining payload only. Server work is estimated in images.
+export function transferSummary(received: number, total: number, bytesPerSecond?: number | null) {
+  const remaining = Math.max(0, total - received);
+  const complete = total > 0 && remaining === 0;
+  const percentage = complete ? 100 : total > 0
+    ? Math.min(99.9, Math.round(received * 1000 / total) / 10) : 0;
+  const etaSeconds = remaining > 0 && bytesPerSecond && bytesPerSecond > 0
+    ? Math.ceil(remaining / bytesPerSecond) : null;
+  return { complete, percentage, etaSeconds };
+}
+
 export interface ProgressSample {
   key: string;
   completed: number;

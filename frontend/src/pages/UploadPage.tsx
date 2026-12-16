@@ -63,6 +63,8 @@ import {
 } from "../utils/dropCollection";
 import {
   formatRemainingTime,
+  measureUpload,
+  transferSummary,
   uploadJobProcessingRatio,
   updateProgressEstimate,
   type ProgressEstimateState,
@@ -96,13 +98,6 @@ const ISSUE_LABELS: Record<IssueKind, string> = {
 
 const ISSUE_ORDER = Object.keys(ISSUE_LABELS) as IssueKind[];
 
-function uploadableBytes(files: readonly CollectedFile[]) {
-  return files.reduce(
-    (total, file) => total + (file.kind === "other" ? 0 : file.file.size),
-    0,
-  );
-}
-
 interface CompletedDataset {
   id: number;
   name: string;
@@ -124,6 +119,7 @@ interface LiveProgress {
   stage: LiveProgressStage;
   imageProcessed: number;
   imageTotal: number;
+  processingPercentage?: number;
   etaSeconds: number | null;
 }
 
@@ -177,7 +173,6 @@ export function UploadPage() {
   const [pausing, setPausing] = useState(false);
   const [retryDelay, setRetryDelay] = useState(0);
   const [savedDrafts, setSavedDrafts] = useState<ResumableUpload[]>([]);
-  const [confirmed, setConfirmed] = useState({ bytes: 0, total: 0 });
   const [transferStats, setTransferStats] = useState<TransferStats | null>(null);
   const submittingResolutionRef = useRef(false);
   const [failedUnitKey, setFailedUnitKey] = useState<string | null>(null);
@@ -357,6 +352,7 @@ export function UploadPage() {
     setUploadDatasetResults({});
     setTrayOpen(true);
     setDone(false);
+    setProgress({ processed: 0, total: 0, current: "" });
     progressEstimateRef.current = null;
     setLiveProgress(EMPTY_LIVE_PROGRESS);
     setError(null);
@@ -562,7 +558,6 @@ export function UploadPage() {
     setStats({ images: 0, annotations: 0 });
     setCompletedDatasets([]);
     progressEstimateRef.current = null;
-    if (!isResumingPreparedBatch) setLiveProgress(EMPTY_LIVE_PROGRESS);
 
     const targetIds = targetsRef.current;
     const datasetResultsByUnit = { ...uploadDatasetResults };
@@ -574,62 +569,25 @@ export function UploadPage() {
     const completed: CompletedDataset[] = [];
     const collectedIssues: ScopedIssueRow[] = [];
     const collectedStats = { images: 0, annotations: 0 };
-    const totalBytes = uploadPlan.reduce(
-      (unitTotal, unit) => unitTotal + unit.batches.reduce(
-        (batchTotal, batchFiles) => batchTotal + uploadableBytes(batchFiles),
-        0,
-      ),
-      0,
-    );
-    const totalWork = totalBytes * 3;
+    const { totalBytes, totalImages, batches } = measureUpload(uploadPlan);
+    // Only acknowledged payload moves the transfer bar. Preparing sessions
+    // and processing images on the server have their own units and clocks.
     let confirmedBytes = 0;
-    let completedWork = uploadPlan.reduce((unitTotal, unit) => {
-      const completedCount = Math.min(
-        unit.key === failedUnitKey ? 0 : completedBatchCounts[unit.key] ?? 0,
-        unit.batches.length,
-      );
-      const transferredBytes = unit.batches.slice(0, completedCount).reduce(
-        (batchTotal, batchFiles) => batchTotal + uploadableBytes(batchFiles),
-        0,
-      );
-      // 전송(준비+업로드)까지 끝난 배치는 2/3, 서버 처리까지 끝난 유닛은 3/3.
-      confirmedBytes += transferredBytes;
-      const processedBytes = datasetResultsByUnit[unit.key] !== undefined
-        ? transferredBytes
-        : 0;
-      return unitTotal + transferredBytes * 2 + processedBytes;
-    }, 0);
-    let completedBatches = uploadPlan.reduce(
-      (total, unit) => total + Math.min(
-        unit.key === failedUnitKey ? 0 : completedBatchCounts[unit.key] ?? 0,
-        unit.batches.length,
-      ),
-      0,
-    );
-    // The backend owns durable, monotonic progress for each submitted job.
-    // This page alone also knows every not-yet-submitted ZIP, so the ETA clock
-    // must stay here and consume both browser and server progress as one job.
-    const updateOverallEstimate = (processedWork: number) => {
-      const estimate = updateProgressEstimate(progressEstimateRef.current, {
-        key: "overall-upload",
-        completed: processedWork,
-        total: totalWork,
-        atMs: performance.now(),
-      });
-      progressEstimateRef.current = estimate.state;
-      return estimate.remainingSeconds;
-    };
-    setConfirmed({ bytes: confirmedBytes, total: totalBytes });
-    const initialEtaSeconds = updateOverallEstimate(completedWork);
-    if (!isResumingPreparedBatch) {
-      setProgress({ processed: completedWork, total: totalWork, current: "" });
+    let confirmedImages = 0;
+    let completedBatches = 0;
+    for (const unit of uploadPlan) {
+      const completedCount = unit.key === failedUnitKey ? 0 : batchCounts[unit.key] ?? 0;
+      for (const files of unit.batches.slice(0, completedCount)) {
+        const count = batches.get(files)!;
+        confirmedBytes += count.bytes;
+        confirmedImages += count.images;
+        completedBatches++;
+      }
     }
-    setLiveProgress({
-      stage: "preparing",
-      imageProcessed: 0,
-      imageTotal: 0,
-      etaSeconds: initialEtaSeconds,
-    });
+    if (!isResumingPreparedBatch) {
+      setProgress({ processed: confirmedBytes, total: totalBytes, current: "" });
+    }
+    setLiveProgress({ ...EMPTY_LIVE_PROGRESS, stage: "preparing" });
 
     try {
       for (const unit of uploadPlan) {
@@ -715,10 +673,6 @@ export function UploadPage() {
           }
         }
 
-        const unitBytes = unit.batches.reduce(
-          (total, batchFiles) => total + uploadableBytes(batchFiles),
-          0,
-        );
         let transferState: UnitTransferState | undefined = unitTransfersRef.current[unit.key];
         if (unitDatasetResults === null) {
           await withUploadBatchRestart(() => targetId, async () => {
@@ -752,24 +706,22 @@ export function UploadPage() {
             const batchStartIndex = batchCounts[unit.key] ?? 0;
             // A replayed sealed manifest already has all of its files.
             if (transferState.operation.knownJobId !== null && batchStartIndex < unit.batches.length) {
-              const sealedBytes = unit.batches.slice(batchStartIndex).reduce(
-                (sum, files) => sum + uploadableBytes(files), 0,
-              );
-              confirmedBytes += sealedBytes;
-              setConfirmed({ bytes: confirmedBytes, total: totalBytes });
-              completedWork += sealedBytes * 2;
+              for (const files of unit.batches.slice(batchStartIndex)) {
+                const count = batches.get(files)!;
+                confirmedBytes += count.bytes;
+                confirmedImages += count.images;
+              }
               completedBatches += unit.batches.length - batchStartIndex;
               batchCounts[unit.key] = unit.batches.length;
               setCompletedBatchCounts({ ...batchCounts });
-              setProgress({ processed: completedWork, total: totalWork, current: `${unit.name} · 서버 처리 확인 중` });
+              setProgress({ processed: confirmedBytes, total: totalBytes, current: `${unit.name} · 서버 처리 확인 중` });
+              setLiveProgress({ ...EMPTY_LIVE_PROGRESS, stage: "finishing" });
             }
             const pendingBatches = transferState.operation.knownJobId === null
               ? unit.batches.slice(batchStartIndex)
               : [];
             for (const [pendingIndex, batchFiles] of pendingBatches.entries()) {
               const batchIndex = batchStartIndex + pendingIndex;
-              const batchStart = completedWork;
-              const batchBytes = uploadableBytes(batchFiles);
               const pendingBatch = transferState.pendingBatch;
               if (pendingBatch && pendingBatch.index !== batchIndex) {
                 throw new Error(`${unit.name}: 이어 올릴 전송 배치 순서가 일치하지 않습니다.`);
@@ -780,78 +732,58 @@ export function UploadPage() {
                   preparedFiles,
                   totalFiles,
                 }) => {
-                  const preparationWork = (
-                    batchStart + batchBytes * preparedFiles / totalFiles
-                  );
-                  const etaSeconds = updateOverallEstimate(preparationWork);
                   setProgress({
-                    processed: preparationWork,
-                    total: totalWork,
-                    current: `${unit.name} · ${preparedFiles.toLocaleString()} / ${totalFiles.toLocaleString()} 준비 중`,
+                    processed: confirmedBytes,
+                    total: totalBytes,
+                    current: `${unit.name} · 파일 ${preparedFiles.toLocaleString()} / ${totalFiles.toLocaleString()}개 준비 중`,
                   });
-                  setLiveProgress({
-                    stage: "preparing",
-                    imageProcessed: 0,
-                    imageTotal: 0,
-                    etaSeconds,
-                  });
+                  setLiveProgress({ ...EMPTY_LIVE_PROGRESS, stage: "preparing" });
                 });
                 transferState.pendingBatch = { index: batchIndex, batch };
               }
-              const transferStart = batchStart + batch.totalBytes;
-              await transferUploadBatch(batch, ({
-                uploadedBytes,
-                uploadedImages,
-                totalImages,
-                currentPath,
-              }) => {
-                setConfirmed({ bytes: confirmedBytes + uploadedBytes, total: totalBytes });
-                const etaSeconds = updateOverallEstimate(transferStart + uploadedBytes);
+              const count = batches.get(batchFiles)!;
+              const repeatedBytes = batch.totalBytes - count.bytes;
+              await transferUploadBatch(batch, ({ uploadedBytes, uploadedImages, totalImages: batchImages, currentPath }) => {
                 setProgress({
-                  processed: transferStart + uploadedBytes,
-                  total: totalWork,
-                  current: `${unit.name} · ${currentPath}`,
+                  processed: confirmedBytes + Math.max(0, uploadedBytes - repeatedBytes),
+                  total: totalBytes,
+                  current: currentPath,
                 });
                 setLiveProgress({
                   stage: "transferring",
-                  imageProcessed: uploadedImages,
+                  imageProcessed: confirmedImages + Math.max(0, uploadedImages - (batchImages - count.images)),
                   imageTotal: totalImages,
-                  etaSeconds,
+                  etaSeconds: null,
                 });
               }, setTransferStats);
               setTransferStats(null);
               transferState.pendingBatch = undefined;
-              confirmedBytes += batch.totalBytes;
-              completedWork += batch.totalBytes * 2;
-              const etaSeconds = updateOverallEstimate(completedWork);
+              confirmedBytes += count.bytes;
+              confirmedImages += count.images;
               completedBatches += 1;
               batchCounts[unit.key] = (batchCounts[unit.key] ?? 0) + 1;
               setCompletedBatchCounts({ ...batchCounts });
               setProgress({
-                processed: completedWork,
-                total: totalWork,
+                processed: confirmedBytes,
+                total: totalBytes,
                 current: `${unit.name} · 전송 완료`,
               });
-              setLiveProgress((current) => ({
-                ...current,
-                etaSeconds,
-              }));
             }
             if (transferState.operation.knownJobId === null) {
               // Seal inside the same recovery boundary: a cached transfer can
               // resume directly here after the server has expired its batch.
-              setLiveProgress(current => ({ ...current, stage: "finishing", etaSeconds: null }));
+              setLiveProgress({ ...EMPTY_LIVE_PROGRESS, stage: "finishing" });
               transferState.operation.knownJobId = await completeUploadBatch(transferState.operation);
             }
           }, () => {
             // A new manifest needs every file in this unit, including batches
             // transferred before a later page discovered an expired session.
             const transferredCount = batchCounts[unit.key] ?? 0;
-            const expiredBytes = unit.batches.slice(0, transferredCount).reduce(
-              (total, batchFiles) => total + uploadableBytes(batchFiles), 0,
-            );
-            confirmedBytes -= expiredBytes;
-            completedWork -= expiredBytes * 2;
+            for (const files of unit.batches.slice(0, transferredCount)) {
+              const count = batches.get(files)!;
+              confirmedBytes -= count.bytes;
+              confirmedImages -= count.images;
+            }
             completedBatches -= transferredCount;
             batchCounts[unit.key] = 0;
             setCompletedBatchCounts({ ...batchCounts });
@@ -859,8 +791,8 @@ export function UploadPage() {
             transferState = undefined;
             progressEstimateRef.current = null;
             setProgress({
-              processed: completedWork,
-              total: totalWork,
+              processed: confirmedBytes,
+              total: totalBytes,
               current: "이전 업로드 기록이 만료되어 새로 시작합니다",
             });
             setLiveProgress({ ...EMPTY_LIVE_PROGRESS, stage: "preparing" });
@@ -874,22 +806,26 @@ export function UploadPage() {
           const jobId = transferState.operation.knownJobId;
           if (jobId !== null) {
             const activeJobId = jobId;
-            const unitProcessStart = completedWork;
             const updateJobProgress = (job: Job) => {
-              const ratio = uploadJobProcessingRatio(job);
               const processingImages = job.phase === "storing" || job.phase === "deriving";
-              const etaSeconds = updateOverallEstimate(
-                unitProcessStart + unitBytes * ratio,
-              );
+              const estimate = processingImages && job.image_total > 0
+                ? updateProgressEstimate(progressEstimateRef.current, {
+                  key: `processing:${activeJobId}`,
+                  completed: job.image_processed,
+                  total: job.image_total,
+                  atMs: performance.now(),
+                }) : null;
+              progressEstimateRef.current = estimate?.state ?? null;
               setLiveProgress({
                 stage: processingImages ? "processing" : "finishing",
                 imageProcessed: job.image_processed,
                 imageTotal: job.image_total,
-                etaSeconds,
+                processingPercentage: estimate ? Math.floor(uploadJobProcessingRatio(job) * 1000) / 10 : undefined,
+                etaSeconds: estimate && job.image_processed < job.image_total ? estimate.remainingSeconds : null,
               });
               setProgress({
-                processed: unitProcessStart + unitBytes * ratio,
-                total: totalWork,
+                processed: confirmedBytes,
+                total: totalBytes,
                 current: `${unit.name} · ${JOB_PHASE_LABELS[job.phase] ?? job.phase}`,
               });
             };
@@ -956,18 +892,12 @@ export function UploadPage() {
             datasetResultsByUnit[unit.key] = terminal.datasets;
             setUploadDatasetResults({ ...datasetResultsByUnit });
           }
-          completedWork += unitBytes;
-          const etaSeconds = updateOverallEstimate(completedWork);
           setProgress({
-            processed: completedWork,
-            total: totalWork,
+            processed: confirmedBytes,
+            total: totalBytes,
             current: `${unit.name} · 처리 완료`,
           });
-          setLiveProgress((current) => ({
-            ...current,
-            stage: "finishing",
-            etaSeconds,
-          }));
+          setLiveProgress({ ...EMPTY_LIVE_PROGRESS, stage: "finishing" });
         }
 
         const details = unitDatasetResults ?? [];
@@ -988,7 +918,7 @@ export function UploadPage() {
         setCompletedDatasets([...completed]);
       }
 
-      setProgress({ processed: totalWork, total: totalWork, current: "처리 완료" });
+      setProgress({ processed: totalBytes, total: totalBytes, current: "처리 완료" });
       setLiveProgress((current) => ({
         ...current,
         stage: "done",
@@ -1106,34 +1036,35 @@ export function UploadPage() {
   };
 
   const commitUnconfirmed = mergeJobRef.current !== null || commitUncertainRef.current;
-  const measuredPercentage = progress.total > 0
-    ? Math.min(100, progress.processed / progress.total * 100)
-    : 0;
-  const percentage = done
-    ? 100
-    : Math.min(99.9, measuredPercentage);
-  const percentageLabel = Math.floor(percentage * 10) / 10;
-  const activeProgressLabel = progress.current || (done ? "처리 완료" : "업로드 준비 중…");
-  const imageProgressLabel = liveProgress.imageTotal > 0 && liveProgress.stage !== "done" && liveProgress.stage !== "idle"
-    ? `이미지 ${liveProgress.imageTotal.toLocaleString()}장 중 ${liveProgress.imageProcessed.toLocaleString()}장 ${liveProgress.stage === "transferring" ? "전송" : "처리"}`
-    : liveProgress.stage === "processing"
-      ? "서버에서 이미지 수 확인 중…"
-      : null;
   const transfer = liveProgress.stage === "transferring" ? transferStats : null;
   const speed = transfer?.bytesPerSecond;
-  const rateLabel = speed == null ? "속도 측정 중"
-    : speed > 0 && speed < 100_000 ? `${(speed / 1000).toFixed(1)} KB/s` : `${(speed / 1_000_000).toFixed(2)} MB/s`;
+  const summary = transferSummary(progress.processed, progress.total, speed);
+  const percentage = done ? 100 : summary.percentage;
+  const percentageLabel = !done && summary.complete ? "전송 완료" : `${percentage}%`;
+  const activeProgressLabel = progress.current || (done ? "처리 완료" : "업로드 준비 중…");
+  const receivedLabel = hasUploadTargets && !done && progress.total > 0
+    ? `서버 수신 확인 ${formatBytes(progress.processed)} / ${formatBytes(progress.total)}`
+    : null;
+  const processing = liveProgress.stage === "processing";
+  const imageProgressLabel = liveProgress.imageTotal > 0 && (processing || liveProgress.stage === "transferring")
+    ? `이미지 ${liveProgress.imageTotal.toLocaleString()}장 중 ${liveProgress.imageProcessed.toLocaleString()}장 ${processing ? "처리" : "전송"}`
+    : processing ? "서버에서 이미지 수 확인 중…" : null;
+  const processingPercentage = processing ? liveProgress.processingPercentage : undefined;
   const transferNotice = !transfer ? null : transfer.retryInSeconds > 0
     ? `${transfer.retryInSeconds}초 후 다시 시도합니다.`
     : transfer.stalled ? "전송 확인이 지연되고 있습니다. 30초간 진행이 없으면 자동으로 재시도합니다." : null;
-  const etaLabel = !transferNotice && (
-    liveProgress.stage === "preparing"
-    || liveProgress.stage === "transferring"
-    || liveProgress.stage === "processing"
-    || (liveProgress.stage === "finishing" && liveProgress.etaSeconds !== null)
-  )
-    ? `예상 남은 시간 ${formatRemainingTime(liveProgress.etaSeconds)}`
+  const rateLabel = !transfer || transferNotice || summary.complete || pausing ? null
+    : !speed ? "속도 측정 중" : speed < 1024 ? `${Math.ceil(speed)} B/s`
+    : speed < 1024 * 100 ? `${(speed / 1024).toFixed(1)} KB/s` : `${(speed / 1024 ** 2).toFixed(2)} MB/s`;
+  const etaLabel = transferNotice || pausing ? null
+    : transfer && !summary.complete ? `전송 남은 시간 ${formatRemainingTime(summary.etaSeconds)}`
+    : processing && liveProgress.etaSeconds !== null ? `서버 처리 남은 시간 ${formatRemainingTime(liveProgress.etaSeconds)}`
     : null;
+  const trayTitle = pendingClassResolution ? resolutionLabel(pendingClassResolution)
+    : done ? "업로드 완료" : retryDelay > 0 ? "자동 재시도 대기 중"
+    : canResume ? "일시 정지" : !busy ? "업로드 준비"
+    : processing || liveProgress.stage === "finishing" ? "서버 처리 중"
+    : pausing ? "일시 정지 중" : transfer ? "파일 전송 중" : "전송 준비 중";
   // 끌어다 놓으라는 말 · 화살표는 놓은 것을 받을 수 있을 때만 보인다 (2026-12-04 사용자 — 올리는 중 · 끝난 뒤에는 이상하다)
   const acceptsDrop = !collecting && pendingClassResolution === null && !busy && !done && !hasUploadTargets;
   const dropTitle = acceptsDrop
@@ -1332,25 +1263,33 @@ export function UploadPage() {
             ) : busy || done ? (
               <div className="drop-live-progress">
                 <div className="drop-live-progress-copy">
-                  <span>{activeProgressLabel}</span>
-                  <strong className="mono">{percentageLabel}%</strong>
+                  <span>{done ? activeProgressLabel : receivedLabel ?? "파일 전송"}</span>
+                  <strong className="mono">{percentageLabel}</strong>
                 </div>
                 <span
                   className="bar"
                   role="progressbar"
-                  aria-label="업로드 진행률"
+                  aria-label={done ? "업로드 진행률" : "파일 전송률"}
                   aria-valuemin={0}
                   aria-valuemax={100}
                   aria-valuenow={percentage}
                 >
                   <i style={{ width: `${percentage}%` }} />
                 </span>
-                {transfer ? (
+                {!done && (
                   <div className="upload-progress-detail">
-                    <span>동시 요청 {transfer.active}개 · 현재 한도 {transfer.limit}개</span>
-                    <strong className="mono">{rateLabel}</strong>
+                    <span title={activeProgressLabel}>{activeProgressLabel}</span>
+                    {rateLabel && transfer ? (
+                      <strong className="mono" title={`동시 요청 ${transfer.active}개 · 현재 한도 ${transfer.limit}개`}>{rateLabel}</strong>
+                    ) : processingPercentage !== undefined ? <strong className="mono">{processingPercentage}%</strong> : null}
                   </div>
-                ) : null}
+                )}
+                {processingPercentage !== undefined && (
+                  <span className="bar" role="progressbar" aria-label="서버 이미지 처리율"
+                    aria-valuemin={0} aria-valuemax={100} aria-valuenow={processingPercentage}>
+                    <i style={{ width: `${processingPercentage}%` }} />
+                  </span>
+                )}
                 {imageProgressLabel || etaLabel ? (
                   <div className="upload-progress-detail" aria-live="polite">
                     <span>{imageProgressLabel}</span>
@@ -1363,9 +1302,7 @@ export function UploadPage() {
                 {project ? `${project.label_type === "polygon" ? "YOLO / COCO / LabelMe" : "YOLO / COCO / VOC / LabelMe"} 자동 감지 · ` : ""}{uploadableSourceCount.toLocaleString()}개 항목 · {fileCount.toLocaleString()}개 파일 선택됨
               </span>
             )}
-            {hasUploadTargets && !done && confirmed.total > 0 ? (
-              <span className="hint">서버 수신 확인 {formatBytes(confirmed.bytes)} / {formatBytes(confirmed.total)}</span>
-            ) : null}
+            {!busy && receivedLabel ? <span className="hint">{receivedLabel}</span> : null}
             {transferNotice ? <span role="status">{transferNotice}</span> : null}
             {retryDelay > 0 ? <span role="status">연결이 복구되면 자동으로 이어 올립니다.</span> : null}
             {/* 다 올린 뒤에는 "업로드 완료" 가 된다 — 누르면 프로젝트로 돌아간다 (2026-12-04 사용자) */}
@@ -1529,26 +1466,25 @@ export function UploadPage() {
         </section>
 
         <aside className={`card upload-tray${trayOpen ? "" : " is-collapsed"}`} aria-label="업로드 진행률">
-          <button className="upload-tray-head" type="button" aria-expanded={trayOpen} onClick={() => setTrayOpen((current) => !current)}>
-            <span><strong>{pendingClassResolution ? resolutionLabel(pendingClassResolution) : done ? "업로드 완료" : busy ? "업로드 중" : retryDelay > 0 ? "자동 재시도 대기 중" : canResume ? "일시 정지" : "업로드 준비"}</strong> <span className="mono">{completedUploadItemCount}/{uploadPlan.length}개 완료</span></span>
+          <button className="upload-tray-head" type="button" aria-expanded={trayOpen}
+            aria-label={`${trayTitle} · 진행 상황 ${trayOpen ? "접기" : "펼치기"}`} onClick={() => setTrayOpen((current) => !current)}>
+            <span><strong>{trayTitle}</strong>{uploadPlan.length > 1 && <span className="mono">{completedUploadItemCount}/{uploadPlan.length}개 완료</span>}</span>
             <Icon name={trayOpen ? "chevron-down" : "chevron-up"} size={15} />
           </button>
           {trayOpen ? (
             <>
-              <div className="tray-total"><span className="bar"><i style={{ width: `${percentage}%` }} /></span><span className="mono">{percentageLabel}%</span></div>
-              {imageProgressLabel || etaLabel ? (
-                <div className="tray-progress-detail" aria-live="polite">
-                  <span>{imageProgressLabel}</span>
-                  <strong>{etaLabel}</strong>
-                </div>
-              ) : null}
-              {transfer ? <div className="tray-progress-detail"><span>전송 속도</span><strong>{rateLabel}</strong></div> : null}
+              <div className="tray-total"><span className="bar"><i style={{ width: `${percentage}%` }} /></span><span className="mono">{percentageLabel}</span></div>
+              {receivedLabel && <div className="tray-progress-detail">{receivedLabel}</div>}
+              {imageProgressLabel && <div className="tray-progress-detail">
+                <span>{imageProgressLabel}</span>
+                {processingPercentage !== undefined && <strong className="mono">{processingPercentage}%</strong>}
+              </div>}
+              {rateLabel && <div className="tray-progress-detail"><span>전송 속도</span><strong>{rateLabel}</strong></div>}
+              {etaLabel && <div className="tray-progress-detail"><strong>{etaLabel}</strong></div>}
               <div className="tray-files">
                 <div>
-                  <span>{progress.current || sources[0]?.files[0]?.relPath || "파일을 선택하세요"}</span>
-                  <span className={pendingClassResolution ? "tag tag-warn" : done ? "tag tag-ok" : "tray-file-progress"}>
-                    {pendingClassResolution ? "확인 필요" : done ? "완료" : `${percentageLabel}%`}
-                  </span>
+                  <span title={transferNotice || progress.current}>{transferNotice || progress.current || sources[0]?.files[0]?.relPath || "파일을 선택하세요"}</span>
+                  {pendingClassResolution ? <span className="tag tag-warn">확인 필요</span> : null}
                 </div>
               </div>
             </>

@@ -39,17 +39,18 @@ function retryDelay(error: unknown, attempt: number): number | null {
   return Math.max(base * 2 ** (attempt - 1), failure.retryAfterMs ?? 0);
 }
 
-// Sample newly sent payload only. Server-confirmed bytes, including those
-// restored from previous sessions, are tracked independently by the caller.
+// The first sample includes restored chunks. Only new acknowledgements
+// contribute to the rate, even when a request is retried or partly rejected.
 export class TransferRate {
-  private samples: { at: number; sent: number }[] = [];
-  sent = 0;
+  private samples: { at: number; received: number }[] = [];
 
-  read(at: number): number | null {
-    this.samples.push({ at, sent: this.sent });
-    while (this.samples.length > 1 && this.samples[1].at <= at - 5000) this.samples.shift();
+  read(at: number, received: number): number | null {
+    this.samples.push({ at, received });
+    while (this.samples.length > 1 && this.samples[1].at <= at - 20_000) this.samples.shift();
     const first = this.samples[0];
-    return at - first.at < 500 ? null : (this.sent - first.sent) * 1000 / (at - first.at);
+    const elapsed = at - first.at;
+    if (elapsed < 5_000 || received <= first.received) return null;
+    return (received - first.received) * 1000 / elapsed;
   }
 }
 
@@ -63,12 +64,11 @@ export async function runTransferQueue<T>(
   control: TransferControl,
   check: () => void,
   send: (value: T, report: (bytes: number, sent: boolean) => void) => Promise<void>,
-  onStats?: (stats: TransferStats) => void,
+  onStats?: (stats: Omit<TransferStats, "bytesPerSecond">) => void,
 ): Promise<void> {
   const iterator = pending[Symbol.iterator]();
   const retries: Task<T>[] = [];
   const active = new Map<Promise<void>, { last: number }>();
-  const rate = new TransferRate();
   let limit = Math.min(MAX_TRANSFERS, Math.max(1, control.transferLimit ?? MAX_TRANSFERS));
   let generation = 0;
   let fast = 0;
@@ -85,7 +85,6 @@ export async function runTransferQueue<T>(
     const stalled = hasStall(now);
     if (stalled && limit > 1) reduce();
     onStats?.({
-      bytesPerSecond: rate.read(now),
       active: active.size,
       limit,
       stalled,
@@ -101,12 +100,9 @@ export async function runTransferQueue<T>(
     const started = performance.now();
     const wave = generation;
     const activity = { last: started };
-    let lastBytes = 0;
     let sentAt = 0;
-    const request = send(task.value, (bytes, sent) => {
+    const request = send(task.value, (_bytes, sent) => {
       activity.last = performance.now();
-      rate.sent += Math.max(0, bytes - lastBytes);
-      lastBytes = bytes;
       if (sent) sentAt = activity.last;
     }).then(() => {
       if (generation !== wave) return;
