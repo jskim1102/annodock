@@ -277,6 +277,22 @@ async def test_store_catalog_is_admin_only_and_skips_nested_data(client, app, ma
             assert (await visitor.get(f"/api/market/listings/{draft['id']}/preview/0")).status_code == 404
 
 
+async def test_store_catalog_shows_registered_listing_with_class_subfolders(client, app, market_admin):
+    store = market_admin / "[1]_산업·안전" / "[1]_store"
+    bolt = store / "[2]_볼트부품_bbox"
+    for name in ("[2]_찍힘", "[1]_정상"):
+        picture(bolt / name, "one.jpg")
+        label(bolt / name, "one.txt", "0 .5 .5 .2 .2\n")
+    app.state.settings = app.state.settings.model_copy(update={
+        "market_nas_root": str(market_admin), "market_source_root": str(store.parent)})
+    await start_import(client, app, f"{market_admin.name}/{bolt.relative_to(market_admin).as_posix()}")
+    picture(store / "container" / "nested", "one.jpg")
+    cards = (await client.get("/api/admin/market/store-catalog")).json()["listings"]
+    # The draft appears with a class subfolder picture; the unregistered container stays hidden.
+    draft, = cards
+    assert draft["status"] == "draft" and draft["thumbnail"].startswith("data:image/jpeg;base64,")
+
+
 async def test_nas_fields_follow_folder_order_and_skip_ambiguous_sources(tmp_path):
     root = tmp_path / "annodock"
     for name in ("[10]_새 분야", "[2]_도로·교통"):
