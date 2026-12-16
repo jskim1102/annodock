@@ -6,13 +6,15 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
+from app.deps import EditorWorkspaceDep
 from app.models import Annotation, Dataset, DatasetClass, Image, MarketListing, ProjectClass
 from app.services.market_categories import MarketCategories, market_categories
+from app.services.market_copy import copy_listing_to_project
 from app.services.storage import StorageBoundaryError, contained_storage_path
 
 router = APIRouter(prefix="/api/market", tags=["market"])
@@ -223,3 +225,39 @@ async def market_cover(listing_id: int, request: Request, session: Session):
 @router.get("/listings/{listing_id}/images/{image_id}")
 async def market_image(listing_id: int, image_id: int, request: Request, session: Session):
     return await image_thumb(request, session, await _published_dataset(session, listing_id), image_id, preview_only=True)
+
+
+class ListingImport(BaseModel):
+    """Where a bought listing goes (an existing project, or a new one made with this name) and what
+    the dataset is called there."""
+    model_config = ConfigDict(extra="forbid")
+    project_id: int | None = Field(default=None, gt=0, le=2**31 - 1, strict=True)
+    project_name: str | None = Field(default=None, max_length=255)
+    dataset_name: str = Field(max_length=255)
+
+    @field_validator("project_name", "dataset_name")
+    @classmethod
+    def strip_name(cls, value):
+        return value.strip() if value is not None else None
+
+    @model_validator(mode="after")
+    def one_target(self):
+        if (self.project_id is None) == (self.project_name is None):
+            raise ValueError("give either project_id or project_name")
+        for name in (self.project_name, self.dataset_name):
+            if name is not None and (not name or "\x00" in name):
+                raise ValueError("names must not be blank")
+        return self
+
+
+@router.post("/listings/{listing_id}/import", status_code=201)
+async def import_listing(listing_id: int, body: ListingImport, request: Request, session: Session,
+                         workspace: EditorWorkspaceDep):
+    # shortcut: payment is not built yet, so nothing checks a purchase here; add that check with payment.
+    if not 0 < listing_id <= 2**31 - 1:
+        raise HTTPException(404, "데이터셋을 찾을 수 없습니다.")
+    dataset = await copy_listing_to_project(
+        request.app.state.settings, session, listing_id=listing_id, workspace=workspace,
+        project_id=body.project_id, project_name=body.project_name, dataset_name=body.dataset_name)
+    return {"project_id": dataset.project_id, "dataset_id": dataset.id, "name": dataset.name,
+            "image_count": dataset.image_count}

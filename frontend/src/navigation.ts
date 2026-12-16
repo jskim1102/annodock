@@ -127,6 +127,13 @@ export function followAppLink(event: MouseEvent<HTMLAnchorElement>): void {
   navigateWithinApp(event.currentTarget.getAttribute("href")!);
 }
 
+/** app 화면으로 간다 — market 주소에서는 app 주소로 통째로 옮기고, app 안에서는 화면만 바꾼다. */
+export function openAppPage(path: string): void {
+  const app = onMarketSite() ? appSiteUrl() : "";
+  if (app) window.location.assign(new URL(path, app).href);
+  else navigateWithinApp(appHref(path));
+}
+
 export function navigate(path: string): void {
   window.location.assign(appHref(path));
 }

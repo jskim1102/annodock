@@ -1,0 +1,127 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import ts from "typescript";
+
+const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
+function elements(tree, predicate) {
+  if (Array.isArray(tree)) return tree.flatMap(child => elements(child, predicate));
+  if (!tree || typeof tree !== "object") return [];
+  return [...(predicate(tree) ? [tree] : []), ...elements(tree.props?.children, predicate)];
+}
+function textOf(tree) {
+  if (Array.isArray(tree)) return tree.map(textOf).join("");
+  if (typeof tree === "string" || typeof tree === "number") return String(tree);
+  return tree && typeof tree === "object" ? textOf(tree.props?.children) : "";
+}
+const listing = (id, label_type = "bbox") => ({ id, title: `상품 ${id}`, field: null, price: 30000, label_type,
+  seller_name: "AnnoDock", description: "", image_count: 4017, class_names: ["bolt"], preview_count: 6 });
+const project = (id, name, label_type = "bbox") => ({ id, name, label_type });
+
+// Renders the real page with hooks, the API and navigation replaced at the boundary.
+async function harness(t, { listingId = 7, listings = [listing(7)], projects = [], load = null, save = null } = {}) {
+  const key = `__marketImport${Math.random().toString(16).slice(2)}`;
+  const slots = [], effects = [];
+  let index = 0;
+  const context = {
+    saved: [], went: [], invalidated: 0,
+    useState(initial) {
+      const slot = index++;
+      if (!(slot in slots)) slots[slot] = initial;
+      return [slots[slot], value => { slots[slot] = typeof value === "function" ? value(slots[slot]) : value; }];
+    },
+    useEffect(callback, deps) {
+      const slot = index++;
+      if (!(slot in slots) || deps.some((value, i) => value !== slots[slot][i])) effects.push(() => { callback(); slots[slot] = deps; });
+    },
+    getMarketListings: () => load ? load() : Promise.resolve({ fields: [], listings }),
+    getProjects: () => Promise.resolve({ items: projects, total: projects.length }),
+    importMarketListing: (id, target) => { context.saved.push([id, target]); return save ? save() : Promise.resolve({ project_id: 1, dataset_id: 2 }); },
+  };
+  globalThis[key] = context;
+  t.after(() => { delete globalThis[key]; });
+  const dependency = moduleUrl(`
+    const h = globalThis[${JSON.stringify(key)}];
+    export const { useState, useEffect, getMarketListings, getProjects, importMarketListing } = h;
+    export const invalidateStorageQuotaCache = () => { h.invalidated++; };
+    export const jsx = (type, props) => ({ type, props }), jsxs = jsx;
+    export const AppShell = props => ({ type: "shell", props }), SelectMenu = props => ({ type: "select-menu", props });
+    export const appHref = path => path, followAppLink = () => {}, navigateWithinApp = path => { h.went.push(path); };
+  `);
+  const source = await readFile(new URL("../src/pages/MarketImportPage.tsx", import.meta.url), "utf8");
+  const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } })
+    .outputText.replace(/from "([^"]+)"/g, `from "${dependency}"`);
+  const { MarketImportPage } = await import(moduleUrl(code));
+  const render = () => {
+    index = 0;
+    const tree = MarketImportPage({ listingId });
+    effects.splice(0).forEach(effect => effect());
+    return tree;
+  };
+  const settle = async () => { render(); for (let turn = 0; turn < 3; turn++) { await new Promise(resolve => setImmediate(resolve)); render(); } };
+  await settle();
+  const find = predicate => elements(render(), predicate);
+  const button = label => find(node => (node.type === "button" || node.type === "a") && textOf(node).trim() === label)[0];
+  const submit = () => find(node => node.type === "form")[0].props.onSubmit({ preventDefault() {} });
+  return { context, settle, find, button, submit, text: () => textOf(render()) };
+}
+
+test("projects of the same label type are offered first; the listing goes into the chosen one", async t => {
+  const h = await harness(t, { projects: [project(3, "공장 A"), project(4, "다각형만", "polygon"), project(5, "공장 B")] });
+  assert.match(h.text(), /내 프로젝트로 가져오기/);
+  assert.match(h.text(), /상품 7.*4,017장 · 박스/);
+  assert.equal(h.button("기존 프로젝트").props["aria-pressed"], true);
+  const picker = h.find(node => node.type?.name === "SelectMenu")[0];
+  assert.deepEqual(picker.props.options, [{ value: "3", label: "공장 A" }, { value: "5", label: "공장 B" }]);
+  assert.equal(picker.props.value, "3");
+  picker.props.onChange("5");
+  h.submit();
+  assert.equal(h.button("가져오는 중…").props.disabled, true);
+  await h.settle();
+  assert.deepEqual(h.context.saved, [[7, { project_id: 5, dataset_name: "상품 7" }]]);
+  assert.deepEqual(h.context.went, ["/projects"]);
+  assert.equal(h.context.invalidated, 1);
+});
+
+test("without a project of that label type the listing goes into a new project named after it", async t => {
+  const h = await harness(t, { listings: [listing(7, "polygon")], projects: [project(3, "박스만")] });
+  assert.equal(h.button("기존 프로젝트").props.disabled, true);
+  assert.equal(h.button("새 프로젝트").props["aria-pressed"], true);
+  assert.match(h.text(), /다각형 프로젝트가 아직 없어 새 프로젝트로 가져옵니다/);
+  const input = id => h.find(node => node.type === "input" && node.props.id === id)[0];
+  // Both names start as the bought dataset's name; neither may be blank.
+  assert.equal(input("market-import-name").props.value, "상품 7");
+  assert.equal(input("market-import-dataset").props.value, "상품 7");
+  for (const id of ["market-import-name", "market-import-dataset"]) {
+    input(id).props.onChange({ target: { value: "   " } });
+    assert.equal(h.button("가져오기").props.disabled, true, id);
+    input(id).props.onChange({ target: { value: id.endsWith("dataset") ? " 해양 1차 " : " 새 해양 " } });
+  }
+  assert.equal(h.button("가져오기").props.disabled, false);
+  h.submit();
+  await h.settle();
+  assert.deepEqual(h.context.saved, [[7, { project_name: "새 해양", dataset_name: "해양 1차" }]]);
+});
+
+test("a refused import shows the server's reason and lets the user try again", async t => {
+  const h = await harness(t, { projects: [project(3, "공장 A")], save: () => Promise.reject(new Error("사용자 저장공간 쿼터를 초과합니다.")) });
+  h.button("새 프로젝트").props.onClick();
+  h.submit();
+  await h.settle();
+  assert.match(textOf(h.find(node => node.props?.role === "alert")[0]), /쿼터를 초과/);
+  assert.equal(h.button("가져오기").props.disabled, false);
+  assert.deepEqual(h.context.went, []);
+});
+
+test("an unknown listing, or a failed load, offers only the way back to the market", async t => {
+  const missing = await harness(t, { listingId: 99 });
+  assert.match(missing.text(), /데이터셋을 찾을 수 없습니다/);
+  assert.equal(missing.find(node => node.type === "form").length, 0);
+  assert.equal(missing.button("마켓으로 돌아가기").props.href, "/market");
+});
+
+test("a failed load says why", async t => {
+  const h = await harness(t, { load: () => Promise.reject(new Error("요청 실패 (503)")) });
+  assert.match(h.text(), /요청 실패 \(503\)/);
+  assert.equal(h.find(node => node.type === "form").length, 0);
+});

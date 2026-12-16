@@ -31,7 +31,7 @@ async function harness(t, target, { pages = browse, fail = false } = {}) {
   const slots = [], effects = [], cleanups = new Map(), listeners = new Map();
   let index = 0;
   const context = {
-    calls: [], closed: 0,
+    calls: [], closed: 0, opened: [],
     useState(initial) {
       const slot = index++;
       if (!(slot in slots)) slots[slot] = initial;
@@ -62,6 +62,7 @@ async function harness(t, target, { pages = browse, fail = false } = {}) {
     ${api.map(name => `export const ${name} = (...args) => h.read(${JSON.stringify(name)}, args);`).join("\n")}
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx;
     export const Icon = () => null, PreviewLabels = props => ({ type: "preview-labels", props });
+    export const openAppPage = path => { h.opened.push(path); };
   `);
   const source = await readFile(new URL("../src/components/MarketPreviewDialog.tsx", import.meta.url), "utf8");
   const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } })
@@ -109,6 +110,35 @@ test("a draft opened by an admin reads the admin preview; a single folder shows 
   const h = await harness(t, { id: 9, title: "드론", meta: "", published: false }, { pages: single });
   assert.deepEqual(h.context.calls.map(([name]) => name), ["getAdminMarketBrowse", "getAdminMarketImage", "getAdminMarketImage"]);
   assert.equal(h.find(node => node.props?.className === "market-preview-folders").length, 0);
+});
+
+test("구매하기 opens the temporary payment window: methods are disabled, Escape closes only that window, 결제하기 goes on to the import page", async t => {
+  const h = await harness(t, { id: 7, title: "볼트 부품", meta: "4,053장 · bbox · 3만 원", price: 30000, published: true });
+  const pay = () => h.find(node => node.props?.className === "dialog market-pay-dialog")[0];
+  assert.equal(pay(), undefined);
+  h.button("구매하기").props.onClick();
+  assert.match(textOf(pay()), /준비 중/);
+  assert.equal(textOf(elements(pay(), node => node.props?.className === "market-pay-sum")[0]), "결제 금액 (부가세 포함)30,000원");
+  const methods = elements(pay(), node => node.type === "button" && node.props.className === "btn btn-secondary" && node.props.disabled);
+  assert.deepEqual(methods.map(textOf), ["신용카드", "계좌이체", "네이버페이", "토스페이", "카카오페이", "법인카드"]);
+  assert.equal(elements(pay(), node => ["input", "select", "textarea"].includes(node.type)).length, 0);
+  h.render();
+  h.listeners.get("keydown")({ key: "Escape", preventDefault() {} });
+  assert.equal(pay(), undefined);
+  assert.equal(h.context.closed, 0, "the preview stays open");
+  h.button("구매하기").props.onClick();
+  const go = elements(pay(), node => node.type === "button" && textOf(node) === "결제하기")[0];
+  assert.ok(!go.props.disabled);
+  go.props.onClick();
+  assert.deepEqual(h.context.opened, ["/market/import/7"]);
+});
+
+for (const [reason, target] of [
+  ["a listing without a price", { id: 7, title: "볼트 부품", meta: "", price: null, published: true }],
+  ["a draft an admin previews", { id: 9, title: "드론", meta: "", price: 30000, published: false }],
+]) test(`${reason} cannot be bought`, async t => {
+  const h = await harness(t, target);
+  assert.equal(h.button("구매하기").props.disabled, true);
 });
 
 test("Escape, the close button and the backdrop close the dialog; a failed load says so", async t => {
