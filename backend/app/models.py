@@ -831,6 +831,8 @@ class TrainingRun(Base):
         nullable=False,
         default=dict,
     )
+    class_map: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True))
+    project_datasets: Mapped[dict[str, list[int]] | None] = mapped_column(JSONB(none_as_null=True))
     # `queued` is reserved in the schema but intentionally unreachable: run
     # submission inserts `running` atomically under uq_single_active_run.
     state: Mapped[str] = mapped_column(String(32), nullable=False)

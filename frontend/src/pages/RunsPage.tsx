@@ -343,7 +343,13 @@ export function RunsPage() {
                 <tr className={ACTIVE_STATES.has(run.state) ? "run-main-row" : undefined}>
                   <td>{canManage ? <button className={`checkbox${selected.has(run.id) ? " is-on" : ""}`} role="checkbox" aria-checked={selected.has(run.id)} type="button" disabled={cleaning || deleting} aria-label={`run ${run.id} 선택`} onClick={() => toggleSelected(run.id)}>{selected.has(run.id) ? <Icon name="check" size={10} /> : null}</button> : null}</td>
                   <td><button className="run-expand" type="button" aria-label={expanded ? "run 접기" : "run 펼치기"} aria-expanded={expanded} onClick={() => setExpandedId(expanded ? null : run.id)}><Icon name={expanded ? "chevron-down" : "chevron-right"} size={13} /></button>{ACTIVE_STATES.has(run.state) ? <span className="running-dot" /> : null}<a className="mono run-link" onClick={followAppLink} href={appHref(`/runs/${run.id}`)}>run {run.id}</a></td>
-                  <td>{run.dataset_name}</td><td className="mono">{run.weights.replace(".pt", "")}</td>
+                  <td>{run.dataset_name}
+                    {run.class_names?.length ? (
+                      <div className="hint run-class-names" title={run.class_names.join(", ")}>
+                        결과 클래스 · {run.class_names.join(", ")}
+                      </div>
+                    ) : null}
+                  </td><td className="mono">{run.weights.replace(".pt", "")}</td>
                   <td>{ACTIVE_STATES.has(run.state) ? <span className="run-progress"><span className="bar"><i style={{ width: `${progress}%` }} /></span><span className="mono">{run.epoch} / {run.epochs}</span></span> : <span className="run-state-tags"><RunStateTag state={run.state} />{run.artifacts_deleted_at !== null ? <span className="tag tag-neutral">산출물 정리됨</span> : null}</span>}</td>
                   <td className="num">{duration(run)}</td>
                 </tr>

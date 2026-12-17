@@ -1135,10 +1135,12 @@ async def test_merge_reuse_does_not_bypass_owner_scoped_404(
     assert hidden.json()["detail"] == "선택한 데이터셋을 찾을 수 없습니다."
 
 
+@pytest.mark.parametrize("mapping", ["omitted", "default", "renamed", "reordered", "subset"])
 async def test_merged_dataset_id_trains_all_selected_images(
     client: httpx.AsyncClient,
     app,
     monkeypatch: pytest.MonkeyPatch,
+    mapping: str,
 ) -> None:
     host_ready(monkeypatch)
     project = await client.post(
@@ -1183,10 +1185,21 @@ async def test_merged_dataset_id_trains_all_selected_images(
     assert merged.json()["image_count"] == 10
     merged_id = merged.json()["id"]
 
-    submitted = await client.post(
-        f"/api/datasets/{merged_id}/train",
-        json=training_body(),
-    )
+    body = training_body()
+    if mapping != "omitted":
+        inputs = (await client.get(f"/api/datasets/{merged_id}/training-inputs")).json()
+        body["catalog_versions"] = inputs["catalog_versions"]
+        body["class_map"] = [
+            {"name": name, "sources": [{"project_id": project_id, "class_id": cid}]}
+            for cid, name in enumerate(("person", "forklift"))
+        ]
+        if mapping == "renamed":
+            body["class_map"][0]["name"] = "human"
+        elif mapping == "reordered":
+            body["class_map"].reverse()
+        elif mapping == "subset":
+            body["class_map"].pop()
+    submitted = await client.post(f"/api/datasets/{merged_id}/train", json=body)
 
     assert submitted.status_code == 201
     async with app.state.session_factory() as session:
@@ -1194,7 +1207,7 @@ async def test_merged_dataset_id_trains_all_selected_images(
         assert run is not None and run.dataset_id == merged_id
         trained_dataset = await session.get(Dataset, merged_id)
         assert trained_dataset is not None
-        assert trained_dataset.merge_purpose == "train"
+        assert trained_dataset.merge_purpose == ("train" if mapping in ("omitted", "default") else "merge")
         run_image_count = await session.scalar(
             select(func.count(RunImage.id)).where(RunImage.run_id == run.id)
         )

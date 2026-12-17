@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.class_colors import class_color
 from app.db import get_session
 from app.deps import (
     AdminWorkspaceDep,
@@ -17,7 +18,7 @@ from app.deps import (
     CurrentWorkspaceDep,
 )
 from app.inference.models_dir import is_preset
-from app.models import Annotation, Dataset, Image, Project
+from app.models import Annotation, Dataset, Image, Project, ProjectClass
 from app.services.cancel import (
     ProcessGroupTerminationError,
     TrainingRunNotCancelableError,
@@ -25,10 +26,12 @@ from app.services.cancel import (
     cancel_training_run,
 )
 from app.services.training import (
-    MIXED_PROJECT_DETAIL,
+    MIXED_LABEL_DETAIL,
+    TrainingClass,
     TrainingConfig,
     TrainingRequestError,
     start_training,
+    training_catalog,
 )
 from app.training_params import TRAINING_ARGUMENT_KEYS
 from app.training_recommendation import (
@@ -54,8 +57,9 @@ class TrainRequest(BaseModel):
     seed: int | None = None
     exclude_unlabeled_images: bool = False
     include_unlabeled_images_in_test: bool = False
-    # Other datasets of the same project trained together with the one in the URL.
     extra_dataset_ids: list[int] = Field(default_factory=list, max_length=199)
+    class_map: list[TrainingClass] | None = Field(default=None, min_length=1)
+    catalog_versions: dict[int, int] | None = Field(default=None, max_length=200)
     device: Literal[0] = 0
     optimizer: Literal[
         "Adam",
@@ -210,10 +214,27 @@ class TrainingDatasetRow(BaseModel):
     image_count: int
 
 
+class TrainingInputClass(BaseModel):
+    class_id: int
+    name: str
+    color: str
+    image_count: int
+    annotation_count: int
+
+
+class TrainingProject(BaseModel):
+    id: int
+    name: str
+    label_type: Literal["bbox", "polygon"]
+    classes: list[TrainingInputClass]
+
+
 class TrainingInputs(BaseModel):
     project_id: int
     label_type: Literal["bbox", "polygon"]
+    catalog_versions: dict[int, int]
     datasets: list[TrainingDatasetRow]
+    projects: list[TrainingProject]
 
 
 async def _training_datasets(
@@ -221,7 +242,8 @@ async def _training_datasets(
 ):
     ids = list(dict.fromkeys([dataset_id, *extra_dataset_ids]))
     rows = (await session.execute(
-        select(Dataset.id, Dataset.name, Dataset.project_id, Dataset.image_count, Project.label_type)
+        select(Dataset.id, Dataset.name, Dataset.project_id, Dataset.image_count,
+               Dataset.class_catalog_version, Project.label_type, Project.name.label("project_name"))
         .join(Project, Project.id == Dataset.project_id)
         .where(
             Dataset.id.in_(ids),
@@ -233,8 +255,8 @@ async def _training_datasets(
     if len(rows) != len(ids):
         raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
     by_id = {row.id: row for row in rows}
-    if any(row.project_id != by_id[dataset_id].project_id for row in rows):
-        raise HTTPException(status_code=400, detail=MIXED_PROJECT_DETAIL)
+    if any(row.label_type != rows[0].label_type for row in rows):
+        raise HTTPException(status_code=400, detail=MIXED_LABEL_DETAIL)
     return [by_id[key] for key in ids]
 
 
@@ -246,10 +268,43 @@ async def training_inputs(
     extra_dataset_ids: Annotated[list[int], Query(max_length=199)] = [],
 ) -> TrainingInputs:
     rows = await _training_datasets(session, current_workspace.id, dataset_id, extra_dataset_ids)
+    projects = {row.project_id: row.project_name for row in rows}
+    dataset_projects = {row.id: row.project_id for row in rows}
+    try:
+        catalog = await training_catalog(session, dataset_projects)
+    except TrainingRequestError as error:
+        raise HTTPException(status_code=error.status_code, detail=error.detail) from error
+    counts = await session.execute(
+        select(Dataset.project_id, Annotation.class_id, func.count(func.distinct(Image.id)), func.count())
+        .select_from(Annotation)
+        .join(Image, Image.id == Annotation.image_id)
+        .join(Dataset, Dataset.id == Image.dataset_id)
+        .where(Dataset.id.in_(dataset_projects), Dataset.workspace_id == current_workspace.id)
+        .group_by(Dataset.project_id, Annotation.class_id)
+    )
+    stats = {(pid, cid): (images, labels) for pid, cid, images, labels in counts}
+    colors = {
+        (pid, cid): color for pid, cid, color in await session.execute(
+            select(ProjectClass.project_id, ProjectClass.class_id, ProjectClass.color)
+            .where(ProjectClass.project_id.in_(projects), ProjectClass.upload_dataset_id.is_(None))
+        )
+    }
+    inputs = []
+    for pid, name in projects.items():
+        classes = []
+        for cid, class_name in catalog[pid].items():
+            images, labels = stats.get((pid, cid), (0, 0))
+            classes.append(TrainingInputClass(
+                class_id=cid, name=class_name, color=colors.get((pid, cid), class_color(cid)),
+                image_count=images, annotation_count=labels,
+            ))
+        inputs.append(TrainingProject(id=pid, name=name, label_type=rows[0].label_type, classes=classes))
     return TrainingInputs(
         project_id=rows[0].project_id,
         label_type=rows[0].label_type,
+        catalog_versions={row.id: row.class_catalog_version for row in rows},
         datasets=[TrainingDatasetRow(id=row.id, name=row.name, image_count=row.image_count) for row in rows],
+        projects=inputs,
     )
 
 
@@ -361,6 +416,8 @@ async def submit_training(
                     body.include_unlabeled_images_in_test
                 ),
                 training_args=body.training_args(),
+                class_map=body.class_map,
+                catalog_versions=body.catalog_versions,
             ),
             created_by=current_user.id,
             extra_dataset_ids=body.extra_dataset_ids,

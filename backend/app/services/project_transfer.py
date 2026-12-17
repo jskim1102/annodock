@@ -21,6 +21,32 @@ def _conflict(code: str, names: list[str] | None = None, **detail: object) -> No
     raise HTTPException(409, detail={"code": code, "names": names or [], **detail})
 
 
+async def lock_project_runs(
+    session: AsyncSession, project: Project, datasets: list[Dataset],
+) -> tuple[list[TrainingRun], list[tuple[TrainingRun, Dataset]]]:
+    """Separate runs owned by the departing project from runs blocking its transfer or deletion."""
+    if not datasets:
+        return [], []
+    dataset_ids = select(Dataset.id).where(Dataset.project_id == project.id)
+    # At most one run is active. Check its dataset IDs even if a project merge changed ownership.
+    active_states = ("running", "canceling")
+    rows = await session.scalars(select(TrainingRun).where(
+        TrainingRun.workspace_id == project.workspace_id,
+        or_(TrainingRun.dataset_id.in_(dataset_ids), TrainingRun.state.in_(active_states)),
+    ).order_by(TrainingRun.id).with_for_update())
+    owned, busy = [], []
+    for run in rows:
+        if run.state in active_states:
+            inputs = {key for ids in (run.project_datasets or {}).values() for key in ids}
+            busy.extend((run, row) for row in datasets if row.id == run.dataset_id or row.id in inputs)
+        elif len(run.project_datasets or {}) > 1:
+            # Keep the snapshot and its storage in the original workspace.
+            run.dataset_id = None
+        else:
+            owned.append(run)
+    return owned, busy
+
+
 async def _reject_active_uploads(session: AsyncSession, project_id: int) -> None:
     active = (await session.execute(select(Dataset.name, Dataset.is_placeholder).where(
         Dataset.project_id == project_id,
@@ -96,7 +122,6 @@ async def transfer_project(
         Dataset.project_id == project_id,
     ).order_by(Dataset.id).with_for_update().execution_options(populate_existing=True))).all())
     dataset_ids = select(Dataset.id).where(Dataset.project_id == project_id).correlate(None)
-    names_by_id = {row.id: row.name for row in datasets}
     await _reject_active_uploads(session, project_id)
 
     # Lock terminal rows too: a retry must not reopen an old upload while
@@ -151,12 +176,9 @@ async def transfer_project(
         WorkspaceMember.workspace_id == target_workspace_id,
     )
 
-    runs = (await session.scalars(select(TrainingRun).where(
-        TrainingRun.dataset_id.in_(dataset_ids),
-    ).order_by(TrainingRun.id).with_for_update())).all()
-    busy_runs = {row.dataset_id for row in runs if row.state in {"running", "canceling"}}
+    runs, busy_runs = await lock_project_runs(session, project, datasets)
     if busy_runs:
-        _conflict("transfer_run_active", [names_by_id[key] for key in sorted(busy_runs)])
+        _conflict("transfer_run_active", [dataset.name for _, dataset in busy_runs])
 
     project_name = project.name
     conflicting_names = await _name_conflicts(session, target_workspace_id, project_name, project_id)

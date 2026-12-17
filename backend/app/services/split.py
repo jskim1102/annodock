@@ -64,6 +64,7 @@ class ImageSnapshot:
     training_group_key: str = ""
     has_label_source: bool = True
     thumb_path: Path | None = None
+    project_id: int | None = None
 
     @property
     def class_ids(self) -> tuple[int, ...]:
@@ -744,13 +745,14 @@ async def load_dataset_images(
 
 async def read_dataset_images(
     session: AsyncSession, dataset_id: int | Sequence[int], *, exclude_unlabeled_images: bool,
+    dataset_projects: Mapping[int, int] | None = None,
 ) -> list[ImageSnapshot]:
     """Read only DB values. Resolve stored paths before using this snapshot."""
     dataset_ids = [dataset_id] if isinstance(dataset_id, int) else list(dataset_id)
     statement = select(
         Image.id, Image.stem, Image.filename, Image.rel_path, Image.file_path,
         Image.display_path, Image.thumb_path, Image.training_source_key,
-        Image.training_group_key, Image.has_label_source,
+        Image.training_group_key, Image.has_label_source, Image.dataset_id,
     ).where(Image.dataset_id.in_(dataset_ids))
     if exclude_unlabeled_images:
         statement = statement.where(
@@ -773,7 +775,7 @@ async def read_dataset_images(
             .order_by(Annotation.image_id, Annotation.id)
         )).all()
         snapshots.extend(await asyncio.to_thread(
-            _snapshot_batch, images, annotations,
+            _snapshot_batch, images, annotations, dataset_projects,
         ))
         if len(images) < SNAPSHOT_BATCH_SIZE:
             break
@@ -782,7 +784,7 @@ async def read_dataset_images(
 
 
 def _snapshot_batch(
-    images: Sequence[Row], rows: Sequence[Row],
+    images: Sequence[Row], rows: Sequence[Row], dataset_projects: Mapping[int, int] | None,
 ) -> list[ImageSnapshot]:
     annotations: dict[int, list[AnnotationSnapshot]] = defaultdict(list)
     for annotation in rows:
@@ -799,6 +801,7 @@ def _snapshot_batch(
     return [
         ImageSnapshot(
             id=image.id,
+            project_id=dataset_projects[image.dataset_id] if dataset_projects is not None else None,
             stem=image.stem,
             filename=image.filename,
             rel_path=image.rel_path,

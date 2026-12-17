@@ -25,7 +25,6 @@ from app.models import (
     MediaObject,
     Project,
     ProjectClass,
-    TrainingRun,
     UploadJob,
     UploadSession,
 )
@@ -45,7 +44,7 @@ from app.services.project_merge import (
     ProjectMergeNotFound,
     merge_projects as merge_projects_service,
 )
-from app.services.project_transfer import transfer_project
+from app.services.project_transfer import lock_project_runs, transfer_project
 from app.services.storage import (
     commit_deletions,
     stage_deletions_async,
@@ -1330,26 +1329,7 @@ async def delete_project(
         ).all()
     )
     dataset_ids = [dataset.id for dataset in datasets]
-    runs = (
-        list(
-            (
-                await session.scalars(
-                    select(TrainingRun)
-                    .where(
-                        TrainingRun.dataset_id.in_(dataset_ids),
-                        TrainingRun.workspace_id == current_workspace.id,
-                    )
-                    .order_by(TrainingRun.id)
-                    .with_for_update()
-                )
-            ).all()
-        )
-        if dataset_ids
-        else []
-    )
-    active_runs = [
-        run for run in runs if run.state in {"running", "canceling"}
-    ]
+    runs, active_runs = await lock_project_runs(session, project, datasets)
     if active_runs:
         raise HTTPException(
             status_code=409,
@@ -1362,11 +1342,11 @@ async def delete_project(
                 "runs": [
                     {
                         "id": run.id,
-                        "dataset_id": run.dataset_id,
-                        "dataset_name": run.dataset_name,
+                        "dataset_id": dataset.id,
+                        "dataset_name": run.dataset_name if run.dataset_id == dataset.id else dataset.name,
                         "state": run.state,
                     }
-                    for run in active_runs
+                    for run, dataset in active_runs
                 ],
             },
         )

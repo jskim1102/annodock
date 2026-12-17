@@ -12,10 +12,13 @@ from uuid import uuid4
 import httpx
 import psycopg
 import pytest
+import yaml
 from sqlalchemy import func, select, update
 
 from app.inference.models_dir import PRESET_MODELS
-from app.models import Annotation, Dataset, DatasetClass, Image, RunImage, TrainingRun, Workspace, WorkspaceMember
+from app.models import (
+    Annotation, Dataset, DatasetClass, Image, Project, ProjectClass, RunImage, TrainingRun, Workspace, WorkspaceMember,
+)
 from app.services.proc_identity import ProcessIdentity, parse_proc_stat, read_process_identity
 from app.services.storage import contained_storage_path, storage_relative_path
 from app.services import training
@@ -1369,9 +1372,9 @@ async def _same_project_datasets(client, app, **second) -> tuple[int, int]:
     return first, other
 
 
-async def test_training_inputs_preserve_selection_order_and_project_scope(client, app) -> None:
+async def test_training_inputs_preserve_selection_order_and_project_scope(client, app, auth_headers) -> None:
     first, other = await _same_project_datasets(client, app)
-    foreign = await _dataset(client, app, count=10)
+    foreign = await _dataset(client, app, count=10, headers=auth_headers(2))
     path = f"/api/datasets/{other}/training-inputs"
     response = await client.get(path, params={"extra_dataset_ids": [first]})
     assert response.status_code == 200
@@ -1379,7 +1382,7 @@ async def test_training_inputs_preserve_selection_order_and_project_scope(client
     assert body["label_type"] == "bbox"
     assert [row["id"] for row in body["datasets"]] == [other, first]
     assert all(set(row) == {"id", "name", "image_count"} for row in body["datasets"])
-    assert (await client.get(path, params={"extra_dataset_ids": [foreign]})).status_code == 400
+    assert (await client.get(path, params={"extra_dataset_ids": [foreign]})).status_code == 404
     assert (await client.get(path, params={"extra_dataset_ids": [2**31 - 1]})).status_code == 404
     assert (await client.get(path, params={"extra_dataset_ids": list(range(1, 201))})).status_code == 422
 
@@ -1388,10 +1391,16 @@ async def test_training_several_datasets_rejects_bad_combinations(
     client: httpx.AsyncClient,
     app,
     monkeypatch: pytest.MonkeyPatch,
+    auth_headers,
 ) -> None:
     _host_ready(monkeypatch)
     first = await _dataset(client, app, count=10)
     foreign_project = await _dataset(client, app, count=10)
+    other_workspace = await _dataset(client, app, headers=auth_headers(2))
+    async with app.state.session_factory() as session:
+        pid = (await session.get(Dataset, foreign_project)).project_id
+        (await session.get(Project, pid)).label_type = "polygon"
+        await session.commit()
     url = f"/api/datasets/{first}/train"
 
     async def submit(extra):
@@ -1401,14 +1410,18 @@ async def test_training_several_datasets_rejects_bad_combinations(
         assert (await submit(invalid)).status_code == 422
     missing = await submit([2**31 - 1])
     assert missing.status_code == 404 and missing.json()["detail"] == "데이터셋을 찾을 수 없습니다."
+    assert (await submit([other_workspace])).status_code == 404
     mixed = await submit([foreign_project])
     assert mixed.status_code == 400
-    assert mixed.json()["detail"] == "같은 프로젝트의 데이터셋만 함께 학습할 수 있습니다."
+    assert mixed.json()["detail"] == training.MIXED_LABEL_DETAIL
+    inputs = f"/api/datasets/{first}/training-inputs"
+    assert (await client.get(inputs, params={"extra_dataset_ids": [foreign_project]})).status_code == 400
     recommendation = f"/api/datasets/{first}/training-recommendation"
     params = {"weights": "yolo26s.pt"}
     overflow = {**params, "extra_dataset_ids": list(range(1000, 1200))}
     assert (await client.get(recommendation, params=overflow)).status_code == 422
     assert (await client.get(recommendation, params={**params, "extra_dataset_ids": [foreign_project]})).status_code == 400
+    assert (await client.get(recommendation, params={**params, "extra_dataset_ids": [other_workspace]})).status_code == 404
     assert (await client.get(recommendation, params={**params, "extra_dataset_ids": [2**31 - 1]})).status_code == 404
 
     _, renamed = await _same_project_datasets(client, app)
@@ -1424,6 +1437,197 @@ async def test_training_several_datasets_rejects_bad_combinations(
     assert clash.json()["detail"] == "데이터셋마다 클래스 구성이 달라 함께 학습할 수 없습니다."
     async with app.state.session_factory() as session:
         assert await session.scalar(select(func.count(TrainingRun.id)).where(TrainingRun.dataset_id == first)) == 0
+
+
+async def test_training_maps_selected_classes_only_in_the_run(client, app, monkeypatch):
+    _host_ready(monkeypatch)
+    monkeypatch.setattr(training, "_weight_is_available", lambda _: True)
+    first = await _dataset(client, app, class_ids=(0, 1, 2), count=5)
+    other = await _dataset(client, app, class_ids=(0,), count=5)
+    async with app.state.session_factory() as session:
+        for dataset_id, names in [(first, ["person", "ball", "player"]), (other, ["0"])]:
+            pid = (await session.get(Dataset, dataset_id)).project_id
+            for cid, name in enumerate(names):
+                (await session.get(DatasetClass, (dataset_id, cid))).name = name
+                session.add(ProjectClass(project_id=pid, class_id=cid, name=name, color="#123456"))
+        # Make the retained A.player distinguishable from both A.person and B.0.
+        await session.execute(update(Annotation).where(
+            Annotation.image_id.in_(select(Image.id).where(Image.dataset_id == first)),
+        ).values(cx=0.2 + Annotation.class_id * 0.1))
+        await session.commit()
+
+    params = {"extra_dataset_ids": [other]}
+    url = f"/api/datasets/{first}"
+    inputs = await client.get(f"{url}/training-inputs", params=params)
+    assert inputs.status_code == 200, inputs.text
+    a, b = inputs.json()["projects"]
+    assert [row["name"] for row in a["classes"]] == ["person", "ball", "player"]
+    assert b["classes"] == [{
+        "class_id": 0, "name": "0", "color": "#123456", "image_count": 5, "annotation_count": 5,
+    }]
+    recipe = await client.get(f"{url}/training-recommendation", params={**params, "weights": "yolo26n.pt"})
+    assert recipe.status_code == 200 and recipe.json()["total_instances"] == 20
+
+    async def originals():
+        async with app.state.session_factory() as session:
+            return [
+                (await session.execute(statement)).all() for statement in (
+                    select(ProjectClass.project_id, ProjectClass.class_id, ProjectClass.name, ProjectClass.color)
+                    .where(ProjectClass.project_id.in_([a["id"], b["id"]])).order_by(ProjectClass.project_id, ProjectClass.class_id),
+                    select(DatasetClass.dataset_id, DatasetClass.class_id, DatasetClass.name)
+                    .where(DatasetClass.dataset_id.in_([first, other])).order_by(DatasetClass.dataset_id, DatasetClass.class_id),
+                    select(Annotation.id, Annotation.image_id, Annotation.class_id, Annotation.cx,
+                           Annotation.cy, Annotation.w, Annotation.h).join(Image)
+                    .where(Image.dataset_id.in_([first, other])).order_by(Annotation.id),
+                )
+            ]
+
+    before = await originals()
+    sources = [{"project_id": a["id"], "class_id": 2}, {"project_id": b["id"], "class_id": 0}]
+    body = _body(**params, catalog_versions=inputs.json()["catalog_versions"],
+                 class_map=[{"name": "player", "sources": sources}])
+    response = await client.post(f"{url}/train", json=body)
+    assert response.status_code == 201, response.text
+    run_id = response.json()["run_id"]
+    workdir = app.state.settings.storage_dir / "training-runs" / str(run_id) / "workdir"
+    assert yaml.safe_load((workdir / "data.yaml").read_text())["names"] == {0: "player"}
+    labels = [path.read_text() for path in (workdir / "labels").rglob("*.txt")]
+    assert sorted(labels) == (
+        ["0 0.400000 0.500000 0.250000 0.250000\n"] * 5
+        + ["0 0.500000 0.500000 0.250000 0.250000\n"] * 5
+    )
+    assert await originals() == before
+    summary = (await client.get("/api/runs", params={"dataset_id": first})).json()["items"][0]
+    assert summary["class_names"] == ["player"] and "class_map" not in summary
+    for suffix in ("", "/status"):
+        detail = (await client.get(f"/api/runs/{run_id}{suffix}")).json()
+        assert detail["class_names"] == ["player"]
+        assert detail["class_map"] == [{"name": "player", "sources": [
+            {**sources[0], "project_name": a["name"], "class_name": "player"},
+            {**sources[1], "project_name": b["name"], "class_name": "0"},
+        ]}]
+
+
+async def test_training_uses_result_order_and_keeps_images_with_only_excluded_labels(client, app, monkeypatch):
+    _host_ready(monkeypatch)
+    monkeypatch.setattr(training, "_weight_is_available", lambda _: True)
+    first = await _dataset(client, app, class_ids=(0, 1, 2))
+    other = await _dataset(client, app, class_ids=(0,), label_source_count=0)
+    async with app.state.session_factory() as session:
+        pid = (await session.get(Dataset, first)).project_id
+    params = {"extra_dataset_ids": [other]}
+    inputs = await client.get(f"/api/datasets/{first}/training-inputs", params=params)
+    body = _body(**params, catalog_versions=inputs.json()["catalog_versions"], exclude_unlabeled_images=True, class_map=[
+        {"name": "선수", "sources": [{"project_id": pid, "class_id": 2}]},
+        {"name": "사람", "sources": [{"project_id": pid, "class_id": 0}]},
+    ])
+    response = await client.post(f"/api/datasets/{first}/train", json=body)
+    assert response.status_code == 201, response.text
+    workdir = app.state.settings.storage_dir / "training-runs" / str(response.json()["run_id"]) / "workdir"
+    assert yaml.safe_load((workdir / "data.yaml").read_text())["names"] == {0: "선수", 1: "사람"}
+    labels = [[int(line.split()[0]) for line in path.read_text().splitlines()]
+              for path in (workdir / "labels").rglob("*.txt")]
+    assert sorted(labels) == [[]] * 10 + [[1, 0]] * 10
+    assert len(list((workdir / "images").rglob("*.jpg"))) == 20
+
+
+async def test_training_class_map_validation_and_default_by_name(client, app, monkeypatch):
+    _host_ready(monkeypatch)
+    monkeypatch.setattr(training, "_weight_is_available", lambda _: True)
+    first = await _dataset(client, app, class_ids=(0, 1))
+    other = await _dataset(client, app, class_ids=(0,))
+    async with app.state.session_factory() as session:
+        pid = (await session.get(Dataset, first)).project_id
+        other_pid = (await session.get(Dataset, other)).project_id
+        (await session.get(DatasetClass, (other, 0))).name = "class-1"
+        await session.commit()
+    first_source = {"project_id": pid, "class_id": 0}
+    second_source = {"project_id": other_pid, "class_id": 0}
+    target = {"name": "one", "sources": [first_source]}
+    url = f"/api/datasets/{first}/train"
+    inputs = await client.get(f"/api/datasets/{first}/training-inputs", params={"extra_dataset_ids": [other]})
+    versions = inputs.json()["catalog_versions"]
+    for invalid in (
+        [], [{**target, "name": " "}], [{**target, "sources": []}],
+        [target, {"name": " one ", "sources": [second_source]}],
+        [target, {**target, "name": "two"}],
+        [{**target, "sources": [{**first_source, "project_id": 2**31 - 1}]}],
+        [{**target, "sources": [{**second_source, "class_id": 1}]}],
+    ):
+        rejected = await client.post(url, json=_body(extra_dataset_ids=[other], catalog_versions=versions, class_map=invalid))
+        assert rejected.status_code in (400, 422), rejected.text
+    response = await client.post(url, json=_body(extra_dataset_ids=[other]))
+    assert response.status_code == 201, response.text
+    run_id = response.json()["run_id"]
+    detail = (await client.get(f"/api/runs/{run_id}")).json()
+    assert detail["class_names"] == ["class-0", "class-1"]
+    assert [len(row["sources"]) for row in detail["class_map"]] == [1, 2]
+    labels = app.state.settings.storage_dir / "training-runs" / str(run_id) / "workdir" / "labels"
+    assert sum(path.read_text().startswith("1 ") for path in labels.rglob("*.txt")) == 10
+
+
+async def test_deleting_primary_project_preserves_cross_project_run(client, app, monkeypatch):
+    _host_ready(monkeypatch)
+    monkeypatch.setattr(training, "_weight_is_available", lambda _: True)
+    first = await _dataset(client, app)
+    other = await _dataset(client, app)
+    response = await client.post(f"/api/datasets/{first}/train", json=_body(extra_dataset_ids=[other]))
+    assert response.status_code == 201, response.text
+    run_id = response.json()["run_id"]
+    async with app.state.session_factory() as session:
+        primary = (await session.get(Dataset, first)).project_id
+        secondary = (await session.get(Dataset, other)).project_id
+        run = await session.get(TrainingRun, run_id)
+        run.state = "canceling"
+        await session.commit()
+    blocked = await client.delete(f"/api/projects/{secondary}?confirm=true")
+    assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "project-active-runs"
+    async with app.state.session_factory() as session:
+        (await session.get(TrainingRun, run_id)).state = "canceled"
+        await session.commit()
+    deleted = await client.delete(f"/api/projects/{primary}?confirm=true")
+    assert deleted.status_code == 204, deleted.text
+    detail = await client.get(f"/api/runs/{run_id}")
+    assert detail.status_code == 200 and detail.json()["dataset_id"] is None
+    assert (app.state.settings.storage_dir / "training-runs" / str(run_id) / "workdir" / "data.yaml").is_file()
+
+
+async def test_training_rejects_stale_class_numbers_after_extra_project_reorder(client, app, monkeypatch):
+    _host_ready(monkeypatch)
+    monkeypatch.setattr(training, "_weight_is_available", lambda _: True)
+    first = await _dataset(client, app)
+    other = await _dataset(client, app)
+    async with app.state.session_factory() as session:
+        pid = (await session.get(Dataset, other)).project_id
+        session.add_all(ProjectClass(project_id=pid, class_id=cid, name=f"class-{cid}", color="#123456")
+                        for cid in (0, 1))
+        await session.commit()
+    url = f"/api/datasets/{first}"
+    params = {"extra_dataset_ids": [other]}
+    inputs = (await client.get(f"{url}/training-inputs", params=params)).json()
+    versions = inputs["catalog_versions"]
+    assert set(versions) == {str(first), str(other)}
+    body = _body(**params, class_map=[
+        {"name": "class-0", "sources": [{"project_id": pid, "class_id": 0}]},
+    ])
+    for missing in (None, {str(first): versions[str(first)]}):
+        assert (await client.post(f"{url}/train", json={**body, "catalog_versions": missing})).status_code == 409
+
+    project = (await client.get(f"/api/projects/{pid}")).json()
+    reordered = await client.put(f"/api/projects/{pid}/classes", json={
+        "expected_updated_at": project["updated_at"],
+        "classes": list(reversed(project["classes"])),
+    })
+    assert reordered.status_code == 200, reordered.text
+    stale = await client.post(f"{url}/train", json={**body, "catalog_versions": versions})
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "class_catalog_changed"
+    assert "다시 불러오세요" in stale.json()["detail"]["message"]
+    refreshed = (await client.get(f"{url}/training-inputs", params=params)).json()
+    assert refreshed["projects"][1]["classes"][0]["name"] == "class-1"
+    body["class_map"][0]["sources"][0]["class_id"] = 1
+    updated = await client.post(f"{url}/train", json={**body, "catalog_versions": refreshed["catalog_versions"]})
+    assert updated.status_code == 201, updated.text
 
 
 @pytest.mark.parametrize("ending", ["done", "failed", "canceled"])

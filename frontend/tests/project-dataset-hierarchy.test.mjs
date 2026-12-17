@@ -81,7 +81,7 @@ test("the selected project header keeps actions and a conditional selection summ
   assert.match(projectsPage, /getDatasetSelectionSummary\(selectedRows, project\.class_count\)/);
   assert.match(
     projectsPage,
-    /project-card-header[\s\S]*AI 학습[\s\S]*데이터셋/,
+    /page-heading-row[\s\S]*AI 학습[\s\S]*새 프로젝트/,
   );
   assert.match(
     projectsPage,

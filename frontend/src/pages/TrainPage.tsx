@@ -1,13 +1,11 @@
 import { useWorkspace } from "../store/workspace";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
-import {
-  getProjectClassImageCounts,
-  type ProjectClassImageCount,
-} from "../api/client";
+import { ApiError } from "../api/client";
 import {
   getModels,
   getTrainingInputs,
+  type TrainingClass,
   type TrainingInputs,
   getTrainingRecommendation,
   startTraining,
@@ -18,6 +16,8 @@ import {
 import { AppShell, BreadcrumbLink } from "../components/AppShell";
 import { Icon } from "../components/Icon";
 import { SelectMenu } from "../components/SelectMenu";
+import { useDialog } from "../hooks/useDialog";
+import { groupProjectClasses, type ClassSource } from "../utils/groupProjectClasses";
 import { appHref, followAppLink, navigateWithinApp } from "../navigation";
 import {
   hasTrainingFormNumericErrors,
@@ -27,8 +27,6 @@ import {
 } from "../utils/trainingFormValidation";
 import { getRecommendedRatios, splitPreviewCounts } from "../utils/trainingRatios";
 import { RTX_3090_TRAINING_DEFAULTS } from "../utils/trainingArguments";
-
-type TrainingDataset = TrainingInputs["datasets"][number];
 
 type SplitKey = "train" | "valid" | "test";
 
@@ -40,17 +38,129 @@ const RATIO_FIELD_BY_KEY: Record<SplitKey, TrainingNumericField> = {
 
 const NO_EXTRA_DATASETS: number[] = [];
 
+function TrainingClassesDialog({ projects, busy, error, onClose, onSubmit }: {
+  projects: TrainingInputs["projects"];
+  busy: boolean;
+  error: string | null;
+  onClose: () => void;
+  onSubmit: (form: HTMLFormElement, classes: TrainingClass[]) => void;
+}) {
+  const [rows, setRows] = useState(() => groupProjectClasses(projects).map(({ key, name, sources }) => ({
+    key, name, sources, selected: true,
+  })));
+  const classInfo = useMemo(() => new Map(projects.flatMap(project => project.classes.map(item =>
+    [`${project.id}:${item.class_id}` as string, item] as const))), [projects]);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const onBackdrop = useDialog(closeRef, busy, onClose);
+  const selected = rows.filter(row => row.selected);
+  const indices = new Map(selected.map((row, index) => [row.key, index]));
+  const names = selected.map(row => row.name.trim());
+  const validation = !selected.length ? "학습할 결과 클래스를 하나 이상 선택하세요."
+    : names.includes("") ? "결과 클래스 이름을 입력하세요."
+    : new Set(names).size !== names.length ? "결과 클래스 이름이 겹칩니다."
+    : null;
+  const options = rows.map((row, index) => ({ value: row.key, label: row.name.trim() || `이름 없는 클래스 ${index + 1}` }));
+  const splitOptions = [...options, { value: "split", label: "새 결과 클래스로 분리" }];
+
+  const moveSource = (source: ClassSource, from: string, to: string) => {
+    if (from === to) return;
+    const next = rows.map(row => {
+      if (row.key === from) return { ...row, sources: row.sources.filter(item => item !== source) };
+      if (row.key === to) return { ...row, sources: [...row.sources, source] };
+      return row;
+    }).filter(row => row.sources.length);
+    if (to === "split") {
+      next.push({ key: crypto.randomUUID(), name: source.class_name, selected: true, sources: [source] });
+    }
+    setRows(next);
+  };
+
+  return (
+    <div className="dialog-backdrop" role="presentation" onMouseDown={onBackdrop}>
+      <section className="dialog project-action-dialog project-merge-dialog" role="dialog" aria-modal="true"
+        aria-labelledby="training-classes-title" aria-describedby="training-classes-description">
+        <button className="btn btn-ghost btn-sm dialog-close" type="button" ref={closeRef}
+          aria-label="닫기" disabled={busy} onClick={onClose}><Icon name="x" size={16} /></button>
+        <h2 className="dialog-title" id="training-classes-title">클래스 맞추기</h2>
+        <p className="merge-dataset-copy" id="training-classes-description">
+          이름이 같은 원본 클래스는 하나의 결과 클래스로 묶어 두었습니다. 다른 결과 클래스로 옮기려면 원본 클래스 오른쪽 목록에서 고르세요.
+          바꾼 내용은 이번 학습 기록에만 남고 원본 프로젝트는 그대로입니다.
+        </p>
+        <div className="project-merge-warning">
+          <Icon name="warning" size={18} />
+          <div>
+            <strong>선택하지 않은 클래스의 라벨은 학습에서 빠집니다.</strong>
+            <p>이미지는 그대로 쓰여 그 물체가 배경으로 학습됩니다. 여러 프로젝트를 함께 학습할 때는 모든 프로젝트에 라벨이 있는 클래스만 고르세요.</p>
+          </div>
+        </div>
+        <form onSubmit={event => {
+          event.preventDefault();
+          if (busy || validation) return;
+          onSubmit(event.currentTarget, selected.map(row => ({
+            name: row.name.trim(),
+            sources: row.sources.map(({ project_id, class_id }) => ({ project_id, class_id })),
+          })));
+        }}>
+          <div className="project-merge-class-heading">
+            <strong>학습할 결과 클래스 {selected.length}개</strong>
+            <span>체크한 클래스가 위에서부터 0, 1, 2… 번호로 학습됩니다.</span>
+          </div>
+          {rows.length === 0 ? <div className="project-merge-empty-classes">등록된 클래스가 없습니다.</div> : (
+            <div className="class-editor-list project-merge-class-list">
+              {rows.map((row, index) => (
+                <div className={`class-editor-row project-merge-class-row training-class-row${row.selected ? "" : " is-excluded"}`} key={row.key}>
+                  <input type="checkbox" aria-label={`${row.name} 학습`}
+                    checked={row.selected} disabled={busy} onChange={() => setRows(rows.map(item =>
+                      item === row ? { ...item, selected: !item.selected } : item))} />
+                  <span className="class-order-index mono">{indices.get(row.key) ?? "—"}</span>
+                  <div className="class-color-cell">
+                    <span className="class-swatch" aria-hidden="true"
+                      style={{ background: classInfo.get(`${row.sources[0].project_id}:${row.sources[0].class_id}`)?.color }} />
+                  </div>
+                  <div className="project-merge-class-content">
+                    <input className="input" value={row.name} maxLength={255} disabled={busy}
+                      aria-label={`${index + 1}번째 행 결과 클래스 이름`} onChange={event => setRows(rows.map(item =>
+                        item === row ? { ...item, name: event.target.value } : item))} />
+                    {row.sources.map(source => {
+                      const key = `${source.project_id}:${source.class_id}`;
+                      const label = `${source.project_name} · ${source.class_name} #${source.class_id}`;
+                      return (
+                        <div className="training-class-source" key={key}>
+                          <span className="project-merge-class-sources"><span title={label}>{label}</span></span>
+                          <span className="mono">라벨 {classInfo.get(key)?.annotation_count.toLocaleString()}개</span>
+                          <span aria-hidden="true">→</span>
+                          <SelectMenu ariaLabel={`${label} 결과 클래스`} value={row.key} disabled={busy}
+                            options={row.sources.length > 1 ? splitOptions : options}
+                            onChange={to => moveSource(source, row.key, to)} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {validation || error ? <div className="error-text project-dialog-error" role="alert">{validation ?? error}</div> : null}
+          <div className="dialog-actions">
+            <button className="btn btn-secondary" type="button" disabled={busy} onClick={onClose}>취소</button>
+            <button className="btn btn-primary" type="submit" disabled={busy || !!validation}>
+              {busy ? "제출 중…" : "선택한 클래스로 학습 시작"}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
+}
+
 export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { datasetId: number; extraDatasetIds?: number[] }) {
   const { active } = useWorkspace();
   const canManage = active?.role === "admin" || active?.role === "owner";
-  const [dataset, setDataset] = useState<TrainingDataset | null>(null);
-  // 함께 학습할 나머지 데이터셋. 학습용 데이터셋은 따로 만들지 않는다 — 서버가 run 안에서만 합친다.
-  const [extraDatasets, setExtraDatasets] = useState<TrainingDataset[]>([]);
+  const [inputs, setInputs] = useState<TrainingInputs | null>(null);
+  const [dataset = null, ...extraDatasets] = inputs?.datasets ?? [];
+  const labelType = inputs?.label_type ?? null;
+  const [matching, setMatching] = useState(false);
   const extraKey = extraDatasetIds.join(",");
-  const [labelType, setLabelType] = useState<"bbox" | "polygon" | null>(null);
-  const [classImageCounts, setClassImageCounts] = useState<ProjectClassImageCount[]>([]);
-  const [classImageCountsLoading, setClassImageCountsLoading] = useState(true);
-  const [classImageCountsError, setClassImageCountsError] = useState<string | null>(null);
   const [models, setModels] = useState<ModelPreset[]>([]);
   const [weights, setWeights] = useState("");
   const [splitMode, setSplitMode] = useState<"2way" | "3way">("3way");
@@ -95,8 +205,6 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
   const [setupError, setSetupError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [retryRecommendation, setRetryRecommendation] = useState(0);
-  const [classRetry, setClassRetry] = useState(0);
-  const [projectId, setProjectId] = useState<number | null>(null);
   const starting = useRef(false);
   const manualSettings = useRef(false);
   const [customized, setCustomized] = useState(false);
@@ -111,10 +219,8 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     const controller = new AbortController();
     const { signal } = controller;
     setSetupError(null);
-    setDataset(null);
-    setExtraDatasets([]);
-    setProjectId(null);
-    setLabelType(null);
+    setInputs(null);
+    setMatching(false);
     setModels([]);
     setWeights("");
     setRecommendation(null);
@@ -131,12 +237,8 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     }
     void getTrainingInputs(datasetId, extraDatasetIds, signal).then(async inputs => {
       if (signal.aborted) return;
-      const [detail, ...extras] = inputs.datasets;
-      setDataset(detail);
-      setExtraDatasets(extras);
-      setProjectId(inputs.project_id);
+      setInputs(inputs);
       const type = inputs.label_type;
-      setLabelType(type);
       const presets = await getModels(type, signal);
       if (signal.aborted) return;
       if (presets.length === 0) throw new Error("사용 가능한 모델이 없습니다.");
@@ -148,23 +250,6 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     });
     return () => controller.abort();
   }, [canManage, datasetId, extraKey, loadAttempt]);
-
-  useEffect(() => {
-    setClassImageCounts([]);
-    setClassImageCountsLoading(true);
-    setClassImageCountsError(null);
-    if (!canManage || projectId === null || dataset?.id !== datasetId) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    void getProjectClassImageCounts(projectId, [datasetId, ...extraDatasetIds], signal)
-      .then(result => { if (!signal.aborted) setClassImageCounts(result.items); })
-      .catch((reason: unknown) => {
-        if (!signal.aborted) setClassImageCountsError(reason instanceof Error
-          ? reason.message : "클래스별 이미지 수를 불러오지 못했습니다.");
-      })
-      .finally(() => { if (!signal.aborted) setClassImageCountsLoading(false); });
-    return () => controller.abort();
-  }, [canManage, projectId, dataset?.id, datasetId, extraKey, classRetry]);
 
   const applyRecommendation = (next: TrainingRecommendation) => {
     manualSettings.current = false;
@@ -324,9 +409,8 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
   };
 
   const waitingForDefaults = recommendationLoading && !customized;
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
+  const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const form = event.currentTarget;
     if (!canManage || starting.current || runId !== null || dataset?.id !== datasetId
       || waitingForDefaults || !models.length) return;
     const numericErrors = validateTrainingFormNumericValues({
@@ -376,6 +460,12 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
       setError("Compile과 Multi-scale은 동시에 사용할 수 없습니다.");
       return;
     }
+    setError(null);
+    setMatching(true);
+  };
+
+  const confirmTraining = async (form: HTMLFormElement, classMap: TrainingClass[]) => {
+    if (!canManage || starting.current || runId !== null || !inputs || !classMap.length) return;
     starting.current = true;
     setSubmitting(true);
     setError(null);
@@ -384,6 +474,8 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     try {
       const parsedSeed = seed.trim() === "" ? undefined : Number(seed);
       const result = await startTraining(datasetId, {
+        class_map: classMap,
+        catalog_versions: inputs.catalog_versions,
         weights,
         epochs: Number(epochs),
         imgsz: Number(imgsz),
@@ -421,10 +513,17 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
         ...(extraDatasetIds.length === 0 ? {} : { extra_dataset_ids: extraDatasetIds }),
       });
       if (!form.isConnected) return;
+      setMatching(false);
       setWarnings(result.warnings);
       setRunId(result.run_id);
       if (result.warnings.length === 0) navigateWithinApp(appHref(`/runs/${result.run_id}`));
     } catch (reason: unknown) {
+      if (!form.isConnected) return;
+      if (reason instanceof ApiError && reason.status === 409
+        && (reason.detail as { code?: string } | undefined)?.code === "class_catalog_changed") {
+        setSetupError(reason.message);
+        return;
+      }
       setError(reason instanceof Error ? reason.message : "학습을 시작하지 못했습니다.");
     } finally {
       starting.current = false;
@@ -443,13 +542,13 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     </AppShell>
   );
 
-  return (
+  const page = (
     <AppShell
       active="projects"
       breadcrumb={<><BreadcrumbLink href="/projects">프로젝트</BreadcrumbLink><span>/</span><BreadcrumbLink href="/projects">{datasetLabel ?? `데이터셋 ${datasetId}`}</BreadcrumbLink><span>/</span><strong>학습</strong></>}
     >
       <h1 className="page-title">학습 설정</h1>
-      <form noValidate onSubmit={(event) => void submit(event)}>
+      <form noValidate onSubmit={submit}>
         <div className="training-layout">
           <section className="card training-form-card">
             <div className="field">
@@ -673,22 +772,18 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
               )}
             </div>
             <div className="training-class-image-list" aria-label="학습 데이터셋의 클래스 이미지 수 및 전체 이미지 수">
-              {classImageCountsError ? (
-                <span className="training-class-image-message is-error">{classImageCountsError}
-                  <button className="btn btn-ghost btn-sm" type="button" onClick={() => setClassRetry(value => value + 1)}>다시 시도</button>
-                </span>
-              ) : classImageCountsLoading ? (
+              {!inputs ? (
                 <span className="training-class-image-message">집계 중…</span>
-              ) : classImageCounts.length > 0 ? (
-                classImageCounts.map((item) => (
-                  <span className="training-class-stat" key={item.class_id}>
+              ) : inputs.projects.some(project => project.classes.length) ? (
+                inputs.projects.map(project => project.classes.map(item => (
+                  <span className="training-class-stat" key={`${project.id}:${item.class_id}`}>
                     <span className="training-class-stat-heading">
                       <i aria-hidden="true" style={{ background: item.color }} />
-                      <span>{item.name}</span>
+                      <span>{inputs.projects.length > 1 ? `${project.name} · ` : ""}{item.name}</span>
                     </span>
                     <strong className="training-class-stat-value mono">{item.image_count.toLocaleString()}장</strong>
                   </span>
-                ))
+                )))
               ) : (
                 <span className="training-class-image-message">등록된 클래스가 없습니다.</span>
               )}
@@ -707,9 +802,20 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
           {warnings.length > 0 && runId !== null ? <div className="banner-danger">{warnings.map((warning) => <div key={warning}>{warning}</div>)}<a onClick={followAppLink} href={appHref(`/runs/${runId}`)}>run 보기 →</a></div> : null}
           <button className="btn btn-primary" type="submit" disabled={submitting || runId !== null || waitingForDefaults || !dataset || models.length === 0}><Icon name="cpu" size={14} />{submitting ? "제출 중…" : runId !== null ? "학습 요청 완료" : "학습 시작"}</button>
         </div>
-        {error ? <p className="training-error" role="alert">{error}
+        {!matching && error ? <p className="training-error" role="alert">{error}
           {error.includes("학습 중") ? <> · <a onClick={followAppLink} href={appHref("/runs")}>현재 run 보기</a></> : null}</p> : null}
       </form>
     </AppShell>
+  );
+  return (
+    <>
+      <div ref={element => { if (element) element.inert = matching; }} className={matching ? "modal-background" : undefined}>
+        {page}
+      </div>
+      {matching && inputs ? (
+        <TrainingClassesDialog projects={inputs.projects} busy={submitting} error={error}
+          onClose={() => setMatching(false)} onSubmit={confirmTraining} />
+      ) : null}
+    </>
   );
 }

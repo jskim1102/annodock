@@ -690,6 +690,24 @@ export function RunDetailPage({ runId }: { runId: number }) {
         </div>
       </section>
 
+      {run?.class_map?.length ? (
+        <section className="run-class-section" aria-labelledby="run-classes-title">
+          <h2 id="run-classes-title">결과 클래스</h2>
+          <table className="table run-class-table">
+            <thead><tr><th>번호</th><th>결과 클래스</th><th>원본 클래스</th></tr></thead>
+            <tbody>
+              {run.class_map.map((row, index) => (
+                <tr key={index}>
+                  <td className="mono">{index}</td>
+                  <td>{row.name}</td>
+                  <td>{row.sources.map(source => `${source.project_name} · ${source.class_name}`).join(", ")}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      ) : null}
+
       {charts}
 
       <section className="card log-card">

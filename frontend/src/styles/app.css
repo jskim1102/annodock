@@ -372,6 +372,17 @@
   font-size: var(--text-sm);
 }
 
+.project-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.page-heading-row .project-heading-actions p {
+  margin: 0;
+  text-align: right;
+}
+
 .not-found {
   display: grid;
   min-width: 1440px;
@@ -1766,6 +1777,44 @@ form + .auth-submit {
   border-radius: var(--radius-sm);
   font-size: var(--text-sm);
   text-align: center;
+}
+
+/* 학습 클래스 맞추기 창 — 통합 창의 결과 클래스 행에 학습 체크와 원본 클래스 옮기기 줄을 더한다 */
+.class-editor-row.training-class-row {
+  grid-template-columns: 16px 28px 24px minmax(0, 1fr);
+  align-items: start;
+}
+
+.training-class-row > input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 10px 0 0;
+  accent-color: var(--color-accent);
+}
+
+.training-class-row.is-excluded {
+  background: transparent;
+  border-color: var(--color-divider-strong);
+  border-style: dashed;
+}
+
+span.class-swatch {
+  display: block;
+  cursor: default;
+}
+
+.training-class-source {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto 200px;
+  align-items: center;
+  gap: var(--space-4);
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+}
+
+.training-class-source .select-menu-trigger {
+  height: var(--size-input-sm);
+  font-size: var(--text-sm);
 }
 
 .merge-dataset-copy {
@@ -3998,6 +4047,13 @@ button.editor-box {
   height: 42px;
 }
 
+.run-class-names {
+  max-width: 40ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .run-main-row td {
   height: 44px;
 }
@@ -4069,6 +4125,24 @@ button.editor-box {
   align-items: center;
   justify-content: space-between;
   padding: var(--space-6) var(--space-8);
+}
+
+.run-class-section {
+  margin-top: var(--space-6);
+}
+
+.run-class-section h2 {
+  margin: 0 0 var(--space-4);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.run-class-table th:first-child {
+  width: 64px;
+}
+
+.run-class-table td {
+  overflow-wrap: anywhere;
 }
 
 .run-progress-copy {

@@ -69,6 +69,7 @@ class RunSummary(BaseModel):
     id: int
     dataset_id: int | None
     dataset_name: str
+    class_names: list[str] | None
     weights: str
     state: RunState
     epochs: int
@@ -85,9 +86,22 @@ class RunPage(BaseModel):
     other_total: int | None = None
 
 
+class RunClassSource(BaseModel):
+    project_id: int
+    project_name: str
+    class_id: int
+    class_name: str
+
+
+class RunClass(BaseModel):
+    name: str
+    sources: list[RunClassSource]
+
+
 class RunStatus(RunSummary):
     split_mode: Literal["2way", "3way"]
     error: str | None
+    class_map: list[RunClass] | None
 
 
 class RunDetail(RunStatus):
@@ -137,6 +151,7 @@ def _summary(run: TrainingRun, epoch: int) -> RunSummary:
         id=run.id,
         dataset_id=run.dataset_id,
         dataset_name=run.dataset_name,
+        class_names=[row["name"] for row in run.class_map] if run.class_map is not None else None,
         weights=run.weights,
         state=run.state,
         epochs=run.epochs,
@@ -371,7 +386,7 @@ async def list_runs(
         load_only(
             TrainingRun.id, TrainingRun.dataset_id, TrainingRun.dataset_name,
             TrainingRun.weights, TrainingRun.state, TrainingRun.epochs, TrainingRun.started_at,
-            TrainingRun.finished_at, TrainingRun.artifacts_deleted_at,
+            TrainingRun.finished_at, TrainingRun.artifacts_deleted_at, TrainingRun.class_map,
         )
     ).where(workspace_predicate)
     active = TrainingRun.state.in_(ACTIVE_RUN_DELETE_STATES)
@@ -425,6 +440,7 @@ async def get_run(
         ratios=run.ratios,
         seed=run.seed,
         training_args=normalize_training_args(run.training_args),
+        class_map=run.class_map,
         error=run.error,
         image_counts=image_counts,
     )
@@ -448,6 +464,7 @@ async def get_run_status(
     run, epoch = row
     return RunStatus(
         **_summary(run, int(epoch)).model_dump(),
+        class_map=run.class_map,
         split_mode=run.split_mode,
         error=run.error,
     )

@@ -8,21 +8,23 @@ import secrets
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
 import torch
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import contains_eager
 from ultralytics.utils import is_online
 
 from app.config import Settings
 from app.db import set_local_lock_timeout
 from app.services.assignments import lock_actor_workspace
-from app.models import Annotation, Dataset, DatasetClass, Image, Project, TrainingRun
+from app.models import Dataset, DatasetClass, Project, TrainingRun
 from app.inference.models_dir import is_preset
 from app.services.cleanup import stage_run_workdir_async
 from app.services.rundir import build_run_directory
@@ -41,6 +43,7 @@ from app.services.storage import (
 )
 from app.services.proc_identity import read_process_identity
 from app.services.split import (
+    ImageSnapshot,
     prepare_splits,
     read_dataset_images,
     resolve_snapshot_paths,
@@ -78,7 +81,7 @@ CONTAINER_DETAIL = (
     "dev.sh 호스트 환경에서 실행하세요."
 )
 DATASET_NOT_FOUND_DETAIL = "데이터셋을 찾을 수 없습니다."
-MIXED_PROJECT_DETAIL = "같은 프로젝트의 데이터셋만 함께 학습할 수 있습니다."
+MIXED_LABEL_DETAIL = "박스와 다각형 데이터셋은 함께 학습할 수 없습니다."
 MIXED_CLASS_DETAIL = "데이터셋마다 클래스 구성이 달라 함께 학습할 수 없습니다."
 WORKER_START_DETAIL = (
     "학습 워커를 시작하지 못했습니다. 학습 기록에서 오류를 확인하세요."
@@ -86,6 +89,20 @@ WORKER_START_DETAIL = (
 WEIGHTS_DIR = Path(__file__).resolve().parents[2] / "weights"
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 FREE_VRAM_WARNING_RATIO = 0.8
+
+
+class TrainingClassSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: int = Field(gt=0, strict=True)
+    class_id: int = Field(ge=0, strict=True)
+
+
+class TrainingClass(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=255, pattern=r"^[^\x00]+$")
+    sources: list[TrainingClassSource] = Field(min_length=1)
 
 
 @dataclass(frozen=True)
@@ -100,6 +117,8 @@ class TrainingConfig:
     exclude_unlabeled_images: bool
     include_unlabeled_images_in_test: bool
     training_args: dict[str, object]
+    class_map: list[TrainingClass] | None = None
+    catalog_versions: dict[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -116,7 +135,7 @@ class SpawnedWorker:
 
 
 class TrainingRequestError(Exception):
-    def __init__(self, status_code: int, detail: str) -> None:
+    def __init__(self, status_code: int, detail: str | dict[str, str]) -> None:
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
@@ -271,10 +290,85 @@ def _dataset_state(datasets: Sequence[Dataset]) -> tuple:
     # Box edits after submission belong to the next run. A changed catalog,
     # membership or storage location must not be attached to the old snapshot.
     return tuple(
-        (row.id, row.project_id, row.storage_path, row.image_count, row.class_catalog_version,
-         row.is_merged, row.is_extracted, row.upload_group_id)
+        (row.id, row.project_id, row.project.label_type, row.storage_path, row.image_count,
+         row.class_catalog_version, row.is_merged, row.is_extracted, row.upload_group_id)
         for row in datasets
     )
+
+
+async def training_catalog(
+    session: AsyncSession, dataset_projects: dict[int, int],
+) -> dict[int, dict[int, str]]:
+    # Preserve the selected datasets' catalog, including legacy extracted subsets.
+    catalog: dict[int, dict[int, str]] = {pid: {} for pid in dataset_projects.values()}
+    rows = await session.execute(
+        select(DatasetClass.dataset_id, DatasetClass.class_id, DatasetClass.name)
+        .where(DatasetClass.dataset_id.in_(dataset_projects))
+        .order_by(DatasetClass.class_id)
+    )
+    for dataset_id, class_id, name in rows:
+        classes = catalog[dataset_projects[dataset_id]]
+        if classes.setdefault(class_id, name) != name:
+            raise TrainingRequestError(400, MIXED_CLASS_DETAIL)
+    return catalog
+
+
+def _run_classes(
+    catalog: dict[int, dict[int, str]],
+    project_names: dict[int, str],
+    requested: list[TrainingClass] | None,
+) -> tuple[list[dict], dict[tuple[int, int], int]]:
+    if requested is None:
+        groups: dict[str, list[TrainingClassSource]] = {}
+        for project_id, classes in catalog.items():
+            for class_id, name in classes.items():
+                source = TrainingClassSource(project_id=project_id, class_id=class_id)
+                groups.setdefault(name, []).append(source)
+        requested = [TrainingClass(name=name, sources=sources) for name, sources in groups.items()]
+    if not requested:
+        raise TrainingRequestError(400, "학습할 클래스를 하나 이상 선택하세요.")
+    if len({row.name for row in requested}) != len(requested):
+        raise TrainingRequestError(400, "결과 클래스 이름은 중복될 수 없습니다.")
+
+    class_map = []
+    remap: dict[tuple[int, int], int] = {}
+    for target_id, target in enumerate(requested):
+        sources = []
+        for source in target.sources:
+            pid, cid = source.project_id, source.class_id
+            if pid not in catalog or cid not in catalog[pid]:
+                raise TrainingRequestError(400, "선택한 데이터셋에 없는 원본 클래스입니다.")
+            if (pid, cid) in remap:
+                raise TrainingRequestError(400, "원본 클래스는 한 번만 선택할 수 있습니다.")
+            remap[pid, cid] = target_id
+            sources.append({
+                "project_id": pid, "project_name": project_names[pid],
+                "class_id": cid, "class_name": catalog[pid][cid],
+            })
+        class_map.append({"name": target.name, "sources": sources})
+    return class_map, remap
+
+
+def _map_run_labels(
+    images: list[ImageSnapshot], catalog: dict[int, dict[int, str]],
+    remap: dict[tuple[int, int], int], label_type: str,
+) -> None:
+    # Splitting and YOLO export must see the same filtered class signatures.
+    for index, image in enumerate(images):
+        assert image.project_id is not None
+        classes = catalog[image.project_id]
+        labels = []
+        for annotation in image.annotations:
+            if annotation.class_id not in classes:
+                raise TrainingRequestError(400, GAPPED_CLASS_DETAIL)
+            if (annotation.points is not None) != (label_type == "polygon"):
+                raise TrainingRequestError(422, "프로젝트 라벨 유형과 저장된 라벨이 다릅니다.")
+            target = remap.get((image.project_id, annotation.class_id))
+            if target is not None:
+                labels.append(annotation if target == annotation.class_id else replace(annotation, class_id=target))
+        mapped = tuple(labels)
+        if mapped != image.annotations:
+            images[index] = replace(image, annotations=mapped)
 
 
 async def _reserve_training_ids(
@@ -321,9 +415,12 @@ async def start_training(
     dataset_ids = [dataset_id, *extra_dataset_ids]
     scope = (
         select(Dataset)
+        .join(Dataset.project)
+        .options(contains_eager(Dataset.project))
         .where(
             Dataset.id.in_(dataset_ids),
             Dataset.workspace_id == workspace_id,
+            Project.workspace_id == workspace_id,
             Dataset.is_placeholder.is_(False),
         )
         .order_by(Dataset.id)
@@ -332,10 +429,15 @@ async def start_training(
     datasets = (await session.scalars(scope)).all()
     if len(datasets) != len(set(dataset_ids)):
         raise TrainingRequestError(404, DATASET_NOT_FOUND_DETAIL)
-    dataset = next(row for row in datasets if row.id == dataset_id)
-    if any(row.project_id != dataset.project_id for row in datasets):
-        raise TrainingRequestError(400, MIXED_PROJECT_DETAIL)
-    label_type = await session.scalar(select(Project.label_type).where(Project.id == dataset.project_id))
+    if config.class_map is not None or config.catalog_versions is not None:
+        if config.catalog_versions != {row.id: row.class_catalog_version for row in datasets}:
+            raise TrainingRequestError(409, {
+                "code": "class_catalog_changed",
+                "message": "클래스 목록이 바뀌었습니다. 학습 설정을 다시 불러오세요.",
+            })
+    label_type = datasets[0].project.label_type
+    if any(row.project.label_type != label_type for row in datasets):
+        raise TrainingRequestError(400, MIXED_LABEL_DETAIL)
     if not is_preset(config.weights, label_type):
         raise TrainingRequestError(422, "프로젝트 라벨 유형에 맞는 학습 모델을 선택하세요.")
     if is_container_environment():
@@ -346,7 +448,7 @@ async def start_training(
         epochs=config.epochs,
     )
     await _check_run_quota(session, settings, workspace_id, expected_artifact_bytes)
-    project_id = dataset.project_id
+    snapshot_state = _dataset_state(datasets)
     # End the request's read-only preflight (including workspace resolution).
     await session.rollback()
     if not await asyncio.to_thread(torch.cuda.is_available):
@@ -356,9 +458,8 @@ async def start_training(
     # waits on this snapshot, including edits that change the box count.
     await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
     datasets = (await session.scalars(scope)).all()
-    if len(datasets) != len(set(dataset_ids)) or any(row.project_id != project_id for row in datasets):
+    if _dataset_state(datasets) != snapshot_state:
         raise TrainingRequestError(409, SNAPSHOT_CHANGED_DETAIL)
-    snapshot_state = _dataset_state(datasets)
 
     # Avoid a full dataset read for an already occupied GPU. The partial
     # unique index still arbitrates concurrent submissions at flush time.
@@ -368,50 +469,31 @@ async def start_training(
     if active is not None:
         raise TrainingRequestError(409, ACTIVE_RUN_DETAIL)
 
-    class_names: dict[int, str] = {}
-    for row in (
-        await session.scalars(
-            select(DatasetClass)
-            .where(DatasetClass.dataset_id.in_(dataset_ids))
-            .order_by(DatasetClass.class_id)
-        )
-    ).all():
-        # One number meaning two things would train silently wrong labels.
-        if class_names.setdefault(row.class_id, row.name) != row.name:
-            raise TrainingRequestError(400, MIXED_CLASS_DETAIL)
-    used_class_ids = (
-        await session.scalars(
-            select(Annotation.class_id)
-            .join(Image, Image.id == Annotation.image_id)
-            .where(Image.dataset_id.in_(dataset_ids))
-            .distinct()
-        )
-    ).all()
-    configured_class_ids = list(class_names)
-    configured_class_id_set = set(configured_class_ids)
-    has_unknown_class_ids = not set(used_class_ids).issubset(
-        configured_class_id_set
-    )
-    has_gapped_catalog = configured_class_ids != list(
-        range(len(configured_class_ids))
-    )
+    by_id = {row.id: row for row in datasets}
+    dataset_projects = {key: by_id[key].project_id for key in dataset_ids}
+    project_datasets: dict[str, list[int]] = {}
+    for key, project_id in dataset_projects.items():
+        project_datasets.setdefault(str(project_id), []).append(key)
+    catalog = await training_catalog(session, dataset_projects)
     # 분리 기능은 2026-12-07 없앰 — 이미 있는 분리 데이터셋은 번호가 비어도 학습한다.
-    if has_unknown_class_ids or (
-        has_gapped_catalog and not any(row.is_extracted for row in datasets)
-    ):
-        raise TrainingRequestError(400, GAPPED_CLASS_DETAIL)
+    if len(catalog) == 1 and not any(row.is_extracted for row in datasets):
+        classes = next(iter(catalog.values()))
+        if list(classes) != list(range(len(classes))):
+            raise TrainingRequestError(400, GAPPED_CLASS_DETAIL)
+    class_map, remap = _run_classes(
+        catalog, {row.project_id: row.project.name for row in datasets}, config.class_map,
+    )
+    class_names = {index: row["name"] for index, row in enumerate(class_map)}
 
     all_images = await read_dataset_images(
         session, dataset_ids,
+        dataset_projects=dataset_projects,
         exclude_unlabeled_images=(
             config.exclude_unlabeled_images and not config.include_unlabeled_images_in_test
         ),
     )
     await session.rollback()
     await asyncio.to_thread(resolve_snapshot_paths, settings.storage_dir, all_images)
-    if any((annotation.points is not None) != (label_type == "polygon")
-           for image in all_images for annotation in image.annotations):
-        raise TrainingRequestError(422, "프로젝트 라벨 유형과 저장된 라벨이 다릅니다.")
     images = all_images
     missing_label_images = []
     if config.include_unlabeled_images_in_test:
@@ -421,6 +503,7 @@ async def start_training(
                 missing_label_images.append(image)
             else:
                 images.append(image)
+    await asyncio.to_thread(_map_run_labels, images, catalog, remap, label_type)
     try:
         validate_split_size(len(images), config.ratios)
     except ValueError as error:
@@ -465,7 +548,7 @@ async def start_training(
         await set_local_lock_timeout(session)
         await lock_actor_workspace(session, workspace_id, created_by, "admin")
         datasets = (await session.scalars(scope.with_for_update(
-            read=True, key_share=True,
+            read=True, key_share=True, of=Dataset,
         ))).all()
         if _dataset_state(datasets) != snapshot_state:
             raise TrainingRequestError(409, SNAPSHOT_CHANGED_DETAIL)
@@ -488,6 +571,8 @@ async def start_training(
             ratios=dict(config.ratios),
             seed=seed,
             training_args=dict(config.training_args),
+            class_map=class_map,
+            project_datasets=project_datasets,
             state="running",
             started_at=datetime.now(timezone.utc),
             out_dir=relative_dir,
@@ -501,8 +586,12 @@ async def start_training(
             session, run_id, split_result.assignments,
             inference_split=inference_split, reserved_ids=archive_ids,
         )
-        if dataset.is_merged:
-            dataset.merge_purpose = "train"
+        if dataset.is_merged and len(catalog) == 1:
+            classes = catalog[dataset.project_id]
+            if list(class_names.values()) == list(classes.values()) and all(
+                remap.get((dataset.project_id, cid)) == index for index, cid in enumerate(classes)
+            ):
+                dataset.merge_purpose = "train"
         await session.flush()
         committing = True
         await session.commit()

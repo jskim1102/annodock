@@ -18,7 +18,9 @@ from app.models import (
     ProjectClass, TrainingRun, UploadBatch, UploadJob, UploadSession, Workspace,
     WorkspaceMember, WorkspaceStorage,
 )
+from app.services import training
 from tests.factories import image_with_media
+from tests.test_training import _body, _host_ready
 
 
 pytestmark = pytest.mark.asyncio
@@ -325,6 +327,52 @@ async def test_transfer_active_run_rejects_without_changes(client, app, auth_hea
         await session.commit()
     detail = await _reject(client, app, auth_headers, graph, 409, "transfer_run_active")
     assert detail["names"] == [graph["dataset_names"][0]]
+
+
+@pytest.mark.parametrize("same_project", [False, True])
+async def test_transfer_only_moves_runs_entirely_within_the_project(
+    client, app, auth_headers, transfer_graph, monkeypatch, same_project,
+):
+    graph = await transfer_graph()
+    _host_ready(monkeypatch)
+    monkeypatch.setattr(training, "_weight_is_available", lambda _: True)
+    source = _headers(auth_headers, graph)
+    target = _headers(auth_headers, graph, workspace_id=graph["target"])
+    first, second = graph["datasets"]
+    extra = first if same_project else graph["external_dataset"]
+    params = {"extra_dataset_ids": [extra]}
+    url = f"/api/datasets/{second}"
+    inputs = (await client.get(f"{url}/training-inputs", headers=source, params=params)).json()
+    # The extra project need not contribute any selected classes.
+    submitted = await client.post(f"{url}/train", headers=source, json=_body(
+        **params, ratios={"train": 0.5, "valid": 0.5}, catalog_versions=inputs["catalog_versions"],
+        class_map=[{"name": "person", "sources": [{"project_id": graph["project"], "class_id": 0}]}],
+    ))
+    assert submitted.status_code == 201, submitted.text
+    run_id = submitted.json()["run_id"]
+    if not same_project:
+        other = {**graph, "project": graph["external_project"]}
+        detail = await _reject(client, app, auth_headers, other, 409, "transfer_run_active")
+        assert detail["names"] == [inputs["datasets"][1]["name"]]
+        blocked = await client.delete(f"/api/projects/{other['project']}?confirm=true", headers=source)
+        assert blocked.status_code == 409
+        assert blocked.json()["detail"]["code"] == "project-active-runs"
+        assert blocked.json()["detail"]["runs"][0]["id"] == run_id
+        assert blocked.json()["detail"]["runs"][0]["dataset_id"] == extra
+
+    async with app.state.session_factory() as session:
+        run = await session.get(TrainingRun, run_id)
+        run.state, run.artifact_bytes = "done", 43
+        (await session.get(WorkspaceStorage, graph["source"])).bytes_used += 43
+        await session.commit()
+    moved = await _post(client, auth_headers, graph)
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["moved_bytes"] == graph["moved_bytes"] + (43 if same_project else 0)
+    for headers, visible in ((source, not same_project), (target, same_project)):
+        detail = await client.get(f"/api/runs/{run_id}", headers=headers)
+        assert detail.status_code == (200 if visible else 404)
+        if visible:
+            assert detail.json()["dataset_id"] == (second if same_project else None)
 
 
 async def test_transfer_shared_media_reports_external_dataset_and_does_not_copy(

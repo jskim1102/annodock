@@ -218,6 +218,8 @@ EXPECTED_COLUMNS = {
         "ratios",
         "seed",
         "training_args",
+        "class_map",
+        "project_datasets",
         "state",
         "pid",
         "pid_started_at",

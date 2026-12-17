@@ -24,6 +24,26 @@ export const project = {
   created_at: "2026-10-01T00:00:00Z", classes: dataset.classes, datasets: [dataset],
 };
 
+export function trainingInputs(label_type = "bbox", datasets = [dataset]) {
+  return {
+    project_id: project.id, label_type, datasets,
+    catalog_versions: Object.fromEntries(datasets.map(({ id }, index) => [id, index + 1])),
+    projects: [{
+      id: project.id, name: project.name, label_type,
+      classes: project.classes.map(row => ({ ...row, image_count: 8, annotation_count: 8 })),
+    }],
+  };
+}
+
+export async function submitTraining(view) {
+  const event = { preventDefault() {}, currentTarget: { isConnected: true } };
+  view.find(node => node.type === "form" && node.props.noValidate).props.onSubmit(event);
+  await view.flush();
+  view.find(node => node.type === "form" && !node.props.noValidate)?.props.onSubmit(event);
+  await view.flush();
+  return view.context.calls.find(([name]) => name === "startTraining");
+}
+
 function elements(node) {
   if (Array.isArray(node)) return node.flatMap(elements);
   if (!node || typeof node !== "object") return [];
@@ -162,10 +182,8 @@ export async function harness(t, page, role, props = {}, apiValues = {}, moduleO
     if (name === "getProjects") return { items: [structuredClone(project)] };
     if (name === "listResumableUploads") return [];
     if (name === "getProject") return structuredClone(project);
-    if (name === "getTrainingInputs") return {
-      project_id: project.id, label_type: "bbox",
-      datasets: [args[0], ...args[1]].map(id => ({ id, name: dataset.name, image_count: dataset.image_count })),
-    };
+    if (name === "getTrainingInputs") return trainingInputs("bbox",
+      [args[0], ...args[1]].map(id => ({ id, name: dataset.name, image_count: dataset.image_count })));
     if (name === "invalidateStorageQuotaCache") return;
     if (name === "getDataset") return structuredClone(dataset);
     if (name === "getDatasetImages") return { items: [], next_cursor: null };

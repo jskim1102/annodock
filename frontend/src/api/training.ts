@@ -1,4 +1,5 @@
-import { apiFetch, requestJson, responseOrThrow, type PageResponse } from "./client";
+import { apiFetch, requestJson, responseOrThrow, type PageResponse, type ProjectClassImageCount, type ProjectMergeClassSource } from "./client";
+import type { ClassSource } from "../utils/groupProjectClasses";
 
 export type RunState = "queued" | "running" | "canceling" | "done" | "failed" | "canceled";
 export type ArtifactName = "best.pt" | "last.pt" | "results.csv";
@@ -77,6 +78,11 @@ export interface TrainingRecommendation {
   reasons: string[];
 }
 
+export interface TrainingClass {
+  name: string;
+  sources: ProjectMergeClassSource[];
+}
+
 export interface StartTrainingBody extends TrainingArguments {
   weights: string;
   epochs: number;
@@ -86,6 +92,8 @@ export interface StartTrainingBody extends TrainingArguments {
   ratios: Record<string, number>;
   seed?: number;
   extra_dataset_ids?: number[];
+  class_map?: TrainingClass[] | null;
+  catalog_versions: Record<number, number>;
 }
 
 export interface StartTrainingResponse {
@@ -97,6 +105,7 @@ export interface RunSummary {
   id: number;
   dataset_id: number | null;
   dataset_name: string;
+  class_names: string[] | null;
   weights: string;
   state: RunState;
   epochs: number;
@@ -107,6 +116,7 @@ export interface RunSummary {
 }
 
 export interface RunDetail extends RunSummary {
+  class_map: Array<{ name: string; sources: ClassSource[] }> | null;
   imgsz: number;
   batch: number;
   split_mode: "2way" | "3way";
@@ -158,7 +168,14 @@ function jsonPost(body?: unknown): RequestInit {
 export interface TrainingInputs {
   project_id: number;
   label_type: "bbox" | "polygon";
+  catalog_versions: Record<number, number>;
   datasets: Array<{ id: number; name: string; image_count: number }>;
+  projects: Array<{
+    id: number;
+    name: string;
+    label_type: "bbox" | "polygon";
+    classes: Array<ProjectClassImageCount & { annotation_count: number }>;
+  }>;
 }
 
 export function getTrainingInputs(datasetId: number, extraDatasetIds: number[], signal: AbortSignal) {
@@ -212,7 +229,7 @@ export function getRuns(group: RunGroup, offset: number, limit: number, signal: 
   return requestJson<PageResponse<RunSummary> & { other_total: number }>(`/api/runs?${query}`, { signal });
 }
 
-export type RunStatus = RunSummary & Pick<RunDetail, "split_mode" | "error">;
+export type RunStatus = RunSummary & Pick<RunDetail, "split_mode" | "error" | "class_map">;
 
 export const getRunStatus = (runId: number, signal: AbortSignal) =>
   requestJson<RunStatus>(`/api/runs/${runId}/status`, { signal });

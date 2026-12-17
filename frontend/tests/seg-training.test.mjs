@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { harness, project } from "./helpers/page-harness.mjs";
+import { harness, project, submitTraining, trainingInputs } from "./helpers/page-harness.mjs";
 
 function deferred() {
   let resolve, reject;
@@ -15,7 +15,7 @@ for (const labelType of ["bbox", "polygon"]) {
       getTrainingInputs: () => pending.promise,
     });
     assert.doesNotMatch(h.text(), /박스 · 객체 탐지 학습|다각형 · 세그멘테이션 학습/);
-    pending.resolve({ ...project, project_id: project.id, label_type: labelType });
+    pending.resolve(trainingInputs(labelType));
     await h.flush();
     assert.ok(h.text().includes(labelType === "polygon" ? "다각형 · 세그멘테이션 학습" : "박스 · 객체 탐지 학습"));
   });
@@ -25,13 +25,13 @@ for (const labelType of ["bbox", "polygon"]) {
     const next = deferred();
     let requests = 0;
     const h = await harness(t, "TrainPage", "owner", props, {
-      getTrainingInputs: () => ++requests === 1 ? { ...project, project_id: project.id, label_type: labelType } : next.promise,
+      getTrainingInputs: () => ++requests === 1 ? trainingInputs(labelType) : next.promise,
     });
     assert.match(h.text(), /박스 · 객체 탐지 학습|다각형 · 세그멘테이션 학습/);
     props.datasetId = 92;
     await h.flush();
     assert.doesNotMatch(h.text(), /박스 · 객체 탐지 학습|다각형 · 세그멘테이션 학습/);
-    next.resolve({ project_id: project.id, datasets: [{ ...project.datasets[0], id: 92 }], label_type: labelType === "bbox" ? "polygon" : "bbox" });
+    next.resolve(trainingInputs(labelType === "bbox" ? "polygon" : "bbox", [{ ...project.datasets[0], id: 92 }]));
     await h.flush();
     assert.ok(h.text().includes(labelType === "bbox" ? "다각형 · 세그멘테이션 학습" : "박스 · 객체 탐지 학습"));
   });
@@ -44,7 +44,7 @@ for (const afterDatasetChange of [false, true]) {
     let requests = 0;
     const h = await harness(t, "TrainPage", "owner", props, {
       getTrainingInputs: () => afterDatasetChange && ++requests === 1
-        ? { ...project, project_id: project.id, label_type: "polygon" } : failed.promise,
+        ? trainingInputs("polygon") : failed.promise,
     });
     if (afterDatasetChange) {
       props.datasetId = 92;
@@ -78,16 +78,14 @@ for (const labelType of ["bbox", "polygon"]) {
     const suffix = labelType === "polygon" ? "-seg" : "";
     const models = [..."nsmlx"].map(size => ({ name: `yolo26${size}${suffix}.pt`, type: "preset", size_mb: null }));
     const h = await harness(t, "TrainPage", "owner", { datasetId: 91 }, {
-      getTrainingInputs: { ...project, project_id: project.id, label_type: labelType }, getModels: models,
+      getTrainingInputs: trainingInputs(labelType), getModels: models,
     });
     assert.match(h.text(), labelType === "polygon" ? /세그멘테이션/ : /객체 탐지/);
     assert.deepEqual(h.context.calls.find(([name]) => name === "getModels").slice(0, 2), ["getModels", labelType]);
     const select = h.find(node => node.type === "SelectMenu" && node.props.value === `yolo26s${suffix}.pt`);
     assert.ok(select);
     assert.deepEqual(select.props.options.map(option => option.value), models.map(model => model.name));
-    await h.find(node => node.type === "form").props.onSubmit({ preventDefault() {}, currentTarget: { isConnected: true } });
-    await h.flush();
-    const submit = h.context.calls.find(([name]) => name === "startTraining");
+    const submit = await submitTraining(h);
     assert.equal(submit[2].weights, `yolo26s${suffix}.pt`);
   });
 }

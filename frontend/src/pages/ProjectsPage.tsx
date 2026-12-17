@@ -38,6 +38,7 @@ import {
   withoutDeletedDataset,
 } from "../utils/datasetSelectionSummary";
 import { getProjectSummary } from "../utils/projectSummary";
+import { groupProjectClasses, type ProjectMergeDraftClass } from "../utils/groupProjectClasses";
 import { sortProjects, type ProjectSortOrder } from "../utils/projectSort";
 import { formatBytes } from "../utils/formatBytes";
 
@@ -78,20 +79,6 @@ interface DeleteDialogState extends ProjectDeleteConfirmation {
 
 type ProjectClassMergePolicy = "same_name" | "separate";
 
-interface ProjectMergeDraftSource {
-  project_id: number;
-  project_name: string;
-  class_id: number;
-  class_name: string;
-}
-
-interface ProjectMergeDraftClass {
-  key: string;
-  name: string;
-  color: string;
-  sources: ProjectMergeDraftSource[];
-}
-
 function uniqueProjectMergeClassName(base: string, usedNames: Set<string>) {
   const normalizedBase = base.slice(0, 255);
   if (!usedNames.has(normalizedBase)) {
@@ -115,34 +102,7 @@ function buildProjectMergeClasses(
   projects: ProjectRow[],
   policy: ProjectClassMergePolicy,
 ): ProjectMergeDraftClass[] {
-  if (policy === "same_name") {
-    const rowsByName = new Map<string, ProjectMergeDraftClass>();
-    projects.forEach((project) => {
-      project.classes.forEach((projectClass) => {
-        const source = {
-          project_id: project.id,
-          project_name: project.name,
-          class_id: projectClass.class_id,
-          class_name: projectClass.name,
-        };
-        const existing = rowsByName.get(projectClass.name);
-        if (existing) {
-          existing.sources.push(source);
-          existing.key = existing.sources
-            .map((item) => `${item.project_id}:${item.class_id}`)
-            .join("|");
-        } else {
-          rowsByName.set(projectClass.name, {
-            key: `${project.id}:${projectClass.class_id}`,
-            name: projectClass.name,
-            color: projectClass.color,
-            sources: [source],
-          });
-        }
-      });
-    });
-    return [...rowsByName.values()];
-  }
+  if (policy === "same_name") return groupProjectClasses(projects);
 
   const usedNames = new Set<string>();
   return projects.flatMap((project) => project.classes.map((projectClass) => ({
@@ -248,8 +208,8 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
         const liveProjectIds = new Set(response.items.map((project) => project.id));
         const liveDatasetIds = new Set<number>();
         pollDelay = 0;
-        const track = (row: Pick<ProjectDatasetRow, "id" | "active_job">) => {
-          liveDatasetIds.add(row.id);
+        const track = (row: Pick<ProjectDatasetRow, "id" | "active_job" | "status">) => {
+          if (row.status === "ready") liveDatasetIds.add(row.id);
           if (!row.active_job) return;
           activeJobs.set(row.active_job.job_id, row.active_job.state);
           const interval = row.active_job.state === "awaiting_class_resolution" ? 30000 : 2000;
@@ -317,6 +277,20 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     totalAnnotations: projects.reduce((sum, project) => sum + project.annotation_count, 0),
     summary: getProjectSummary(projects),
   }), [projects]);
+
+  const selectedByProject = useMemo(() => new Map(projects.map(project => [
+    project.id,
+    selected.size ? getProjectSelectionRows(project.datasets).filter(
+      row => selected.has(row.id) && row.status === "ready",
+    ) : [],
+  ])), [projects, selected]);
+  const selectedTypes = new Set(projects.filter(project => selectedByProject.get(project.id)?.length)
+    .map(project => project.label_type));
+  const trainingIds = [...selected];
+  const trainingDisabledReason = !trainingIds.length ? "학습할 데이터셋을 선택하세요"
+    : trainingIds.length > MAX_SELECTED_DATASETS ? `데이터셋은 최대 ${MAX_SELECTED_DATASETS}개까지 함께 학습할 수 있습니다`
+    : selectedTypes.size > 1 ? "박스와 다각형 데이터셋은 함께 학습할 수 없습니다"
+    : null;
 
   const updateSelected = (id: number, mutuallyExclusiveIds: readonly number[] = []) => {
     setSelected((current) => toggleDatasetSelection(current, id, mutuallyExclusiveIds));
@@ -519,9 +493,22 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
               <h1>프로젝트</h1>
               <p>데이터셋 {datasetCount.toLocaleString()} · 이미지 {totalImages.toLocaleString()} · 라벨 {totalAnnotations.toLocaleString()}</p>
             </div>
-            {canManage ? <button className="btn btn-primary" type="button" onClick={() => setDialogOpen(true)}>
-              <Icon name="plus" size={15} /> 새 프로젝트
-            </button> : null}
+            {canManage ? <div className="project-heading-actions">
+              <p id="training-selection" role="status">{trainingDisabledReason ?? `데이터셋 ${trainingIds.length}개 선택`}</p>
+              {trainingDisabledReason ? (
+                <button className="btn btn-secondary" type="button" disabled aria-describedby="training-selection">
+                  <Icon name="cpu" size={15} /> AI 학습
+                </button>
+              ) : (
+                <a className="btn btn-secondary" onClick={followAppLink} aria-describedby="training-selection"
+                  href={appHref(`/datasets/${trainingIds[0]}/train${trainingIds.length > 1 ? `?with=${trainingIds.slice(1).join(",")}` : ""}`)}>
+                  <Icon name="cpu" size={15} /> AI 학습
+                </a>
+              )}
+              <button className="btn btn-primary" type="button" onClick={() => setDialogOpen(true)}>
+                <Icon name="plus" size={15} /> 새 프로젝트
+              </button>
+            </div> : null}
           </div>
 
           {createdProject ? <div className="created-toast" role="status"><span className="tag tag-ok"><span className="dot" />생성됨</span>{createdProject}</div> : null}
@@ -580,9 +567,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
               <div className="project-card-list">
                 {visibleProjects.map((project) => {
                   const isExpanded = expanded.has(project.id);
-                  const selectedRows = isExpanded && selected.size
-                    ? getProjectSelectionRows(project.datasets).filter((dataset) => selected.has(dataset.id) && dataset.status === "ready")
-                    : [];
                   return (
                     <ProjectRows
                       canManage={canManage}
@@ -593,7 +577,7 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
                       expanded={isExpanded}
                       projectSelected={selectedProjectIds.has(project.id)}
                       selected={selected}
-                      selectedRows={selectedRows}
+                      selectedRows={selectedByProject.get(project.id) ?? []}
                       busy={mutatingProjectId === project.id}
                       onToggle={() => toggleProject(project.id)}
                       onSelectProject={() => updateSelectedProjects(project.id)}
@@ -885,11 +869,6 @@ function ProjectRows({
         </div>
         {isExpanded ? (
           <span className="dataset-actions">
-            {canManage ? selectedRows.length === 0 || tooManySelected ? (
-              <button className="btn btn-primary btn-sm" type="button" disabled><Icon name="cpu" size={13} />AI 학습</button>
-            ) : (
-              <a className="btn btn-primary btn-sm" onClick={followAppLink} href={appHref(`/datasets/${selectedRows[0].id}/train${selectedRows.length > 1 ? `?with=${selectedRows.slice(1).map((row) => row.id).join(",")}` : ""}`)}><Icon name="cpu" size={13} />AI 학습</a>
-            ) : null}
             {canUpload ? <a className="btn btn-secondary btn-sm" onClick={followAppLink} href={appHref(`/upload?project_id=${project.id}`)}><Icon name="plus" size={13} />데이터셋</a> : null}
           </span>
         ) : null}

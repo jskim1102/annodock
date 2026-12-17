@@ -158,10 +158,12 @@ async def test_runs_api_list_aggregates_epoch_without_n_plus_one(
     assert by_id[run_ids[0]]["epoch"] == 3
     assert by_id[run_ids[1]]["epoch"] == 0
     assert by_id[run_ids[2]]["dataset_id"] is None
+    assert by_id[run_ids[0]]["class_names"] is None
     assert set(by_id[run_ids[0]]) == {
         "id",
         "dataset_id",
         "dataset_name",
+        "class_names",
         "weights",
         "state",
         "epochs",
@@ -235,6 +237,8 @@ async def test_runs_api_detail_and_metrics_preserve_contract_order(
         "id": run_id,
         "dataset_id": None,
         "dataset_name": detail.json()["dataset_name"],
+        "class_names": None,
+        "class_map": None,
         "weights": "yolo26n.pt",
         "state": "failed",
         "epochs": 10,

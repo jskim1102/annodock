@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { harness, textOf, dataset, project, settle } from "./helpers/page-harness.mjs";
+import { harness, textOf, dataset, project, settle, submitTraining } from "./helpers/page-harness.mjs";
 const roles = ["owner", "admin", "editor", "viewer"];
 
 for (const role of roles) {
@@ -46,8 +46,7 @@ for (const role of roles) {
     assert.equal(Boolean(view.button("학습 시작")), manage);
     if (manage) {
       assert.equal(Boolean(view.button("학습 시작").props.disabled), false);
-      await form.props.onSubmit({ preventDefault() {}, currentTarget: { isConnected: true } });
-      await view.flush();
+      await submitTraining(view);
       const requests = view.context.calls.filter(([name]) => name === "startTraining");
       assert.equal(requests.length, 1);
       assert.equal(requests[0][1], 91);

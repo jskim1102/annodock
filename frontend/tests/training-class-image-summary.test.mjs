@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { dataset, harness } from "./helpers/page-harness.mjs";
+import { ApiError, harness, submitTraining, trainingInputs } from "./helpers/page-harness.mjs";
 
 const trainPage = await readFile(
   new URL("../src/pages/TrainPage.tsx", import.meta.url),
@@ -13,10 +13,10 @@ const appCss = await readFile(
   "utf8",
 );
 
-test("training summary loads class image counts for its dataset", () => {
-  assert.match(trainPage, /getProjectClassImageCounts/);
-  assert.match(trainPage, /getProjectClassImageCounts\(projectId, \[datasetId, \.\.\.extraDatasetIds\], signal\)/);
-  assert.match(trainPage, /type ProjectClassImageCount/);
+test("training summary loads class image counts with the selected projects", async t => {
+  const view = await harness(t, "TrainPage", "owner", { datasetId: 91 });
+  assert.match(view.text(), /표지판8장/);
+  assert.ok(!view.context.calls.some(([name]) => name === "getProjectClassImageCounts"));
 });
 
 test("training summary presents class and total image counts as one stat panel", () => {
@@ -72,23 +72,15 @@ test("training image stats use equal centered columns with clear dividers", () =
   assert.match(splitTitleRule, /text-transform:\s*none/);
 });
 
-const submitTraining = async (view) => {
-  await view.find((node) => node.type === "form").props.onSubmit({ preventDefault() {}, currentTarget: { isConnected: true } });
-  await view.flush();
-  return view.context.calls.find(([name]) => name === "startTraining");
-};
-
 test("several datasets train together without creating a dataset the user can see", async (t) => {
   const view = await harness(t, "TrainPage", "owner", { datasetId: 91, extraDatasetIds: [15, 19] }, {
-    getTrainingInputs: (first, extras) => ({
-      project_id: dataset.project_id, label_type: "bbox",
-      datasets: [first, ...extras].map(id => ({ id, name: `set-${id}`, image_count: id })),
-    }),
+    getTrainingInputs: (first, extras) => trainingInputs("bbox",
+      [first, ...extras].map(id => ({ id, name: `set-${id}`, image_count: id }))),
   });
   const calls = (wanted) => view.context.calls.filter(([name]) => name === wanted);
   assert.deepEqual(calls("getTrainingInputs").map(call => call.slice(1, 3)), [[91, [15, 19]]]);
   assert.equal(calls("getDataset").length + calls("getProject").length, 0);
-  assert.deepEqual(calls("getProjectClassImageCounts")[0].slice(1, 3), [31, [91, 15, 19]]);
+  assert.equal(calls("getProjectClassImageCounts").length, 0);
   assert.ok(calls("getTrainingRecommendation").length > 0);
   for (const [, id, options] of calls("getTrainingRecommendation")) {
     assert.equal(id, 91);
@@ -104,6 +96,7 @@ test("several datasets train together without creating a dataset the user can se
   const [, datasetId, body] = await submitTraining(view);
   assert.equal(datasetId, 91);
   assert.deepEqual(body.extra_dataset_ids, [15, 19]);
+  assert.deepEqual(body.catalog_versions, { 91: 1, 15: 2, 19: 3 });
   // 병합 데이터셋을 만드는 호출이 없다 — 그런 이름을 부르면 harness 가 "unexpected API call" 로 실패한다
   assert.deepEqual(view.context.navigated, ["/runs/501"]);
 });
@@ -115,6 +108,90 @@ test("one dataset trains exactly as before", async (t) => {
   assert.doesNotMatch(view.text(), /외 \d+개/);
   const [, , body] = await submitTraining(view);
   assert.equal("extra_dataset_ids" in body, false);
+  assert.deepEqual(body.class_map, [{ name: "표지판", sources: [{ project_id: 31, class_id: 0 }] }]);
+});
+
+test("a stale class map prompts a reload and the next submission uses the refreshed versions", async t => {
+  let version = 7;
+  const view = await harness(t, "TrainPage", "owner", { datasetId: 91 }, {
+    getTrainingInputs: () => ({ ...trainingInputs(), catalog_versions: { 91: version } }),
+    startTraining: (_, body) => {
+      if (body.catalog_versions[91] !== version) {
+        throw new ApiError(409, "클래스 목록이 바뀌었습니다. 학습 설정을 다시 불러오세요.", { code: "class_catalog_changed" });
+      }
+      return { run_id: 502, warnings: [] };
+    },
+  });
+  version++;
+  await submitTraining(view);
+  assert.match(view.text(), /학습 설정을 다시 불러오세요/);
+  assert.equal(view.button("선택한 클래스로 학습 시작"), undefined);
+  view.button("다시 시도").props.onClick();
+  await view.flush();
+  await submitTraining(view);
+  assert.deepEqual(view.context.calls.filter(([name]) => name === "startTraining")
+    .map(([, , body]) => body.catalog_versions), [{ 91: 7 }, { 91: 8 }]);
+  assert.deepEqual(view.context.navigated, ["/runs/502"]);
+});
+
+test("class matching groups same names, moves a source, validates and submits only checked outputs", async t => {
+  const inputs = trainingInputs("bbox", [
+    { id: 91, name: "A", image_count: 10 }, { id: 92, name: "B", image_count: 10 },
+  ]);
+  inputs.projects = [["person", "ball", "player"], ["0", "ball"]].map((names, i) => ({
+    id: 31 + i, name: i === 0 ? "Person (Custom)" : "AI_HUB", label_type: "bbox",
+    classes: names.map((name, class_id) => ({ name, class_id, image_count: 10, annotation_count: 10 })),
+  }));
+  const view = await harness(t, "TrainPage", "owner", { datasetId: 91, extraDatasetIds: [92] }, {
+    getTrainingInputs: inputs,
+  });
+  const event = { preventDefault() {}, currentTarget: { isConnected: true } };
+  const requests = () => view.context.calls.filter(([name]) => name === "startTraining");
+  const toggle = name => view.find(node => node.props["aria-label"] === `${name} 학습`).props.onChange();
+  const menu = label => view.find(node => node.props.ariaLabel === `${label} 결과 클래스`);
+  const rename = value => view.find(node => node.props["aria-label"] === "3번째 행 결과 클래스 이름")
+    .props.onChange({ target: { value } });
+  const confirm = () => view.button("선택한 클래스로 학습 시작");
+  const submit = () => view.find(node => node.type === "form" && !node.props.noValidate).props.onSubmit(event);
+  view.find(node => node.type === "form").props.onSubmit(event);
+  await view.flush();
+  assert.equal(requests().length, 0);
+  assert.match(view.text(), /클래스 맞추기.*선택하지 않은 클래스의 라벨.*결과 클래스 4개/);
+  assert.match(view.text(), /AI_HUB · 0 #0라벨 10개/);
+  assert.equal(menu("Person (Custom) · ball #1").props.value, menu("AI_HUB · ball #1").props.value);
+  const destination = menu("Person (Custom) · player #2").props.value;
+  menu("AI_HUB · 0 #0").props.onChange(destination);
+  assert.equal(menu("AI_HUB · 0 #0").props.value, destination);
+  assert.match(view.text(), /결과 클래스 3개/);
+  rename("ball");
+  assert.equal(confirm().props.disabled, true);
+  rename(" 선수 ");
+  for (const name of ["person", "ball", " 선수 "]) toggle(name);
+  assert.equal(confirm().props.disabled, true);
+  submit();
+  assert.equal(requests().length, 0);
+  toggle(" 선수 ");
+  assert.equal(confirm().props.disabled, false);
+  submit();
+  await view.flush();
+  assert.equal(requests().length, 1);
+  assert.deepEqual(requests()[0][2].class_map, [{ name: "선수", sources: [
+    { project_id: 31, class_id: 2 }, { project_id: 32, class_id: 0 },
+  ] }]);
+  assert.deepEqual(requests()[0][2].extra_dataset_ids, [92]);
+});
+
+test("run list and detail display the saved output name and original project classes", async t => {
+  const run = { id: 51, weights: "yolo26s.pt", state: "failed", class_names: ["선수"], epochs: 1, epoch: 0 };
+  const list = await harness(t, "RunsPage", "owner", {}, { getRuns: { items: [run], total: 1, other_total: 0 } });
+  assert.match(list.text(), /결과 클래스 · 선수/);
+  const detail = await harness(t, "RunDetailPage", "owner", { runId: 51 }, {
+    getRunStatus: { ...run, class_map: [{ name: "선수", sources: [
+      { project_name: "A", class_name: "player" }, { project_name: "B", class_name: "0" },
+    ] }] },
+    getRunMetrics: [], getRunLog: "",
+  });
+  assert.match(detail.text(), /번호결과 클래스원본 클래스0선수A · player, B · 0/);
 });
 
 test("the training route reads ?with= into the extra dataset ids", async () => {
