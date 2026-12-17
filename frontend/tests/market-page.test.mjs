@@ -286,10 +286,10 @@ for (const [kind, role] of [["personal", "owner"], ["team", "viewer"], ["team", 
   });
 }
 
-test("site admin shell retains only management links and brand destination", async t => {
+test("site admin shell retains only management links and sends the brand to projects", async t => {
   const h = await harness(t, { shell: true, admin: true });
-  assert.deepEqual(h.find(node => node.props?.className === "sidebar-link").map(node => node.props.href), ["/admin?ws=71", "/admin/market?ws=71"]);
-  assert.equal(h.find(node => node.props?.className === "sidebar-brand")[0].props.href, "/admin?ws=71");
+  assert.deepEqual(h.find(node => node.props?.className === "sidebar-link").map(node => node.props.href), ["/admin?ws=71", "/admin/market?ws=71", "/runs?ws=71"]);
+  assert.equal(h.find(node => node.props?.className === "sidebar-brand")[0].props.href, "/projects?ws=71");
 });
 
 test("the scoped market route resolves to the new page", async () => {

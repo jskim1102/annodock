@@ -45,11 +45,12 @@ test("the project page renders parent projects with selectable child datasets", 
   assert.doesNotMatch(projectsPage, /개 선택됨/);
 });
 
-test("only one project remains expanded at a time", () => {
+test("projects expand independently so datasets in different projects can be selected together", () => {
   assert.match(
     projectsPage,
-    /if \(current\.has\(projectId\)\) return new Set\(\);[\s\S]*?return new Set\(\[projectId\]\);/,
+    /const next = new Set\(current\);\s*if \(next\.has\(projectId\)\) next\.delete\(projectId\);\s*else next\.add\(projectId\);\s*return next;/,
   );
+  assert.doesNotMatch(projectsPage, /if \(current\.has\(projectId\)\) return new Set\(\);/);
   assert.match(projectsPage, /setExpanded\(new Set\(\[project\.id\]\)\)/);
 });
 

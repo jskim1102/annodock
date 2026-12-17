@@ -332,9 +332,12 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   };
 
   const toggleProject = (projectId: number) => {
+    // 여러 프로젝트를 함께 펼쳐 서로 다른 프로젝트의 데이터셋을 동시에 고를 수 있다.
     setExpanded((current) => {
-      if (current.has(projectId)) return new Set();
-      return new Set([projectId]);
+      const next = new Set(current);
+      if (next.has(projectId)) next.delete(projectId);
+      else next.add(projectId);
+      return next;
     });
   };
 
