@@ -97,7 +97,11 @@ test("issue rows expand accessible file details below the selected category", ()
   assert.match(issueSection, /expanded && expandedIssues\.slice\(0, issueLimit\)/);
   assert.match(issueSection, /aria-expanded=\{expanded\}/);
   assert.match(issueSection, /aria-controls=\{detailsId\}/);
-  assert.match(issueSection, /disabled=\{!issueSummary\.counts\.has\(kind\)\}/);
+  // 건수가 있는 종류만 줄로 보이고, 하나도 없으면 한 줄만 (2026-12-18 사용자)
+  assert.match(issueSection, /ISSUE_ORDER\.filter\(\(kind\) => issueSummary\.counts\.has\(kind\)\)\.map/);
+  assert.match(issueSection, /issueSummary\.counts\.size === 0 \? <p className="issue-empty">확인할 항목이 없습니다\.<\/p> : null/);
+  assert.doesNotMatch(issueSection, /disabled=/);
+  assert.match(appCss, /\.issue-empty\s*\{/);
   assert.match(issueSection, /setExpandedIssueKind\(expanded \? null : kind\)/);
   assert.match(issueSection, /id=\{detailsId\}/);
   assert.match(issueSection, /role="region"/);

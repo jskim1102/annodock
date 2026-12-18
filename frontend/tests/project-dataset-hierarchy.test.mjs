@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { dataset, harness, project, textOf } from "./helpers/page-harness.mjs";
 
 const projectsPage = await readFile(
   new URL("../src/pages/ProjectsPage.tsx", import.meta.url),
@@ -77,38 +78,37 @@ test("project cards use a folder mark and regular-weight name", () => {
   );
 });
 
-test("the selected project header keeps actions and a conditional selection summary", () => {
-  assert.match(projectsPage, /getDatasetSelectionSummary\(selectedRows, project\.class_count\)/);
+test("the page heading keeps the training and new-project actions, with no selection summary", () => {
   assert.match(
     projectsPage,
     /page-heading-row[\s\S]*AI 학습[\s\S]*새 프로젝트/,
   );
-  assert.match(
-    projectsPage,
-    /class-image-count is-total[\s\S]*전체 이미지[\s\S]*selectionSummary\.imageCount\.toLocaleString\(\)/,
-  );
+  assert.doesNotMatch(projectsPage, /selectionSummary|전체 이미지/);
   assert.doesNotMatch(projectsPage, /project-selection-summary/);
   assert.doesNotMatch(projectsPage, /project-selection-metric/);
 });
 
-test("selected datasets expose an on-demand per-class image breakdown", () => {
-  assert.match(client, /export interface ProjectClassImageCount/);
-  assert.match(client, /getProjectClassImageCounts/);
-  assert.match(client, /query\.append\("dataset_ids", String\(datasetId\)\)/);
-  assert.match(projectsPage, /getProjectClassImageCounts\(project\.id, datasetIds, controller\.signal\)/);
-  assert.match(
-    projectsPage,
-    /project-chip-strip[\s\S]*\{selectionSummary \? \([\s\S]*project-class-image-content/,
+// 프로젝트의 클래스 이름은 늘 보이고, 데이터셋을 고르면 그 장수가 이름 옆에 붙는다 (2026-12-18 사용자)
+test("an expanded project always lists its class names; selected datasets add per-class image counts", () => {
+  const strip = projectsPage.slice(
+    projectsPage.indexOf('className="project-chip-strip"'),
+    projectsPage.indexOf('<table className="project-dataset-table">'),
   );
+
+  assert.match(strip, /project\.classes\.map\(\(item\) => \(/);
+  assert.match(strip, /className="class-image-count" key=\{item\.class_id\}/);
+  assert.match(strip, /style=\{\{ background: item\.color \}\}/);
+  assert.match(strip, /<span>\{item\.name\}<\/span>/);
+  // 장수는 고른 데이터셋의 집계가 왔을 때만 — 안 고르면 이름만
+  assert.match(strip, /\{classImageCounts \? \([\s\S]*classImageCounts\.get\(item\.class_id\) \?\? 0\)\.toLocaleString\(\)\}장[\s\S]*\) : null\}/);
+  assert.match(projectsPage, /getProjectClassImageCounts\(project\.id, datasetIds, controller\.signal\)/);
+  assert.match(client, /query\.append\("dataset_ids", String\(datasetId\)\)/);
+  assert.match(strip, /<span className="sr-only" role="status">\{classImageCountsStatus\}<\/span>/);
+  assert.doesNotMatch(strip, /is-total|전체 이미지/);
   assert.doesNotMatch(projectsPage, /project-class-summary-row/);
   assert.doesNotMatch(projectsPage, /클래스별 이미지/);
-  assert.match(projectsPage, /class-image-count/);
   assert.doesNotMatch(projectsPage, /className="project-class-image-title"/);
   assert.doesNotMatch(appCss, /\.project-class-image-title/);
-  assert.match(
-    projectsPage,
-    /<span className="sr-only" role="status">[\s\S]*\{classImageCountsStatus\}/,
-  );
   assert.doesNotMatch(projectsPage, /project-class-image-summary" aria-live/);
   assert.match(appCss, /\.project-class-image-list/);
 });
@@ -218,4 +218,109 @@ test("dataset upload requires and submits the fixed project context", () => {
   assert.match(uploadApi, /project_id:\s*projectId/);
   assert.match(client, /export function getProjects/);
   assert.match(client, /export function createProject/);
+});
+
+async function openClassChips(t, datasets, getProjectClassImageCounts) {
+  const view = await harness(t, "ProjectsPage", "owner", {}, {
+    getProjects: { items: [{ ...project, datasets, dataset_count: datasets.length }] },
+    getProjectClassImageCounts,
+  });
+  const chips = () => textOf(view.find(node => node.props.className === "project-class-image-list"));
+  const click = label => {
+    view.find(node => node.props["aria-label"] === label).props.onClick();
+    view.render();
+  };
+  const countCalls = () => view.context.calls.filter(([name]) => name === "getProjectClassImageCounts");
+  click("도로 프로젝트 펼치기");
+  return { view, chips, click, countCalls };
+}
+
+test("class chips show names alone until datasets are checked, then each class gets its image count", async t => {
+  const { view, chips, click, countCalls } = await openClassChips(t, [dataset], {
+    items: [{ class_id: 0, image_count: 7 }],
+  });
+  assert.deepEqual(countCalls().map(call => call.slice(1, 3)), [[31, [91]]]);
+  await view.flush();
+  assert.equal(chips(), "표지판");
+
+  click("합친 데이터 선택");
+  assert.equal(chips(), "표지판7장");
+  click("합친 데이터 선택");
+  assert.equal(chips(), "표지판");
+  assert.equal(countCalls().length, 1);
+});
+
+test("checking during prefetch shares the request and missing classes show zero", async t => {
+  let finish;
+  const { view, chips, click, countCalls } = await openClassChips(t, [dataset], () =>
+    new Promise(resolve => { finish = resolve; }));
+  click("합친 데이터 선택");
+  assert.equal(chips(), "표지판");
+  finish({ items: [] });
+  await view.flush();
+  assert.equal(chips(), "표지판0장");
+  assert.equal(countCalls().length, 1);
+});
+
+test("an expired prefetch is discarded and checking fetches fresh counts immediately", async t => {
+  let count = 1;
+  const { view, chips, click, countCalls } = await openClassChips(t, [dataset], () => ({
+    items: [{ class_id: 0, image_count: count++ }],
+  }));
+  await view.flush();
+  [...view.context.timers.values()].find(timer => timer.delay === 5000).fire();
+  await view.flush();
+  click("합친 데이터 선택");
+  assert.equal(countCalls().length, 2);
+  assert.equal(chips(), "표지판");
+  await view.flush();
+  assert.equal(chips(), "표지판2장");
+});
+
+test("prefetch errors stay hidden and an explicit selection retries and reports failure", async t => {
+  const { view, chips, click, countCalls } = await openClassChips(t, [dataset], () => { throw Error("offline"); });
+  await view.flush();
+  assert.equal(chips(), "표지판");
+  click("합친 데이터 선택");
+  assert.equal(countCalls().length, 2);
+  await view.flush();
+  assert.equal(chips(), "표지판클래스 이미지 수를 불러오지 못했습니다.");
+  click("합친 데이터 선택");
+  assert.equal(chips(), "표지판");
+});
+
+test("multiple datasets fetch on check and a late response cannot replace the new selection", async t => {
+  let finish;
+  const other = { ...dataset, id: 92, name: "다른 데이터" };
+  const { view, chips, click, countCalls } = await openClassChips(t, [dataset, other], (_, ids) =>
+    ids.length === 1 ? new Promise(resolve => { finish = resolve; }) : { items: [{ class_id: 0, image_count: 10 }] });
+  assert.equal(countCalls().length, 0);
+  click("합친 데이터 선택");
+  assert.equal(countCalls().length, 1);
+  click("다른 데이터 선택");
+  assert.deepEqual(countCalls().map(call => call[2]), [[91], [91, 92]]);
+  assert.equal(countCalls()[0][3].aborted, true);
+  await view.flush();
+  assert.equal(chips(), "표지판10장");
+  finish({ items: [{ class_id: 0, image_count: 1 }] });
+  await view.flush();
+  assert.equal(chips(), "표지판10장");
+});
+
+test("a merged dataset with selectable sources only requests the checked IDs", async t => {
+  const source = { ...dataset, id: 90, name: "원본", is_merged: false };
+  const merged = { ...dataset, source_datasets: [source] };
+  const { click, countCalls } = await openClassChips(t, [merged], { items: [] });
+  click("합친 데이터 원본 데이터셋 펼치기");
+  assert.equal(countCalls().length, 0);
+  click("원본 선택");
+  assert.deepEqual(countCalls().map(call => call[2]), [[90]]);
+});
+
+test("selecting over 200 datasets appends the limit message without requesting counts", async t => {
+  const rows = Array.from({ length: 201 }, (_, i) => ({ ...dataset, id: i + 1 }));
+  const { chips, click, countCalls } = await openClassChips(t, rows, { items: [] });
+  click("도로 프로젝트 데이터셋 전체 선택");
+  assert.equal(chips(), "표지판클래스 집계는 데이터셋을 최대 200개까지 선택할 수 있습니다.");
+  assert.equal(countCalls().length, 0);
 });

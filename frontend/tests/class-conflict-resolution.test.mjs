@@ -158,10 +158,10 @@ test("the inline resolver offers the two canonical naming choices", async () => 
   assert.match(panel, /type="radio"/);
   assert.match(panel, /value="use_project"/);
   assert.match(panel, /initialChoices/);
-  assert.match(panel, /업로드 클래스명 수정/);
-  assert.match(panel, /프로젝트 클래스명을 기준으로 이 데이터셋에만 적용/);
+  assert.match(panel, /쓸 이름/);
+  assert.match(panel, /role="radiogroup"/);
   assert.match(panel, /value="use_upload"/);
-  assert.match(panel, /프로젝트 클래스명 수정/);
+  assert.match(panel, /업로드 이름을 고르면 프로젝트 클래스명이 바뀌고/);
   assert.match(panel, /기존 데이터셋.*에도 적용/);
   assert.match(panel, /선택한 이름으로 업로드 계속/);
   assert.match(panel, /같은 클래스명 차이에는 선택이 자동으로 적용/);
@@ -175,7 +175,7 @@ test("class resolution UI follows the existing upload option-card tokens", () =>
   assert.match(appCss, /\.class-resolution-panel\s*\{/);
   assert.match(appCss, /\.class-resolution-option\s*\{/);
   assert.match(appCss, /\.class-resolution-option:has\(input:checked\)/);
-  assert.match(appCss, /\.class-conflict-comparison\s*\{/);
+  assert.match(appCss, /\.class-comparison-choice\s*\{/);
   assert.match(appCss, /var\(--color-accent-weak\)/);
 });
 
@@ -285,7 +285,7 @@ test("the polygon question joins class questions and a remembered answer is pres
   });
 
   assert.match(html, /클래스 명칭과 다각형 라벨 변환 확인이 필요합니다/);
-  assert.match(html, /클래스 ID 0 명칭 선택/);
+  assert.match(html, /클래스 ID 0 에 쓸 이름/);
   assert.match(html, /name="polygon-conversion" checked="" value="skip"/);
   assert.doesNotMatch(html, /name="polygon-conversion" checked="" value="convert"/);
   assert.match(html, /<button class="btn btn-primary" type="submit">선택대로 업로드 계속/);
@@ -393,13 +393,13 @@ const userCasePlan = {
   ],
 };
 
-test("both class lists line up by class id and mark only the conflicts asked below", async () => {
+test("both class lists line up by class id and only the conflicting rows carry a choice", async () => {
   const { classComparisonRows } = await loadClassResolutionPreferences();
 
   assert.deepEqual(classComparisonRows(userCasePlan), [
-    { class_id: 0, project_name: "person", uploaded_name: "0", mismatch: true },
-    { class_id: 1, project_name: "full_body", uploaded_name: "1", mismatch: true },
-    { class_id: 2, project_name: "upper_body", uploaded_name: null, mismatch: false },
+    { class_id: 0, project_name: "person", uploaded_name: "0", conflict_key: "class:0" },
+    { class_id: 1, project_name: "full_body", uploaded_name: "1", conflict_key: "class:1" },
+    { class_id: 2, project_name: "upper_body", uploaded_name: null, conflict_key: null },
   ]);
   // 번호 합집합 오름차순 — 업로드에만 있는 번호, 이름이 같은 번호는 ≠ 아님
   assert.deepEqual(classComparisonRows({
@@ -414,34 +414,72 @@ test("both class lists line up by class id and mark only the conflicts asked bel
       { class_id: 5, name: "car" },
     ],
   }), [
-    { class_id: 0, project_name: "person", uploaded_name: "worker", mismatch: true },
-    { class_id: 3, project_name: null, uploaded_name: "truck", mismatch: false },
-    { class_id: 5, project_name: "car", uploaded_name: "car", mismatch: false },
+    { class_id: 0, project_name: "person", uploaded_name: "worker", conflict_key: "class:0" },
+    { class_id: 3, project_name: null, uploaded_name: "truck", conflict_key: null },
+    { class_id: 5, project_name: "car", uploaded_name: "car", conflict_key: null },
   ]);
 });
 
-test("old plans without class lists and polygon-only plans show no class lists", async () => {
+test("old plans without class lists list only the conflicting ids; polygon-only plans show no table", async () => {
   const { classComparisonRows } = await loadClassResolutionPreferences();
   const { project_classes, uploaded_classes, ...oldPlan } = userCasePlan;
   const polygonOnly = { ...userCasePlan, conflicts: [], polygon_conversion: polygonQuestion };
+  const conflictRows = [
+    { class_id: 0, project_name: "person", uploaded_name: "0", conflict_key: "class:0" },
+    { class_id: 1, project_name: "full_body", uploaded_name: "1", conflict_key: "class:1" },
+  ];
 
-  assert.equal(classComparisonRows(oldPlan), null);
-  assert.equal(classComparisonRows({ ...oldPlan, project_classes: null, uploaded_classes: null }), null);
+  assert.deepEqual(classComparisonRows(oldPlan), conflictRows);
+  assert.deepEqual(
+    classComparisonRows({ ...oldPlan, project_classes: null, uploaded_classes: null }),
+    conflictRows,
+  );
   assert.equal(classComparisonRows(polygonOnly), null);
 
+  // 이미 멈춰 있던 업로드(두 목록 없음)도 같은 표에서 고른다
   const oldHtml = await renderResolutionPanel({ plan: oldPlan });
-  assert.doesNotMatch(oldHtml, /<table/);
-  assert.match(oldHtml, /클래스 ID 0 명칭 선택/);
-  assert.match(oldHtml, /클래스 ID 1 명칭 선택/);
+  assert.equal(oldHtml.match(/<tr/g)?.length, 3);
+  assert.equal(oldHtml.match(/<input[^>]*type="radio"/g)?.length, 4);
+  assert.doesNotMatch(oldHtml, /upper_body/);
   assert.doesNotMatch(await renderResolutionPanel({ plan: polygonOnly }), /<table/);
 });
 
-test("the class lists sit above the choice cards as one keyboard-scrollable table", async () => {
+test("the two names are chosen in the conflicting rows of the table, not in separate cards", async () => {
+  const html = await renderResolutionPanel({
+    plan: userCasePlan,
+    initialChoices: { "class:1": "use_upload" },
+  });
+  const radios = html.match(/<input[^>]*type="radio"[^>]*>/g) ?? [];
+  const radio = (name, value) => radios.filter(
+    (input) => input.includes(`name="${name}"`) && input.includes(`value="${value}"`),
+  );
+
+  // 이름이 다른 두 줄에만 고르는 칸 — 같은 번호 묶음, 기본은 프로젝트 이름
+  assert.equal(radios.length, 4);
+  assert.match(html, /<th scope="col">쓸 이름<\/th>/);
+  assert.match(html, /role="radiogroup" aria-label="클래스 ID 0 에 쓸 이름"/);
+  assert.match(radio("class-conflict-0", "use_project")[0], /checked=""/);
+  assert.doesNotMatch(radio("class-conflict-0", "use_upload")[0], /checked=""/);
+  assert.match(radio("class-conflict-1", "use_upload")[0], /checked=""/);
+  assert.equal(radio("class-conflict-2", "use_project").length, 0);
+  // 고르는 이름은 그 줄의 두 이름 그대로
+  assert.match(html, /value="use_project"[^>]*\/><span>person<\/span>/);
+  assert.match(html, /value="use_upload"[^>]*\/><span>0<\/span>/);
+  // 번호마다 있던 카드 · 반복 경고는 없다 — 경고는 표 아래 한 번
+  assert.doesNotMatch(html, /명칭 선택|class-conflict-item|업로드 파일/);
+  assert.equal(html.match(/기존 데이터셋 2개에도 적용됩니다/g)?.length, 1);
+  assert.equal(html.match(/aria-describedby="class-resolution-project-warning"/g)?.length, 2);
+  assert.match(html, /<button class="btn btn-primary" type="submit">선택한 이름으로 업로드 계속/);
+
+  const busy = await renderResolutionPanel({ plan: userCasePlan, busy: true });
+  assert.equal(busy.match(/<input[^>]*type="radio"[^>]*disabled=""/g)?.length, 4);
+});
+
+test("the class lists are one keyboard-scrollable table", async () => {
   const html = await renderResolutionPanel({ plan: userCasePlan });
   const table = html.slice(html.indexOf("<table"), html.indexOf("</table>"));
 
   assert.ok(html.indexOf("<table") >= 0);
-  assert.ok(html.indexOf("</table>") < html.indexOf("클래스 ID 0 명칭 선택"));
   assert.match(html, /role="region"[^>]*tabindex="0"|tabindex="0"[^>]*role="region"/);
   assert.match(table, /<caption[^>]*>/);
   assert.match(table, /<th scope="col">프로젝트 클래스 \(기존\)<\/th>/);

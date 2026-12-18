@@ -1138,20 +1138,6 @@ form + .auth-submit {
   cursor: pointer;
 }
 
-.project-class-image-content {
-  min-width: 0;
-}
-
-.project-class-image-message {
-  padding: var(--space-4) 0;
-  color: var(--color-muted);
-  font-size: var(--text-xs);
-}
-
-.project-class-image-message.is-error {
-  color: var(--color-danger);
-}
-
 .project-empty-child {
   display: flex;
   align-items: center;
@@ -2044,6 +2030,17 @@ span.class-swatch {
   font-weight: 600;
 }
 
+.project-class-image-message {
+  flex: none;
+  align-self: center;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+}
+
+.project-class-image-message.is-error {
+  color: var(--color-danger);
+}
+
 /* Upload */
 .upload-drafts {
   width: min(760px, 100%);
@@ -2294,10 +2291,11 @@ span.class-swatch {
   line-height: 1.6;
 }
 
-/* 선택 카드 위 — 프로젝트 · 이번 업로드 클래스 전체를 같은 번호끼리 한 줄로 (annodock-8 사용자).
-   두 목록이 한 표라 같이 스크롤한다. 높이 = 머리줄 + 6.5줄 — 반쯤 잘린 끝 줄이 스크롤을 알린다. */
+/* 프로젝트 · 이번 업로드 클래스 전체를 같은 번호끼리 한 줄로, 이름이 다른 줄에서 쓸 이름을 바로 고른다
+   (annodock-8 · 2026-12-18 사용자 — 번호마다 따로 있던 선택 카드를 없앰).
+   두 목록이 한 표라 같이 스크롤한다. 높이 = 머리줄 + 9.5줄 — 반쯤 잘린 끝 줄이 스크롤을 알린다. */
 .class-comparison-scroll {
-  max-height: calc(var(--size-row) * 7.5);
+  max-height: calc(var(--size-row) * 10.5);
   margin-top: var(--space-5);
   overflow-y: auto;
   background: var(--color-bg);
@@ -2358,6 +2356,39 @@ span.class-swatch {
   color: var(--color-muted);
 }
 
+.class-comparison-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
+}
+
+.class-comparison-choice label {
+  display: inline-flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: var(--space-2);
+  cursor: pointer;
+}
+
+.class-comparison-choice label:has(input:disabled) {
+  cursor: wait;
+  opacity: .65;
+}
+
+.class-comparison-choice input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--color-accent);
+}
+
+.class-comparison-choice label > span {
+  overflow-wrap: anywhere;
+}
+
+.class-comparison-note {
+  margin: var(--space-3) 0 0;
+}
+
 .class-conflict-list {
   display: grid;
   gap: var(--space-5);
@@ -2394,47 +2425,6 @@ span.class-swatch {
   margin-left: var(--space-2);
   color: var(--color-text);
   overflow-wrap: anywhere;
-}
-
-.class-conflict-comparison {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center;
-  gap: var(--space-4);
-  padding: var(--space-4);
-  background: var(--color-surface);
-  border: 1px solid var(--color-divider);
-  border-radius: var(--radius-sm);
-}
-
-[data-theme="dark"] .class-conflict-comparison {
-  background: var(--color-bg);
-}
-
-.class-conflict-comparison > div {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-
-.class-conflict-comparison > div:last-child {
-  text-align: right;
-}
-
-.class-conflict-comparison span {
-  color: var(--color-muted);
-  font-size: var(--text-2xs);
-}
-
-.class-conflict-comparison strong {
-  color: var(--color-text);
-  font-size: var(--text-sm);
-  overflow-wrap: anywhere;
-}
-
-.class-conflict-comparison > svg {
-  color: var(--color-muted);
 }
 
 .class-resolution-options {
@@ -2500,14 +2490,6 @@ span.class-swatch {
   color: var(--color-muted);
   font-size: var(--text-xs);
   line-height: 1.5;
-}
-
-.class-resolution-option small b {
-  display: block;
-  margin-top: var(--space-1);
-  color: var(--color-text);
-  font-weight: 600;
-  overflow-wrap: anywhere;
 }
 
 .class-resolution-warning {
@@ -2650,17 +2632,16 @@ span.class-swatch {
   cursor: pointer;
 }
 
-.issue-row:not(:disabled):hover,
+.issue-row:hover,
 .issue-group.is-expanded .issue-row {
   background: var(--color-surface);
 }
 
-.issue-row:disabled {
-  cursor: default;
-}
-
-.issue-row:disabled svg {
-  opacity: .35;
+.issue-empty {
+  margin: 0;
+  padding: var(--space-3);
+  color: var(--color-muted);
+  font-size: var(--text-xs);
 }
 
 .issue-row .mono {

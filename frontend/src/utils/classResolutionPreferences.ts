@@ -43,26 +43,31 @@ export interface ClassComparisonRow {
   class_id: number;
   project_name: string | null;
   uploaded_name: string | null;
-  /** 이름이 달라 아래 선택 카드에서 고르는 번호 (plan.conflicts) */
-  mismatch: boolean;
+  /** 이름이 달라 이 줄에서 쓸 이름을 고르는 충돌의 key (plan.conflicts) — 고를 것이 없는 줄은 null */
+  conflict_key: string | null;
 }
 
-/** 프로젝트 · 이번 업로드 클래스를 같은 번호끼리 한 줄로 (클래스 충돌이 없거나 두 목록이 없는 옛 계획이면 null). */
+/** 프로젝트 · 이번 업로드 클래스를 같은 번호끼리 한 줄로 (클래스 충돌이 없으면 null).
+ *  두 목록이 없는 옛 계획은 충돌한 번호만 줄이 된다. */
 export function classComparisonRows(
   plan: ClassResolutionPlan,
 ): ClassComparisonRow[] | null {
-  const { project_classes: projectClasses, uploaded_classes: uploadedClasses } = plan;
-  if (plan.conflicts.length === 0 || !projectClasses || !uploadedClasses) return null;
-  const projectNames = new Map(projectClasses.map((item) => [item.class_id, item.name]));
-  const uploadedNames = new Map(uploadedClasses.map((item) => [item.class_id, item.name]));
-  const conflictIds = new Set(plan.conflicts.map((conflict) => conflict.class_id));
+  if (plan.conflicts.length === 0) return null;
+  const hasLists = Boolean(plan.project_classes && plan.uploaded_classes);
+  const projectNames = new Map(hasLists
+    ? plan.project_classes!.map((item) => [item.class_id, item.name])
+    : plan.conflicts.map((conflict) => [conflict.class_id, conflict.project_name]));
+  const uploadedNames = new Map(hasLists
+    ? plan.uploaded_classes!.map((item) => [item.class_id, item.name])
+    : plan.conflicts.map((conflict) => [conflict.class_id, conflict.uploaded_name]));
+  const conflictKeys = new Map(plan.conflicts.map((conflict) => [conflict.class_id, conflict.key]));
   return [...new Set([...projectNames.keys(), ...uploadedNames.keys()])]
     .sort((left, right) => left - right)
     .map((classId) => ({
       class_id: classId,
       project_name: projectNames.get(classId) ?? null,
       uploaded_name: uploadedNames.get(classId) ?? null,
-      mismatch: conflictIds.has(classId),
+      conflict_key: conflictKeys.get(classId) ?? null,
     }));
 }
 

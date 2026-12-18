@@ -1,13 +1,5 @@
 import type { ProjectDatasetRow, ProjectRow } from "../api/client";
 
-export interface DatasetSelectionSummary {
-  datasetCount: number;
-  imageCount: number;
-  classCount: number;
-}
-
-type SelectionRow = Pick<ProjectDatasetRow, "image_count">;
-
 export function getProjectSelectionRows(
   rows: readonly ProjectDatasetRow[],
 ): ProjectDatasetRow[] {
@@ -34,19 +26,6 @@ export function toggleDatasetSelection(
   mutuallyExclusiveIds.forEach((id) => next.delete(id));
   next.add(datasetId);
   return next;
-}
-
-export function getDatasetSelectionSummary(
-  rows: readonly SelectionRow[],
-  projectClassCount: number,
-): DatasetSelectionSummary | null {
-  if (rows.length === 0) return null;
-
-  return {
-    datasetCount: rows.length,
-    imageCount: rows.reduce((total, row) => total + row.image_count, 0),
-    classCount: projectClassCount,
-  };
 }
 
 // Deleting one member severs the whole merge relation. The other datasets survive.

@@ -19,26 +19,6 @@ async function loadDatasetSelectionSummary() {
   return import(`data:text/javascript;base64,${Buffer.from(javascript).toString("base64")}`);
 }
 
-test("selection totals stay hidden until a dataset is selected", async () => {
-  const { getDatasetSelectionSummary } = await loadDatasetSelectionSummary();
-
-  assert.equal(getDatasetSelectionSummary([], 8), null);
-});
-
-test("selection totals sum images without double-counting the shared class catalog", async () => {
-  const { getDatasetSelectionSummary } = await loadDatasetSelectionSummary();
-  const selectedDatasets = [
-    { image_count: 91, class_count: 2 },
-    { image_count: 75, class_count: 2 },
-  ];
-
-  assert.deepEqual(getDatasetSelectionSummary(selectedDatasets, 2), {
-    datasetCount: 2,
-    imageCount: 166,
-    classCount: 2,
-  });
-});
-
 test("merged source datasets join the same selectable row collection", async () => {
   const { getProjectSelectionRows } = await loadDatasetSelectionSummary();
   const rows = getProjectSelectionRows([

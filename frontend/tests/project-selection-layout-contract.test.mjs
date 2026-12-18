@@ -25,7 +25,7 @@ test("project actions stay in the card header and selection chips stay in the ca
   assert.notEqual(tableStart, -1);
   assert.match(headerMarkup, /dataset-actions[\s\S]*데이터셋/);
   assert.doesNotMatch(headerMarkup, /AI 학습/);
-  assert.match(chipMarkup, /project-chip-strip[\s\S]*class-image-count is-total/);
+  assert.match(chipMarkup, /project-chip-strip[\s\S]*class-image-count/);
   assert.doesNotMatch(chipMarkup, /dataset-actions/);
   assert.doesNotMatch(projectsPage, /project-class-summary-row/);
   assert.doesNotMatch(projectsPage, /project-selection-summary/);
@@ -36,16 +36,15 @@ test("project actions stay in the card header and selection chips stay in the ca
   assert.match(appCss, /\.project-card-header\s+\.dataset-actions\s*\{[^}]*margin-left:\s*auto;/);
 });
 
-test("the chip strip presents the selected image total without a section title", () => {
+test("the chip strip presents the class names without a section title or totals", () => {
   const summaryStart = projectsPage.indexOf('className="project-chip-strip"');
   const summaryEnd = projectsPage.indexOf('<table className="project-dataset-table">', summaryStart);
   const summaryMarkup = projectsPage.slice(summaryStart, summaryEnd);
 
   assert.notEqual(summaryStart, -1);
   assert.notEqual(summaryEnd, -1);
-  assert.match(summaryMarkup, /className="class-image-count is-total"/);
-  assert.match(summaryMarkup, />전체 이미지</);
-  assert.match(summaryMarkup, /selectionSummary\.imageCount\.toLocaleString\(\)/);
+  assert.match(summaryMarkup, /project\.classes\.map/);
+  assert.doesNotMatch(summaryMarkup, /is-total|전체 이미지/);
   assert.doesNotMatch(summaryMarkup, /클래스별 이미지/);
   assert.doesNotMatch(summaryMarkup, /className="project-selection-metric"/);
   assert.doesNotMatch(appCss, /\.project-selection-summary/);

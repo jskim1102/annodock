@@ -1403,7 +1403,9 @@ export function UploadPage() {
             />
           ) : null}
           <div className="issue-list">
-            {ISSUE_ORDER.map((kind) => {
+            {/* 건수가 있는 종류만 보인다 — 12가지를 늘 0 으로 늘어놓지 않는다 (2026-12-18 사용자) */}
+            {issueSummary.counts.size === 0 ? <p className="issue-empty">확인할 항목이 없습니다.</p> : null}
+            {ISSUE_ORDER.filter((kind) => issueSummary.counts.has(kind)).map((kind) => {
               const expanded = expandedIssueKind === kind && expandedIssues.length > 0;
               const triggerId = `upload-issue-trigger-${kind}`;
               const detailsId = `upload-issue-details-${kind}`;
@@ -1415,7 +1417,6 @@ export function UploadPage() {
                     id={triggerId}
                     aria-expanded={expanded}
                     aria-controls={detailsId}
-                    disabled={!issueSummary.counts.has(kind)}
                     onClick={() => {
                       setIssueLimit(100);
                       setExpandedIssueKind(expanded ? null : kind);

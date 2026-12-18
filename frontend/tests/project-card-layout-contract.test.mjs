@@ -52,8 +52,7 @@ test("the expansion toggle and card body have a labelled ARIA relationship", () 
 test("expanded project cards contain chips and a nested dataset table", () => {
   assert.match(projectsPage, /className="project-chip-strip"/);
   assert.match(projectsPage, /className="class-image-count"/);
-  assert.match(projectsPage, /className="class-image-count is-total"/);
-  assert.match(projectsPage, />전체 이미지</);
+  assert.doesNotMatch(projectsPage, /class-image-count is-total|>전체 이미지</);
   assert.doesNotMatch(projectsPage, /클래스별 이미지/);
 
   assert.match(projectsPage, /<table className="project-dataset-table">/);

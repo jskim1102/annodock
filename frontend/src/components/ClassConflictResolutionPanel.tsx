@@ -151,68 +151,120 @@ export function ClassConflictResolutionPanel({
         </div>
       </div>
 
-      {comparisonRows ? (
-        <div
-          className="class-comparison-scroll"
-          role="region"
-          aria-labelledby="class-comparison-caption"
-          tabIndex={0}
-        >
-          <table className="table class-comparison-table">
-            <caption id="class-comparison-caption" className="sr-only">
-              프로젝트 클래스와 이번 업로드 클래스 (같은 번호끼리 한 줄)
-            </caption>
-            <thead>
-              <tr>
-                <th scope="col">프로젝트 클래스 (기존)</th>
-                <th scope="col" className="class-comparison-mark">
-                  <span className="sr-only">이름 비교</span>
-                </th>
-                <th scope="col">이번 업로드 클래스</th>
-              </tr>
-            </thead>
-            <tbody>
-              {comparisonRows.map((row) => (
-                <tr key={row.class_id}>
-                  <td>
-                    {row.project_name === null ? (
-                      <span className="class-comparison-empty">(없음)</span>
-                    ) : (
-                      <span className="class-comparison-entry">
-                        <span className="mono">{row.class_id}</span>
-                        <span>{row.project_name}</span>
-                      </span>
-                    )}
-                  </td>
-                  <td className="class-comparison-mark">
-                    {row.mismatch ? (
-                      <>
-                        <span aria-hidden="true">≠</span>
-                        <span className="sr-only">이름 다름</span>
-                      </>
-                    ) : null}
-                  </td>
-                  <td>
-                    {row.uploaded_name === null ? (
-                      <span className="class-comparison-empty">(없음)</span>
-                    ) : (
-                      // 업로드 이름은 받은 글자 그대로 — 따옴표는 <q> 가 붙인다
-                      <span className="class-comparison-entry">
-                        <span className="mono">{row.class_id}</span>
-                        <q>{row.uploaded_name}</q>
-                      </span>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : null}
-
       <form onSubmit={submit}>
-        <div className="class-conflict-list">
-          {polygon ? (
+        {comparisonRows ? (
+          <>
+            <div
+              className="class-comparison-scroll"
+              role="region"
+              aria-labelledby="class-comparison-caption"
+              tabIndex={0}
+            >
+              <table className="table class-comparison-table">
+                <caption id="class-comparison-caption" className="sr-only">
+                  프로젝트 클래스와 이번 업로드 클래스 (같은 번호끼리 한 줄), 이름이 다른 줄에서 쓸 이름 선택
+                </caption>
+                <thead>
+                  <tr>
+                    <th scope="col">프로젝트 클래스 (기존)</th>
+                    <th scope="col" className="class-comparison-mark">
+                      <span className="sr-only">이름 비교</span>
+                    </th>
+                    <th scope="col">이번 업로드 클래스</th>
+                    <th scope="col">쓸 이름</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {comparisonRows.map((row) => {
+                    const key = row.conflict_key;
+                    const groupName = `class-conflict-${row.class_id}`;
+                    return (
+                      <tr key={row.class_id}>
+                        <td>
+                          {row.project_name === null ? (
+                            <span className="class-comparison-empty">(없음)</span>
+                          ) : (
+                            <span className="class-comparison-entry">
+                              <span className="mono">{row.class_id}</span>
+                              <span>{row.project_name}</span>
+                            </span>
+                          )}
+                        </td>
+                        <td className="class-comparison-mark">
+                          {key !== null ? (
+                            <>
+                              <span aria-hidden="true">≠</span>
+                              <span className="sr-only">이름 다름</span>
+                            </>
+                          ) : null}
+                        </td>
+                        <td>
+                          {row.uploaded_name === null ? (
+                            <span className="class-comparison-empty">(없음)</span>
+                          ) : (
+                            // 업로드 이름은 받은 글자 그대로 — 따옴표는 <q> 가 붙인다
+                            <span className="class-comparison-entry">
+                              <span className="mono">{row.class_id}</span>
+                              <q>{row.uploaded_name}</q>
+                            </span>
+                          )}
+                        </td>
+                        <td>
+                          {key !== null ? (
+                            <div
+                              className="class-comparison-choice"
+                              role="radiogroup"
+                              aria-label={`클래스 ID ${row.class_id} 에 쓸 이름`}
+                            >
+                              <label>
+                                <input
+                                  type="radio"
+                                  name={groupName}
+                                  value="use_project"
+                                  disabled={busy}
+                                  checked={(choices[key] ?? "use_project") === "use_project"}
+                                  onChange={() => setChoices((current) => ({
+                                    ...current,
+                                    [key]: "use_project",
+                                  }))}
+                                />
+                                <span>{row.project_name}</span>
+                              </label>
+                              <label>
+                                <input
+                                  type="radio"
+                                  name={groupName}
+                                  value="use_upload"
+                                  disabled={busy}
+                                  checked={choices[key] === "use_upload"}
+                                  aria-describedby="class-resolution-project-warning"
+                                  onChange={() => setChoices((current) => ({
+                                    ...current,
+                                    [key]: "use_upload",
+                                  }))}
+                                />
+                                <span>{row.uploaded_name}</span>
+                              </label>
+                            </div>
+                          ) : null}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <p className="class-comparison-note">
+              <em className="class-resolution-warning" id="class-resolution-project-warning">
+                업로드 이름을 고르면 프로젝트 클래스명이 바뀌고,
+                기존 데이터셋 {affectedDatasetCount.toLocaleString()}개에도 적용됩니다.
+              </em>
+            </p>
+          </>
+        ) : null}
+
+        {polygon ? (
+          <div className="class-conflict-list">
             <fieldset className="class-conflict-item polygon-conversion" disabled={busy}>
               <legend>다각형 라벨을 박스로 변환할까요?</legend>
               <p className="class-conflict-source">
@@ -271,76 +323,8 @@ export function ClassConflictResolutionPanel({
                 </label>
               </div>
             </fieldset>
-          ) : null}
-          {plan.conflicts.map((conflict, index) => {
-            const groupName = `class-conflict-${index}`;
-            const warningId = `${groupName}-project-warning`;
-            return (
-              <fieldset className="class-conflict-item" disabled={busy} key={conflict.key}>
-                <legend>클래스 ID {conflict.class_id} 명칭 선택</legend>
-                <p className="class-conflict-source">
-                  업로드 파일 <span className="mono">{conflict.source_path}</span>
-                </p>
-                <div className="class-conflict-comparison" aria-label="클래스명 비교">
-                  <div>
-                    <span>프로젝트 클래스명</span>
-                    <strong>{conflict.project_name}</strong>
-                  </div>
-                  <Icon name="chevron-right" size={18} />
-                  <div>
-                    <span>업로드 클래스명</span>
-                    <strong>{conflict.uploaded_name}</strong>
-                  </div>
-                </div>
-
-                <div className="class-resolution-options">
-                  <label className="class-resolution-option">
-                    <input
-                      type="radio"
-                      name={groupName}
-                      value="use_project"
-                      checked={(choices[conflict.key] ?? "use_project") === "use_project"}
-                      onChange={() => setChoices((current) => ({
-                        ...current,
-                        [conflict.key]: "use_project",
-                      }))}
-                    />
-                    <span>
-                      <strong>업로드 클래스명 수정</strong>
-                      <small>
-                        프로젝트 클래스명을 기준으로 이 데이터셋에만 적용
-                        <b>{conflict.uploaded_name} → {conflict.project_name}</b>
-                      </small>
-                    </span>
-                  </label>
-                  <label className="class-resolution-option">
-                    <input
-                      type="radio"
-                      name={groupName}
-                      value="use_upload"
-                      checked={choices[conflict.key] === "use_upload"}
-                      aria-describedby={warningId}
-                      onChange={() => setChoices((current) => ({
-                        ...current,
-                        [conflict.key]: "use_upload",
-                      }))}
-                    />
-                    <span>
-                      <strong>프로젝트 클래스명 수정</strong>
-                      <small>
-                        업로드 클래스명으로 프로젝트 기준을 변경
-                        <b>{conflict.project_name} → {conflict.uploaded_name}</b>
-                      </small>
-                      <em className="class-resolution-warning" id={warningId}>
-                        기존 데이터셋 {affectedDatasetCount.toLocaleString()}개에도 적용됩니다.
-                      </em>
-                    </span>
-                  </label>
-                </div>
-              </fieldset>
-            );
-          })}
-        </div>
+          </div>
+        ) : null}
 
         {error ? <p className="class-resolution-error" role="alert">{error}</p> : null}
         <div className="class-resolution-actions">

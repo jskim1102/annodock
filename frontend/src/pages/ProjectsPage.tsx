@@ -16,7 +16,6 @@ import {
   renameDataset,
   renameProject,
   type ProjectDeleteConfirmation,
-  type ProjectClassImageCount,
   type ProjectDatasetRow,
   type ProjectMergeInput,
   type ProjectRow,
@@ -32,7 +31,6 @@ import { ProjectTransferDialog } from "../components/ProjectTransferDialog";
 import { SelectMenu } from "../components/SelectMenu";
 import { appHref, followAppLink } from "../navigation";
 import {
-  getDatasetSelectionSummary,
   getProjectSelectionRows,
   toggleDatasetSelection,
   withoutDeletedDataset,
@@ -741,7 +739,7 @@ const MAX_SELECTED_DATASETS = 200;
 
 interface ClassImageCountResult {
   datasetKey: string;
-  items: ProjectClassImageCount[];
+  counts: Map<number, number>;
   error: string | null;
 }
 
@@ -766,51 +764,67 @@ function ProjectRows({
   onRenameDataset,
 }: ProjectRowsProps) {
   const [expandedMergedDatasets, setExpandedMergedDatasets] = useState<Set<number>>(new Set());
-  const selectionSummary = getDatasetSelectionSummary(selectedRows, project.class_count);
+  // 데이터셋을 고르면 클래스 이름 옆에 그 데이터셋들의 장수를 붙인다 — 안 고르면 이름만 (2026-12-18 사용자)
   const tooManySelected = selectedRows.length > MAX_SELECTED_DATASETS;
   const selectedDatasetKey = tooManySelected ? "" : selectedRows.map((dataset) => dataset.id).join(",");
-  const countKey = `${project.updated_at}:${selectedDatasetKey}`;
-  const [classImageCountResult, setClassImageCountResult] = useState<ClassImageCountResult>({
-    datasetKey: "",
-    items: [],
-    error: null,
-  });
-  const classImageCountsReady = classImageCountResult.datasetKey === countKey;
-  const classImageCounts = classImageCountsReady ? classImageCountResult.items : [];
+  // 선택지가 하나면 펼칠 때 먼저 요청하고, 체크해도 같은 요청을 이어 쓴다.
+  const onlyDataset = project.datasets.length === 1 ? project.datasets[0] : null;
+  const [canPrefetch, setCanPrefetch] = useState(true);
+  const prefetchKey = canPrefetch && project.classes.length > 0
+    && onlyDataset?.status === "ready" && !onlyDataset.source_datasets.length
+    ? String(onlyDataset.id) : "";
+  const requestDatasetKey = selectedRows.length ? selectedDatasetKey : prefetchKey;
+  const countKey = `${project.updated_at}:${requestDatasetKey}`;
+  const [classImageCountResult, setClassImageCountResult] = useState<ClassImageCountResult | null>(null);
+  const classImageCountsReady = selectedDatasetKey !== "" && classImageCountResult?.datasetKey === countKey;
   const classImageCountsError = tooManySelected
-    ? `클래스 집계와 AI 학습은 데이터셋을 최대 ${MAX_SELECTED_DATASETS}개까지 선택할 수 있습니다.`
+    ? `클래스 집계는 데이터셋을 최대 ${MAX_SELECTED_DATASETS}개까지 선택할 수 있습니다.`
     : classImageCountsReady ? classImageCountResult.error : null;
+  const classImageCounts = classImageCountsReady && !classImageCountsError ? classImageCountResult.counts : null;
   const classImageCountsStatus = classImageCountsError
-    ? classImageCountsError
-    : !classImageCountsReady
-      ? "클래스 이미지 집계 중"
-      : classImageCounts.length > 0
-        ? `클래스 이미지: ${classImageCounts.map((item) => `${item.name} ${item.image_count}장`).join(", ")}`
-        : "등록된 클래스가 없습니다.";
+    ?? (classImageCounts
+      ? `선택한 데이터셋의 클래스 이미지: ${project.classes.map((item) => `${item.name} ${classImageCounts.get(item.class_id) ?? 0}장`).join(", ")}`
+      : "클래스 이미지 집계 중");
 
   useEffect(() => {
-    if (!isExpanded || !selectedDatasetKey) return;
+    if (!isExpanded) {
+      setCanPrefetch(true);
+    } else if (prefetchKey) {
+      // 오래 열어 둔 카드는 체크할 때 최신 장수를 다시 조회한다.
+      const timer = window.setTimeout(() => setCanPrefetch(false), 5000);
+      return () => window.clearTimeout(timer);
+    }
+  }, [isExpanded, prefetchKey]);
+
+  useEffect(() => {
+    if (!isExpanded || !requestDatasetKey) {
+      setClassImageCountResult(null);
+      return;
+    }
     const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
-      const datasetIds = selectedDatasetKey.split(",").map(Number);
+    const loadCounts = async () => {
+      const datasetIds = requestDatasetKey.split(",").map(Number);
       try {
         const response = await getProjectClassImageCounts(project.id, datasetIds, controller.signal);
         if (!controller.signal.aborted) {
-          setClassImageCountResult({ datasetKey: countKey, items: response.items, error: null });
+          setClassImageCountResult({
+            datasetKey: countKey,
+            counts: new Map(response.items.map((item) => [item.class_id, item.image_count])),
+            error: null,
+          });
         }
       } catch {
         if (!controller.signal.aborted) {
+          setCanPrefetch(false);
           setClassImageCountResult({
-            datasetKey: countKey, items: [], error: "클래스 이미지 수를 불러오지 못했습니다.",
+            datasetKey: countKey, counts: new Map(), error: "클래스 이미지 수를 불러오지 못했습니다.",
           });
         }
       }
-    }, 180);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
     };
-  }, [isExpanded, project.id, countKey, selectedDatasetKey]);
+    void loadCounts();
+    return () => controller.abort();
+  }, [isExpanded, project.id, countKey, requestDatasetKey]);
 
   const readyDatasetIds = (isExpanded ? project.datasets : [])
     .filter((dataset) => (
@@ -889,36 +903,29 @@ function ProjectRows({
           className="project-card-body"
           aria-labelledby={`project-title-${project.id}`}
         >
+          {/* 프로젝트의 클래스 이름 — 데이터셋 선택과 상관없이 늘 보인다. 고른 데이터셋이 있으면 그 장수가 옆에 붙는다 */}
           <div className="project-chip-strip">
-            {selectionSummary ? (
-              <>
-                <span className="sr-only" role="status">
-                  선택 합계: 데이터셋 {selectionSummary.datasetCount}개, 이미지 {selectionSummary.imageCount}개, 클래스 {selectionSummary.classCount}개. {classImageCountsStatus}
-                </span>
-                <div className="project-class-image-content">
-                  <div className="project-class-image-list" aria-label="선택한 데이터셋의 클래스 이미지 수 및 전체 이미지 수">
-                    {classImageCountsError ? (
-                      <span className="project-class-image-message is-error">{classImageCountsError}</span>
-                    ) : !classImageCountsReady ? (
-                      <span className="project-class-image-message">집계 중…</span>
-                    ) : classImageCounts.length > 0 ? (
-                      classImageCounts.map((item) => (
-                        <span className="class-image-count" key={item.class_id}>
-                          <i aria-hidden="true" style={{ background: item.color }} />
-                          <span>{item.name}</span>
-                          <strong className="mono">{item.image_count.toLocaleString()}장</strong>
-                        </span>
-                      ))
-                    ) : (
-                      <span className="project-class-image-message">등록된 클래스가 없습니다.</span>
-                    )}
-                    <span className="class-image-count is-total">
-                      <span>전체 이미지</span>
-                      <strong className="mono">{selectionSummary.imageCount.toLocaleString()}장</strong>
-                    </span>
-                  </div>
-                </div>
-              </>
+            {selectedRows.length > 0 ? (
+              <span className="sr-only" role="status">{classImageCountsStatus}</span>
+            ) : null}
+            {project.classes.length > 0 || classImageCountsError ? (
+              <div
+                className="project-class-image-list"
+                aria-label={selectedRows.length > 0 ? "선택한 데이터셋의 클래스 이미지 수" : `${project.name} 클래스`}
+              >
+                {project.classes.map((item) => (
+                  <span className="class-image-count" key={item.class_id}>
+                    <i aria-hidden="true" style={{ background: item.color }} />
+                    <span>{item.name}</span>
+                    {classImageCounts ? (
+                      <strong className="mono">{(classImageCounts.get(item.class_id) ?? 0).toLocaleString()}장</strong>
+                    ) : null}
+                  </span>
+                ))}
+                {classImageCountsError ? (
+                  <span className="project-class-image-message is-error">{classImageCountsError}</span>
+                ) : null}
+              </div>
             ) : null}
           </div>
           {project.datasets.length === 0 ? (
