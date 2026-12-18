@@ -513,7 +513,7 @@ export const WORKSPACE_LOST_EVENT = "annodock:workspace-lost";
 async function noticeLostWorkspace(
   response: Response, workspaceId: number | null, method: string,
 ): Promise<Response> {
-  // Reads only: a write can name another workspace (project transfer's target answers the same 404).
+  // Reads only: a write can name another workspace, which answers the same 404.
   if (response.status !== 404 || workspaceId === null || method !== "GET" || typeof window === "undefined") return response;
   const detail = await response.clone().json()
     .then((body: { detail?: unknown }) => body?.detail, () => undefined);
@@ -633,21 +633,6 @@ export function getProjectClassImageCounts(
 
 export function createProject(project: ProjectCreateInput): Promise<ProjectRow> {
   return requestJson("/api/projects", jsonInit("POST", project));
-}
-
-export interface ProjectTransferResult {
-  project_id: number;
-  workspace_id: number;
-  moved_bytes: number;
-}
-
-export function transferProject(
-  projectId: number, targetWorkspaceId: number, sourceWorkspaceId: number,
-): Promise<ProjectTransferResult> {
-  return requestJson(`/api/projects/${projectId}/transfer`, {
-    ...jsonInit("POST", { target_workspace_id: targetWorkspaceId }),
-    workspaceId: sourceWorkspaceId,
-  });
 }
 
 export function mergeProjects(input: ProjectMergeInput): Promise<ProjectRow> {

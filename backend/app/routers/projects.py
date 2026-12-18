@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from app.db import get_session, is_lock_not_available, set_local_lock_timeout
-from app.deps import AdminWorkspaceDep, CurrentUserDep, CurrentWorkspaceDep, OwnerWorkspaceDep
+from app.deps import AdminWorkspaceDep, CurrentWorkspaceDep
 from app.models import (
     Annotation,
     Dataset,
@@ -44,7 +44,7 @@ from app.services.project_merge import (
     ProjectMergeNotFound,
     merge_projects as merge_projects_service,
 )
-from app.services.project_transfer import lock_project_runs, transfer_project
+from app.services.project_transfer import lock_project_runs
 from app.services.storage import (
     commit_deletions,
     stage_deletions_async,
@@ -119,18 +119,6 @@ class ProjectName(BaseModel):
         if "\x00" in normalized:
             raise ValueError("name must not contain null bytes")
         return normalized
-
-
-class ProjectTransferRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    target_workspace_id: int = Field(gt=0, le=2**31 - 1, strict=True)
-
-
-class ProjectTransferResult(BaseModel):
-    project_id: int
-    workspace_id: int
-    moved_bytes: int
 
 
 class ProjectMergeClassSource(BaseModel):
@@ -658,25 +646,6 @@ async def create_project(
         project_id=project.id,
     )
     return rows[0]
-
-
-@router.post("/{project_id}/transfer", response_model=ProjectTransferResult)
-async def move_project(
-    project_id: int,
-    body: ProjectTransferRequest,
-    request: Request,
-    session: Session,
-    current_workspace: OwnerWorkspaceDep,
-    current_user: CurrentUserDep,
-) -> ProjectTransferResult:
-    result = await transfer_project(
-        session, project_id=project_id, source_workspace_id=current_workspace.id,
-        target_workspace_id=body.target_workspace_id, user_id=current_user.id,
-        storage_dir=request.app.state.settings.storage_dir,
-        limit_bytes=request.app.state.settings.quota_bytes_per_user,
-    )
-    await session.commit()
-    return ProjectTransferResult(**result)
 
 
 @router.post("/merge", status_code=201, response_model=ProjectRow)

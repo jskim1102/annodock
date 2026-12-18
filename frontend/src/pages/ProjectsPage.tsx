@@ -1,4 +1,4 @@
-import { useWorkspace, type WorkspaceRow } from "../store/workspace";
+import { useWorkspace } from "../store/workspace";
 import { DatasetProgressCell, DatasetProgressPanel } from "../components/DatasetProgressPanel";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -27,7 +27,6 @@ import { Icon } from "../components/Icon";
 import { ClassColorPicker } from "../components/ClassColorPicker";
 import { EditProjectClassesDialog } from "../components/EditProjectClassesDialog";
 import { NewProjectDialog } from "../components/NewProjectDialog";
-import { ProjectTransferDialog } from "../components/ProjectTransferDialog";
 import { SelectMenu } from "../components/SelectMenu";
 import { appHref, followAppLink } from "../navigation";
 import {
@@ -120,13 +119,9 @@ function buildProjectMergeClasses(
 }
 
 export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?: boolean }) {
-  const { active, items } = useWorkspace();
+  const { active } = useWorkspace();
   const canManage = active?.role === "admin" || active?.role === "owner";
   const canUpload = canManage || active?.role === "editor";
-  const canTransfer = active?.role === "owner";
-  const hasTransferTarget = items.some((item) => item.id !== active?.id && ["owner", "admin"].includes(item.role));
-  const [transferTarget, setTransferTarget] = useState<ProjectRow | null>(null);
-  const [transferredTo, setTransferredTo] = useState<WorkspaceRow | null>(null);
   const [progressDataset, setProgressDataset] = useState<{id: number; name: string} | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [selectedProjectIds, setSelectedProjectIds] = useState<Set<number>>(new Set());
@@ -474,7 +469,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   };
 
   const anyDialogOpen = canManage && (dialogOpen
-    || transferTarget !== null
     || projectMergeTarget !== null
     || renameTarget !== null
     || deleteConfirmation !== null
@@ -510,9 +504,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
           </div>
 
           {createdProject ? <div className="created-toast" role="status"><span className="tag tag-ok"><span className="dot" />생성됨</span>{createdProject}</div> : null}
-          {transferredTo ? <div className="created-toast" role="status">
-            {transferredTo.name}으로 옮겼어요 · <a onClick={followAppLink} href={appHref(`/projects?ws=${transferredTo.id}`)}>{transferredTo.name}에서 보기 →</a>
-          </div> : null}
           {error ? <div className="created-toast" role="alert">{error}</div> : null}
           {loadError && projects.length > 0 ? <div className="created-toast" role="alert">
             목록을 새로고침하지 못했습니다. {loadError}
@@ -599,8 +590,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
                         setClassEditTarget(project);
                       }}
                       onDelete={() => void requestProjectDelete(project)}
-                      onTransfer={canTransfer ? () => setTransferTarget(project) : undefined}
-                      transferDisabledReason={hasTransferTarget ? undefined : "옮길 수 있는 팀이 없어요"}
                       deletingDatasetId={deletingDatasetId}
                       onDeleteDataset={(dataset) => {
                         setDatasetMutationError(null);
@@ -626,12 +615,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
       {active && progressDataset ? <DatasetProgressPanel key={`${active.id}:${progressDataset.id}`} dataset={progressDataset}
         workspaceId={active.id} canManage={canManage} onClose={() => setProgressDataset(null)}
         onChanged={updateDatasetRow} /> : null}
-      {canTransfer && transferTarget ? <ProjectTransferDialog project={transferTarget}
-        onClose={() => setTransferTarget(null)} onTransferred={(_result, target) => {
-          removeProjectFromView(transferTarget);
-          setTransferTarget(null);
-          setTransferredTo(target);
-        }} /> : null}
       {canManage && dialogOpen ? <NewProjectDialog projects={projects} onClose={() => setDialogOpen(false)} onCreate={async (projectInput) => {
         const project = await createProject(projectInput);
         changeProjects(current => [project, ...current.filter(row => row.id !== project.id)]);
@@ -711,8 +694,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
 }
 
 interface ProjectRowsProps {
-  onTransfer?: () => void;
-  transferDisabledReason?: string;
   canManage: boolean;
   canUpload: boolean;
   onProgress: (dataset: {id: number; name: string}) => void;
@@ -744,7 +725,6 @@ interface ClassImageCountResult {
 }
 
 function ProjectRows({
-  onTransfer, transferDisabledReason,
   canManage, canUpload, onProgress,
   project,
   expanded: isExpanded,
@@ -887,8 +867,6 @@ function ProjectRows({
           </span>
         ) : null}
         {canManage ? <ProjectRowMenu
-          onTransfer={onTransfer}
-          transferDisabledReason={transferDisabledReason}
           projectId={project.id}
           projectName={project.name}
           busy={busy}
@@ -1140,8 +1118,6 @@ function ProjectRows({
 }
 
 interface ProjectRowMenuProps {
-  onTransfer?: () => void;
-  transferDisabledReason?: string;
   projectId: number;
   projectName: string;
   busy: boolean;
@@ -1151,7 +1127,6 @@ interface ProjectRowMenuProps {
 }
 
 function ProjectRowMenu({
-  onTransfer, transferDisabledReason,
   projectId,
   projectName,
   busy,
@@ -1224,9 +1199,6 @@ function ProjectRowMenu({
               onEditClasses();
             }}
           >클래스 수정</button>
-          {onTransfer ? <button className="project-row-menu-item" type="button" role="menuitem"
-            disabled={Boolean(transferDisabledReason)} title={transferDisabledReason}
-            onClick={() => { setOpen(false); onTransfer(); }}>프로젝트 옮기기</button> : null}
           <button
             className="project-row-menu-item is-danger"
             type="button"

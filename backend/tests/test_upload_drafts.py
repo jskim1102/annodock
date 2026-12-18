@@ -84,9 +84,6 @@ async def test_hidden_from_members_and_actions_until_atomic_commit(client, app, 
     for url in progress:
         assert (await client.get(url, headers=owner)).status_code == 404
         assert (await client.get(url, headers=editor)).status_code == 200
-    transfer = await client.post(f"/api/projects/{pid}/transfer", headers=owner, json={"target_workspace_id": 1})
-    assert transfer.status_code == 409
-    assert transfer.json()["detail"] == {"code": "transfer_upload_active", "names": []}
     async with app.state.session_factory() as session:
         image = await session.scalar(select(Image.id).where(Image.dataset_id == root))
     for headers in (owner, editor):
@@ -363,20 +360,16 @@ async def test_legacy_parts_survive_discard_and_expiry_and_commit_with_new_draft
     assert [row["id"] for row in response.json()["datasets"]] == [*parts, pending]
 
 
-async def test_merge_extend_train_and_project_moves(client, app, tmp_path):
+async def test_merge_extend_and_train(client, app, tmp_path):
     parent = await project(client)
     pid = parent["id"]
     other = await project(client)
-    target_workspace = (await client.post("/api/workspaces", json={"name": "test-target"})).json()["id"]
     ids = [await draft(client, pid) for _ in range(3)]
     for dataset_id in ids:
         await process(app, tmp_path, dataset_id)
     merge = {"name": "test-merge-confirmed", "dataset_ids": ids[:2]}
     assert (await client.post("/api/datasets/merge", json=merge)).status_code == 404
     assert (await client.post(f"/api/datasets/{ids[0]}/train", json=training_body())).status_code == 404
-    assert (await client.post(f"/api/projects/{pid}/transfer", json={
-        "target_workspace_id": target_workspace,
-    })).status_code == 409
     assert (await client.post("/api/projects/merge", json={
         "name": "test-project-merge", "projects": [
             {"project_id": p["id"], "expected_updated_at": p["updated_at"]} for p in (parent, other)
