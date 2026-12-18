@@ -1,0 +1,277 @@
+"""Publish a reviewed job as two independent datasets in one transaction."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import HTTPException
+from sqlalchemy import Row, func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.class_colors import class_color
+from app.config import Settings
+from app.db import set_local_lock_timeout
+from app.deps import CurrentWorkspace
+from app.models import (
+    Annotation, AutoLabelFrame, AutoLabelJob, Dataset, DatasetClass, Image, MediaObject,
+    Project, ProjectClass, UploadJob,
+)
+from app.services.assignments import lock_actor_workspace
+from app.services.dataset_merge import (
+    MERGE_BATCH_SIZE, DatasetMergeConflict, _MergeFiles, _stage_batch, copy_source_images,
+)
+from app.services.labels import yolo_line
+from app.services.quota import QuotaStatus, _locked_storage
+from app.services.split import training_source_key
+from app.services.storage import (
+    FileCommit, StorageBoundaryError, create_dataset_storage, finish_file_write,
+    merge_staging_directory, storage_relative_path,
+)
+from app.services.upload_drafts import add_classes_to_project_datasets
+
+
+_CHANGED = "원본이나 검수 내용이 변경되었습니다. 새로고침 후 다시 시도해 주세요."
+_NAME_TAKEN = "같은 이름의 결과 데이터셋이 있습니다. 이름을 변경한 뒤 다시 시도해 주세요."
+_GROUPS = ("pass", "fail")
+
+
+def _check_review(source: Dataset | None, job: AutoLabelJob | None, version: int) -> None:
+    if source is None or job is None:
+        raise HTTPException(404, detail="오토 라벨링 검수를 찾을 수 없습니다.")
+    if (source.status != "ready" or job.status != "ready" or job.version != version
+            or job.total <= 0 or source.image_count != job.total or job.processed != job.total):
+        raise HTTPException(409, detail=_CHANGED)
+    if job.reviewed != job.total:
+        raise HTTPException(409, detail="모든 이미지를 검수한 뒤 완료해 주세요.")
+    if len(source.name) > 250:
+        raise HTTPException(409, detail="결과 이름을 만들려면 원본 이름을 250자 이내로 줄여 주세요.")
+
+
+async def _catalog(session: AsyncSession, project_id: int, job: AutoLabelJob) -> tuple[int, dict[int, str]]:
+    rows = list(await session.scalars(select(ProjectClass).where(
+        ProjectClass.project_id == project_id,
+    ).order_by(ProjectClass.class_id).with_for_update()))
+    catalog = {row.class_id: row.name for row in rows if row.upload_dataset_id is None}
+    # Some imported YOLO datasets use a decimal class name, e.g. '0' for person.
+    by_name = {row.name: row for row in rows}
+    match = by_name.get(job.class_name)
+    if match is None and job.class_name == "person" and job.model_class_id == 0:
+        match = by_name.get("0")
+    if match is not None:
+        if match.upload_dataset_id is not None:
+            raise HTTPException(409, detail="클래스 업로드가 진행 중입니다. 완료 후 다시 시도해 주세요.")
+        return match.class_id, catalog
+
+    class_id = rows[-1].class_id + 1 if rows else 0
+    session.add(ProjectClass(project_id=project_id, class_id=class_id,
+                             name=job.class_name, color=class_color(class_id)))
+    await add_classes_to_project_datasets(session, project_id, {class_id: job.class_name}, skip=[])
+    catalog[class_id] = job.class_name
+    return class_id, catalog
+
+
+def _frames(job_id: int, source_id: int, workspace_id: int):
+    return select(
+        AutoLabelFrame.position, AutoLabelFrame.decision, AutoLabelFrame.threshold,
+        Image.id, Image.dataset_id, Image.filename, Image.media_object_id,
+        Image.file_path, Image.thumb_path, Image.display_path, Image.original_bytes,
+        Image.thumb_bytes, Image.display_bytes, MediaObject.workspace_id.label("media_workspace"),
+    ).select_from(AutoLabelFrame).join(Image, Image.id == AutoLabelFrame.image_id).join(
+        MediaObject, MediaObject.id == Image.media_object_id,
+    ).where(
+        AutoLabelFrame.job_id == job_id, Image.dataset_id == source_id,
+        MediaObject.workspace_id == workspace_id, AutoLabelFrame.boxes.is_not(None),
+    ).order_by(AutoLabelFrame.position).limit(MERGE_BATCH_SIZE)
+
+
+async def _stage(
+    session: AsyncSession, root: Path, files: dict[str, _MergeFiles],
+    workspace_id: int, source_id: int, job_id: int, total: int,
+) -> None:
+    """Link immutable bundles without holding a connection or blocking concurrent reviews."""
+    for group in files.values():
+        (group.staging / "files").mkdir(parents=True)
+    query = _frames(job_id, source_id, workspace_id)
+    cursor = -1
+    while True:
+        async with AsyncSession(session.bind) as reader:
+            rows = list(await reader.execute(query.where(AutoLabelFrame.position > cursor)))
+        if not rows:
+            break
+        if any(row.decision not in files or row.threshold is None for row in rows):
+            raise HTTPException(409, detail="모든 이미지를 검수한 뒤 완료해 주세요.")
+        for decision, group in files.items():
+            subset = [row for row in rows if row.decision == decision]
+            if subset:
+                group.media.update(await finish_file_write(asyncio.to_thread(
+                    _stage_batch, root, group.staging / "files", workspace_id, subset,
+                )))
+        cursor = rows[-1].position
+    if (sum(len(group.media) for group in files.values()) != total
+            or not files["pass"].media.keys().isdisjoint(files["fail"].media)):
+        raise HTTPException(409, detail=_CHANGED)
+
+
+def _accepted_boxes(row: Row, class_id: int) -> list[Annotation]:
+    annotations = []
+    for box in row.boxes:
+        if box["confidence"] < row.threshold:
+            continue
+        coords = (box["cx"], box["cy"], box["w"], box["h"])
+        annotations.append(Annotation(
+            class_id=class_id, cx=coords[0], cy=coords[1], w=coords[2], h=coords[3],
+            serialized_bytes=len(yolo_line(class_id, coords).encode()),
+        ))
+    return annotations
+
+
+async def _copy_frames(
+    session: AsyncSession, source: Dataset, job: AutoLabelJob, targets: dict[str, Dataset],
+    files: dict[str, _MergeFiles], user_id: int, class_id: int,
+) -> int:
+    source_keys = {source.id: training_source_key(source.id, source.upload_group_id)}
+    query = _frames(job.id, source.id, source.workspace_id).add_columns(
+        AutoLabelFrame.boxes, Image.rel_path, Image.stem, Image.split, Image.width, Image.height,
+        Image.training_source_key, Image.training_group_key,
+        Image.has_label_source, Image.label_status, Image.is_modified,
+    )
+    cursor, required = -1, 0
+    now = datetime.now(timezone.utc)
+    while rows := list(await session.execute(query.where(AutoLabelFrame.position > cursor))):
+        for decision, target in targets.items():
+            subset = [row for row in rows if row.decision == decision]
+            if not subset:
+                continue
+            group = files[decision]
+            # The source's (split, stem) is unique. Use merge's media identity checks
+            # and accounting but never import the original annotations or assignments.
+            copied = copy_source_images(
+                group, target_dataset_id=target.id, workspace_id=source.workspace_id,
+                relative_directory=Path(target.storage_path) / group.directory_name,
+                images=subset, annotations_by_image={}, source_keys=source_keys,
+                offsets={}, class_remap={}, occupied_keys=set(), reserved_keys=set(),
+            )
+            for image, row in zip(copied.images, subset, strict=True):
+                image.training_source_key = row.training_source_key or source_keys[source.id]
+                image.filename, image.rel_path = row.filename, row.rel_path
+                image.is_modified = False
+                image.has_label_source = decision == "pass"
+                image.label_status = "labeled" if image.has_label_source else "unlabeled"
+                if image.has_label_source:
+                    image.labeled_by, image.labeled_at = user_id, now
+                    image.annotations = _accepted_boxes(row, class_id)
+                    image.box_count = len(image.annotations)
+                    target.annotation_count += image.box_count
+            session.add_all(copied.images)
+            target.image_count += len(copied.images)
+            required += copied.accounted_bytes
+        await session.flush()
+        cursor = rows[-1].position
+    if sum(target.image_count for target in targets.values()) != job.total:
+        raise HTTPException(409, detail=_CHANGED)
+    return required
+
+
+async def complete_auto_label(
+    session: AsyncSession, settings: Settings, *, workspace: CurrentWorkspace,
+    user_id: int, job_id: int, version: int,
+) -> tuple[Dataset, Dataset]:
+    pair = (await session.execute(select(Dataset, AutoLabelJob).join(
+        AutoLabelJob, AutoLabelJob.dataset_id == Dataset.id,
+    ).where(
+        AutoLabelJob.id == job_id, Dataset.workspace_id == workspace.id,
+        Dataset.is_placeholder.is_(False),
+    ))).one_or_none()
+    if pair is None:
+        raise HTTPException(404, detail="오토 라벨링 검수를 찾을 수 없습니다.")
+    source, job = pair
+    _check_review(source, job, version)
+    project_id, source_id, source_name, total = source.project_id, source.id, source.name, job.total
+    names = {group: f"{source_name}_{group}" for group in _GROUPS}
+    if await session.scalar(select(Dataset.id).where(
+        Dataset.workspace_id == workspace.id, Dataset.name.in_(list(names.values())),
+    ).limit(1)):
+        raise HTTPException(409, detail=_NAME_TAKEN)
+    await session.rollback()
+
+    async with merge_staging_directory(settings.storage_dir) as staging:
+        files = {group: _MergeFiles(staging / "files" / group, {}) for group in _GROUPS}
+        publication = FileCommit()
+        directories: dict[str, Path] = {}
+        try:
+            await _stage(session, settings.storage_dir, files, workspace.id, source_id, job_id, total)
+            await set_local_lock_timeout(session)
+            await lock_actor_workspace(session, workspace.id, user_id, "admin")
+            project = await session.scalar(select(Project).where(
+                Project.id == project_id, Project.workspace_id == workspace.id,
+            ).with_for_update())
+            if project is None or project.label_type != "bbox" or project.archived_at is not None:
+                raise HTTPException(409, detail=_CHANGED)
+            source = await session.scalar(select(Dataset).where(
+                Dataset.id == source_id, Dataset.workspace_id == workspace.id,
+                Dataset.project_id == project.id, Dataset.is_placeholder.is_(False),
+            ).with_for_update())
+            job = await session.scalar(select(AutoLabelJob).where(
+                AutoLabelJob.id == job_id, AutoLabelJob.dataset_id == source_id,
+            ).with_for_update())
+            _check_review(source, job, version)
+            if job.total != total or source.name != source_name or await session.scalar(
+                select(func.count()).select_from(Image).where(Image.dataset_id == source.id)
+            ) != total:
+                raise HTTPException(409, detail=_CHANGED)
+            if await session.scalar(select(UploadJob.id).where(
+                UploadJob.dataset_id == source.id,
+                UploadJob.state.in_(("queued", "running", "awaiting_class_resolution")),
+            ).limit(1)):
+                raise HTTPException(409, detail="업로드 완료 후 다시 시도해 주세요.")
+
+            class_id, catalog = await _catalog(session, project.id, job)
+            targets = {group: Dataset(
+                project_id=project.id, workspace_id=workspace.id, created_by=user_id,
+                name=names[group], status="ready", storage_path="", class_count=len(catalog),
+            ) for group in _GROUPS}
+            session.add_all(targets.values())
+            try:
+                # The workspace-wide unique constraint also covers other projects
+                # concurrently creating an output with the same name.
+                await session.flush()
+            except IntegrityError as error:
+                raise HTTPException(409, detail=_NAME_TAKEN) from error
+            for group, target in targets.items():
+                directories[group] = create_dataset_storage(settings.storage_dir, target.id)
+                target.storage_path = storage_relative_path(settings.storage_dir, directories[group])
+                session.add_all([DatasetClass(dataset_id=target.id, class_id=key, name=name)
+                                 for key, name in catalog.items()])
+
+            required = await _copy_frames(session, source, job, targets, files, user_id, class_id)
+            if required:
+                storage = await _locked_storage(session, workspace.id)
+                quota = QuotaStatus(
+                    used_bytes=storage.bytes_used, required_bytes=required, workspace_kind=workspace.kind,
+                    limit_bytes=storage.quota_limit_bytes or settings.quota_bytes_per_user,
+                )
+                if not quota.allowed:
+                    raise HTTPException(413, detail=quota.detail)
+                storage.bytes_used += required
+            project.updated_at = func.now()
+            await session.delete(job)
+            await session.flush()
+            for group, path in directories.items():
+                files[group].publish(path)
+            await publication.commit(session)
+            return targets["pass"], targets["fail"]
+        except BaseException as error:
+            if publication.restore_on_error:
+                # Return entire unpublished datasets for cleanup outside the DB locks.
+                for group, path in directories.items():
+                    try:
+                        path.rename(files[group].staging / "uncommitted")
+                    except OSError as cleanup_error:
+                        error.add_note(f"Result cleanup failed: {cleanup_error}")
+            await session.rollback()
+            if isinstance(error, (DatasetMergeConflict, StorageBoundaryError, FileNotFoundError)):
+                raise HTTPException(409, detail=_CHANGED) from error
+            raise

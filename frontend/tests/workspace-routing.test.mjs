@@ -64,7 +64,7 @@ async function harness(t, { path = "/projects", authUser = user, bootstrap, hydr
   };
   const key = `__workspaceRouting${Math.random().toString(16).slice(2)}`;
   globalThis[key] = { h, hooks };
-  const pageNames = ["LoginPage", "OAuthCallbackPage", "PasswordResetPage", "SignupPage", "VerifyEmailPage", "ProjectsPage", "RunDetailPage", "RunsPage", "TrainPage", "UploadPage", "ViewerPage", "InviteAcceptPage", "MembersPage", "MarketPage", "LabelingMarketPage", "MarketImportPage", "AdminPage", "AdminMarketPage"];
+  const pageNames = ["LoginPage", "OAuthCallbackPage", "PasswordResetPage", "SignupPage", "VerifyEmailPage", "ProjectsPage", "AutoLabelPage", "AutoLabelReview", "RunDetailPage", "RunsPage", "TrainPage", "UploadPage", "ViewerPage", "InviteAcceptPage", "MembersPage", "MarketPage", "LabelingMarketPage", "MarketImportPage", "AdminPage", "AdminMarketPage"];
   const stub = url(`
     const { h, hooks } = globalThis[${JSON.stringify(key)}];
     export const {useEffect,useState,useRef,useSyncExternalStore} = hooks;
@@ -196,7 +196,7 @@ test("restored token session hydrates its missing user before workspace bootstra
   assert.deepEqual(h.mounted, ["ProjectsPage"]);
 });
 
-for (const [path, frame] of [["/invites/token", "auth-card-screen"], ["/datasets/3/viewer", "not-found"]]) {
+for (const [path, frame] of [["/invites/token", "auth-card-screen"], ["/datasets/3/viewer", "not-found"], ["/auto-labeling/7", "not-found"]]) {
   test(`${path} keeps its own frame through account and membership loading and errors`, async t => {
     let resolveProfile, failMembership;
     const h = await harness(t, {path, authUser: null,

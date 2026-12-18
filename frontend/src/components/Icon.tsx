@@ -1,6 +1,11 @@
 import type { ReactNode, SVGProps } from "react";
 
 export type IconName =
+  | "auto-label"
+  | "branch"
+  | "clock"
+  | "cloud-check"
+  | "play"
   | "box"
   | "polygon"
   | "archive"
@@ -45,6 +50,11 @@ interface IconProps extends SVGProps<SVGSVGElement> {
 }
 
 const paths: Record<IconName, ReactNode> = {
+  "auto-label": <><path d="M4 9V5a1 1 0 0 1 1-1h4M4 15v4a1 1 0 0 0 1 1h4M15 20h4a1 1 0 0 0 1-1v-4M14 4h5a1 1 0 0 1 1 1v4" /><path d="M12 6.8c.8 3.7 1.6 4.4 5.2 5.2-3.6.8-4.4 1.6-5.2 5.2-.8-3.6-1.6-4.4-5.2-5.2 3.6-.8 4.4-1.5 5.2-5.2Z" fill="currentColor" strokeWidth=".8" /></>,
+  branch: <path d="M5 3v10q0 2 2 2h12m-4-4 4 4-4 4" />,
+  clock: <><circle cx="12" cy="12" r="9" /><path d="M12 6v6l4 2" /></>,
+  "cloud-check": <><path d="M6 18a5 5 0 0 1-.2-10 6.5 6.5 0 0 1 12.4 1.3A4.4 4.4 0 0 1 18 18" /><path d="m9 15 2.4 2.4 4.6-5" /></>,
+  play: <path d="M6 4.9q0-2.1 1.8-1l11 7.1q1.6 1 0 2l-11 7q-1.8 1-1.8-1Z" fill="currentColor" strokeWidth=".5" />,
   film: <><rect x="2" y="4" width="20" height="16" rx="2" /><path d="M7 4v16m10-16v16M2 9h5m-5 6h5m10-6h5m-5 6h5" /></>,
   polygon: <><path d="m5 5 14 2 1 12-12 2-5-9Z" /><path d="M4 4h2v2H4zM18 6h2v2h-2zM19 18h2v2h-2zM7 20h2v2H7zM2 11h2v2H2z" /></>,
   archive: <><rect x="3" y="4" width="18" height="5" rx="1" /><path d="M5 9v11h14V9M10 13h4" /></>,

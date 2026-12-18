@@ -18,6 +18,7 @@ services:
       - "${BACKEND_PORT:?set BACKEND_PORT in .env}:8000"
     volumes:
       - ./backend/storage:/app/storage
+      - ./backend/webgpu_models:/app/webgpu_models:ro
     deploy:
       resources:
         reservations:

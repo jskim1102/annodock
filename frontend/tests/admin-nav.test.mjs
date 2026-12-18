@@ -227,6 +227,7 @@ async function harness(t, options = {}) {
     export const LoginPage = page("LoginPage"), OAuthCallbackPage = page("OAuthCallbackPage"),
       PasswordResetPage = page("PasswordResetPage"), SignupPage = page("SignupPage"), VerifyEmailPage = page("VerifyEmailPage"),
       ProjectsPage = page("ProjectsPage"), RunDetailPage = page("RunDetailPage"),
+      AutoLabelPage = page("AutoLabelPage"), AutoLabelReview = page("AutoLabelReview"),
       RunsPage = page("RunsPage"), TrainPage = page("TrainPage"), UploadPage = page("UploadPage"),
       ViewerPage = page("ViewerPage"), AdminPage = page("AdminPage"), AdminMarketPage = page("AdminMarketPage"),
       InviteAcceptPage = page("InviteAcceptPage"), MembersPage = page("MembersPage"), MarketPage = page("MarketPage"), LabelingMarketPage = page("LabelingMarketPage"), MarketImportPage = page("MarketImportPage");
@@ -881,4 +882,24 @@ test("logout still replaces the document", async t => {
   await h.settle();
   assert.deepEqual(h.destinations, ["/login"]);
   assert.deepEqual(h.historyCalls, []);
+});
+
+for (const [path, expected] of [
+  ["/auto-labeling", "AutoLabelPage"],
+  ["/auto-labeling/new?dataset_ids=7,3", "AutoLabelPage"],
+  ["/auto-labeling/26", "AutoLabelReview"],
+  ["/auto-labeling/0", undefined],
+]) {
+  test(`auto-label route ${path} requires a resolved workspace`, async t => {
+    const h = await harness(t, { path, granted: false });
+    assert.equal(pageName(h), undefined);
+    await h.settle();
+    assert.equal(pageName(h), expected);
+  });
+}
+
+test("login preserves the selected workspace and auto-label review route", async t => {
+  const h = await harness(t, { path: "/auto-labeling/26?ws=21", session: anonymous });
+  await h.settle();
+  assert.deepEqual(h.destinations, ["/login?next=%2Fauto-labeling%2F26%3Fws%3D21"]);
 });

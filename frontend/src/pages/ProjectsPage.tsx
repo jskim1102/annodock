@@ -21,6 +21,8 @@ import {
   type ProjectRow,
 } from "../api/client";
 import { AppShell } from "../components/AppShell";
+import type { AutoLabelJob } from "../api/autoLabel";
+import { autoLabelState, useAutoLabels } from "../hooks/useAutoLabels";
 import { AuthenticatedImage } from "../components/AuthenticatedImage";
 import { useDialog } from "../hooks/useDialog";
 import { Icon } from "../components/Icon";
@@ -28,7 +30,7 @@ import { ClassColorPicker } from "../components/ClassColorPicker";
 import { EditProjectClassesDialog } from "../components/EditProjectClassesDialog";
 import { NewProjectDialog } from "../components/NewProjectDialog";
 import { SelectMenu } from "../components/SelectMenu";
-import { appHref, followAppLink } from "../navigation";
+import { appHref, followAppLink, navigateWithinApp } from "../navigation";
 import {
   getProjectSelectionRows,
   toggleDatasetSelection,
@@ -121,6 +123,8 @@ function buildProjectMergeClasses(
 export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?: boolean }) {
   const { active } = useWorkspace();
   const canManage = active?.role === "admin" || active?.role === "owner";
+  const { jobs: autoLabels, error: autoLabelError, refresh: refreshAutoLabels } = useAutoLabels(canManage);
+  const autoLabelsByDataset = useMemo(() => new Map(autoLabels?.map(job => [job.dataset_id, job])), [autoLabels]);
   const canUpload = canManage || active?.role === "editor";
   const [progressDataset, setProgressDataset] = useState<{id: number; name: string} | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
@@ -150,6 +154,25 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   const [deletingDatasetId, setDeletingDatasetId] = useState<number | null>(null);
   const listRequest = useRef<AbortController | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const resultsShown = useRef(false);
+  useEffect(() => {
+    if (resultsShown.current || !canManage || !projects.length) return;
+    resultsShown.current = true;
+    const query = new URLSearchParams(window.location.search);
+    const passId = Number(query.get("auto_label_pass"));
+    const failId = Number(query.get("auto_label_fail"));
+    if (!passId || !failId || passId === failId) return;
+    for (const project of projects) {
+      const pass = project.datasets.find(row => row.id === passId && row.name.endsWith("_pass"));
+      const fail = project.datasets.find(row => row.id === failId && row.name.endsWith("_fail"));
+      if (pass && fail) {
+        setExpanded(new Set([project.id]));
+        setCreatedProject(`${pass.name} · ${fail.name}`);
+        navigateWithinApp(appHref("/projects"), true);
+        break;
+      }
+    }
+  }, [canManage, projects]);
   const reloadProjects = useCallback(() => {
     listRequest.current?.abort();
     setLoadAttempt((current) => current + 1);
@@ -280,9 +303,14 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   const selectedTypes = new Set(projects.filter(project => selectedByProject.get(project.id)?.length)
     .map(project => project.label_type));
   const trainingIds = [...selected];
-  const trainingDisabledReason = !trainingIds.length ? "학습할 데이터셋을 선택하세요"
+  const trainingDisabledReason = !trainingIds.length ? "새 작업에 쓸 데이터셋을 선택하세요"
     : trainingIds.length > MAX_SELECTED_DATASETS ? `데이터셋은 최대 ${MAX_SELECTED_DATASETS}개까지 함께 학습할 수 있습니다`
     : selectedTypes.size > 1 ? "박스와 다각형 데이터셋은 함께 학습할 수 없습니다"
+    : null;
+  const autoLabelDisabledReason = trainingIds.length > MAX_SELECTED_DATASETS
+    ? `최대 ${MAX_SELECTED_DATASETS}개까지 선택할 수 있습니다.`
+    : selectedTypes.has("polygon") ? "오토 라벨링은 박스 데이터셋만 지원합니다."
+    : trainingIds.some(id => autoLabelsByDataset.has(id)) ? "진행 중인 오토 라벨링이 있습니다."
     : null;
 
   const updateSelected = (id: number, mutuallyExclusiveIds: readonly number[] = []) => {
@@ -486,7 +514,23 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
               <p>데이터셋 {datasetCount.toLocaleString()} · 이미지 {totalImages.toLocaleString()} · 라벨 {totalAnnotations.toLocaleString()}</p>
             </div>
             {canManage ? <div className="project-heading-actions">
-              <p id="training-selection" role="status">{trainingDisabledReason ?? `데이터셋 ${trainingIds.length}개 선택`}</p>
+              <p id="training-selection" role="status">
+                {!trainingIds.length && autoLabels?.length
+                  ? `진행 중인 오토 라벨링 ${autoLabels.length}개`
+                  : trainingDisabledReason ?? `데이터셋 ${trainingIds.length}개 선택`}
+                {!trainingDisabledReason && autoLabelDisabledReason && <><br />{autoLabelDisabledReason}</>}
+              </p>
+              {autoLabelDisabledReason ? (
+                <button className="btn btn-secondary" type="button" disabled title={autoLabelDisabledReason} aria-describedby="training-selection">
+                  <Icon name="auto-label" size={17} /> 오토 라벨링
+                </button>
+              ) : (
+                <a className="btn btn-secondary auto-label-entry" onClick={followAppLink}
+                  title={trainingIds.length ? "선택한 데이터셋으로 오토 라벨링 설정" : "오토 라벨링 검수 목록"}
+                  href={appHref(trainingIds.length ? `/auto-labeling/new?dataset_ids=${trainingIds.join(",")}` : "/auto-labeling")}>
+                  <Icon name="auto-label" size={17} /> 오토 라벨링
+                </a>
+              )}
               {trainingDisabledReason ? (
                 <button className="btn btn-secondary" type="button" disabled aria-describedby="training-selection">
                   <Icon name="cpu" size={15} /> AI 학습
@@ -505,6 +549,10 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
 
           {createdProject ? <div className="created-toast" role="status"><span className="tag tag-ok"><span className="dot" />생성됨</span>{createdProject}</div> : null}
           {error ? <div className="created-toast" role="alert">{error}</div> : null}
+          {autoLabelError && <div className="created-toast" role="alert">
+            {autoLabelError}
+            <button className="btn btn-ghost btn-sm" type="button" onClick={refreshAutoLabels}>다시 시도</button>
+          </div>}
           {loadError && projects.length > 0 ? <div className="created-toast" role="alert">
             목록을 새로고침하지 못했습니다. {loadError}
             <button className="btn btn-ghost btn-sm" type="button" onClick={retryProjectLoad}>다시 시도</button>
@@ -559,6 +607,7 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
                   return (
                     <ProjectRows
                       canManage={canManage}
+                      autoLabels={autoLabelsByDataset}
                       canUpload={canUpload}
                       onProgress={setProgressDataset}
                       key={project.id}
@@ -693,7 +742,24 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   );
 }
 
+function AutoLabelRow({ job }: { job?: AutoLabelJob }) {
+  if (!job) return null;
+  const ready = job.status === "ready";
+  return <tr className="auto-label-row">
+    <td />
+    <td colSpan={4}>
+      <a onClick={followAppLink} href={appHref(ready ? `/auto-labeling/${job.id}` : "/auto-labeling")}>
+        <Icon name="branch" size={16} />
+        <strong>{job.dataset_name} (오토 라벨링)</strong>
+        <span>{autoLabelState(job)} · {(ready ? job.reviewed : job.processed).toLocaleString()} / {job.total.toLocaleString()}장</span>
+        <Icon name="chevron-right" size={16} />
+      </a>
+    </td>
+  </tr>;
+}
+
 interface ProjectRowsProps {
+  autoLabels: ReadonlyMap<number, AutoLabelJob>;
   canManage: boolean;
   canUpload: boolean;
   onProgress: (dataset: {id: number; name: string}) => void;
@@ -726,6 +792,7 @@ interface ClassImageCountResult {
 
 function ProjectRows({
   canManage, canUpload, onProgress,
+  autoLabels,
   project,
   expanded: isExpanded,
   projectSelected,
@@ -1027,6 +1094,7 @@ function ProjectRows({
                           /> : null}
                         </td>
                       </tr>
+                      <AutoLabelRow job={autoLabels.get(dataset.id)} />
                       {mergeSourcesExpanded ? (
                         <tr className="merged-source-row">
                           <td colSpan={5}>
@@ -1048,6 +1116,7 @@ function ProjectRows({
                                   const sourceSelectionBlocked = selected.has(dataset.id);
                                   const sourceSelectionReasonId = `source-dataset-selection-reason-${source.id}`;
                                   return (
+                                  <Fragment key={source.id}>
                                   <tr key={source.id}>
                                     <td className="merged-source-select-cell">
                                       <span
@@ -1098,6 +1167,8 @@ function ProjectRows({
                                       /> : null}
                                     </td>
                                   </tr>
+                                  <AutoLabelRow job={autoLabels.get(source.id)} />
+                                  </Fragment>
                                   );
                                 })}
                               </tbody>

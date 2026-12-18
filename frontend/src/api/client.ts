@@ -587,7 +587,7 @@ export async function requestJson<T>(
   return await response.json() as T;
 }
 
-function jsonInit(method: string, body?: unknown): RequestInit {
+export function jsonInit(method: string, body?: unknown): RequestInit {
   return {
     method,
     ...(body === undefined

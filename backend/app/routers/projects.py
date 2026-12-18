@@ -30,7 +30,7 @@ from app.models import (
 )
 from app.services.assignments import image_order
 from app.services.cleanup import contained_training_run_path
-from app.services.dataset_deletion import dataset_deletion_path
+from app.services.dataset_deletion import dataset_deletion_path, ensure_no_auto_labels
 from app.services.quota import (
     apply_dataset_storage_release,
     decrease_bytes_used,
@@ -1298,6 +1298,7 @@ async def delete_project(
         ).all()
     )
     dataset_ids = [dataset.id for dataset in datasets]
+    await ensure_no_auto_labels(session, dataset_ids)
     runs, active_runs = await lock_project_runs(session, project, datasets)
     if active_runs:
         raise HTTPException(

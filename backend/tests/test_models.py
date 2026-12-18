@@ -3,6 +3,8 @@ from sqlalchemy import CheckConstraint, UniqueConstraint
 from app.db import Base
 from app.models import (
     Annotation,
+    AutoLabelJob,
+    AutoLabelFrame,
     Dataset,
     DatasetClass,
     DatasetMergeSource,
@@ -34,6 +36,8 @@ EXPECTED_TABLES = {
     "images",
     "media_objects",
     "annotations",
+    "auto_label_jobs",
+    "auto_label_frames",
     "upload_sessions",
     "upload_batches",
     "upload_jobs",
@@ -53,6 +57,11 @@ TRAINER_TABLES = {
 }
 
 EXPECTED_COLUMNS = {
+    AutoLabelJob: {
+        "id", "dataset_id", "created_by", "model", "model_class_id", "class_name", "threshold",
+        "total", "processed", "reviewed", "cursor", "version", "status", "updated_at",
+    },
+    AutoLabelFrame: {"job_id", "position", "image_id", "boxes", "decision", "threshold"},
     Dataset: {
         "id",
         "workspace_id",

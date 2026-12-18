@@ -930,3 +930,42 @@ class AdminUser(Base):
     granted_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class AutoLabelJob(Base):
+    __tablename__ = "auto_label_jobs"
+    __table_args__ = (
+        CheckConstraint("status IN ('queued','running','ready')", name="ck_auto_label_status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    dataset_id: Mapped[int] = mapped_column(ForeignKey("datasets.id", ondelete="CASCADE"), unique=True)
+    created_by: Mapped[int]
+    model: Mapped[str] = mapped_column(String(64))
+    model_class_id: Mapped[int]
+    class_name: Mapped[str] = mapped_column(String(255))
+    threshold: Mapped[float]
+    total: Mapped[int]
+    processed: Mapped[int] = mapped_column(default=0)
+    reviewed: Mapped[int] = mapped_column(default=0)
+    cursor: Mapped[int] = mapped_column(default=0)
+    version: Mapped[int] = mapped_column(default=0)
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
+    )
+
+
+class AutoLabelFrame(Base):
+    __tablename__ = "auto_label_frames"
+    __table_args__ = (
+        CheckConstraint("decision IN ('pass','fail')", name="ck_auto_label_decision"),
+        CheckConstraint("(decision IS NULL) = (threshold IS NULL)", name="ck_auto_label_threshold"),
+    )
+
+    job_id: Mapped[int] = mapped_column(ForeignKey("auto_label_jobs.id", ondelete="CASCADE"), primary_key=True)
+    position: Mapped[int] = mapped_column(primary_key=True)
+    image_id: Mapped[int] = mapped_column(ForeignKey("images.id", ondelete="CASCADE"), index=True)
+    boxes: Mapped[list[dict] | None] = mapped_column(JSONB(none_as_null=True))
+    decision: Mapped[str | None] = mapped_column(String(4))
+    threshold: Mapped[float | None]

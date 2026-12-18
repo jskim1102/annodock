@@ -21,6 +21,7 @@ frontend/dist/
 storage/
 backend/storage/
 backend/weights/
+backend/webgpu_models/
 *.pt
 .dev-logs/
 .dev.pids

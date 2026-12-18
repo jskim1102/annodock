@@ -3,7 +3,7 @@ import { Fragment, useEffect, useLayoutEffect, useState, useSyncExternalStore, t
 import { AppShell, Brand, useAdminNavigation } from "./components/AppShell";
 import { LoginPage, OAuthCallbackPage, PasswordResetPage, SignupPage, VerifyEmailPage } from "./pages/AuthPages";
 import {
-  AdminMarketPage, AdminPage, InviteAcceptPage, LabelingMarketPage, MarketPage,
+  AdminMarketPage, AdminPage, AutoLabelPage, AutoLabelReview, InviteAcceptPage, LabelingMarketPage, MarketPage,
   MembersPage, ProjectsPage, RunDetailPage, RunsPage, TrainPage, UploadPage, ViewerPage,
 } from "./pages/lazyPages";
 import { appHref, followAppLink, getLocationSnapshot, navigateWithinApp, subscribeNavigation } from "./navigation";
@@ -166,6 +166,15 @@ function WorkspaceScreen({ userId, requestedId, section, waitingForAdmin, childr
 function matchRoute(path: string, search: URLSearchParams): AppRoute {
   if (path === "/" || path === "/projects" || path === "/datasets") return { section: "projects", page: <ProjectsPage /> };
   if (path === "/projects/new") return { section: "projects", page: <ProjectsPage key="new" initialDialogOpen /> };
+  if (path === "/auto-labeling") return { section: "viewer", page: <AutoLabelPage /> };
+  if (path === "/auto-labeling/new") {
+    const ids = search.get("dataset_ids") ?? "";
+    return { section: "viewer", page: <AutoLabelPage key={ids} datasetIds={ids} /> };
+  }
+  const reviewMatch = path.match(/^\/auto-labeling\/([1-9]\d*)$/);
+  if (reviewMatch && Number.isSafeInteger(Number(reviewMatch[1]))) {
+    return { section: "viewer", page: <AutoLabelReview key={reviewMatch[1]} jobId={Number(reviewMatch[1])} /> };
+  }
   if (path === "/upload") return { section: "projects", page: <UploadPage key={search.get("project_id")} /> };
   if (path === "/admin") return { section: "admin", page: <AdminPage /> };
   if (path === "/admin/market") return { section: "admin-market", page: <AdminMarketPage inspectPath={search.get("inspect")} /> };

@@ -1,6 +1,9 @@
 import { lazy } from "react";
+import "../styles/autoLabel.css";
 
 export const ProjectsPage = lazy(() => import("./ProjectsPage").then(m => ({ default: m.ProjectsPage })));
+export const AutoLabelPage = lazy(() => import("./AutoLabelPage").then(m => ({ default: m.AutoLabelPage })));
+export const AutoLabelReview = lazy(() => import("./AutoLabelReview").then(m => ({ default: m.AutoLabelReview })));
 export const UploadPage = lazy(() => import("./UploadPage").then(m => ({ default: m.UploadPage })));
 export const ViewerPage = lazy(() => import("./Viewer").then(m => ({ default: m.ViewerPage })));
 export const TrainPage = lazy(() => import("./TrainPage").then(m => ({ default: m.TrainPage })));

@@ -1,0 +1,286 @@
+"""Workspace-scoped WebGPU inference checkpoints and manual review."""
+
+from functools import lru_cache
+from importlib.util import find_spec
+from pathlib import Path
+from typing import Annotated, Literal
+
+import yaml
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import func, insert, literal, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db import get_session
+from app.deps import AdminWorkspaceDep, CurrentUserDep
+from app.inference.models_dir import PRESET_MODELS
+from app.models import AutoLabelFrame, AutoLabelJob, Dataset, DatasetMergeSource, Image, Project
+from app.services.assignments import image_order
+from app.services.auto_label_results import complete_auto_label
+
+Session = Annotated[AsyncSession, Depends(get_session)]
+Id = Annotated[int, Field(gt=0, le=2**31 - 1)]
+Threshold = Annotated[float, Field(ge=0.1, le=1)]
+MODEL_DIR = Path(__file__).resolve().parents[2] / "webgpu_models"
+CHANGED = "다른 화면에서 검수 내용이 변경됐습니다. 새로고침해 주세요."
+
+
+async def require_storage(session: Session, workspace: AdminWorkspaceDep) -> None:
+    if not await session.scalar(select(func.to_regclass("auto_label_jobs").is_not(None))):
+        raise HTTPException(503, "오토 라벨링 저장소가 준비되지 않았습니다.")
+
+
+router = APIRouter(prefix="/api/auto-labeling", tags=["auto-labeling"],
+                   dependencies=[Depends(require_storage)])
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Start(Input):
+    dataset_ids: list[Id] = Field(min_length=1, max_length=200)
+    model: str
+    model_class_id: int = Field(ge=0)
+    threshold: Threshold
+
+
+class Detection(Input):
+    cx: float = Field(ge=0, le=1)
+    cy: float = Field(ge=0, le=1)
+    w: float = Field(gt=0, le=1)
+    h: float = Field(gt=0, le=1)
+    confidence: Threshold
+
+    @model_validator(mode="after")
+    def inside_image(self):
+        if any(size / 2 > min(center, 1 - center) + 1e-7
+               for center, size in ((self.cx, self.w), (self.cy, self.h))):
+            raise ValueError("box extends beyond image")
+        return self
+
+
+class Prediction(Input):
+    image_id: Id
+    boxes: list[Detection] = Field(max_length=300)
+
+
+class Batch(Input):
+    start: int = Field(ge=0)
+    items: list[Prediction] = Field(min_length=1, max_length=8)
+
+
+class Vote(Input):
+    position: int = Field(ge=0)
+    decision: Literal["pass", "fail"] | None
+    threshold: Threshold | None
+
+    @model_validator(mode="after")
+    def require_threshold(self):
+        if (self.decision is None) != (self.threshold is None):
+            raise ValueError("a decision requires the reviewed threshold")
+        return self
+
+
+class Revision(Input):
+    version: int = Field(ge=0)
+
+
+class Review(Revision):
+    cursor: int = Field(ge=0)
+    threshold: Threshold
+    vote: Vote | None = None
+
+
+def _models() -> list[str]:
+    names = [Path(weight).with_suffix(".onnx").name for weight in PRESET_MODELS]
+    return [name for name in names if (MODEL_DIR / name).is_file()]
+
+
+@lru_cache
+def _classes() -> list[str]:
+    # Read the preset catalog without initializing Torch in the API process.
+    config = Path(find_spec("ultralytics").origin).parent / "cfg/datasets/coco.yaml"
+    names = yaml.safe_load(config.read_text())["names"]
+    return [names[i] for i in range(len(names))]
+
+
+@router.get("/options")
+async def options():
+    return {"models": _models(), "classes": _classes()}
+
+
+@router.get("/models/{name}")
+async def model(name: str):
+    if name not in _models():
+        raise HTTPException(404, "모델을 찾을 수 없습니다.")
+    return FileResponse(MODEL_DIR / name, media_type="application/octet-stream",
+                        headers={"Cache-Control": "private, max-age=86400",
+                                 "Vary": "Authorization, X-Workspace-Id"})
+
+
+@router.post("", status_code=201)
+async def start(body: Start, session: Session, workspace: AdminWorkspaceDep, user: CurrentUserDep):
+    if body.model not in _models() or body.model_class_id >= len(_classes()):
+        raise HTTPException(422, "사용할 수 없는 모델 또는 클래스입니다.")
+    if len(set(body.dataset_ids)) != len(body.dataset_ids):
+        raise HTTPException(422, "같은 데이터셋을 두 번 선택할 수 없습니다.")
+    sources = (await session.scalars(select(Dataset).join(Project).where(
+        Dataset.id.in_(body.dataset_ids), Dataset.workspace_id == workspace.id,
+        Dataset.is_placeholder.is_(False), Project.archived_at.is_(None),
+        Project.workspace_id == workspace.id, Project.label_type == "bbox",
+    ).order_by(Dataset.id).with_for_update(of=Dataset))).all()
+    if len(sources) != len(body.dataset_ids):
+        raise HTTPException(404, "박스 프로젝트의 원본 데이터셋을 찾을 수 없습니다.")
+    if any(row.status != "ready" or row.image_count < 1 or len(row.name) > 250 for row in sources):
+        raise HTTPException(409, "이미지가 있고 이름이 250자 이하인 준비된 데이터셋을 선택해 주세요.")
+    if await session.scalar(select(DatasetMergeSource.merged_dataset_id).where(
+        DatasetMergeSource.merged_dataset_id.in_(body.dataset_ids),
+        DatasetMergeSource.source_dataset_id.in_(body.dataset_ids),
+    )):
+        raise HTTPException(409, "병합 데이터셋과 해당 원본은 함께 선택할 수 없습니다.")
+    if await session.scalar(select(AutoLabelJob.id).where(AutoLabelJob.dataset_id.in_(body.dataset_ids))):
+        raise HTTPException(409, "이미 오토 라벨링 중인 데이터셋이 있습니다. 검수를 이어서 진행해 주세요.")
+    names = [f"{row.name}_{suffix}" for row in sources for suffix in ("pass", "fail")]
+    if await session.scalar(select(Dataset.id).where(
+        Dataset.workspace_id == workspace.id, Dataset.name.in_(names),
+    )):
+        raise HTTPException(409, "같은 이름의 결과 데이터셋이 있습니다. 이름을 먼저 변경해 주세요.")
+
+    jobs = {source.id: AutoLabelJob(
+        dataset_id=source.id, created_by=user.id, total=source.image_count,
+        model=body.model, model_class_id=body.model_class_id,
+        class_name=_classes()[body.model_class_id], threshold=body.threshold,
+    ) for source in sources}
+    session.add_all(jobs.values())
+    await session.flush()
+    for job in jobs.values():
+        result = await session.execute(insert(AutoLabelFrame.__table__).from_select(
+            ["job_id", "position", "image_id"],
+            select(literal(job.id), func.row_number().over(order_by=image_order()) - 1,
+                   Image.id).where(Image.dataset_id == job.dataset_id),
+        ))
+        if result.rowcount != job.total:
+            raise HTTPException(409, "원본 이미지 수가 변경됐습니다. 다시 시도해 주세요.")
+    await session.commit()
+    return {"ids": [jobs[key].id for key in body.dataset_ids]}
+
+
+def _jobs(workspace_id: int):
+    thumb = select(AutoLabelFrame.image_id).where(
+        AutoLabelFrame.job_id == AutoLabelJob.id, AutoLabelFrame.position == 0,
+    ).scalar_subquery()
+    return select(AutoLabelJob, Dataset.name, Dataset.project_id, thumb).join(
+        Dataset, Dataset.id == AutoLabelJob.dataset_id,
+    ).where(Dataset.workspace_id == workspace_id, Dataset.is_placeholder.is_(False))
+
+
+def _summary(job, name, project_id, thumbnail):
+    return dict(id=job.id, dataset_id=job.dataset_id, dataset_name=name, project_id=project_id,
+                thumbnail_image_id=thumbnail, status=job.status, model=job.model,
+                model_class_id=job.model_class_id, class_name=job.class_name,
+                threshold=job.threshold, total=job.total, processed=job.processed, reviewed=job.reviewed,
+                cursor=job.cursor, version=job.version, updated_at=job.updated_at)
+
+
+async def _get(session: AsyncSession, workspace_id: int, review_id: int, *, lock=False):
+    query = _jobs(workspace_id).where(AutoLabelJob.id == review_id)
+    if lock:
+        query = query.with_for_update(of=AutoLabelJob)
+    row = (await session.execute(query)).one_or_none()
+    if row is None:
+        raise HTTPException(404, "오토 라벨링 검수를 찾을 수 없습니다.")
+    return row
+
+
+@router.get("")
+async def listing(session: Session, workspace: AdminWorkspaceDep):
+    rows = await session.execute(_jobs(workspace.id).order_by(AutoLabelJob.updated_at.desc()))
+    return {"items": [_summary(*row) for row in rows]}
+
+
+@router.get("/{review_id}")
+async def detail(review_id: Id, session: Session, workspace: AdminWorkspaceDep):
+    row = await _get(session, workspace.id, review_id)
+    frames = (await session.execute(select(
+        AutoLabelFrame.image_id, Image.filename, Image.width, Image.height,
+        AutoLabelFrame.decision, AutoLabelFrame.threshold,
+    ).join(Image).where(AutoLabelFrame.job_id == review_id, Image.dataset_id == row[0].dataset_id)
+        .order_by(AutoLabelFrame.position))).mappings().all()
+    if len(frames) != row[0].total:
+        raise HTTPException(409, "원본 이미지 구성이 변경됐습니다.")
+    return {**_summary(*row), "frames": frames}
+
+
+@router.post("/{review_id}/detections", status_code=204)
+async def save_batch(review_id: Id, body: Batch, session: Session, workspace: AdminWorkspaceDep):
+    job = (await _get(session, workspace.id, review_id, lock=True))[0]
+    end = body.start + len(body.items)
+    if body.start != job.processed or end > job.total:
+        raise HTTPException(409, CHANGED)
+    frames = (await session.scalars(select(AutoLabelFrame).where(
+        AutoLabelFrame.job_id == review_id, AutoLabelFrame.position.between(body.start, end - 1),
+    ).order_by(AutoLabelFrame.position))).all()
+    if [frame.image_id for frame in frames] != [item.image_id for item in body.items]:
+        raise HTTPException(409, CHANGED)
+    for frame, item in zip(frames, body.items):
+        frame.boxes = [box.model_dump() for box in item.boxes]
+    job.processed = end
+    job.status = "ready" if end == job.total else "running"
+    await session.commit()
+    return Response(status_code=204)
+
+
+@router.get("/{review_id}/boxes")
+async def boxes(review_id: Id, session: Session, workspace: AdminWorkspaceDep,
+                start: int = Query(ge=0, le=2**31 - 1)):
+    job = (await _get(session, workspace.id, review_id))[0]
+    if job.status != "ready":
+        raise HTTPException(409, "추론이 끝나지 않았습니다.")
+    items = await session.scalars(select(AutoLabelFrame.boxes).where(
+        AutoLabelFrame.job_id == review_id, AutoLabelFrame.position >= start,
+    ).order_by(AutoLabelFrame.position).limit(32))
+    return {"items": items.all()}
+
+
+@router.patch("/{review_id}")
+async def save_review(review_id: Id, body: Review, session: Session, workspace: AdminWorkspaceDep):
+    job = (await _get(session, workspace.id, review_id, lock=True))[0]
+    if job.version != body.version or job.status != "ready":
+        raise HTTPException(409, CHANGED)
+    if body.cursor >= job.total or (body.vote and body.vote.position >= job.total):
+        raise HTTPException(422, "이미지 위치가 올바르지 않습니다.")
+    if vote := body.vote:
+        frame = await session.get(AutoLabelFrame, (job.id, vote.position))
+        if frame is None:
+            raise HTTPException(409, CHANGED)
+        job.reviewed += int(vote.decision is not None) - int(frame.decision is not None)
+        frame.decision, frame.threshold = vote.decision, vote.threshold
+    job.cursor, job.threshold = body.cursor, body.threshold
+    job.version += 1
+    await session.flush()
+    await session.refresh(job, ["updated_at"])
+    await session.commit()
+    return {"version": job.version, "updated_at": job.updated_at}
+
+
+@router.delete("/{review_id}", status_code=204)
+async def discard(review_id: Id, session: Session, workspace: AdminWorkspaceDep,
+                  version: int = Query(ge=0)):
+    job = (await _get(session, workspace.id, review_id, lock=True))[0]
+    if job.version != version:
+        raise HTTPException(409, CHANGED)
+    await session.delete(job)
+    await session.commit()
+    return Response(status_code=204)
+
+
+@router.post("/{review_id}/complete")
+async def complete(review_id: Id, body: Revision, request: Request, session: Session,
+                   workspace: AdminWorkspaceDep, user: CurrentUserDep):
+    passed, failed = await complete_auto_label(
+        session, request.app.state.settings, workspace=workspace, user_id=user.id,
+        job_id=review_id, version=body.version,
+    )
+    return {"pass_id": passed.id, "fail_id": failed.id}

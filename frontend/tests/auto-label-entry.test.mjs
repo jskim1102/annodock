@@ -1,0 +1,168 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { dataset, harness, project, textOf } from "./helpers/page-harness.mjs";
+
+const first = { ...dataset, id: 1, name: "산책로 A", is_merged: false };
+const second = { ...first, id: 2, name: "출입구 B" };
+const getProjects = { items: [{ ...project, label_type: "bbox", datasets: [first, second] }] };
+const getAutoLabelOptions = { models: ["yolo26s.onnx", "yolo26x.onnx"], classes: ["person", "car"] };
+const job = {
+  id: 101, dataset_id: 1, dataset_name: first.name, project_id: project.id, model: "yolo26x.onnx",
+  class_name: "person", threshold: .5, status: "ready", processed: 10, reviewed: 3, total: 10,
+  cursor: 7, updated_at: "2026-12-18T12:00:00Z", version: 6,
+};
+const queued = { ...job, id: 102, dataset_id: 2, dataset_name: second.name, status: "queued", reviewed: 0, processed: 0, cursor: 0 };
+const link = (view, name) => view.find(node => node.type === "a" && textOf(node).trim() === name)?.props.href;
+const click = (view, label) => view.find(node => node.props["aria-label"] === label).props.onClick();
+const calls = (view, api) => view.context.calls.filter(([name]) => name === api);
+const submit = view => view.find(node => node.type === "form").props.onSubmit({ preventDefault() {} });
+
+test("project entry opens the list by default, selects in order, and leaves AI training independent", async t => {
+  const view = await harness(t, "ProjectsPage", "owner", {}, { getProjects });
+  assert.match(textOf(view.find(node => node.props.className === "project-heading-actions")), /오토 라벨링.*AI 학습/);
+  assert.equal(link(view, "오토 라벨링"), "/auto-labeling");
+  click(view, "도로 프로젝트 펼치기");
+  click(view, "출입구 B 선택");
+  click(view, "산책로 A 선택");
+  assert.equal(link(view, "오토 라벨링"), "/auto-labeling/new?dataset_ids=2,1");
+  assert.equal(link(view, "AI 학습"), "/datasets/2/train?with=1");
+  assert.equal(calls(view, "startAutoLabels").length, 0);
+});
+
+test("temporary rows for merged and source datasets link to review or queue and have no checkbox", async t => {
+  const merged = { ...first, is_merged: true, source_datasets: [second] };
+  const view = await harness(t, "ProjectsPage", "admin", {}, {
+    getProjects: { items: [{ ...project, label_type: "bbox", datasets: [merged] }] },
+    listAutoLabels: { items: [job, queued] },
+  });
+  click(view, "도로 프로젝트 펼치기");
+  click(view, "산책로 A 원본 데이터셋 펼치기");
+  const resume = name => view.find(node => node.type === "a" && textOf(node).startsWith(name + " (오토 라벨링)"));
+  assert.equal(resume(first.name).props.href, "/auto-labeling/101");
+  assert.equal(resume(second.name).props.href, "/auto-labeling");
+  assert.equal(view.find(node => node.props["aria-label"] === "산책로 A (오토 라벨링) 선택"), undefined);
+  click(view, "출입구 B 선택");
+  assert.equal(view.button("오토 라벨링").props.disabled, true);
+  assert.equal(link(view, "AI 학습"), "/datasets/2/train");
+});
+
+test("polygon projects retain training and block auto labeling", async t => {
+  const view = await harness(t, "ProjectsPage", "owner", {}, {
+    getProjects: { items: [{ ...project, label_type: "polygon", datasets: [first] }] },
+  });
+  click(view, "도로 프로젝트 펼치기");
+  click(view, "산책로 A 선택");
+  assert.equal(view.button("오토 라벨링").props.disabled, true);
+  assert.equal(link(view, "AI 학습"), "/datasets/1/train");
+});
+
+test("non-managers do not request or render job data", async t => {
+  const view = await harness(t, "ProjectsPage", "editor");
+  assert.equal(link(view, "오토 라벨링"), undefined);
+  assert.equal(calls(view, "listAutoLabels").length, 0);
+  const direct = await harness(t, "AutoLabelPage", "viewer", { datasetIds: "1" });
+  assert.match(direct.text(), /관리자/);
+  assert.equal(direct.context.calls.length, 0);
+});
+
+test("setup submits the selected options and launches only the new jobs once in selection order", async t => {
+  const props = { datasetIds: "2,1" };
+  const view = await harness(t, "AutoLabelPage", "owner", props, {
+    getProjects, getAutoLabelOptions, startAutoLabels: { ids: [102, 101] },
+    listAutoLabels: { items: [{ ...queued, id: 103 }, { ...queued, id: 101 }, queued] },
+    runAutoLabels: () => {},
+  });
+  assert.match(view.text(), /2개 · 20장.*출입구 B \(오토 라벨링\).*산책로 A \(오토 라벨링\)/);
+  assert.equal(calls(view, "startAutoLabels").length, 0);
+  const input = id => view.find(node => node.props.id === id).props;
+  assert.equal(input("al-model").value, "yolo26x.onnx");
+  assert.equal(input("al-class").value, 0);
+  for (const [id, value] of [["al-model", "yolo26s.onnx"], ["al-class", "1"], ["al-threshold", "0.75"]]) {
+    input(id).onChange({ currentTarget: { value } });
+  }
+  await submit(view);
+  assert.deepEqual(calls(view, "startAutoLabels")[0][1], {
+    dataset_ids: [2, 1], model: "yolo26s.onnx", model_class_id: 1, threshold: .75,
+  });
+  assert.equal(view.context.navigated[0], "/auto-labeling?run=102,101");
+  delete props.datasetIds;
+  window.location.search = "?run=102,101";
+  await view.flush();
+  assert.equal(calls(view, "runAutoLabels").length, 1);
+  assert.deepEqual(calls(view, "runAutoLabels")[0][1], [102, 101]);
+  assert.equal(view.context.navigated[1], "/auto-labeling");
+});
+
+test("invalid and inaccessible setup selections cannot start jobs", async t => {
+  for (const datasetIds of ["", "1,1", "1,missing", "3", Array.from({ length: 201 }, (_, i) => i + 1).join(",")]) {
+    const view = await harness(t, "AutoLabelPage", "admin", { datasetIds }, { getProjects, getAutoLabelOptions });
+    assert.ok(view.find(node => node.props.role === "alert"));
+    assert.equal(view.button("오토 라벨링 시작"), undefined);
+    assert.equal(calls(view, "startAutoLabels").length, 0);
+  }
+});
+
+test("WebGPU support is required before creating a temporary job", async t => {
+  const view = await harness(t, "AutoLabelPage", "admin", { datasetIds: "1" }, {
+    getProjects, getAutoLabelOptions, webgpuSupportError: "WebGPU 지원이 필요합니다.",
+  });
+  assert.match(view.text(), /WebGPU 지원이 필요/);
+  assert.equal(view.button("오토 라벨링 시작").props.disabled, true);
+  await submit(view);
+  assert.equal(calls(view, "startAutoLabels").length, 0);
+});
+
+test("list resumes the saved position rather than inferring it from reviewed count, and confirms versioned discard", async t => {
+  const view = await harness(t, "AutoLabelPage", "owner", {}, { listAutoLabels: { items: [job] }, discardAutoLabel: () => {} });
+  assert.match(view.text(), /3 \/ 10장30%.*8번부터/);
+  assert.equal(link(view, "이어서 검수"), "/auto-labeling/101");
+  assert.equal(link(view, "산책로 A (오토 라벨링)"), "/auto-labeling/101");
+  window.confirm = () => false;
+  click(view, "산책로 A (오토 라벨링) 삭제");
+  assert.equal(calls(view, "discardAutoLabel").length, 0);
+  window.confirm = () => true;
+  click(view, "산책로 A (오토 라벨링) 삭제");
+  await view.flush();
+  assert.deepEqual(calls(view, "discardAutoLabel"), [["discardAutoLabel", job.id, job.version]]);
+});
+
+test("untrusted run query does not launch inference, explicit resume supports pause and retry after failure", async t => {
+  let runs = 0;
+  const view = await harness(t, "AutoLabelPage", "owner", {}, {
+    listAutoLabels: () => { window.location.search = "?run=102"; return { items: [queued] }; },
+    runAutoLabels: (_, signal, update) => {
+      if (!runs++) throw new Error("WebGPU 실행 실패");
+      update(queued.id, 5, 10);
+      return new Promise(resolve => signal.addEventListener("abort", resolve));
+    },
+  });
+  assert.equal(calls(view, "runAutoLabels").length, 0);
+  view.button("추론 계속").props.onClick();
+  await view.flush();
+  assert.match(view.text(), /WebGPU 실행 실패/);
+  view.button("추론 계속").props.onClick();
+  await view.flush();
+  assert.match(view.text(), /추론 중.*5 \/ 10장50%/);
+  const signal = calls(view, "runAutoLabels")[1][2];
+  assert.equal(signal.aborted, false);
+  window.confirm = () => false;
+  assert.equal(window.dispatchEvent(new Event("annodock:before-navigate", { cancelable: true })), false);
+  view.button("추론 일시 중지").props.onClick();
+  await view.flush();
+  assert.equal(signal.aborted, true);
+  assert.ok(view.button("추론 계속"));
+});
+
+test("completion link opens the actual result project with both datasets", async t => {
+  const view = await harness(t, "ProjectsPage", "owner", {}, {
+    getProjects: () => {
+      window.location.search = "?auto_label_pass=10&auto_label_fail=11";
+      return { items: [{ ...project, label_type: "bbox", datasets: [
+        { ...first, id: 10, name: "산책로 A_pass" }, { ...second, id: 11, name: "산책로 A_fail" },
+      ] }] };
+    },
+  });
+  assert.ok(view.find(node => node.props["aria-label"] === "도로 프로젝트 접기"));
+  assert.match(view.text(), /생성됨산책로 A_pass · 산책로 A_fail/);
+  assert.deepEqual(view.context.navigated, ["/projects"]);
+});

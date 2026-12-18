@@ -130,6 +130,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}, moduleO
     export const {useState,useRef,useEffect,useMemo,useCallback} = c.hooks;
     export const jsx = (type,props,key) => ({type,props,key}), jsxs = jsx, Fragment = 'fragment';
     export const useWorkspace = () => c.workspace;
+    export const useAuthSession = () => ({ user: { id: 1, username: "example" } });
   `);
   const compileCache = new Map();
   async function compile(file) {
@@ -141,11 +142,12 @@ export async function harness(t, page, role, props = {}, apiValues = {}, moduleO
     for (const match of [...compiled.matchAll(/import\s+([^;]+?)\s+from\s+"([^"]+)";/g)]) {
       const [statement, bindings, dependency] = match;
       let url;
-      if (["react", "react/jsx-runtime", "../store/workspace"].includes(dependency)) url = react;
+      if (["react", "react/jsx-runtime", "../store/workspace", "../store/auth"].includes(dependency)) url = react;
       else if (dependency.includes("/api/")) {
         const names = bindings.replace(/[{}]/g, "").split(",").map((name) => name.trim()).filter(Boolean);
         url = moduleUrl(`const c = globalThis[${JSON.stringify(key)}];\n${names.map((name) => {
           if (name === "ApiError") return "export const ApiError = c.ApiError;";
+          if (name === "webgpuSupportError") return "export const webgpuSupportError = () => c.webgpuError ?? null;";
           if (name === "sourcePreviewUrl") return "export const sourcePreviewUrl = (_, key, index, part) => key + '/' + index + '/' + part;";
           if (name === "resumeUploadDatasetTarget") return "export const resumeUploadDatasetTarget = c.resumeUploadDatasetTarget;";
           if (name === "isResumableUploadError") return "export const isResumableUploadError = c.isResumableUploadError;";
@@ -176,10 +178,12 @@ export async function harness(t, page, role, props = {}, apiValues = {}, moduleO
   }
   const defaultsModule = await compile(new URL("../../src/utils/trainingArguments.ts", import.meta.url));
   const { RTX_3090_TRAINING_DEFAULTS: defaults } = await import(defaultsModule);
+  context.webgpuError = apiValues.webgpuSupportError;
   context.call = async (name, args) => {
     context.calls.push([name, ...args]);
     if (name in apiValues) return typeof apiValues[name] === "function" ? apiValues[name](...args) : structuredClone(apiValues[name]);
     if (name === "getProjects") return { items: [structuredClone(project)] };
+    if (name === "listAutoLabels") return { items: [] };
     if (name === "listResumableUploads") return [];
     if (name === "getProject") return structuredClone(project);
     if (name === "getTrainingInputs") return trainingInputs("bbox",
