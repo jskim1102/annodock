@@ -374,6 +374,98 @@ test("the polygon answer is remembered for the rest of the upload", async () => 
   assert.equal(resolutionsFromPreferences(plan, classOnly), null);
 });
 
+// ── 창 맨 위에 프로젝트 · 이번 업로드 클래스 전체를 같은 번호끼리 나란히 (annodock-8 사용자) ──
+
+const userCasePlan = {
+  revision: "classes",
+  conflicts: [
+    { key: "class:0", class_id: 0, source_path: "data.yaml", project_name: "person", uploaded_name: "0" },
+    { key: "class:1", class_id: 1, source_path: "data.yaml", project_name: "full_body", uploaded_name: "1" },
+  ],
+  project_classes: [
+    { class_id: 0, name: "person" },
+    { class_id: 1, name: "full_body" },
+    { class_id: 2, name: "upper_body" },
+  ],
+  uploaded_classes: [
+    { class_id: 0, name: "0" },
+    { class_id: 1, name: "1" },
+  ],
+};
+
+test("both class lists line up by class id and mark only the conflicts asked below", async () => {
+  const { classComparisonRows } = await loadClassResolutionPreferences();
+
+  assert.deepEqual(classComparisonRows(userCasePlan), [
+    { class_id: 0, project_name: "person", uploaded_name: "0", mismatch: true },
+    { class_id: 1, project_name: "full_body", uploaded_name: "1", mismatch: true },
+    { class_id: 2, project_name: "upper_body", uploaded_name: null, mismatch: false },
+  ]);
+  // 번호 합집합 오름차순 — 업로드에만 있는 번호, 이름이 같은 번호는 ≠ 아님
+  assert.deepEqual(classComparisonRows({
+    revision: "union",
+    conflicts: [
+      { key: "class:0", class_id: 0, source_path: "data.yaml", project_name: "person", uploaded_name: "worker" },
+    ],
+    project_classes: [{ class_id: 0, name: "person" }, { class_id: 5, name: "car" }],
+    uploaded_classes: [
+      { class_id: 0, name: "worker" },
+      { class_id: 3, name: "truck" },
+      { class_id: 5, name: "car" },
+    ],
+  }), [
+    { class_id: 0, project_name: "person", uploaded_name: "worker", mismatch: true },
+    { class_id: 3, project_name: null, uploaded_name: "truck", mismatch: false },
+    { class_id: 5, project_name: "car", uploaded_name: "car", mismatch: false },
+  ]);
+});
+
+test("old plans without class lists and polygon-only plans show no class lists", async () => {
+  const { classComparisonRows } = await loadClassResolutionPreferences();
+  const { project_classes, uploaded_classes, ...oldPlan } = userCasePlan;
+  const polygonOnly = { ...userCasePlan, conflicts: [], polygon_conversion: polygonQuestion };
+
+  assert.equal(classComparisonRows(oldPlan), null);
+  assert.equal(classComparisonRows({ ...oldPlan, project_classes: null, uploaded_classes: null }), null);
+  assert.equal(classComparisonRows(polygonOnly), null);
+
+  const oldHtml = await renderResolutionPanel({ plan: oldPlan });
+  assert.doesNotMatch(oldHtml, /<table/);
+  assert.match(oldHtml, /클래스 ID 0 명칭 선택/);
+  assert.match(oldHtml, /클래스 ID 1 명칭 선택/);
+  assert.doesNotMatch(await renderResolutionPanel({ plan: polygonOnly }), /<table/);
+});
+
+test("the class lists sit above the choice cards as one keyboard-scrollable table", async () => {
+  const html = await renderResolutionPanel({ plan: userCasePlan });
+  const table = html.slice(html.indexOf("<table"), html.indexOf("</table>"));
+
+  assert.ok(html.indexOf("<table") >= 0);
+  assert.ok(html.indexOf("</table>") < html.indexOf("클래스 ID 0 명칭 선택"));
+  assert.match(html, /role="region"[^>]*tabindex="0"|tabindex="0"[^>]*role="region"/);
+  assert.match(table, /<caption[^>]*>/);
+  assert.match(table, /<th scope="col">프로젝트 클래스 \(기존\)<\/th>/);
+  assert.match(table, /<th scope="col">이번 업로드 클래스<\/th>/);
+  assert.equal(table.match(/<tr/g)?.length, 4);
+  // ≠ 는 화면낭독기에 "이름 다름" 으로 읽힌다
+  assert.equal(table.match(/<span aria-hidden="true">≠<\/span>/g)?.length, 2);
+  assert.equal(table.match(/이름 다름/g)?.length, 2);
+  assert.equal(table.match(/\(없음\)/g)?.length, 1);
+  // 업로드 이름은 받은 글자 그대로 (따옴표는 <q> 가 붙인다)
+  assert.match(table, /<q>0<\/q>/);
+  assert.match(table, /<q>1<\/q>/);
+  for (const name of ["person", "full_body", "upper_body"]) assert.match(table, new RegExp(`>${name}<`));
+});
+
+test("the class lists scroll inside a bounded box in both themes", () => {
+  const scrollRule = appCss.match(/\.class-comparison-scroll\s*\{([^}]*)\}/)?.[1] ?? "";
+
+  assert.match(scrollRule, /max-height:/);
+  assert.match(scrollRule, /overflow(-y)?: auto/);
+  assert.match(appCss, /\[data-theme="dark"\] \.class-comparison-scroll\s*\{/);
+  assert.match(appCss, /\.class-comparison-table th\s*\{[^}]*position: sticky/);
+});
+
 test("the upload page wires the polygon question into the paused upload", () => {
   assert.match(client, /export type PolygonConversionAction = "convert" \| "skip"/);
   assert.match(client, /polygon_conversion\?: PolygonConversion \| null/);

@@ -19,6 +19,7 @@ from app.models import (
     ProjectClass,
     UploadJob,
 )
+from app.routers.jobs import ClassResolutionPlanResponse
 from app.services.class_resolution import (
     build_class_resolution_plan,
     carried_resolutions,
@@ -137,6 +138,44 @@ async def _pause_for_resolution(app, job_id: int, files: list[CollectedFile]):
         assert job.phase == "awaiting_class_resolution"
         assert job.class_resolution_plan is not None
         return job.class_resolution_plan
+
+
+@pytest.mark.parametrize(
+    ("polygon_counts", "expected_revision"),
+    [
+        (None, "c1bc749cdc711e2e00f09d46d0b6e61f9fa356315b571b58c40d7e91bb51a783"),
+        ({"a.txt": 2}, "2ff363f3c65c5187da24b6e727cddafcf8fc079b81b906eba042f5ccc6753958"),
+    ],
+)
+async def test_plan_lists_all_classes_without_changing_revision(
+    polygon_counts, expected_revision,
+) -> None:
+    plan = build_class_resolution_plan(
+        dataset_id=1,
+        project_id=1,
+        project_classes={2: "upper_body", 0: "person", 1: "full_body"},
+        uploaded_classes={1: "1", 0: "0"},
+        class_sources={0: "obj.names", 1: "obj.names"},
+        polygon_counts=polygon_counts,
+    )
+
+    assert plan["revision"] == expected_revision
+    assert len(plan["conflicts"]) == 2
+    assert plan["project_classes"] == [
+        {"class_id": 0, "name": "person"},
+        {"class_id": 1, "name": "full_body"},
+        {"class_id": 2, "name": "upper_body"},
+    ]
+    assert plan["uploaded_classes"] == [
+        {"class_id": 0, "name": "0"},
+        {"class_id": 1, "name": "1"},
+    ]
+
+
+async def test_job_response_accepts_legacy_plan_without_class_lists() -> None:
+    plan = {"revision": "0" * 64, "conflicts": []}
+    response = ClassResolutionPlanResponse.model_validate(plan)
+    assert response.model_dump(exclude_none=True) == plan
 
 
 async def test_project_name_choice_pauses_before_writes_and_resumes(
@@ -479,6 +518,14 @@ async def test_zip_pause_preserves_input_and_resume_reextracts(
     assert waiting.status_code == 200
     assert waiting.json()["state"] == "awaiting_class_resolution"
     plan = waiting.json()["class_resolution"]
+    assert plan["project_classes"] == [
+        {"class_id": 0, "name": "person"},
+        {"class_id": 1, "name": "forklift"},
+    ]
+    assert plan["uploaded_classes"] == [
+        {"class_id": 0, "name": "person"},
+        {"class_id": 1, "name": "orklift"},
+    ]
     upload_root = upload_directory(app.state.settings, upload_id)
     assert (upload_root / "source").is_file()
     assert not (upload_root / "chunks").exists()

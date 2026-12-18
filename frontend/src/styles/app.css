@@ -2294,6 +2294,70 @@ span.class-swatch {
   line-height: 1.6;
 }
 
+/* 선택 카드 위 — 프로젝트 · 이번 업로드 클래스 전체를 같은 번호끼리 한 줄로 (annodock-8 사용자).
+   두 목록이 한 표라 같이 스크롤한다. 높이 = 머리줄 + 6.5줄 — 반쯤 잘린 끝 줄이 스크롤을 알린다. */
+.class-comparison-scroll {
+  max-height: calc(var(--size-row) * 7.5);
+  margin-top: var(--space-5);
+  overflow-y: auto;
+  background: var(--color-bg);
+  border: 1px solid var(--color-divider-strong);
+  border-radius: var(--radius-md);
+}
+
+[data-theme="dark"] .class-comparison-scroll {
+  background: var(--color-surface);
+}
+
+/* 테두리 · 모서리는 스크롤 상자가 맡는다 — 표가 잘라 내면(overflow) 머리줄 sticky 가 풀린다 */
+.class-comparison-table {
+  overflow: visible;
+  table-layout: fixed;
+  border: 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  border-radius: 0;
+}
+
+.class-comparison-table th {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  white-space: normal;
+}
+
+.class-comparison-table td {
+  white-space: normal;
+}
+
+.class-comparison-table .class-comparison-mark {
+  width: 48px;
+  padding: 0;
+  color: var(--color-warn);
+  font-size: var(--text-lg);
+  font-weight: 600;
+  text-align: center;
+}
+
+.class-comparison-entry {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-4);
+}
+
+.class-comparison-entry .mono {
+  color: var(--color-muted);
+}
+
+.class-comparison-entry > :last-child {
+  overflow-wrap: anywhere;
+}
+
+.class-comparison-empty {
+  color: var(--color-muted);
+}
+
 .class-conflict-list {
   display: grid;
   gap: var(--space-5);

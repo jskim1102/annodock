@@ -49,9 +49,16 @@ export interface PolygonConversion {
   sample?: PolygonConversionSample | null;
 }
 
+export interface ClassResolutionClass {
+  class_id: number;
+  name: string;
+}
+
 export interface ClassResolutionPlan {
   revision: string;
   conflicts: ClassNameConflict[];
+  project_classes?: ClassResolutionClass[] | null;
+  uploaded_classes?: ClassResolutionClass[] | null;
   polygon_conversion?: PolygonConversion | null;
 }
 

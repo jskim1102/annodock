@@ -17,6 +17,7 @@ from app.deps import CurrentUserDep, CurrentWorkspaceDep, EditorWorkspaceDep
 from app.models import Dataset, ImportIssue, Project, ProjectClass, UploadJob
 from app.services.class_resolution import (
     POLYGON_KEY,
+    ClassEntry,
     ClassResolutionNameConflict,
     project_renames_for_resolutions,
     validate_class_resolutions,
@@ -58,6 +59,8 @@ class PolygonConversionResponse(BaseModel):
 class ClassResolutionPlanResponse(BaseModel):
     revision: str
     conflicts: list[ClassNameConflictResponse]
+    project_classes: list[ClassEntry] | None = None
+    uploaded_classes: list[ClassEntry] | None = None
     polygon_conversion: PolygonConversionResponse | None = None
 
 

@@ -39,6 +39,33 @@ export function openPolygonConversion(
   return polygon && !isPolygonAction(polygon.decided) ? polygon : null;
 }
 
+export interface ClassComparisonRow {
+  class_id: number;
+  project_name: string | null;
+  uploaded_name: string | null;
+  /** 이름이 달라 아래 선택 카드에서 고르는 번호 (plan.conflicts) */
+  mismatch: boolean;
+}
+
+/** 프로젝트 · 이번 업로드 클래스를 같은 번호끼리 한 줄로 (클래스 충돌이 없거나 두 목록이 없는 옛 계획이면 null). */
+export function classComparisonRows(
+  plan: ClassResolutionPlan,
+): ClassComparisonRow[] | null {
+  const { project_classes: projectClasses, uploaded_classes: uploadedClasses } = plan;
+  if (plan.conflicts.length === 0 || !projectClasses || !uploadedClasses) return null;
+  const projectNames = new Map(projectClasses.map((item) => [item.class_id, item.name]));
+  const uploadedNames = new Map(uploadedClasses.map((item) => [item.class_id, item.name]));
+  const conflictIds = new Set(plan.conflicts.map((conflict) => conflict.class_id));
+  return [...new Set([...projectNames.keys(), ...uploadedNames.keys()])]
+    .sort((left, right) => left - right)
+    .map((classId) => ({
+      class_id: classId,
+      project_name: projectNames.get(classId) ?? null,
+      uploaded_name: uploadedNames.get(classId) ?? null,
+      mismatch: conflictIds.has(classId),
+    }));
+}
+
 export function rememberedPolygonConversion(
   preferences: ClassResolutionPreferences,
 ): PolygonConversionAction | null {

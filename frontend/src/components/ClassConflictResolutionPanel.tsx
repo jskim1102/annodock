@@ -8,7 +8,7 @@ import {
   type PolygonConversionAction,
   type PolygonConversionSample,
 } from "../api/client";
-import { openPolygonConversion } from "../utils/classResolutionPreferences";
+import { classComparisonRows, openPolygonConversion } from "../utils/classResolutionPreferences";
 import { AuthenticatedImage } from "./AuthenticatedImage";
 import { Icon } from "./Icon";
 
@@ -95,6 +95,7 @@ export function ClassConflictResolutionPanel({
   );
   const polygon = openPolygonConversion(plan);
   const hasConflicts = plan.conflicts.length > 0;
+  const comparisonRows = classComparisonRows(plan);
   const sample = polygon?.sample ?? null;
   const samplePath = sample?.has_image ? jobPolygonSamplePath(jobId, plan.revision) : null;
 
@@ -149,6 +150,65 @@ export function ClassConflictResolutionPanel({
           ) : null}
         </div>
       </div>
+
+      {comparisonRows ? (
+        <div
+          className="class-comparison-scroll"
+          role="region"
+          aria-labelledby="class-comparison-caption"
+          tabIndex={0}
+        >
+          <table className="table class-comparison-table">
+            <caption id="class-comparison-caption" className="sr-only">
+              프로젝트 클래스와 이번 업로드 클래스 (같은 번호끼리 한 줄)
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">프로젝트 클래스 (기존)</th>
+                <th scope="col" className="class-comparison-mark">
+                  <span className="sr-only">이름 비교</span>
+                </th>
+                <th scope="col">이번 업로드 클래스</th>
+              </tr>
+            </thead>
+            <tbody>
+              {comparisonRows.map((row) => (
+                <tr key={row.class_id}>
+                  <td>
+                    {row.project_name === null ? (
+                      <span className="class-comparison-empty">(없음)</span>
+                    ) : (
+                      <span className="class-comparison-entry">
+                        <span className="mono">{row.class_id}</span>
+                        <span>{row.project_name}</span>
+                      </span>
+                    )}
+                  </td>
+                  <td className="class-comparison-mark">
+                    {row.mismatch ? (
+                      <>
+                        <span aria-hidden="true">≠</span>
+                        <span className="sr-only">이름 다름</span>
+                      </>
+                    ) : null}
+                  </td>
+                  <td>
+                    {row.uploaded_name === null ? (
+                      <span className="class-comparison-empty">(없음)</span>
+                    ) : (
+                      // 업로드 이름은 받은 글자 그대로 — 따옴표는 <q> 가 붙인다
+                      <span className="class-comparison-entry">
+                        <span className="mono">{row.class_id}</span>
+                        <q>{row.uploaded_name}</q>
+                      </span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
 
       <form onSubmit={submit}>
         <div className="class-conflict-list">

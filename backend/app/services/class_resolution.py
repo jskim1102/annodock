@@ -20,6 +20,11 @@ POLYGON_SAMPLE_OBJECTS = 30
 POLYGON_SAMPLE_VERTICES = 200
 
 
+class ClassEntry(TypedDict):
+    class_id: int
+    name: str
+
+
 class ClassNameConflict(TypedDict):
     key: str
     class_id: int
@@ -48,6 +53,8 @@ class PolygonConversion(TypedDict):
 class ClassResolutionPlan(TypedDict):
     revision: str
     conflicts: list[ClassNameConflict]
+    project_classes: NotRequired[list[ClassEntry]]
+    uploaded_classes: NotRequired[list[ClassEntry]]
     polygon_conversion: NotRequired[PolygonConversion]
 
 
@@ -100,7 +107,7 @@ def build_class_resolution_plan(
 ) -> ClassResolutionPlan:
     """Return the decisions this upload needs from the user.
 
-    Class entries are only same-ID name mismatches. ``polygon_counts`` (label
+    Class conflicts are only same-ID name mismatches. ``polygon_counts`` (label
     source -> polygon objects in a bbox project) adds the conversion question.
     """
 
@@ -155,7 +162,18 @@ def build_class_resolution_plan(
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
-    plan: ClassResolutionPlan = {"revision": revision, "conflicts": conflicts}
+    plan: ClassResolutionPlan = {
+        "revision": revision,
+        "conflicts": conflicts,
+        "project_classes": [
+            {"class_id": class_id, "name": name}
+            for class_id, name in sorted(project_classes.items())
+        ],
+        "uploaded_classes": [
+            {"class_id": class_id, "name": name}
+            for class_id, name in sorted(uploaded_classes.items())
+        ],
+    }
     if polygon is not None:
         plan["polygon_conversion"] = polygon
     return plan
