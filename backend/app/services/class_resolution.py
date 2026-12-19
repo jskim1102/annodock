@@ -11,7 +11,7 @@ import json
 from typing import Literal, NotRequired, TypedDict
 
 
-ClassResolutionAction = Literal["use_project", "use_upload"]
+PLAN_VERSION = 2
 PolygonAction = Literal["convert", "skip"]
 POLYGON_KEY = "polygon_conversion"
 POLYGON_ACTIONS = ("convert", "skip")
@@ -33,6 +33,19 @@ class ClassNameConflict(TypedDict):
     uploaded_name: str
 
 
+class MappingDefault(TypedDict):
+    action: Literal["map", "add"]
+    project_class_id: NotRequired[int]
+
+
+class UploadClassMapping(TypedDict):
+    key: str
+    uploaded_class_id: int
+    uploaded_name: str
+    source_path: str
+    default: MappingDefault
+
+
 class PolygonSample(TypedDict):
     image_path: str
     # objects -> parts -> flat normalized x, y pairs
@@ -51,20 +64,19 @@ class PolygonConversion(TypedDict):
 
 
 class ClassResolutionPlan(TypedDict):
+    version: int
     revision: str
+    mappings: list[UploadClassMapping]
     conflicts: list[ClassNameConflict]
-    project_classes: NotRequired[list[ClassEntry]]
-    uploaded_classes: NotRequired[list[ClassEntry]]
+    project_classes: list[ClassEntry]
+    uploaded_classes: list[ClassEntry]
     polygon_conversion: NotRequired[PolygonConversion]
 
 
 class StoredClassResolution(TypedDict):
     key: str
-    action: ClassResolutionAction | PolygonAction
-
-
-class ClassResolutionNameConflict(ValueError):
-    """Raised when an upload choice would duplicate a project class name."""
+    action: Literal["map", "add", "drop"] | PolygonAction
+    project_class_id: NotRequired[int]
 
 
 def polygon_fingerprint(polygon_counts: dict[str, int]) -> str:
@@ -104,6 +116,8 @@ def build_class_resolution_plan(
     class_sources: dict[int, str],
     polygon_counts: dict[str, int] | None = None,
     polygon_decided: PolygonAction | None = None,
+    polygon: PolygonConversion | None = None,
+    reconfirm: bool = False,
 ) -> ClassResolutionPlan:
     """Return the decisions this upload needs from the user.
 
@@ -111,7 +125,7 @@ def build_class_resolution_plan(
     source -> polygon objects in a bbox project) adds the conversion question.
     """
 
-    project_names = set(project_classes.values())
+    project_names = {name: class_id for class_id, name in project_classes.items()}
     conflicts: list[ClassNameConflict] = []
     for class_id, uploaded_name in sorted(uploaded_classes.items()):
         project_name = project_classes.get(class_id)
@@ -131,7 +145,24 @@ def build_class_resolution_plan(
             }
         )
 
+    mappings: list[UploadClassMapping] = []
+    if conflicts or reconfirm:
+        for class_id, name in sorted(uploaded_classes.items()):
+            target = project_names.get(name, class_id)
+            mappings.append({
+                "key": f"upload:{class_id}",
+                "uploaded_class_id": class_id,
+                "uploaded_name": name,
+                "source_path": class_sources[class_id],
+                "default": (
+                    {"action": "map", "project_class_id": target}
+                    if target in project_classes else {"action": "add"}
+                ),
+            })
+
     revision_payload: dict[str, object] = {
+        "version": PLAN_VERSION,
+        "mappings": mappings,
         "dataset_id": dataset_id,
         "project_id": project_id,
         "project_classes": sorted(project_classes.items()),
@@ -139,7 +170,6 @@ def build_class_resolution_plan(
         "class_sources": sorted(class_sources.items()),
         "conflicts": conflicts,
     }
-    polygon: PolygonConversion | None = None
     if polygon_counts:
         polygon = {
             "key": POLYGON_KEY,
@@ -149,10 +179,10 @@ def build_class_resolution_plan(
         }
         if polygon_decided is not None:
             polygon["decided"] = polygon_decided
-        # Class-only plans keep their historical revision payload.
+    if polygon is not None:
         revision_payload["polygon_conversion"] = [
             polygon["fingerprint"],
-            polygon_decided,
+            polygon.get("decided"),
         ]
     revision = hashlib.sha256(
         json.dumps(
@@ -163,6 +193,8 @@ def build_class_resolution_plan(
         ).encode("utf-8")
     ).hexdigest()
     plan: ClassResolutionPlan = {
+        "version": PLAN_VERSION,
+        "mappings": mappings,
         "revision": revision,
         "conflicts": conflicts,
         "project_classes": [
@@ -187,54 +219,65 @@ def _open_polygon_question(plan: object) -> bool:
 def validate_class_resolutions(
     plan: ClassResolutionPlan,
     resolutions: object,
-) -> dict[str, ClassResolutionAction]:
-    """Check one complete answer to ``plan`` and return its class choices.
+) -> dict[int, int | None]:
+    """Resolve every upload ID in catalog order. None discards only its labels."""
 
-    The polygon answer is required exactly when the plan still asks for it;
-    read it with ``polygon_action``.
-    """
+    if plan.get("version") != PLAN_VERSION or not isinstance(resolutions, list):
+        raise ValueError("클래스 선택값이 올바르지 않습니다.")
 
-    if not isinstance(resolutions, list):
-        raise ValueError("클래스 명칭 선택값이 올바르지 않습니다.")
-
-    expected_keys = {conflict["key"] for conflict in plan["conflicts"]}
+    project_ids = {row["class_id"] for row in plan["project_classes"]}
     polygon_asked = _open_polygon_question(plan)
     polygon_answered = False
-    actions: dict[str, ClassResolutionAction] = {}
+    choices: dict[str, StoredClassResolution] = {}
     for item in resolutions:
         if not isinstance(item, dict):
-            raise ValueError("클래스 명칭 선택값이 올바르지 않습니다.")
+            raise ValueError("클래스 선택값이 올바르지 않습니다.")
         key = item.get("key")
         action = item.get("action")
+        if action != "map" and "project_class_id" in item:
+            raise ValueError("프로젝트 클래스 번호는 클래스에 연결할 때만 선택해 주세요.")
         if key == POLYGON_KEY:
-            if (
-                not polygon_asked
-                or polygon_answered
-                or action not in POLYGON_ACTIONS
-            ):
+            if not polygon_asked or polygon_answered or action not in POLYGON_ACTIONS:
                 raise ValueError("다각형 변환 선택값이 올바르지 않습니다.")
             polygon_answered = True
             continue
-        if not isinstance(key, str) or action not in {
-            "use_project",
-            "use_upload",
-        }:
-            raise ValueError("클래스 명칭 선택값이 올바르지 않습니다.")
-        if key in actions:
+        if not isinstance(key, str) or action not in ("map", "add", "drop"):
+            raise ValueError("클래스 선택값이 올바르지 않습니다.")
+        if key in choices:
             raise ValueError("같은 클래스의 선택값이 중복되었습니다.")
-        actions[key] = action
+        if action == "map":
+            target = item.get("project_class_id")
+            if type(target) is not int or target not in project_ids:
+                raise ValueError("프로젝트에 있는 클래스 번호를 선택해 주세요.")
+        choices[key] = item
 
-    if set(actions) != expected_keys:
-        raise ValueError("모든 클래스 오류의 명칭을 선택해 주세요.")
+    if choices.keys() != {row["key"] for row in plan["mappings"]}:
+        raise ValueError("업로드 클래스마다 가져올 방법을 선택해 주세요.")
     if polygon_asked and not polygon_answered:
         raise ValueError("다각형 라벨을 박스로 변환할지 선택해 주세요.")
-    return actions
+
+    by_name = {row["name"]: row["class_id"] for row in plan["project_classes"]}
+    next_id = max(project_ids, default=-1) + 1
+    targets: dict[int, int | None] = {}
+    for row in plan["mappings"]:
+        choice = choices[row["key"]]
+        target = choice.get("project_class_id")
+        if choice["action"] == "add":
+            name = row["uploaded_name"]
+            if name not in by_name:
+                by_name[name] = next_id
+                next_id += 1
+            target = by_name[name]
+        targets[row["uploaded_class_id"]] = target
+    return targets
 
 
 def polygon_action(plan: object, resolutions: object) -> PolygonAction | None:
     """Read the polygon decision stored with a job, if one was made."""
 
-    polygon = plan.get(POLYGON_KEY) if isinstance(plan, dict) else None
+    if not isinstance(plan, dict) or plan.get("version") != PLAN_VERSION:
+        return None
+    polygon = plan.get(POLYGON_KEY)
     if not isinstance(polygon, dict):
         return None
     if isinstance(resolutions, list):
@@ -254,72 +297,20 @@ def carried_resolutions(
     stored_plan: object,
     stored_resolutions: object,
 ) -> list[StoredClassResolution] | None:
-    """Move stored answers onto a plan rebuilt under the polygon decision.
-
-    Skipping polygon labels can drop classes, so the rebuilt plan's revision
-    differs from the one the user answered. Answers carry over only when the
-    decision covers the same polygon labels and every remaining class question
-    is unchanged; otherwise return None and ask again.
-    """
+    """Carry choices only across the polygon decision itself, never a catalog change."""
 
     polygon = plan.get(POLYGON_KEY)
-    stored_polygon = (
-        stored_plan.get(POLYGON_KEY) if isinstance(stored_plan, dict) else None
-    )
     if (
-        polygon is None
+        not polygon
         or polygon.get("decided") not in POLYGON_ACTIONS
-        or not isinstance(stored_polygon, dict)
-        or stored_polygon.get("fingerprint") != polygon["fingerprint"]
+        or not isinstance(stored_plan, dict)
         or not isinstance(stored_resolutions, list)
+        or any(not isinstance(item, dict) for item in stored_resolutions)
+        or not _open_polygon_question(stored_plan)
+        or stored_plan[POLYGON_KEY].get("fingerprint") != polygon["fingerprint"]
+        or polygon_action(stored_plan, stored_resolutions) != polygon["decided"]
+        or stored_plan.get("mappings") != plan["mappings"]
+        or stored_plan.get("project_classes") != plan["project_classes"]
     ):
         return None
-    stored_conflicts = {
-        conflict.get("key"): conflict
-        for conflict in stored_plan.get("conflicts", [])
-        if isinstance(conflict, dict)
-    }
-    stored_actions = {
-        item.get("key"): item.get("action")
-        for item in stored_resolutions
-        if isinstance(item, dict) and item.get("key") != POLYGON_KEY
-    }
-    carried: list[StoredClassResolution] = []
-    for conflict in plan["conflicts"]:
-        key = conflict["key"]
-        if stored_conflicts.get(key) != conflict or key not in stored_actions:
-            return None
-        carried.append({"key": key, "action": stored_actions[key]})
-    return carried
-
-
-def project_renames_for_resolutions(
-    plan: ClassResolutionPlan,
-    actions: dict[str, ClassResolutionAction],
-    project_classes: dict[int, str],
-) -> dict[int, str]:
-    """Validate and return project-wide renames selected by the user."""
-
-    name_owner = {
-        name: class_id for class_id, name in project_classes.items()
-    }
-    renames: dict[int, str] = {}
-    for conflict in plan["conflicts"]:
-        class_id = conflict["class_id"]
-        current_name = project_classes.get(class_id)
-        if current_name != conflict["project_name"]:
-            raise ClassResolutionNameConflict(
-                "프로젝트 클래스가 변경되었습니다. 다시 확인해 주세요."
-            )
-        if actions[conflict["key"]] != "use_upload":
-            continue
-        uploaded_name = conflict["uploaded_name"]
-        conflicting_id = name_owner.get(uploaded_name)
-        if conflicting_id is not None and conflicting_id != class_id:
-            raise ClassResolutionNameConflict(
-                "업로드 클래스명이 다른 프로젝트 클래스와 중복됩니다."
-            )
-        renames[class_id] = uploaded_name
-        name_owner.pop(current_name, None)
-        name_owner[uploaded_name] = class_id
-    return renames
+    return [item for item in stored_resolutions if item.get("key") != POLYGON_KEY]

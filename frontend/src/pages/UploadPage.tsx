@@ -145,7 +145,7 @@ const JOB_PHASE_LABELS: Record<string, string> = {
 
 // 클래스 이름 차이 없이 다각형 변환만 묻는 일시 중지는 "클래스 확인" 이라고 부르지 않는다 (2026-12-07)
 function resolutionLabel(plan: ClassResolutionPlan) {
-  return plan.conflicts.length > 0 ? "클래스 확인 필요" : "라벨 변환 확인 필요";
+  return plan.mappings?.length || plan.conflicts.length ? "클래스 확인 필요" : "라벨 변환 확인 필요";
 }
 
 export function UploadPage() {
@@ -841,9 +841,7 @@ export function UploadPage() {
               );
               const revision = terminal.class_resolution.revision;
               if (remembered === null || autoResolvedRevisions.has(revision)) {
-                const pauseLabel = terminal.class_resolution.conflicts.length > 0
-                  ? "클래스 명칭 확인 필요"
-                  : "다각형 라벨 변환 확인 필요";
+                const pauseLabel = resolutionLabel(terminal.class_resolution);
                 setPendingClassResolution(terminal.class_resolution);
                 setPendingClassResolutionJobId(activeJobId);
                 setProgress((current) => ({
@@ -859,9 +857,12 @@ export function UploadPage() {
                 return;
               }
               autoResolvedRevisions.add(revision);
+              const actionLabel = terminal.class_resolution.version === undefined
+                ? "클래스 목록 다시 확인 중"
+                : "이전 선택 자동 적용";
               setProgress((current) => ({
                 ...current,
-                current: `${unit.name} · 이전 선택 자동 적용`,
+                current: `${unit.name} · ${actionLabel}`,
               }));
               try {
                 await resolveJobClassConflicts(activeJobId, { revision, resolutions: remembered }, workspaceId);
@@ -1396,7 +1397,6 @@ export function UploadPage() {
               initialPolygonChoice={rememberedPolygonConversion(
                 classResolutionPreferencesRef.current,
               )}
-              affectedDatasetCount={project?.datasets.length ?? 0}
               busy={classResolutionBusy}
               error={classResolutionError}
               onSubmit={(resolutions) => void continueUploadAfterClassResolution(resolutions)}

@@ -15,14 +15,14 @@ from sqlalchemy.pool import NullPool
 
 from app.db import is_lock_not_available
 from app.models import Annotation, Dataset, DatasetClass, Image, Project, UploadJob
-from app.services.ingest import ingest_collected
+from app.services.ingest import ClassResolutionRequired, ingest_collected
 from tests.conftest import TEST_DATABASE_URL, require_test_database
 from tests.factories import image_with_media
 from tests.test_annotation_version import (
     ADMIN, BOX_ZERO, _current, _finish_tasks, _headers, _snapshot, _url,
     annotation_case,  # noqa: F401 — shared real workspace/image fixture
 )
-from tests.test_class_resolution import _incoming_files, _pause_for_resolution, _project_dataset_job
+from tests.test_class_resolution import _incoming_files, _map, _pause_for_resolution, _project_dataset_job
 from tests.test_project_merge import merge_with_annotation_versions
 from tests.test_workspace_migration import _apply, _load_migration, _rows, _schema_snapshot
 
@@ -369,18 +369,18 @@ async def test_upload_class_resolution_bumps_target_and_sibling_catalogs(client,
     files = _incoming_files(tmp_path)
     plan = await _pause_for_resolution(app, job_id, files)
     accepted = await client.post(f"/api/jobs/{job_id}/class-resolution", json={
-        "revision": plan["revision"], "resolutions": [{"key": "class:1", "action": "use_upload"}],
+        "revision": plan["revision"], "resolutions": [_map(0, 0), {"key": "upload:1", "action": "add"}],
     })
     assert accepted.status_code == 202, accepted.text
     await ingest_collected(app.state.settings, app.state.session_factory, job_id, files, require_class_resolution=True)
     for key in (dataset_id, sibling_id):
         after = await _classes(client, key)
         assert after["catalog_version"] > before[key]["catalog_version"]
-        assert {"class_id": 1, "name": "orklift"} in after["classes"]
+        assert {"class_id": 2, "name": "orklift"} in after["classes"]
 
 
 @pytest.mark.asyncio
-async def test_concurrent_ingest_catalog_rename_does_not_deadlock_on_sibling_dataset(
+async def test_concurrent_ingest_catalog_add_does_not_deadlock_on_sibling_dataset(
     client, app, tmp_path, monkeypatch,
 ):
     """Cross real checkpoint locks with the other upload's real planning locks."""
@@ -403,7 +403,7 @@ async def test_concurrent_ingest_catalog_rename_does_not_deadlock_on_sibling_dat
         files_by_job[job_id] = files
         plan = await _pause_for_resolution(app, job_id, files)
         accepted = await client.post(f"/api/jobs/{job_id}/class-resolution", json={
-            "revision": plan["revision"], "resolutions": [{"key": "class:1", "action": "use_upload"}],
+            "revision": plan["revision"], "resolutions": [_map(0, 0), {"key": "upload:1", "action": "add"}],
         })
         assert accepted.status_code == 202, accepted.text
 
@@ -467,11 +467,16 @@ async def test_concurrent_ingest_catalog_rename_does_not_deadlock_on_sibling_dat
         results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=15)
         for job_id, result in zip(jobs, results, strict=True):
             if isinstance(result, BaseException):
-                # A retryable 55P03 refusal is safe; a deadlock (40P01) is not.
-                assert is_lock_not_available(result), f"ingest {job_id}: {result!r}; locks={evidence}"
-                async with app.state.session_factory() as session:
-                    job = await session.get(UploadJob, job_id)
-                    assert job is not None and job.state != "failed"
+                if isinstance(result, ClassResolutionRequired):
+                    # The first upload added the class while the second waited.
+                    assert job_id == second_job
+                    plan = (await client.get(f"/api/jobs/{job_id}")).json()["class_resolution"]
+                    accepted = await client.post(f"/api/jobs/{job_id}/class-resolution", json={
+                        "revision": plan["revision"], "resolutions": [_map(0, 0), _map(1, 2)],
+                    })
+                    assert accepted.status_code == 202, accepted.text
+                else:
+                    assert is_lock_not_available(result), f"ingest {job_id}: {result!r}; locks={evidence}"
                 await asyncio.wait_for(ingest_collected(
                     app.state.settings, app.state.session_factory, job_id, files_by_job[job_id],
                     require_class_resolution=True,
@@ -486,7 +491,7 @@ async def test_concurrent_ingest_catalog_rename_does_not_deadlock_on_sibling_dat
         for dataset_id in dataset_ids:
             after = await _classes(client, dataset_id)
             assert after["catalog_version"] > before[dataset_id]["catalog_version"]
-            assert {"class_id": 1, "name": "orklift"} in after["classes"]
+            assert {"class_id": 2, "name": "orklift"} in after["classes"]
     finally:
         release_first.set()
         await _finish_tasks(tasks)

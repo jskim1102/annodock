@@ -18,6 +18,7 @@ from app.models import (
     WorkspaceStorage,
 )
 from app.services import training
+from app.services.class_resolution import build_class_resolution_plan
 from app.services.storage import storage_relative_path
 from tests.factories import image_with_media
 
@@ -338,14 +339,16 @@ async def test_row3_editor_can_resolve_upload_class_conflicts(client, app, auth_
     async with app.state.session_factory() as session:
         job = await session.get(UploadJob, graph["job_id"])
         job.state = "awaiting_class_resolution"
-        job.class_resolution_plan = {"revision": "0" * 64, "conflicts": [{
-            "key": "class:0", "class_id": 0, "source_path": "data.yaml",
-            "project_name": "box", "uploaded_name": "object"}]}
+        plan = build_class_resolution_plan(
+            dataset_id=job.dataset_id, project_id=graph["project_id"], project_classes={0: "box"},
+            uploaded_classes={0: "object"}, class_sources={0: "data.yaml"},
+        )
+        job.class_resolution_plan = plan
         await session.commit()
     response = await client.post(f"/api/jobs/{graph['job_id']}/class-resolution",
                                  headers=_headers(auth_headers, graph, "editor"), json={
-                                     "revision": "0" * 64,
-                                     "resolutions": [{"key": "class:0", "action": "use_project"}]})
+                                     "revision": plan["revision"],
+                                     "resolutions": [{"key": "upload:0", "action": "map", "project_class_id": 0}]})
     assert response.status_code == 202, response.text
 
 

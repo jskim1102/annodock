@@ -156,7 +156,9 @@ export async function harness(t, page, role, props = {}, apiValues = {}, moduleO
         }).join("\n")}`);
       } else if (dependency === "./Viewer") {
         url = moduleUrl("export const toEditorBox = shape => shape;");
-      } else if (dependency.includes("/components/")) {
+      } else if (dependency === "../components/ClassConflictResolutionPanel") {
+        url = await compile(new URL(`${dependency}.tsx`, file));
+      } else if (dependency.includes("/components/") || ["./SelectMenu", "./Icon", "./AuthenticatedImage"].includes(dependency)) {
         const names = bindings.replace(/[{}]/g, "").split(",").map((name) => name.trim()).filter(Boolean);
         url = moduleUrl(names.map((name) => name === "Icon" ? "export const Icon = () => null;"
           : name === "prepareAuthenticatedImage" ? `export const prepareAuthenticatedImage = (...args) => globalThis[${JSON.stringify(key)}].call("prepareAuthenticatedImage", args);`

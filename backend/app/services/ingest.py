@@ -9,7 +9,7 @@ import tempfile
 import time
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path, PurePosixPath
@@ -44,14 +44,12 @@ from app.services.collect import (
 )
 from app.services.class_resolution import (
     POLYGON_KEY,
-    ClassResolutionNameConflict,
     PolygonSample,
     build_class_resolution_plan,
     carried_resolutions,
     polygon_action,
     polygon_fingerprint,
     polygon_sample_objects,
-    project_renames_for_resolutions,
     validate_class_resolutions,
 )
 from app.services.derive import (
@@ -304,11 +302,11 @@ def _merge_class_catalogs(
 
 def _remap_boxes(
     boxes: list[ParsedBox] | tuple,
-    remap: dict[int, int],
+    remap: Mapping[int, int | None],
 ) -> list[ParsedBox]:
     return [
         ParsedBox(
-            class_id=remap[box.class_id],
+            class_id=target,
             cx=box.cx,
             cy=box.cy,
             w=box.w,
@@ -316,6 +314,7 @@ def _remap_boxes(
             points=box.points,
         )
         for box in boxes
+        if (target := remap[box.class_id]) is not None
     ]
 
 
@@ -538,7 +537,6 @@ async def _store_catalog_changes(
     part_ids: list[int],
     dataset_classes: dict[int, str],
     project_classes: dict[int, str],
-    renames: dict[int, str],
 ) -> None:
     session.add_all(
         DatasetClass(dataset_id=dataset.id, class_id=class_id, name=name)
@@ -554,17 +552,6 @@ async def _store_catalog_changes(
     # Draft classes are published when the user commits the upload.
     if draft_id is None:
         await add_classes_to_project_datasets(session, project.id, project_classes, skip=part_ids)
-    for class_id, name in renames.items():
-        await session.execute(update(ProjectClass).where(
-            ProjectClass.project_id == project.id, ProjectClass.class_id == class_id,
-        ).values(name=name))
-        targets = select(Dataset.id).where(
-            Dataset.project_id == project.id, Dataset.workspace_id == dataset.workspace_id,
-            or_(Dataset.is_placeholder.is_(False), Dataset.id == dataset.id),
-        )
-        await session.execute(update(DatasetClass).where(
-            DatasetClass.class_id == class_id, DatasetClass.dataset_id.in_(targets),
-        ).values(name=name))
 
 
 async def _check_project_catalog(
@@ -1032,14 +1019,7 @@ async def _ingest_attempt(
                     source_paths,
                 )
             )
-            selected_boxes = {
-                key: _remap_boxes(boxes, class_remaps[annotation_format])
-                for key, (annotation_format, boxes)
-                in selected_raw_boxes.items()
-            }
-            resolution_actions: dict[str, str] = {}
-            resolved_conflict_ids: set[int] = set()
-            project_renames: dict[int, str] = {}
+            targets: dict[int, int | None] = {}
             if require_class_resolution:
                 for adapter in (labelme_result, coco_result):
                     if adapter is not None:
@@ -1067,9 +1047,14 @@ async def _ingest_attempt(
                     class_sources=class_sources,
                     polygon_counts=polygon_counts,
                     polygon_decided=polygon_decided,
+                    # A pending mapping still needs confirmation if a catalog edit
+                    # or polygon skip removed the last same-ID conflict.
+                    reconfirm=isinstance(stored_plan, dict) and bool(
+                        stored_plan.get("mappings") or stored_plan.get("conflicts")
+                    ),
                 )
                 polygon_plan = resolution_plan.get(POLYGON_KEY)
-                if resolution_plan["conflicts"] or polygon_plan is not None:
+                if resolution_plan["mappings"] or (polygon_plan and not polygon_decided):
                     answers = None
                     if isinstance(stored_plan, dict) and stored_resolutions is not None:
                         if stored_plan.get("revision") == resolution_plan["revision"]:
@@ -1082,29 +1067,9 @@ async def _ingest_attempt(
                                 stored_plan,
                                 stored_resolutions,
                             )
-                    should_pause = answers is None
-                    if not should_pause:
-                        try:
-                            resolution_actions = validate_class_resolutions(
-                                resolution_plan,
-                                answers,
-                            )
-                            project_renames = (
-                                project_renames_for_resolutions(
-                                    resolution_plan,
-                                    resolution_actions,
-                                    project_classes,
-                                )
-                            )
-                        except (
-                            ValueError,
-                            ClassResolutionNameConflict,
-                        ):
-                            should_pause = True
-                    else:
-                        project_renames = {}
-
-                    if should_pause:
+                    try:
+                        targets = validate_class_resolutions(resolution_plan, answers)
+                    except ValueError:
                         if polygon_plan is not None and "decided" not in polygon_plan:
                             image_items = {
                                 item.rel_path: item
@@ -1135,70 +1100,45 @@ async def _ingest_attempt(
                         job.class_resolution_plan = resolution_plan
                         job.class_resolutions = None
                         await session.commit()
-                        raise ClassResolutionRequired(job_id)
+                        raise ClassResolutionRequired(job_id) from None
 
-                    project_class_by_id = {
-                        row.class_id: row for row in project_class_rows
-                    }
-                    for class_id, name in project_renames.items():
-                        if class_id not in project_class_by_id:
-                            raise RuntimeError(
-                                f"프로젝트에서 클래스 ID {class_id}를 찾을 수 없습니다."
-                            )
-                        project_classes[class_id] = name
-                        if class_id in dataset_classes:
-                            dataset_classes[class_id] = name
-                    resolved_conflict_ids = {
-                        conflict["class_id"]
-                        for conflict in resolution_plan["conflicts"]
-                    }
-
-            existing_classes = {
-                **dataset_classes,
-                **project_classes,
-            }
-            existing_id_by_name = {
-                name: class_id
-                for class_id, name in existing_classes.items()
-            }
-            uploaded_class_count = len(uploaded_classes)
-            existing_class_count = len(existing_classes)
-            for class_id, uploaded_name in uploaded_classes.items():
-                if (
-                    existing_classes
-                    and uploaded_name not in existing_id_by_name
-                    and class_id not in resolved_conflict_ids
-                ):
-                    issues.append(class_catalog_issue(
-                        class_sources[class_id], class_id, uploaded_name, existing_classes.get(class_id),
-                        uploaded_class_count, existing_class_count,
-                    ))
-
-            uploaded_id_remap = {
+            existing_id_by_name = {name: class_id for class_id, name in existing_classes.items()}
+            uploaded_id_remap = targets or {
                 class_id: existing_id_by_name.get(name, class_id)
                 for class_id, name in uploaded_classes.items()
             }
-            if any(
-                source_id != target_id
-                for source_id, target_id in uploaded_id_remap.items()
-            ):
-                selected_boxes = {
-                    key: _remap_boxes(boxes, uploaded_id_remap)
-                    for key, boxes in selected_boxes.items()
-                }
-                uploaded_classes = {
-                    uploaded_id_remap[class_id]: name
-                    for class_id, name in uploaded_classes.items()
-                }
+            resolved_classes = {}
+            for class_id, target in uploaded_id_remap.items():
+                if target is None:
+                    continue
+                name = uploaded_classes[class_id]
+                resolved_classes[target] = existing_classes.get(target, name)
+                if (existing_classes and name not in existing_id_by_name
+                        and (not targets or target not in project_classes)):
+                    issues.append(class_catalog_issue(
+                        class_sources[class_id], target, name, existing_classes.get(target),
+                        len(uploaded_classes), len(existing_classes),
+                    ))
 
-            classes_to_register = {
-                **uploaded_classes,
-                **existing_classes,
+            # Compose source -> upload -> project once for every annotation format.
+            remaps = {
+                fmt: {source: uploaded_id_remap[uploaded] for source, uploaded in remap.items()}
+                for fmt, remap in class_remaps.items()
             }
-            # All reservations participate in conflict resolution. Only classes
-            # used by this upload belong in its resulting dataset catalog.
+            selected_boxes = {
+                key: _remap_boxes(boxes, remaps[fmt])
+                for key, (fmt, boxes) in selected_raw_boxes.items()
+            }
+            if targets:
+                empty_yolo_label_keys.update(
+                    key for key, (fmt, boxes) in selected_raw_boxes.items()
+                    if fmt == "yolo" and boxes and not selected_boxes[key]
+                )
+
+            # Other drafts reserve IDs, but their unused classes stay private.
             reserved_ids = {row.class_id for row in project_class_rows if row.upload_dataset_id is not None}
-            for class_id in reserved_ids - uploaded_classes.keys() - dataset_classes.keys():
+            classes_to_register = {**resolved_classes, **existing_classes}
+            for class_id in reserved_ids - resolved_classes.keys() - dataset_classes.keys():
                 del classes_to_register[class_id]
             new_dataset_classes = {
                 class_id: name
@@ -1413,8 +1353,6 @@ async def _ingest_attempt(
             base_processed = len(items) - len(work_items)
             managed_upload_root = storage_root(settings.storage_dir) / "uploads"
 
-            # Release planning locks before CPU work. Class-resolution renames
-            # are applied with the first durable image checkpoint below.
             # Record uses of another draft's classes before its owner can discard them.
             for class_id in reserved_ids.intersection(new_dataset_classes):
                 session.add(DatasetClass(dataset_id=dataset.id, class_id=class_id,
@@ -1631,7 +1569,7 @@ async def _ingest_attempt(
                 )
 
                 await set_local_lock_timeout(session)
-                changes_catalog = bool(new_project_classes or new_dataset_classes or project_renames)
+                changes_catalog = bool(new_project_classes or new_dataset_classes)
                 # Image-only batches still protect the parent against deletion
                 # and class changes, while other datasets may store in parallel.
                 current_project = await session.scalar(
@@ -1640,14 +1578,10 @@ async def _ingest_attempt(
                     .with_for_update(read=not changes_catalog, key_share=not changes_catalog)
                     .execution_options(populate_existing=True)
                 )
-                if changes_catalog:
+                if changes_catalog or targets:
                     # First-chunk decoding happens after the planning commit.
                     # A parallel import may have claimed one of our class IDs.
                     await _check_project_catalog(session, project.id, planned_catalog)
-                if project_renames:
-                    await session.execute(select(Dataset.id).where(
-                        Dataset.project_id == project.id,
-                    ).order_by(Dataset.id).with_for_update())
                 current_dataset = await session.scalar(
                     select(Dataset)
                     .where(Dataset.id == target_part.id)
@@ -1681,7 +1615,7 @@ async def _ingest_attempt(
                 await _store_catalog_changes(
                     session, current_project, current_dataset, draft_id=draft_id,
                     part_ids=upload_part_ids, dataset_classes=new_dataset_classes,
-                    project_classes=new_project_classes, renames=project_renames,
+                    project_classes=new_project_classes,
                 )
                 chunk_issues = store_new_issues(
                     [
@@ -1693,7 +1627,7 @@ async def _ingest_attempt(
                         ),
                     ]
                 )
-                if (new_project_classes or project_renames) and draft_id is None:
+                if new_project_classes and draft_id is None:
                     current_project.updated_at = func.now()
                 current_job.ingest_cursor = chunk_end
                 current_job.image_total = len(work_items)
@@ -1745,8 +1679,8 @@ async def _ingest_attempt(
                 rejected_count = current_job.failed
                 pending_global_issues.clear()
                 new_dataset_classes.clear()
+                planned_catalog.update({key: (name, draft_id) for key, name in new_project_classes.items()})
                 new_project_classes.clear()
-                project_renames.clear()
                 chunk_start = chunk_end
 
             await transition_job(
@@ -1762,12 +1696,8 @@ async def _ingest_attempt(
                 .with_for_update()
                 .execution_options(populate_existing=True)
             )
-            if new_project_classes or new_dataset_classes or project_renames:
+            if new_project_classes or new_dataset_classes:
                 await _check_project_catalog(session, project.id, planned_catalog)
-            if project_renames:
-                await session.execute(select(Dataset.id).where(
-                    Dataset.project_id == project.id,
-                ).order_by(Dataset.id).with_for_update())
             current_parts = list(
                 (
                     await session.scalars(
@@ -1802,7 +1732,7 @@ async def _ingest_attempt(
             await _store_catalog_changes(
                 session, current_project, current_dataset, draft_id=draft_id,
                 part_ids=upload_part_ids, dataset_classes=new_dataset_classes,
-                project_classes=new_project_classes, renames=project_renames,
+                project_classes=new_project_classes,
             )
             final_issues = store_new_issues(pending_global_issues)
             current_dataset.class_count += len(new_dataset_classes)
@@ -1814,7 +1744,7 @@ async def _ingest_attempt(
                 if current_part.status == "ready" and current_part.is_placeholder and current_part.created_by is None:
                     current_part.is_placeholder = False
                     made_dataset_visible = True
-            if made_dataset_visible or ((new_project_classes or project_renames) and draft_id is None):
+            if made_dataset_visible or (new_project_classes and draft_id is None):
                 current_project.updated_at = func.now()
             if reserved_ids and not current_dataset.is_placeholder and current_dataset.status == "ready":
                 await session.execute(update(ProjectClass).where(

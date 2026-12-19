@@ -20,7 +20,17 @@ export type JobState =
   | "done"
   | "failed";
 
-export type ClassResolutionAction = "use_project" | "use_upload";
+export type ClassMappingTarget =
+  | { action: "map"; project_class_id: number }
+  | { action: "add" | "drop" };
+
+export interface UploadClassMapping {
+  key: string;
+  uploaded_class_id: number;
+  uploaded_name: string;
+  source_path: string;
+  default: ClassMappingTarget;
+}
 
 export interface ClassNameConflict {
   key: string;
@@ -55,6 +65,8 @@ export interface ClassResolutionClass {
 }
 
 export interface ClassResolutionPlan {
+  version?: number;
+  mappings?: UploadClassMapping[];
   revision: string;
   conflicts: ClassNameConflict[];
   project_classes?: ClassResolutionClass[] | null;
@@ -62,10 +74,9 @@ export interface ClassResolutionPlan {
   polygon_conversion?: PolygonConversion | null;
 }
 
-export interface ClassResolutionChoice {
-  key: string;
-  action: ClassResolutionAction | PolygonConversionAction;
-}
+export type ClassResolutionChoice = { key: string } & (
+  ClassMappingTarget | { action: PolygonConversionAction }
+);
 
 export interface ClassResolutionRequest {
   revision: string;

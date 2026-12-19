@@ -3,6 +3,7 @@ import {
   useId,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 
@@ -22,6 +23,26 @@ interface SelectMenuProps {
   ariaLabel?: string;
   className?: string;
   disabled?: boolean;
+  // 스크롤 상자 안의 메뉴용 — 목록을 화면 기준(fixed)으로 띄워 상자에 잘리지 않게 하고, 밖이 스크롤되면 닫는다
+  floating?: boolean;
+}
+
+// 떠 있는 목록의 자리: 트리거 바로 아래, 아래 자리가 모자라면 위. 높이는 화면 안 남은 자리까지 (CSS 최대 320px)
+export function floatingPlace(trigger: DOMRect, viewportHeight: number): CSSProperties {
+  const gap = 4;
+  const below = viewportHeight - trigger.bottom - gap * 2;
+  const above = trigger.top - gap * 2;
+  const up = below < 200 && above > below;
+  return {
+    position: "fixed",
+    left: trigger.left,
+    width: trigger.width,
+    maxHeight: Math.min(320, up ? above : below),
+    overscrollBehavior: "contain",
+    ...(up
+      ? { top: "auto", bottom: viewportHeight - trigger.top + gap }
+      : { top: trigger.bottom + gap }),
+  };
 }
 
 export function SelectMenu({
@@ -33,6 +54,7 @@ export function SelectMenu({
   ariaLabel,
   className,
   disabled = false,
+  floating = false,
 }: SelectMenuProps) {
   const generatedId = useId();
   const triggerId = id ?? `select-menu-${generatedId}`;
@@ -42,8 +64,10 @@ export function SelectMenu({
     defaultValue ?? options[0]?.value ?? "",
   );
   const [open, setOpen] = useState(false);
+  const [floatingStyle, setFloatingStyle] = useState<CSSProperties>();
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const selectedValue = controlled ? value : internalValue;
   const selectedIndex = Math.max(
@@ -65,13 +89,28 @@ export function SelectMenu({
       }
     };
 
+    // 떠 있는 목록은 트리거를 따라가지 않으므로, 표나 창이 스크롤되거나 크기가 바뀌면 닫는다 (목록 안 스크롤은 제외)
+    const closeFloating = (event: Event) => {
+      if (event.target instanceof Node && popoverRef.current?.contains(event.target)) return;
+      setOpen(false);
+      if (rootRef.current?.contains(document.activeElement)) {
+        triggerRef.current?.focus({ preventScroll: true });
+      }
+    };
+
     document.addEventListener("pointerdown", closeOnOutsidePointer);
     document.addEventListener("keydown", closeOnEscape);
+    if (floating) {
+      window.addEventListener("scroll", closeFloating, true);
+      window.addEventListener("resize", closeFloating);
+    }
     return () => {
       document.removeEventListener("pointerdown", closeOnOutsidePointer);
       document.removeEventListener("keydown", closeOnEscape);
+      window.removeEventListener("scroll", closeFloating, true);
+      window.removeEventListener("resize", closeFloating);
     };
-  }, [open]);
+  }, [open, floating]);
 
   const focusOption = (index: number) => {
     requestAnimationFrame(() => optionRefs.current[index]?.focus());
@@ -79,6 +118,9 @@ export function SelectMenu({
 
   const openAt = (index: number) => {
     if (disabled || options.length === 0) return;
+    if (floating && triggerRef.current) {
+      setFloatingStyle(floatingPlace(triggerRef.current.getBoundingClientRect(), window.innerHeight));
+    }
     setOpen(true);
     focusOption(Math.min(Math.max(index, 0), options.length - 1));
   };
@@ -149,7 +191,7 @@ export function SelectMenu({
         <Icon name={open ? "chevron-up" : "chevron-down"} size={15} />
       </button>
       {open ? (
-        <div className="select-menu-popover" id={listboxId} role="listbox" aria-labelledby={ariaLabel ? undefined : triggerId}>
+        <div className="select-menu-popover" ref={popoverRef} style={floatingStyle} id={listboxId} role="listbox" aria-labelledby={ariaLabel ? undefined : triggerId}>
           {options.map((option, index) => (
             <button
               className={`select-menu-option${option.value === selectedValue ? " is-selected" : ""}`}

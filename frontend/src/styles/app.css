@@ -2291,9 +2291,9 @@ span.class-swatch {
   line-height: 1.6;
 }
 
-/* 프로젝트 · 이번 업로드 클래스 전체를 같은 번호끼리 한 줄로, 이름이 다른 줄에서 쓸 이름을 바로 고른다
-   (annodock-8 · 2026-12-18 사용자 — 번호마다 따로 있던 선택 카드를 없앰).
-   두 목록이 한 표라 같이 스크롤한다. 높이 = 머리줄 + 9.5줄 — 반쯤 잘린 끝 줄이 스크롤을 알린다. */
+/* 이번 업로드 클래스마다 한 줄, 줄마다 보낼 프로젝트 클래스를 고른다
+   (annodock-9 · 2026-12-18 사용자 — 같은 번호끼리 묶어 쓸 이름을 고르던 표를 바꿈).
+   높이 = 머리줄 + 9.5줄 — 반쯤 잘린 끝 줄이 스크롤을 알린다. */
 .class-comparison-scroll {
   max-height: calc(var(--size-row) * 10.5);
   margin-top: var(--space-5);
@@ -2328,13 +2328,10 @@ span.class-swatch {
   white-space: normal;
 }
 
-.class-comparison-table .class-comparison-mark {
-  width: 48px;
-  padding: 0;
-  color: var(--color-warn);
-  font-size: var(--text-lg);
-  font-weight: 600;
-  text-align: center;
+/* 줄 높이(--size-row)를 지키도록 작은 입력 높이 · 표 글자 크기 — 학습 클래스 맞추기 창의 고르기와 같다 */
+.class-comparison-table .select-menu-trigger {
+  height: var(--size-input-sm);
+  font-size: var(--text-sm);
 }
 
 .class-comparison-entry {
@@ -2350,43 +2347,6 @@ span.class-swatch {
 
 .class-comparison-entry > :last-child {
   overflow-wrap: anywhere;
-}
-
-.class-comparison-empty {
-  color: var(--color-muted);
-}
-
-.class-comparison-choice {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2) var(--space-5);
-}
-
-.class-comparison-choice label {
-  display: inline-flex;
-  min-width: 0;
-  align-items: baseline;
-  gap: var(--space-2);
-  cursor: pointer;
-}
-
-.class-comparison-choice label:has(input:disabled) {
-  cursor: wait;
-  opacity: .65;
-}
-
-.class-comparison-choice input {
-  flex: none;
-  margin: 0;
-  accent-color: var(--color-accent);
-}
-
-.class-comparison-choice label > span {
-  overflow-wrap: anywhere;
-}
-
-.class-comparison-note {
-  margin: var(--space-3) 0 0;
 }
 
 .class-conflict-list {
@@ -2489,13 +2449,6 @@ span.class-swatch {
 .class-resolution-option small {
   color: var(--color-muted);
   font-size: var(--text-xs);
-  line-height: 1.5;
-}
-
-.class-resolution-warning {
-  color: var(--color-warn);
-  font-size: var(--text-2xs);
-  font-style: normal;
   line-height: 1.5;
 }
 

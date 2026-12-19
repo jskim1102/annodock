@@ -16,10 +16,11 @@ from app.db import get_session
 from app.deps import CurrentUserDep, CurrentWorkspaceDep, EditorWorkspaceDep
 from app.models import Dataset, ImportIssue, Project, ProjectClass, UploadJob
 from app.services.class_resolution import (
+    PLAN_VERSION,
     POLYGON_KEY,
     ClassEntry,
-    ClassResolutionNameConflict,
-    project_renames_for_resolutions,
+    UploadClassMapping,
+    build_class_resolution_plan,
     validate_class_resolutions,
 )
 from app.services.jobs import enqueue_upload_batch_job
@@ -57,6 +58,8 @@ class PolygonConversionResponse(BaseModel):
 
 
 class ClassResolutionPlanResponse(BaseModel):
+    version: int | None = None
+    mappings: list[UploadClassMapping] | None = None
     revision: str
     conflicts: list[ClassNameConflictResponse]
     project_classes: list[ClassEntry] | None = None
@@ -96,8 +99,8 @@ class JobResponse(BaseModel):
 
 class ClassResolutionChoice(BaseModel):
     key: str = Field(min_length=1, max_length=255)
-    # use_project / use_upload answer a class entry; convert / skip answer polygon_conversion.
-    action: Literal["use_project", "use_upload", "convert", "skip"]
+    action: Literal["map", "add", "drop", "convert", "skip"]
+    project_class_id: int | None = Field(default=None, strict=True, ge=0)
 
 
 class ClassResolutionRequest(BaseModel):
@@ -331,7 +334,7 @@ async def resolve_class_conflicts(
     ):
         raise HTTPException(
             status_code=409,
-            detail="클래스 명칭 선택을 기다리는 작업이 아닙니다.",
+            detail="클래스 선택을 기다리는 작업이 아닙니다.",
         )
 
     plan = job.class_resolution_plan
@@ -340,30 +343,31 @@ async def resolve_class_conflicts(
             status_code=409,
             detail="클래스 정보가 변경되었습니다. 다시 확인해 주세요.",
         )
-    serialized = [item.model_dump() for item in body.resolutions]
-    try:
-        actions = validate_class_resolutions(plan, serialized)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+    serialized = [item.model_dump(exclude_none=True) for item in body.resolutions]
+    if plan.get("version") != PLAN_VERSION:
+        # An empty submission asks the worker to rebuild legacy plans from source.
+        if serialized:
+            raise HTTPException(status_code=409, detail="클래스 정보를 다시 불러와 주세요.")
+    else:
+        try:
+            validate_class_resolutions(plan, serialized)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
-    project_classes = {
-        row.class_id: row.name
-        for row in (
-            await session.scalars(
-                select(ProjectClass)
-                .where(ProjectClass.project_id == project.id)
-                .with_for_update()
-            )
-        ).all()
-    }
-    try:
-        project_renames_for_resolutions(
-            plan,
-            actions,
-            project_classes,
-        )
-    except ClassResolutionNameConflict as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        if plan["mappings"]:
+            project_classes = dict((await session.execute(
+                select(ProjectClass.class_id, ProjectClass.name)
+                .where(ProjectClass.project_id == project.id).with_for_update()
+            )).all())
+            if project_classes != {row["class_id"]: row["name"] for row in plan["project_classes"]}:
+                job.class_resolution_plan = build_class_resolution_plan(
+                    dataset_id=dataset.id, project_id=project.id, project_classes=project_classes,
+                    uploaded_classes={row["uploaded_class_id"]: row["uploaded_name"] for row in plan["mappings"]},
+                    class_sources={row["uploaded_class_id"]: row["source_path"] for row in plan["mappings"]},
+                    polygon=plan.get(POLYGON_KEY), reconfirm=True,
+                )
+                await session.commit()
+                raise HTTPException(status_code=409, detail="프로젝트 클래스가 변경되었습니다. 다시 확인해 주세요.")
 
     upload_ids = list(job.upload_ids)
     if request.app.state.auto_start_jobs and not upload_ids:
@@ -371,7 +375,7 @@ async def resolve_class_conflicts(
             status_code=409,
             detail="업로드 원본을 찾을 수 없습니다. 다시 업로드해 주세요.",
         )
-    job.class_resolutions = serialized
+    job.class_resolutions = serialized or None
     job.state = "queued"
     job.phase = "uploading"
     await session.commit()

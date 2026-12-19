@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import test from "node:test";
+
+import ts from "typescript";
 
 const selectMenu = await readFile(
   new URL("../src/components/SelectMenu.tsx", import.meta.url),
@@ -51,4 +54,49 @@ test("the custom popover follows the existing row-menu visual language", () => {
   assert.match(popoverRule, /box-shadow:\s*var\(--shadow-md\)/);
   assert.match(optionRule, /background:\s*transparent/);
   assert.match(optionRule, /text-align:\s*left/);
+});
+
+// 업로드 클래스 연결 표 (annodock-9) — 스크롤 상자 안의 메뉴만 목록을 화면 기준으로 띄운다
+test("only the class mapping table floats its menus over the scroll box", async () => {
+  const panel = await readFile(
+    new URL("../src/components/ClassConflictResolutionPanel.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(panel, /^\s+floating$/m);
+  for (const source of componentSources) {
+    assert.doesNotMatch(source, /\bfloating\b/);
+  }
+  assert.match(
+    selectMenu,
+    /if \(floating\) \{\s*window\.addEventListener\("scroll", closeFloating, true\);\s*window\.addEventListener\("resize", closeFloating\);/,
+  );
+});
+
+test("a floating menu opens below its trigger and flips up when the space below is short", () => {
+  const { outputText } = ts.transpileModule(selectMenu, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+  });
+  const nodeRequire = createRequire(import.meta.url);
+  const exports = {};
+  new Function("require", "exports", outputText)(
+    (name) => (name === "./Icon" ? {} : nodeRequire(name)),
+    exports,
+  );
+  const trigger = (top) => ({ top, bottom: top + 32, left: 40, width: 300 });
+  const base = { position: "fixed", left: 40, width: 300, overscrollBehavior: "contain" };
+
+  assert.deepEqual(exports.floatingPlace(trigger(100), 800), { ...base, maxHeight: 320, top: 136 });
+  assert.deepEqual(
+    exports.floatingPlace(trigger(700), 800),
+    { ...base, maxHeight: 320, top: "auto", bottom: 104 },
+  );
+  // 위아래 모두 짧으면 넓은 쪽으로, 그 자리만큼만 — 화면 밖으로 나가지 않는다
+  assert.deepEqual(
+    exports.floatingPlace(trigger(200), 380),
+    { ...base, maxHeight: 192, top: "auto", bottom: 184 },
+  );
 });

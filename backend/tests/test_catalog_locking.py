@@ -14,23 +14,23 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import is_lock_not_available
-from app.models import Dataset, Image, UploadJob
+from app.models import Annotation, Dataset, Image, UploadJob
 from app.services.ingest import run_upload_batch_job
 from app.services.uploads import upload_directory
 from tests.test_annotation_version import _finish_tasks
-from tests.test_class_resolution import _incoming_files, _pause_for_resolution
+from tests.test_class_resolution import _incoming_files, _map, _pause_for_resolution
 from tests.test_dataset_merge import create_ready_dataset
 
 
 pytestmark = pytest.mark.asyncio
 
 
-async def _zip_upload(client, dataset_id, *, rename=False):
+async def _zip_upload(client, dataset_id, *, conflict=False):
     image = io.BytesIO()
     PillowImage.new("RGB", (32, 24), (40, 80, 120)).save(image, "JPEG")
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as output:
-        output.writestr("obj.names", "person\norklift\n" if rename else "person\nforklift\n")
+        output.writestr("obj.names", "person\norklift\n" if conflict else "person\nforklift\n")
         output.writestr("images/train/incoming.jpg", image.getvalue())
         output.writestr("labels/train/incoming.txt", "1 0.5 0.5 0.2 0.2\n")
     payload = archive.getvalue()
@@ -48,7 +48,7 @@ async def _zip_upload(client, dataset_id, *, rename=False):
 
 
 @pytest.mark.parametrize("scenario", [
-    "planning-merge", "checkpoint-merge", "rename-sibling-merge",
+    "planning-merge", "checkpoint-merge", "add-sibling-merge",
     "planning-class-resolution", "planning-extend",
 ])
 async def test_upload_catalog_lock_order_preserves_input(client, app, tmp_path, monkeypatch, scenario):
@@ -74,20 +74,20 @@ async def test_upload_catalog_lock_order_preserves_input(client, app, tmp_path, 
         expected_success = 200
     else:
         request_url = "/api/datasets/merge"
-        request_body = {"name": result_name, "dataset_ids": dataset_ids[1:] if scenario == "rename-sibling-merge" else dataset_ids[:2]}
+        request_body = {"name": result_name, "dataset_ids": dataset_ids[1:] if scenario == "add-sibling-merge" else dataset_ids[:2]}
 
-    job_id, upload_id, payload = await _zip_upload(client, upload_dataset, rename=scenario == "rename-sibling-merge")
+    job_id, upload_id, payload = await _zip_upload(client, upload_dataset, conflict=scenario == "add-sibling-merge")
 
     async def ingest():
         await run_upload_batch_job(app.state.settings, app.state.session_factory, job_id, [upload_id])
 
-    if scenario == "rename-sibling-merge":
+    if scenario == "add-sibling-merge":
         await ingest()
         waiting = await client.get(f"/api/jobs/{job_id}")
         assert waiting.json()["state"] == "awaiting_class_resolution"
         accepted = await client.post(f"/api/jobs/{job_id}/class-resolution", json={
             "revision": waiting.json()["class_resolution"]["revision"],
-            "resolutions": [{"key": "class:1", "action": "use_upload"}],
+            "resolutions": [_map(0, 0), {"key": "upload:1", "action": "add"}],
         })
         assert accepted.status_code == 202, accepted.text
     elif scenario == "planning-class-resolution":
@@ -101,14 +101,14 @@ async def test_upload_catalog_lock_order_preserves_input(client, app, tmp_path, 
         resolution_source.mkdir()
         plan = await _pause_for_resolution(app, resolution_job_id, _incoming_files(resolution_source))
         request_url = f"/api/jobs/{resolution_job_id}/class-resolution"
-        request_body = {"revision": plan["revision"], "resolutions": [{"key": "class:1", "action": "use_project"}]}
+        request_body = {"revision": plan["revision"], "resolutions": [_map(0, 0), _map(1, 1)]}
         expected_success = 202
 
     # Context variables also identify HTTP handlers run in middleware child tasks.
     actor = ContextVar("catalog_lock_actor", default=None)
     locked, attempted, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     project_locks = 0
-    pause_at = 2 if scenario in ("checkpoint-merge", "rename-sibling-merge") else 1
+    pause_at = 2 if scenario in ("checkpoint-merge", "add-sibling-merge") else 1
     pids = {}
     deadlocks = []
     evidence = {"other_dataset_locked_before_project": False}
@@ -206,10 +206,16 @@ async def test_upload_catalog_lock_order_preserves_input(client, app, tmp_path, 
         if response.status_code == 409:
             response = await other_operation()
         assert response.status_code == expected_success, response.text
-        if scenario == "rename-sibling-merge":
+        if scenario == "add-sibling-merge":
             for dataset_id in dataset_ids:
                 catalog = await client.get(f"/api/datasets/{dataset_id}/classes")
-                assert {"class_id": 1, "name": "orklift"} in catalog.json()["classes"]
+                assert {"class_id": 1, "name": "forklift"} in catalog.json()["classes"]
+                assert {"class_id": 2, "name": "orklift"} in catalog.json()["classes"]
+            async with app.state.session_factory() as session:
+                previous = await session.scalars(sa.select(Annotation.class_id).join(Image).where(
+                    Image.dataset_id.in_(dataset_ids), Image.filename == "same.jpg",
+                ))
+                assert list(previous) == [1, 1, 1]
     finally:
         release.set()
         await _finish_tasks(tasks)

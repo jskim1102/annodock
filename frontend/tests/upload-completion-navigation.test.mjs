@@ -439,10 +439,73 @@ for (const stage of ["commit", "poll"]) {
   });
 }
 
+const mappingPlan = {
+  revision: "a",
+  version: 2,
+  project_classes: ["person", "full_body", "upper_body"].map((name, class_id) => ({ name, class_id })),
+  conflicts: [0, 1].map(class_id => ({ key: `class:${class_id}`, class_id })),
+  mappings: [0, 1].map(id => ({
+    key: `upload:${id}`, uploaded_class_id: id, uploaded_name: String(id), source_path: "labels.txt",
+    default: { action: "map", project_class_id: id },
+  })),
+};
+
+test("selecting two destinations sends both to the job and reuses them for a matching bundle", async t => {
+  const answered = new Set();
+  const view = await uploadingPage(t, {
+    pollUploadJob: id => answered.has(id)
+      ? { state: "done", datasets: [readyRow(id)] }
+      : { state: "awaiting_class_resolution", class_resolution: { ...mappingPlan, revision: String(id) } },
+    resolveJobClassConflicts: id => answered.add(id),
+  }, ["one.zip", "two.zip"]);
+  const menu = id => view.find(n => n.type === "SelectMenu" && n.props.ariaLabel.includes(`클래스 ${id} `));
+  for (const id of [0, 1]) {
+    assert.equal(menu(id).props.value, String(id));
+    assert.deepEqual(menu(id).props.options.map(option => option.label), [
+      "0 person", "1 full_body", "2 upper_body", "새 클래스로 추가", "가져오지 않음",
+    ]);
+  }
+  assert.equal(menu(2), undefined);
+  menu(0).props.onChange("drop");
+  menu(1).props.onChange("0");
+  view.find(n => n.type === "form" && n.props.onSubmit).props.onSubmit({ preventDefault() {} });
+  await view.flush();
+  const resolutions = [{ key: "upload:0", action: "drop" }, { key: "upload:1", action: "map", project_class_id: 0 }];
+  assert.deepEqual(view.context.calls.filter(([name]) => name === "resolveJobClassConflicts"), [
+    ["resolveJobClassConflicts", 11, { revision: "11", resolutions }, 71],
+    ["resolveJobClassConflicts", 12, { revision: "12", resolutions }, 71],
+  ]);
+  assert.ok(view.button("업로드 완료"));
+});
+
+test("a legacy pause refreshes the plan and a changed project prompts again with fresh options", async t => {
+  const legacy = { revision: "old", conflicts: mappingPlan.conflicts };
+  const changed = structuredClone(mappingPlan);
+  changed.revision = "b";
+  changed.project_classes[0].name = "worker";
+  let plan = legacy;
+  const view = await uploadingPage(t, {
+    pollUploadJob: () => ({ state: "awaiting_class_resolution", class_resolution: plan }),
+    resolveJobClassConflicts() {
+      if (plan === legacy) plan = mappingPlan;
+      else throw new ApiError(409, "changed");
+    },
+    getJob: () => ({ state: "awaiting_class_resolution", class_resolution: changed }),
+  });
+  assert.deepEqual(view.context.calls.find(([name]) => name === "resolveJobClassConflicts"),
+    ["resolveJobClassConflicts", 11, { revision: "old", resolutions: [] }, 71]);
+  const firstMenu = () => view.find(n => n.type === "SelectMenu");
+  firstMenu().props.onChange("drop");
+  view.find(n => n.type === "form" && n.props.onSubmit).props.onSubmit({ preventDefault() {} });
+  await view.flush();
+  assert.match(view.text(), /새 목록에서 다시 선택/);
+  assert.equal(firstMenu().props.options[0].label, "0 worker");
+  assert.equal(firstMenu().props.value, "0");
+});
+
 test("a lost class choice response rechecks the job before resuming and prevents duplicate submission", async t => {
   let polls = 0;
-  const plan = { revision: "a", conflicts: [{ key: "class:1", class_id: 1,
-    source_path: "data.yaml", project_name: "cat", uploaded_name: "dog" }] };
+  const plan = mappingPlan;
   const view = await uploadingPage(t, {
     pollUploadJob: () => ++polls === 1
       ? { state: "awaiting_class_resolution", class_resolution: plan }
@@ -450,10 +513,9 @@ test("a lost class choice response rechecks the job before resuming and prevents
     resolveJobClassConflicts() { throw new TypeError("lost choice response"); },
     getJob: () => ({ state: "queued" }),
   });
-  const panel = view.find(n => n.type === "ClassConflictResolutionPanel");
-  const choices = [{ key: "class:1", action: "use_project" }];
-  panel.props.onSubmit(choices);
-  panel.props.onSubmit(choices);
+  const form = view.find(n => n.type === "form" && n.props.onSubmit);
+  form.props.onSubmit({ preventDefault() {} });
+  form.props.onSubmit({ preventDefault() {} });
   await view.flush();
   assert.equal(view.context.calls.filter(([name]) => name === "resolveJobClassConflicts").length, 1);
   const signal = view.context.calls.find(([name]) => name === "pollUploadJob")[4];
