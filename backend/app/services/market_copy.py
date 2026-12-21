@@ -63,9 +63,14 @@ def _link_chunk(storage_dir: Path, target: Path, rows: list) -> list[dict[str, s
 async def copy_listing_to_project(
     settings: Settings, session: AsyncSession, *, listing_id: int, workspace: CurrentWorkspace,
     project_id: int | None, project_name: str | None, dataset_name: str,
+    classes: dict[str, str] | None = None,
 ) -> Dataset:
     """Create an ordinary, fully labeled dataset named ``dataset_name`` from the listing, in
     ``project_id`` or in a new project.
+
+    ``classes`` maps the listing's class names the buyer wants to the names they get in the
+    project; labels of the listing's other classes are left behind. ``None`` brings every class
+    under its own name.
 
     Image files are immutable, so the copy hardlinks them; the buyer's workspace still owns (and is
     charged for) its own media objects, and either side can be deleted without touching the other.
@@ -115,6 +120,11 @@ async def copy_listing_to_project(
         for class_id in await session.scalars(select(Annotation.class_id).join(Image).where(
                 Image.dataset_id == source.id).distinct()):
             source_names.setdefault(class_id, f"class_{class_id}")
+        if classes is not None:
+            unknown = sorted(set(classes) - set(source_names.values()))
+            if unknown:
+                raise HTTPException(422, detail=f"상품에 없는 클래스입니다: {', '.join(unknown)}")
+            source_names = {class_id: classes[name] for class_id, name in source_names.items() if name in classes}
 
         # Classes belong to the project: match by name and append the missing ones.
         project_classes = list(await session.scalars(select(ProjectClass).where(
@@ -150,7 +160,7 @@ async def copy_listing_to_project(
             })
 
         dataset = Dataset(workspace_id=workspace.id, project_id=project.id, name=dataset_name,
-                          status="pending", storage_path="")
+                          status="pending", storage_path="", is_purchased=True)
         session.add(dataset)
         try:
             await session.flush()
@@ -170,8 +180,9 @@ async def copy_listing_to_project(
                 break
             cursor = rows[-1].id
             paths = await asyncio.to_thread(_link_chunk, settings.storage_dir, storage_path, rows)
-            annotations = (await session.execute(select(*_ANNOTATION_COLUMNS).where(
+            annotations = [annotation for annotation in (await session.execute(select(*_ANNOTATION_COLUMNS).where(
                 Annotation.image_id.in_([row.id for row in rows])).order_by(Annotation.id))).all()
+                if annotation.class_id in remap]
             boxes: dict[int, int] = {}
             for annotation in annotations:
                 boxes[annotation.image_id] = boxes.get(annotation.image_id, 0) + 1

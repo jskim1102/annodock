@@ -46,6 +46,8 @@ async def test_copy_into_a_new_project_is_an_independent_labeled_dataset(client,
         dataset = await session.get(Dataset, made["dataset_id"])
         assert (dataset.workspace_id, dataset.status, dataset.image_count, dataset.annotation_count,
                 dataset.class_count, dataset.is_merged, dataset.is_placeholder) == (2, "ready", 3, 6, 2, False, False)
+        # The copy is marked as bought; the dataset behind the listing, which its owner brought in, is not.
+        assert (dataset.is_purchased, (await session.get(Dataset, row["dataset_id"])).is_purchased) == (True, False)
         assert classes_of(await session.scalars(select(ProjectClass).where(
             ProjectClass.project_id == project.id))) == {0: "fire", 1: "smoke"}
         assert classes_of(await session.scalars(select(DatasetClass).where(
@@ -72,6 +74,7 @@ async def test_copy_into_a_new_project_is_an_independent_labeled_dataset(client,
     # The buyer sees it as their own project; deleting the copy leaves the seller's files alone.
     mine = (await client.get("/api/projects", headers=buyer)).json()["items"]
     assert [(item["name"], item["image_count"]) for item in mine] == [("test-bought", 3)]
+    assert [item["is_purchased"] for item in mine[0]["datasets"]] == [True]
     assert (await client.delete(f"/api/datasets/{made['dataset_id']}", headers=buyer)).status_code == 204
     async with app.state.session_factory() as session:
         assert (await session.get(WorkspaceStorage, 2)).bytes_used == 0
@@ -112,6 +115,46 @@ async def test_copy_into_an_existing_project_matches_classes_by_name(client, app
         assert (await boxes(one)).all() == [(0, .1), (2, .4)]   # smoke → 0, fire → 2
         assert (await boxes(two)).all() == [(0, .3), (3, .2)]   # smoke → 0, car → 3
         assert await session.scalar(select(func.count(Dataset.id)).where(Dataset.project_id == project["id"])) == 3
+
+
+async def test_copy_brings_only_the_chosen_classes_under_the_chosen_names(client, app, market_admin, auth_headers):
+    row = await listing(client, app, market_admin, "pick", ["full_body", "upper_body", "bag"],
+                        "0 .5 .5 .4 .4\n1 .2 .2 .1 .1\n2 .3 .3 .2 .2\n")
+    assert row["class_names"] == ["bag", "full_body", "upper_body"]   # the listing's own class order
+    buyer, url = auth_headers(2), f"/api/market/listings/{row['id']}/import"
+    project = (await client.post("/api/projects", headers=buyer, json={
+        "name": "test-person", "classes": [{"name": "person", "color": "#112233"}]})).json()
+    # full_body goes into the project's person, upper_body becomes the new class torso, bag is left behind.
+    picked = await client.post(url, headers=buyer, json={"project_id": project["id"], "dataset_name": "test-picked", "classes": [
+        {"name": "full_body", "rename": " person "}, {"name": "upper_body", "rename": "torso"}]})
+    # Two classes under one name become one class.
+    merged = await client.post(url, headers=buyer, json={"project_name": "test-merged", "dataset_name": "test-merged-copy", "classes": [
+        {"name": "full_body", "rename": "person"}, {"name": "upper_body", "rename": "person"}, {"name": "bag"}]})
+    # No class at all: the pictures come without labels.
+    bare = await client.post(url, headers=buyer, json={"project_name": "test-bare", "dataset_name": "test-bare-copy", "classes": []})
+    assert (picked.status_code, merged.status_code, bare.status_code) == (201, 201, 201), (picked.text, merged.text, bare.text)
+    async with app.state.session_factory() as session:
+        catalog = lambda made: session.scalars(select(ProjectClass).where(ProjectClass.project_id == made.json()["project_id"]))
+        boxes = lambda made: session.execute(select(Annotation.class_id, Annotation.w).join(Image).where(
+            Image.dataset_id == made.json()["dataset_id"]).order_by(Annotation.class_id, Annotation.w))
+        copies = lambda made: session.execute(select(Image.box_count).where(Image.dataset_id == made.json()["dataset_id"]))
+        count = lambda made: session.scalar(select(Dataset.annotation_count).where(Dataset.id == made.json()["dataset_id"]))
+        assert classes_of(await catalog(picked)) == {0: "person", 1: "torso"}
+        assert (await boxes(picked)).all() == [(0, .4)] * 3 + [(1, .1)] * 3
+        assert ((await copies(picked)).all(), await count(picked)) == ([(2,)] * 3, 6)
+        assert classes_of(await catalog(merged)) == {0: "bag", 1: "person"}   # new classes follow the listing's order
+        assert (await boxes(merged)).all() == [(0, .2)] * 3 + [(1, .1)] * 3 + [(1, .4)] * 3
+        assert classes_of(await catalog(bare)) == {}
+        assert ((await boxes(bare)).all(), (await copies(bare)).all(), await count(bare)) == ([], [(0,)] * 3, 0)
+    # A class the listing does not have, the same class twice, a blank name: refused, and nothing is made.
+    for classes in ([{"name": "nope"}], [{"name": "bag"}, {"name": "bag"}], [{"name": "bag", "rename": "  "}],
+                    [{"name": "bag", "color": "#000000"}]):
+        refused = await client.post(url, headers=buyer, json={
+            "project_name": "test-refused", "dataset_name": "test-refused-copy", "classes": classes})
+        assert refused.status_code == 422, (classes, refused.text)
+    async with app.state.session_factory() as session:
+        assert await session.scalar(select(func.count(Project.id)).where(Project.name == "test-refused")) == 0
+        assert await session.scalar(select(func.count(Dataset.id)).where(Dataset.name == "test-refused-copy")) == 0
 
 
 async def test_copy_refusals_leave_nothing_behind(client, app, market_admin, auth_headers):

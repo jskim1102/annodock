@@ -232,6 +232,7 @@ class ProjectDatasetSourceRow(BaseModel):
     status: DatasetStatus
     is_merged: bool
     merge_purpose: Literal["merge", "train"] | None
+    is_purchased: bool
     active_job: ActiveJobRow | None
 
 
@@ -538,6 +539,7 @@ async def _project_rows(
             status=dataset.status,
             is_merged=dataset.is_merged,
             merge_purpose=dataset.merge_purpose,
+            is_purchased=dataset.is_purchased,
             active_job=_active_job(job),
         )
 

@@ -95,18 +95,64 @@ test("choosing a project announces the classes the listing adds to it", async t 
   });
   const notice = () => h.find(node => node.props?.role === "status" && /추가됩니다/.test(textOf(node)))[0];
   const pick = id => h.find(node => node.type?.name === "SelectMenu")[0].props.onChange(id);
-  assert.match(textOf(notice()), /^이 프로젝트에 클래스 2개가 추가됩니다 \(3개 → 5개\)/);
-  // The added classes are drawn like the project page's class chips, in the colors their new ids (3, 4) will get.
-  const chips = elements(notice(), node => node.props?.className === "class-image-count");
-  assert.deepEqual(chips.map(chip => [textOf(chip), chip.props.children[0].props.style.background]),
-    [["crack", "#3b82f6"], ["double", "#8b5cf6"]]);
+  assert.equal(textOf(notice()), "이 프로젝트에 클래스 2개가 추가됩니다 (3개 → 5개)");
+  // Every class of the listing is a chip like the project page's: new ones in the colors their ids (3, 4) will get,
+  // one the project already has in that class's color.
+  const chips = () => h.find(node => node.props?.className?.startsWith("class-image-count market-import-class")).map(chip => {
+    const [, dot, name] = chip.props.children;
+    return [name.props.value, dot.props.style.background];
+  });
+  assert.deepEqual(chips(), [["crack", "#3b82f6"], ["double", "#8b5cf6"], ["person", "#000000"]]);
+  // The project's own classes stand before them, so the box shows the whole class list the project will have.
+  const existing = () => h.find(node => node.props?.className === "class-image-count").map(textOf);
+  assert.deepEqual(existing(), ["person", "full_body", "upper_body"]);
   // The notice follows the chosen project; a project that already has every class gets none.
   pick("5");
   assert.equal(notice(), undefined);
+  assert.match(h.text(), /추가되는 클래스 없이 이 프로젝트의 클래스로 가져옵니다/);
+  assert.equal(chips().length, 3);
+  assert.deepEqual(existing(), ["person", "double", "crack"]);
   pick("3");
   assert.match(textOf(notice()), /2개가 추가됩니다/);
   h.button("새 프로젝트").props.onClick();
   assert.equal(notice(), undefined);
+  assert.match(h.text(), /새 프로젝트에 클래스 3개가 만들어집니다/);
+  assert.deepEqual(chips(), [["crack", "#ef4444"], ["double", "#f59e0b"], ["person", "#22c55e"]]);
+  assert.deepEqual(existing(), []);
+});
+
+test("the buyer chooses which classes to bring and what to call them", async t => {
+  const h = await harness(t, {
+    listings: [{ ...listing(7), class_names: ["bag", "full_body", "upper_body"] }],
+    projects: [project(3, "사람", "bbox", ["person"])],
+  });
+  const input = label => h.find(node => node.type === "input" && node.props["aria-label"] === label)[0];
+  const rename = (name, value) => input(`${name} 클래스 이름`).props.onChange({ target: { value } });
+  assert.match(h.text(), /클래스 3개가 추가됩니다 \(1개 → 4개\)/);
+  // Under the name of a class the project has, nothing is added; an unchecked class is left behind.
+  rename("full_body", " person ");
+  input("bag 가져오기").props.onChange();
+  assert.match(h.text(), /클래스 1개가 추가됩니다 \(1개 → 2개\)/);
+  assert.equal(input("bag 가져오기").props.checked, false);
+  assert.equal(input("bag 클래스 이름").props.disabled, true);
+  // A blank name cannot be sent.
+  rename("upper_body", "  ");
+  assert.equal(h.button("가져오기").props.disabled, true);
+  rename("upper_body", "torso");
+  assert.equal(h.button("가져오기").props.disabled, false);
+  h.submit();
+  await h.settle();
+  assert.deepEqual(h.context.saved, [[7, { project_id: 3, dataset_name: "상품 7",
+    classes: [{ name: "full_body", rename: "person" }, { name: "upper_body", rename: "torso" }] }]]);
+});
+
+test("with every class unchecked the pictures come without labels", async t => {
+  const h = await harness(t, { projects: [project(3, "공장 A")] });
+  h.find(node => node.type === "input" && node.props["aria-label"] === "bolt 가져오기")[0].props.onChange();
+  assert.match(h.text(), /라벨 없이 이미지만 가져옵니다/);
+  h.submit();
+  await h.settle();
+  assert.deepEqual(h.context.saved, [[7, { project_id: 3, dataset_name: "상품 7", classes: [] }]]);
 });
 
 test("without a project of that label type the listing goes into a new project named after it", async t => {

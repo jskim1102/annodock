@@ -158,6 +158,8 @@ export interface DatasetProgressSummary {
 }
 
 export interface ProjectDatasetSourceRow extends DatasetRow {
+  /** 마켓에서 가져온 데이터셋 — 직접 올린 것과 구분해 보여 준다. */
+  is_purchased: boolean;
   progress: DatasetProgressSummary;
   labeled_image_count: number;
   storage_bytes: number;
@@ -1161,7 +1163,9 @@ export function getMarketImage(id: number, imageId: number, signal?: AbortSignal
 export function getAdminMarketImage(id: number, imageId: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/admin/market/listings/${id}/images/${imageId}`, { workspaceId: null, signal });
 }
-export type MarketImportTarget = ({ project_id: number } | { project_name: string }) & { dataset_name: string };
+/** `classes` — 가져올 상품 클래스와 (바꿀 때) 프로젝트에서 쓸 이름. 없으면 모든 클래스를 제 이름으로 가져온다. */
+export type MarketImportTarget = ({ project_id: number } | { project_name: string })
+  & { dataset_name: string; classes?: Array<{ name: string; rename?: string }> };
 /** Copies a published listing's dataset, under the given name, into a project of the active workspace: an existing one, or a new one of that name. */
 export function importMarketListing(id: number, target: MarketImportTarget): Promise<{ project_id: number; dataset_id: number; name: string; image_count: number }> {
   return requestJson(`/api/market/listings/${id}/import`, jsonInit("POST", target));

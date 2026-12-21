@@ -4781,8 +4781,14 @@ td.member-actions { display: table-cell; position: relative; text-align: right; 
 .market-import-item { display: grid; gap: var(--space-1); padding-bottom: var(--space-6); border-bottom: 1px solid var(--color-divider); }
 .market-import-item span { color: var(--color-muted); font-size: var(--text-sm); }
 .market-import-actions { display: flex; justify-content: flex-end; gap: var(--space-4); }
-/* 가져오면 프로젝트에 추가되는 클래스 — 프로젝트 화면의 클래스 칩(.class-image-count)과 같은 모양 */
+/* 가져올 클래스 — 프로젝트 화면의 클래스 칩(.class-image-count)에 가져오기 체크와 이름 칸을 더한 모양 */
 .market-import-classes { display: flex; flex-wrap: wrap; gap: var(--space-3); max-height: 132px; margin-top: var(--space-4); overflow-y: auto; }
+.market-import-class input[type="checkbox"] { width: 14px; height: 14px; margin: 0; accent-color: var(--color-accent); }
+.market-import-class-name { padding: 0; color: inherit; background: transparent; border: 0; border-bottom: 1px dashed var(--color-divider-strong); font: inherit; }
+.market-import-class.is-off { border-style: dashed; }
+.market-import-class.is-off i { background: var(--color-divider-strong); }
+.market-import-class.is-off .market-import-class-name { color: var(--color-faint); border-bottom-color: transparent; text-decoration: line-through; }
+.market-import .banner .hint { margin-top: var(--space-4); }
 .market-preview-grid > * { aspect-ratio: 16 / 10; border-radius: var(--radius-sm); background: var(--color-stage); }
 .market-preview-none { margin: 0; color: var(--color-muted); }
 @media (max-width: 720px) { .market-preview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

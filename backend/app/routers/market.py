@@ -227,6 +227,23 @@ async def market_image(listing_id: int, image_id: int, request: Request, session
     return await image_thumb(request, session, await _published_dataset(session, listing_id), image_id, preview_only=True)
 
 
+class ListingImportClass(BaseModel):
+    """One class of the listing to bring in, optionally under another name in the project."""
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=255)
+    rename: str | None = Field(default=None, max_length=255)
+
+    @field_validator("rename")
+    @classmethod
+    def strip_rename(cls, value):
+        if value is None:
+            return None
+        value = value.strip()
+        if not value or "\x00" in value:
+            raise ValueError("class names must not be blank")
+        return value
+
+
 class ListingImport(BaseModel):
     """Where a bought listing goes (an existing project, or a new one made with this name) and what
     the dataset is called there."""
@@ -234,6 +251,8 @@ class ListingImport(BaseModel):
     project_id: int | None = Field(default=None, gt=0, le=2**31 - 1, strict=True)
     project_name: str | None = Field(default=None, max_length=255)
     dataset_name: str = Field(max_length=255)
+    # Omitted: every class under its own name. Given: only these classes; labels of the others are left behind.
+    classes: list[ListingImportClass] | None = Field(default=None, max_length=2000)
 
     @field_validator("project_name", "dataset_name")
     @classmethod
@@ -247,6 +266,9 @@ class ListingImport(BaseModel):
         for name in (self.project_name, self.dataset_name):
             if name is not None and (not name or "\x00" in name):
                 raise ValueError("names must not be blank")
+        chosen = [item.name for item in self.classes or []]
+        if len(chosen) != len(set(chosen)):
+            raise ValueError("classes must be unique")
         return self
 
 
@@ -258,6 +280,7 @@ async def import_listing(listing_id: int, body: ListingImport, request: Request,
         raise HTTPException(404, "데이터셋을 찾을 수 없습니다.")
     dataset = await copy_listing_to_project(
         request.app.state.settings, session, listing_id=listing_id, workspace=workspace,
-        project_id=body.project_id, project_name=body.project_name, dataset_name=body.dataset_name)
+        project_id=body.project_id, project_name=body.project_name, dataset_name=body.dataset_name,
+        classes=None if body.classes is None else {item.name: item.rename or item.name for item in body.classes})
     return {"project_id": dataset.project_id, "dataset_id": dataset.id, "name": dataset.name,
             "image_count": dataset.image_count}

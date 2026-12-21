@@ -76,6 +76,7 @@ EXPECTED_COLUMNS = {
         "is_merged",
         "merge_purpose",
         "is_extracted",
+        "is_purchased",
         "is_placeholder",
         "created_by",
         "upload_group_id",

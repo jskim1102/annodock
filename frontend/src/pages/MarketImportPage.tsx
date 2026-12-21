@@ -14,6 +14,8 @@ import { appHref, followAppLink, navigateWithinApp } from "../navigation";
 import { CLASS_COLOR_PRESETS } from "../utils/classColors";
 
 const kindLabel = { bbox: "박스", polygon: "다각형" } as const;
+// 칩 안 이름 칸의 너비(ch) — 한글처럼 넓은 글자는 두 칸으로 센다.
+const nameWidth = (value: string) => Math.max(3, [...value].reduce((width, char) => width + (char > "\u2e7f" ? 2 : 1), 1));
 
 // 결제를 마친 마켓 데이터셋을 지금 워크스페이스의 프로젝트로 가져온다 — 있던 프로젝트에 넣거나, 새 프로젝트를 만들어 넣는다.
 export function MarketImportPage({ listingId }: { listingId: number }) {
@@ -26,6 +28,8 @@ export function MarketImportPage({ listingId }: { listingId: number }) {
   const [datasetName, setDatasetName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // 상품 클래스마다 가져올지(on)와 내 프로젝트에서 쓸 이름(name) — 키는 상품의 클래스 이름.
+  const [picks, setPicks] = useState<Record<string, { on: boolean; name: string }>>({});
 
   useEffect(() => {
     let alive = true;
@@ -38,6 +42,7 @@ export function MarketImportPage({ listingId }: { listingId: number }) {
       setProjects(usable);
       setName(found?.title ?? "");
       setDatasetName(found?.title ?? "");
+      setPicks(Object.fromEntries((found?.class_names ?? []).map(className => [className, { on: true, name: className }])));
       if (usable.length) { setMode("existing"); setProjectId(String(usable[0].id)); }
     }).catch((reason: unknown) => {
       if (!alive) return;
@@ -47,13 +52,29 @@ export function MarketImportPage({ listingId }: { listingId: number }) {
     return () => { alive = false; };
   }, [listingId]);
 
+  // 체크한 클래스와 프로젝트에서 쓸 이름. 서버와 같은 규칙으로 미리 보여 준다 — 그 이름이 프로젝트에 있으면 그 클래스로
+  // 들어가고, 없으면 프로젝트의 마지막 번호 뒤에 차례로 붙는다 (색은 그 번호로 정해진다). 같은 이름은 한 클래스다.
+  const chosen = mode === "existing" ? projects.find(project => String(project.id) === projectId) : undefined;
+  const projectClasses = chosen?.classes ?? [];
+  const kept = (listing?.class_names ?? []).filter(source => picks[source].on)
+    .map(source => ({ source, name: picks[source].name.trim() }));
+  const added = [...new Set(kept.map(item => item.name))]
+    .filter(className => className && !projectClasses.some(row => row.name === className));
+  const nextClassId = Math.max(-1, ...projectClasses.map(row => row.class_id)) + 1;
+  const colorOf = (className: string) => projectClasses.find(row => row.name === className)?.color
+    ?? (added.includes(className) ? CLASS_COLOR_PRESETS[(nextClassId + added.indexOf(className)) % CLASS_COLOR_PRESETS.length].value : undefined);
+
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (!listing || busy) return;
     setBusy(true);
     setError("");
     const target = mode === "existing" ? { project_id: Number(projectId) } : { project_name: name.trim() };
-    void importMarketListing(listing.id, { ...target, dataset_name: datasetName.trim() })
+    // 고르거나 바꾼 것이 없으면 보내지 않는다 — 서버가 모든 클래스를 제 이름으로 가져온다.
+    const changed = kept.length !== listing.class_names.length || kept.some(item => item.name !== item.source);
+    const classes = changed
+      ? { classes: kept.map(item => item.name === item.source ? { name: item.source } : { name: item.source, rename: item.name }) } : {};
+    void importMarketListing(listing.id, { ...target, dataset_name: datasetName.trim(), ...classes })
       .then(() => {
         invalidateStorageQuotaCache();
         navigateWithinApp(appHref("/projects"));
@@ -63,13 +84,6 @@ export function MarketImportPage({ listingId }: { listingId: number }) {
         setBusy(false);
       });
   };
-
-  // 가져오면 상품 클래스 중 고른 프로젝트에 없는 이름이 프로젝트 클래스 뒤에 붙는다 — 가져오기 전에 알린다.
-  const chosen = mode === "existing" ? projects.find(project => String(project.id) === projectId) : undefined;
-  const addedClasses = chosen && listing
-    ? [...new Set(listing.class_names)].filter(name => !chosen.classes.some(row => row.name === name)) : [];
-  // 서버와 같은 규칙 — 새 클래스는 프로젝트의 마지막 번호 뒤에 차례로 붙고, 색은 그 번호로 정해진다.
-  const nextClassId = Math.max(-1, ...(chosen?.classes ?? []).map(row => row.class_id)) + 1;
 
   return (
     <AppShell active="market" breadcrumb="데이터셋 마켓 / 가져오기" mainClassName="market-import-page">
@@ -103,14 +117,30 @@ export function MarketImportPage({ listingId }: { listingId: number }) {
           <input className="input" id="market-import-name" value={name} maxLength={255} disabled={busy}
             placeholder="프로젝트 이름 입력" onChange={event => setName(event.target.value)} />
         </div>}
-        {chosen && addedClasses.length ? <div className="banner banner-info" role="status">
-          이 프로젝트에 클래스 {addedClasses.length}개가 추가됩니다 ({chosen.classes.length}개 → {chosen.classes.length + addedClasses.length}개)
-          <div className="market-import-classes" aria-label="추가되는 클래스">
-            {addedClasses.map((className, index) => <span className="class-image-count" key={className}>
-              <i aria-hidden="true" style={{ background: CLASS_COLOR_PRESETS[(nextClassId + index) % CLASS_COLOR_PRESETS.length].value }} />
-              <span>{className}</span>
+        {listing.class_names.length ? <div className="banner banner-info">
+          <span role="status">{!kept.length ? "라벨 없이 이미지만 가져옵니다"
+            : !chosen ? `새 프로젝트에 클래스 ${added.length}개가 만들어집니다`
+            : added.length ? `이 프로젝트에 클래스 ${added.length}개가 추가됩니다 (${projectClasses.length}개 → ${projectClasses.length + added.length}개)`
+            : "추가되는 클래스 없이 이 프로젝트의 클래스로 가져옵니다"}</span>
+          <div className="market-import-classes" role="group" aria-label="프로젝트 클래스와 가져올 클래스">
+            {/* 프로젝트에 이미 있는 클래스를 앞에 함께 보여 준다 — 가져온 뒤의 클래스 목록이 한눈에 보이게 */}
+            {projectClasses.map(row => <span className="class-image-count" key={`project-${row.class_id}`}>
+              <i aria-hidden="true" style={{ background: row.color }} />
+              <span>{row.name}</span>
             </span>)}
+            {listing.class_names.map(source => {
+              const pick = picks[source];
+              return <span className={`class-image-count market-import-class${pick.on ? "" : " is-off"}`} key={source}>
+                <input type="checkbox" aria-label={`${source} 가져오기`} checked={pick.on} disabled={busy}
+                  onChange={() => setPicks({ ...picks, [source]: { ...pick, on: !pick.on } })} />
+                <i aria-hidden="true" style={{ background: pick.on ? colorOf(pick.name.trim()) : undefined }} />
+                <input className="market-import-class-name" aria-label={`${source} 클래스 이름`} value={pick.name} maxLength={255}
+                  disabled={busy || !pick.on} style={{ width: `${nameWidth(pick.name)}ch` }}
+                  onChange={event => setPicks({ ...picks, [source]: { ...pick, name: event.target.value } })} />
+              </span>;
+            })}
           </div>
+          <p className="hint">체크를 끄면 그 클래스의 라벨은 가져오지 않습니다. 이름은 눌러서 바꿀 수 있고, 같은 이름은 한 클래스로 합쳐집니다.</p>
         </div> : null}
         <div className="field">
           <label htmlFor="market-import-dataset">데이터셋명</label>
@@ -120,7 +150,8 @@ export function MarketImportPage({ listingId }: { listingId: number }) {
         {error ? <div className="banner banner-danger" role="alert">{error}</div> : null}
         <div className="market-import-actions">
           <a className="btn btn-secondary" onClick={followAppLink} href={appHref("/market")}>취소</a>
-          <button className="btn btn-primary" type="submit" disabled={busy || !datasetName.trim() || (mode === "existing" ? !projectId : !name.trim())}>
+          <button className="btn btn-primary" type="submit"
+            disabled={busy || !datasetName.trim() || (mode === "existing" ? !projectId : !name.trim()) || kept.some(item => !item.name)}>
             {busy ? "가져오는 중…" : "가져오기"}
           </button>
         </div>
