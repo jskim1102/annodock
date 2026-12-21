@@ -217,6 +217,7 @@ async function harness(t, options = {}) {
       prefetchAuthenticatedResource = async () => {}, CLASS_COLOR_PRESETS = [];
     export const BboxCanvas = () => null, ThumbStrip = () => null;
     export const SessionGuard = () => null;
+    export const AuthCard = props => jsx("main", { className: "auth-card-screen", children: props.children });
     export const ThemeProvider = ({ children }) => children;
     const page = (name) => () => {
       const workspaceId = h.workspace.getActiveWorkspaceId();
@@ -310,19 +311,19 @@ function elements(tree, predicate) {
   if (!tree || typeof tree !== "object") return [];
   return [...(predicate(tree) ? [tree] : []), ...elements(tree.props?.children, predicate)];
 }
-const sidebarLinks = (h) => elements(h.tree, (node) => node.props?.className === "sidebar-link").map((node) => node.props.href);
-const brandHref = (h) => elements(h.tree, (node) => node.props?.className === "sidebar-brand")[0]?.props.href;
+const sidebarLinks = (h) => elements(h.tree, (node) => node.props?.className === "topbar-link").map((node) => node.props.href);
+const brandHref = (h) => elements(h.tree, (node) => node.props?.className === "topbar-brand")[0]?.props.href;
 const pageName = (h) => elements(h.tree, (node) => node.type === "page")[0]?.props.name;
 const byClass = (h, name) => elements(h.tree, node => node.props?.className === name)[0];
 const bodyStatus = h => elements(byClass(h, "shell-main"), node => node.type === "p" && node.props.role === "status")
   .map(node => node.props.children);
 
-test("account and workspace loading retain the sidebar and wait for a scope before loading storage", async t => {
+test("account and workspace loading retain the top bar and wait for a scope before loading storage", async t => {
   const profile = deferred(), memberships = deferred();
   const h = await harness(t, {path: "/runs", session: {...account(1), user: null},
     profile: () => profile.promise, loadWorkspaces: () => memberships.promise, shellPages: true});
   assert.deepEqual(bodyStatus(h), ["계정 정보를 불러오는 중…"]);
-  assert.ok(byClass(h, "sidebar"));
+  assert.ok(byClass(h, "topbar"));
   assert.equal(byClass(h, "breadcrumbs").props.children, "");
   assert.equal(byClass(h, "ws-switcher").props.disabled, true);
   assert.equal(byClass(h, "ws-role").props.children, "불러오는 중");
@@ -337,7 +338,7 @@ test("account and workspace loading retain the sidebar and wait for a scope befo
   assert.deepEqual(bodyStatus(h), ["워크스페이스를 불러오는 중…"]);
   assert.equal(byClass(h, "ws-switcher").props.disabled, true);
   assert.equal(byClass(h, "user-chip").props.disabled, false);
-  assert.equal(byClass(h, "storage-pill").props["aria-label"], "워크스페이스 용량 정보 없음");
+  assert.equal(byClass(h, "storage-meter").props["aria-label"], "워크스페이스 용량 정보 없음");
   assert.deepEqual(h.state.storageCalls, []);
   memberships.resolve({items: [{id: 5, kind: "personal", role: "owner", name: "개인"}]});
   await h.settle();
@@ -375,12 +376,12 @@ test("a mounted shell clears the previous workspace's quota on the first render 
   await h.workspace.initializeWorkspaces(1);
   h.render();
   await h.settle();
-  assert.equal(byClass(h, "storage-pill").props["aria-label"], "워크스페이스 용량 사용 중 10 / 1024");
+  assert.equal(byClass(h, "storage-meter").props["aria-label"], "워크스페이스 용량 사용 중 10 / 1024");
   h.workspace.switchWorkspace(2);
   h.render();
-  assert.equal(byClass({tree: h.firstPaint}, "storage-pill").props["aria-label"], "워크스페이스 용량 정보 없음");
+  assert.equal(byClass({tree: h.firstPaint}, "storage-meter").props["aria-label"], "워크스페이스 용량 정보 없음");
   await h.settle();
-  assert.equal(byClass(h, "storage-pill").props["aria-label"], "워크스페이스 용량 사용 중 20 / 1024");
+  assert.equal(byClass(h, "storage-meter").props["aria-label"], "워크스페이스 용량 사용 중 20 / 1024");
 });
 
 test("known workspace navigation mounts only the new scope and an unknown link waits for membership", async t => {
@@ -412,7 +413,7 @@ test("known workspace navigation mounts only the new scope and an unknown link w
   lookup.resolve({items: []});
   await h.settle();
   assert.ok(byClass(h, "not-found"));
-  assert.equal(byClass(h, "sidebar"), undefined);
+  assert.equal(byClass(h, "topbar"), undefined);
 });
 
 test("denied administration routes and missing routes render identical loading and 404 screens", async t => {
@@ -430,7 +431,7 @@ test("denied administration routes and missing routes render identical loading a
       verdict.resolve(false);
       await h.settle();
       assert.ok(byClass(h, "not-found"));
-      assert.equal(byClass(h, "sidebar"), undefined);
+      assert.equal(byClass(h, "topbar"), undefined);
       frames.push(JSON.stringify(h.tree));
       if (reference) assert.deepEqual(frames, reference);
       else reference = frames;
@@ -442,7 +443,7 @@ for (const [active, path] of [["admin", "/admin"], ["admin-market", "/admin/mark
   test(`admin menus keep their order, labels, icons and current location at ${path}`, async t => {
     const h = await harness(t, { shell: true, active, granted: true });
     await h.settle();
-    const links = elements(h.tree, node => node.props?.className === "sidebar-link");
+    const links = elements(h.tree, node => node.props?.className === "topbar-link");
     assert.deepEqual(links.map(node => node.props.href), ["/admin", "/admin/market", "/runs"]);
     assert.deepEqual(links.map(node => node.props.children.filter(child => typeof child === "string").join("")), ["계정 관리", "마켓 관리", "AI 학습"]);
     assert.deepEqual(links.map(node => elements(node, child => child.type === "icon")[0].props.name), ["users", "store", "cpu"]);
@@ -480,7 +481,7 @@ test("unauthenticated market management navigation preserves its login destinati
   assert.deepEqual(h.destinations, ["/login?next=%2Fadmin%2Fmarket"]);
 });
 
-test("the sidebar waits without links, then shows only admin links while the brand stays on projects", async (t) => {
+test("the top bar waits without links, then shows only admin links while the brand stays on projects", async (t) => {
   const verdict = deferred();
   const h = await harness(t, { shell: true, probe: () => verdict.promise });
   assert.deepEqual(sidebarLinks(h), []);
@@ -511,7 +512,7 @@ for (const [name, options] of [
   ["a network failure", { failure: "network" }],
   ["a server 503", { failure: 503 }],
 ]) {
-  test(`${name} preserves the normal sidebar and brand`, async (t) => {
+  test(`${name} preserves the normal top bar and brand`, async (t) => {
     const h = await harness(t, { shell: true, ...options });
     await h.settle();
     assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members"]);
@@ -586,7 +587,7 @@ test("a previous account's pending admin verdict cannot redirect the new account
   assert.deepEqual(h.destinations, []);
 });
 
-test("switching accounts clears the admin sidebar while the new verdict is pending", async (t) => {
+test("switching accounts clears the admin top bar while the new verdict is pending", async (t) => {
   const next = deferred();
   const h = await harness(t, {
     shell: true,
@@ -833,7 +834,7 @@ function clickLink(link, overrides = {}, attributes = {}) {
 }
 
 for (const admin of [false, true]) {
-  test(`sidebar navigation keeps the account, workspace and first-paint sidebar (admin=${admin})`, async t => {
+  test(`top bar navigation keeps the account, workspace and first-paint top bar (admin=${admin})`, async t => {
     const h = await harness(t, {session: { ...account(1), user: null }, path: "/projects?ws=1",
       shellPages: true, granted: admin});
     for (let i = 0; i < 3; i++) await h.settle();
@@ -851,7 +852,7 @@ for (const admin of [false, true]) {
     assert.equal(clickLink(link).defaultPrevented, true);
     h.render();
     assert.equal(pageName(h), admin ? "AdminMarketPage" : "RunsPage");
-    assert.equal(elements(h.firstPaint, node => node.props?.className === "sidebar-brand")[0].props.href, "/projects?ws=1");
+    assert.equal(elements(h.firstPaint, node => node.props?.className === "topbar-brand")[0].props.href, "/projects?ws=1");
     assert.equal(sidebarLinks({tree: h.firstPaint}).length, 3);
     assert.ok(elements(h.firstPaint, node => node.props?.children === "10 / 1024").length);
     await h.settle();
@@ -867,7 +868,8 @@ for (const admin of [false, true]) {
 test("OAuth and login-page anchors retain browser navigation", async t => {
   const h = await harness(t, {screen: "login", path: "/login"});
   const authLinks = elements(h.tree, node => node.type === "a");
-  assert.deepEqual(authLinks.map(node => node.props.href), ["/signup", "/password-reset"]);
+  // v3: the reset link sits beside the password label, the signup line closes the card.
+  assert.deepEqual(authLinks.map(node => node.props.href), ["/password-reset", "/signup"]);
   assert.ok(authLinks.every(node => node.props.onClick === undefined));
   elements(h.tree, node => node.props?.className?.includes("oauth-button") && !node.props.disabled)[0].props.onClick();
   assert.deepEqual(h.destinations, ["/oauth"]);

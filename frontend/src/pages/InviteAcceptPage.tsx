@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from "react";
 
 import { ApiError } from "../api/client";
 import { acceptInvite, getInvitePreview, type InvitePreview } from "../api/workspaces";
-import { Brand } from "../components/AppShell";
+import { Icon } from "../components/Icon";
 import { appHref, navigateWithinApp } from "../navigation";
+import { AuthCard } from "./AuthPages";
 import { useAuthSession } from "../store/auth";
 import { reloadWorkspaces, switchWorkspace, WORKSPACE_ROLE_LABELS } from "../store/workspace";
 
@@ -72,29 +73,28 @@ export function InviteAcceptPage({ token }: { token: string }) {
     }
   };
 
+  const invited = preview && !error;
   return (
-    <main className="auth-card-screen">
-      <section className="auth-card invite-accept-card" aria-busy={busy}>
-        <Brand />
-        {error ? (
-          <>
-            <p className="banner banner-danger" role="alert">{error}</p>
-            <button className="btn btn-secondary auth-submit" type="button" onClick={() => navigateWithinApp(appHref("/projects"))}>프로젝트로 가기</button>
-          </>
-        ) : preview ? (
-          <>
-            <span className="ws-avatar invite-avatar" aria-hidden="true">{preview.workspace_name.slice(0, 1)}</span>
-            <h2>{preview.workspace_name}</h2>
-            <p>{WORKSPACE_ROLE_LABELS[preview.role]} 역할로 초대받았어요</p>
-            <p className="invite-expiry">링크 만료 {new Date(preview.expires_at).toLocaleDateString("ko-KR")}</p>
-            <hr />
-            <p className="invite-question">{preview.workspace_name} 워크스페이스에 들어가시겠어요?</p>
-            <button className="btn btn-primary auth-submit" type="button" disabled={busy} onClick={accept}>{busy ? "들어가는 중…" : "들어가기"}</button>
-            <button className="btn btn-ghost auth-submit" type="button" disabled={busy} onClick={() => navigateWithinApp(appHref("/projects"))}>나중에</button>
-            <p className="auth-card-link">{user?.email ?? user?.username ?? "현재 계정"} 으로 로그인됨</p>
-          </>
-        ) : <p role="status">초대 정보를 불러오는 중…</p>}
-      </section>
-    </main>
+    <AuthCard className="invite-accept-card" busy={busy}
+      icon={invited ? "users" : undefined} kicker={invited ? "Workspace invitation" : undefined}>
+      {error ? (
+        <>
+          <p className="banner banner-danger" role="alert">{error}</p>
+          <button className="btn btn-secondary auth-submit" type="button" onClick={() => navigateWithinApp(appHref("/projects"))}>프로젝트로 가기</button>
+        </>
+      ) : preview ? (
+        <>
+          <h1>{preview.workspace_name}</h1>
+          <p className="invite-question">
+            {WORKSPACE_ROLE_LABELS[preview.role]} 역할로 초대받았어요<br />
+            {preview.workspace_name} 워크스페이스에 들어가시겠어요?
+          </p>
+          <span className="tag invite-expiry">링크 만료 {new Date(preview.expires_at).toLocaleDateString("ko-KR")}</span>
+          <button className="btn btn-primary auth-submit" type="button" disabled={busy} onClick={accept}>{busy ? "들어가는 중…" : <>들어가기<Icon name="arrow-right" size={17} /></>}</button>
+          <button className="btn btn-secondary auth-submit" type="button" disabled={busy} onClick={() => navigateWithinApp(appHref("/projects"))}>나중에</button>
+          <p className="invite-account">{user?.email ?? user?.username ?? "현재 계정"} 으로 로그인됨</p>
+        </>
+      ) : <p role="status">초대 정보를 불러오는 중…</p>}
+    </AuthCard>
   );
 }

@@ -126,27 +126,25 @@ test("three-way mode can reserve missing-label images for test only", () => {
   assert.match(trainingApi, /include_unlabeled_images_in_test: String\(options\.includeUnlabeledImagesInTest\)/);
 });
 
-test("unlabeled image policies render as large stateful option cards without redundant status copy", () => {
+test("unlabeled image policies render as paired checkbox options without redundant status copy", () => {
   assert.match(trainPage, /className=\{`training-data-option\$\{excludeUnlabeledImages \? " is-selected" : ""\}`\}/);
   assert.match(trainPage, /training-data-option-title/);
   assert.match(trainPage, />3-way 전용</);
   assert.doesNotMatch(trainPage, /라벨 없는 이미지 처리/);
   assert.doesNotMatch(trainPage, />선택됨</);
-  assert.match(appCss, /\.training-data-option\s*\{[\s\S]*?border:/);
-  assert.match(appCss, /\.training-data-option\s*\{[\s\S]*?background:\s*var\(--color-bg\)/);
-  assert.match(appCss, /\.training-data-option\.is-selected\s*\{[\s\S]*?background:\s*color-mix\(in srgb, var\(--color-accent\) 5%, var\(--color-bg\)\)/);
-  const selectedRule = appCss.match(/\.training-data-option\.is-selected\s*\{([^}]*)\}/)?.[1] ?? "";
-  assert.doesNotMatch(selectedRule, /border-color|box-shadow/);
-  assert.match(appCss, /\.training-data-options \.training-data-checkbox\s*\{[\s\S]*?width:\s*18px;[\s\S]*?height:\s*18px/);
+  assert.match(appCss, /\.training-data-options\s*\{[^}]*display:\s*flex/);
+  assert.match(appCss, /\.training-data-options \.training-data-option\s*\{[^}]*flex:\s*1/);
+  assert.match(appCss, /\.training-option-list input\s*\{[^}]*accent-color:\s*var\(--color-accent\)/);
+  assert.match(appCss, /\.training-data-option\.is-disabled\s*\{[^}]*cursor:\s*not-allowed/);
   assert.match(trainPage, /라벨 소스와 bbox가 없는 이미지를 제외하고 나머지만 분할합니다\./);
   assert.match(trainPage, /제외된 라벨 없는 이미지를 test에만 추가합니다\./);
-  assert.match(appCss, /\.training-data-options \.training-data-option\s*\{[\s\S]*?min-height:\s*68px/);
+  assert.equal((trainPage.match(/className="training-data-checkbox"/g) ?? []).length, 2);
 });
 
 test("primary training fields are ordered run, split, Model", () => {
-  const runIndex = trainPage.indexOf('htmlFor="run-name">run</label>');
+  const runIndex = trainPage.indexOf('htmlFor="run-name">Run 이름</label>');
   const splitIndex = trainPage.indexOf('>분할</span>');
-  const modelIndex = trainPage.indexOf('htmlFor="preset">Model</label>');
+  const modelIndex = trainPage.indexOf('htmlFor="preset">모델</label>');
 
   assert.ok(runIndex >= 0);
   assert.ok(splitIndex > runIndex);

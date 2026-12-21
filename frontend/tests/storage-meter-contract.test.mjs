@@ -11,7 +11,7 @@ test("storage meters never present invented usage numbers", () => {
   assert.doesNotMatch(source, /12\.4|100 GiB/);
   assert.equal(
     source.match(/usageLabel \?\? "—"/g)?.length,
-    2,
-    "compact and full meters must both keep the unavailable fallback",
+    1,
+    "the top bar meter must keep the unavailable fallback",
   );
 });

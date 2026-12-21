@@ -27,9 +27,9 @@ test("RTX 3090 recommendations prefill both parameter sections", () => {
   assert.match(trainPage, /setMultiScale\] = useState\(String\(RTX_3090_TRAINING_DEFAULTS\.multi_scale\)\)/);
 });
 
-test("the legacy floating advanced popover is removed", () => {
+test("advanced parameters open inline in a single disclosure", () => {
   assert.doesNotMatch(trainPage, /advanced-popover/);
-  assert.doesNotMatch(trainPage, />고급 </);
+  assert.match(trainPage, /<details className="training-advanced"[\s\S]*?<summary>고급 설정[\s\S]*?운영 파라미터[\s\S]*?<\/details>/);
 });
 
 test("boolean options render as lightweight borderless checkbox rows", () => {

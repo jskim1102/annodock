@@ -341,7 +341,8 @@ test("the class lists scroll inside a bounded box in both themes", () => {
 
   assert.match(scrollRule, /max-height:/);
   assert.match(scrollRule, /overflow(-y)?: auto/);
-  assert.match(appCss, /\[data-theme="dark"\] \.class-comparison-scroll\s*\{/);
+  // v3: 두 테마 바탕은 층 토큰이 맡는다 (다크 규칙을 따로 두지 않는다)
+  assert.match(scrollRule, /background:\s*var\(--color-card\)/);
   assert.match(appCss, /\.class-comparison-table th\s*\{[^}]*position: sticky/);
 });
 

@@ -25,7 +25,8 @@ test("several picked items wait for a dataset name, then the same button starts 
   await view.flush();
   assert.equal(created(view).length, 0);
   assert.match(view.text(), /데이터셋 이름을 입력해야 업로드를 시작할 수 있습니다/);
-  assert.equal(Boolean(view.button("업로드")), false);
+  // 고른 것이 있으면 고르기 단추(v3 두 단추) 대신 시작 단추만 남는다
+  assert.equal(Boolean(view.button("파일 · ZIP 선택") || view.button("폴더 선택")), false);
 
   view.find(node => node.type === "input" && node.props.id === "dataset-name").props.onChange({ target: { value: "합본" } });
   view.button("업로드 시작").props.onClick();
@@ -39,7 +40,7 @@ test("a pick with nothing to upload is cleared so the user can pick again", asyn
   await view.flush();
   assert.match(view.text(), /업로드할 수 있는 파일이 없습니다/);
   assert.match(view.text(), /0개 항목 · 0개 파일 선택됨/);
-  assert.ok(view.button("업로드"));
+  assert.ok(view.button("파일 · ZIP 선택") && view.button("폴더 선택"));
   assert.equal(created(view).length, 0);
 });
 
@@ -60,12 +61,13 @@ test("the drop zone invites a drop only while it can take one", async t => {
   await view.flush();
   // 올라간 것이 없으면 다시 놓을 수 있다
   assert.match(view.text(), /끌어다 놓으세요/);
-  // 화살표도 같은 때에만 보인다
+  // 화살표 그림(v3 놓는 칸 그림)과 안내 한 줄도 같은 때에만 보인다
   const page = await readFile(new URL("../src/pages/UploadPage.tsx", import.meta.url), "utf8");
-  assert.match(page, /\{acceptsDrop \? <Icon name="upload" size=\{28\} \/> : null\}\s*\{dropTitle \? <strong>\{dropTitle\}<\/strong> : null\}/);
+  assert.match(page, /\{acceptsDrop \? <UploadArt \/> : null\}\s*\{dropTitle \? <strong>\{dropTitle\}<\/strong> : null\}\s*\{acceptsDrop \? <p className="drop-zone-sub">/);
 });
 
-test("a finished upload shows only the 업로드 완료 button, which returns to the projects", async t => {
+// v3 06 (4차): 끝난 뒤 단추 줄 = 왼쪽 업로드 취소 · 오른쪽 업로드 완료 (전에는 취소가 칸 밖 따로 있었다)
+test("a finished upload shows 업로드 완료 beside 업로드 취소, and 업로드 완료 returns to the projects", async t => {
   const uploaded = { id: 501, name: "sample", status: "ready", image_count: 1, annotation_count: 0, class_count: 0 };
   const view = await harness(t, "UploadPage", "editor", {}, {
     createDatasetForUpload: () => uploaded,
@@ -82,11 +84,11 @@ test("a finished upload shows only the 업로드 완료 button, which returns to
   for (let turn = 0; turn < 4; turn++) await view.flush();
   const zone = view.find(node => node.type === "div" && String(node.props.className).startsWith("drop-zone"));
   // 제목 없이 진행 막대와 "업로드 완료" 버튼만 있다 — 누르면 프로젝트로 돌아간다
-  assert.match(textOf(zone), /^처리 완료100%업로드 완료$/);
+  assert.match(textOf(zone), /^처리 완료100%업로드 취소업로드 완료$/);
   view.button("업로드 완료").props.onClick();
   await view.flush();
   assert.deepEqual(view.context.navigated, ["/projects"]);
-  for (const name of ["다시 시도", "이어 올리기", "업로드", "업로드 시작", "처리 중…", "프로젝트", "라벨링"]) {
+  for (const name of ["다시 시도", "이어 올리기", "업로드", "파일 · ZIP 선택", "폴더 선택", "업로드 시작", "처리 중…", "프로젝트", "라벨링"]) {
     assert.equal(Boolean(view.button(name)), false, name);
   }
   assert.equal(Boolean(view.find(node => node.type === "a" && /viewer/.test(node.props.href))), false);

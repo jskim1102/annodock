@@ -91,7 +91,7 @@ async function harness(t, componentName, overrides = {}) {
     export const switchWorkspace = (...args) => state.switchWorkspace(...args);
     export const navigateWithinApp = (...args) => state.navigateWithinApp(...args);
     export const appHref = (path) => path;
-    export const Brand = () => null, Icon = () => null, NewWorkspaceDialog = () => null;
+    export const Brand = () => null, Icon = () => null, NewWorkspaceDialog = () => null, AuthCard = () => null;
   `);
   const folder = componentName === "InviteAcceptPage" ? "pages" : "components";
   const source = await readFile(new URL(`../src/${folder}/${componentName}.tsx`, import.meta.url), "utf8");

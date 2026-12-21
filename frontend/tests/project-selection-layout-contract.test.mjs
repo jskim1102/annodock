@@ -11,22 +11,22 @@ const appCss = await readFile(
   "utf8",
 );
 
-test("project actions stay in the card header and selection chips stay in the card body", () => {
+// v3: the open project's class chips sit on its row, right before the dataset button.
+test("project actions and class chips stay in the card header; the body holds only datasets", () => {
   const headerStart = projectsPage.indexOf('<header className="project-card-header">');
   const headerEnd = projectsPage.indexOf("</header>", headerStart);
   const bodyStart = projectsPage.indexOf('className="project-card-body"', headerEnd);
   const tableStart = projectsPage.indexOf('<table className="project-dataset-table">', bodyStart);
   const headerMarkup = projectsPage.slice(headerStart, headerEnd);
-  const chipMarkup = projectsPage.slice(bodyStart, tableStart);
+  const bodyMarkup = projectsPage.slice(bodyStart, tableStart);
 
   assert.notEqual(headerStart, -1);
   assert.notEqual(headerEnd, -1);
   assert.notEqual(bodyStart, -1);
   assert.notEqual(tableStart, -1);
-  assert.match(headerMarkup, /dataset-actions[\s\S]*데이터셋/);
+  assert.match(headerMarkup, /project-class-chips[\s\S]*class-image-count[\s\S]*dataset-actions[\s\S]*데이터셋/);
   assert.doesNotMatch(headerMarkup, /AI 학습/);
-  assert.match(chipMarkup, /project-chip-strip[\s\S]*class-image-count/);
-  assert.doesNotMatch(chipMarkup, /dataset-actions/);
+  assert.doesNotMatch(bodyMarkup, /class-image-count|dataset-actions/);
   assert.doesNotMatch(projectsPage, /project-class-summary-row/);
   assert.doesNotMatch(projectsPage, /project-selection-summary/);
   assert.match(
@@ -37,8 +37,8 @@ test("project actions stay in the card header and selection chips stay in the ca
 });
 
 test("the chip strip presents the class names without a section title or totals", () => {
-  const summaryStart = projectsPage.indexOf('className="project-chip-strip"');
-  const summaryEnd = projectsPage.indexOf('<table className="project-dataset-table">', summaryStart);
+  const summaryStart = projectsPage.indexOf('className="project-class-chips"');
+  const summaryEnd = projectsPage.indexOf('<span className="dataset-actions">', summaryStart);
   const summaryMarkup = projectsPage.slice(summaryStart, summaryEnd);
 
   assert.notEqual(summaryStart, -1);

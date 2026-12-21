@@ -113,6 +113,7 @@ async function harness(t, options = {}) {
   const shared = moduleUrl(`${bridge}
     export const {useState,useRef,useEffect,useMemo,useCallback,useId}=c.hooks;
     export const jsx=(type,props,key)=>({type,props,key}),jsxs=jsx,Fragment="fragment";
+    export const useWorkspace=()=>({userId: 1});
     export const WORKSPACE_ROLE_LABELS={owner:"소유자",admin:"관리자",editor:"라벨러",viewer:"보기 전용"};
   `);
   const cache = new Map();
@@ -224,19 +225,42 @@ test("directory 503 shows its error without invented usage values", async t => {
   await h.flush();
   assert.match(h.text(), /인증 디렉터리를 불러올 수 없습니다/);
   assert.equal(h.find(node => node.type === "table"), undefined);
-  assert.equal(h.find(node => node.type === "app-shell")?.props.breadcrumb, "계정 관리");
+  assert.equal(h.find(node => node.type === "h1")?.props.children, "계정 관리");
 });
 
 test("unknown load failures use the approved account-management wording", async t => {
   const h = await harness(t, { api: { getAdminUsers: () => { throw { unavailable: true }; } } });
   await h.flush();
   assert.match(h.text(), /계정 관리 정보를 불러오지 못했습니다\./);
-  assert.equal(h.find(node => node.type === "app-shell")?.props.breadcrumb, "계정 관리");
+  assert.equal(h.find(node => node.type === "h1")?.props.children, "계정 관리");
+});
+
+test("account search restricts select-all and clears hidden deletion targets", async t => {
+  const h = await harness(t);
+  await h.flush();
+  const control = label => h.find(node => node.props?.["aria-label"] === label);
+  const filter = value => {
+    h.find(node => node.props?.type === "search").props.onChange({ target: { value } });
+    h.render();
+  };
+  selectUser(h, "alice@example.test");
+  filter("BOB@");
+  assert.equal(control("alice@example.test 선택"), undefined);
+  assert.equal(control("선택한 사용자 삭제").props.disabled, true);
+  control("전체 사용자 선택").props.onClick();
+  h.render();
+  assert.equal(control("bob@example.test 선택").props["aria-checked"], true);
+  filter("");
+  assert.equal(control("선택한 사용자 삭제").props.disabled, true);
+  await showWorkspaces(h);
+  filter("bob@");
+  assert.match(h.text(), /검수 팀/);
+  assert.doesNotMatch(h.text(), /Alice 개인/);
 });
 
 test("user mode preserves personal usage and expands each membership with role and capacity", async t => {
   const h = await harness(t); await h.flush();
-  assert.equal(h.find(node => node.type === "app-shell")?.props.breadcrumb, "계정 관리");
+  assert.equal(h.find(node => node.type === "h1")?.props.children, "계정 관리");
   const seg = h.find(node => String(node.props?.className).split(" ").includes("seg"));
   assert.ok(seg, "approved segmented view control exists");
   h.button("사용자", seg); h.button("워크스페이스", seg);

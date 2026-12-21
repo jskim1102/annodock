@@ -219,3 +219,27 @@ test("rejected save cannot retry while transient error exposes an actionable ret
   assert.ok(retry); assert.equal(retry.props.disabled, false); h.click(retry);
   assert.equal(h.calls.retries, 1);
 });
+
+test("after the last box Tab leaves the canvas, and the box the browser then focuses is the one Delete removes (annodock-10)", async (t) => {
+  const second = { ...BOX, id: 2, x: 60, y: 60 };
+  const h = await harness(t, { boxes: [{ ...BOX }, second] });
+  // 박스 둘: Tab 두 번이면 첫 박스 → 둘째 박스. 셋째 Tab 은 키보드를 가두지 않고 브라우저에 넘긴다 —
+  // 브라우저는 초점을 첫 박스 단추로 옮긴다. 전에는 고른 박스가 둘째 그대로라 Delete 가 초점 없는 박스를 지웠다.
+  h.keydown("Tab"); h.keydown("Tab"); h.keydown("Tab");
+  h.labeled("person 바운딩 박스").props.onFocus?.({});
+  h.render();
+  h.keydown("Delete");
+  assert.deepEqual(h.calls.changes.at(-1).map((box) => box.id), [2]);
+});
+
+test("a box that receives keyboard focus becomes the selected box, so Delete removes the focused box (annodock-10)", async (t) => {
+  const second = { ...BOX, id: 2, classId: 1, x: 60, y: 60 };
+  const h = await harness(t, { boxes: [{ ...BOX }, second] });
+  h.keydown("Tab");
+  assert.match(h.box().props.className, /is-selected/, "Tab chose the first box");
+  // Shift+Tab 처럼 브라우저가 초점을 박스 단추로 옮기면 그 박스가 고른 박스가 된다
+  h.labeled("vehicle 바운딩 박스").props.onFocus?.({});
+  h.render();
+  h.keydown("Delete");
+  assert.deepEqual(h.calls.changes.at(-1).map((box) => box.id), [1]);
+});

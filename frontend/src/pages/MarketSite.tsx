@@ -14,38 +14,41 @@ import { MarketPage } from "./MarketPage";
 function MarketShell({ active, breadcrumb, mainClassName, children }: ComponentProps<typeof AppShell>) {
   const appUrl = appSiteUrl();
   const user = useSyncExternalStore(subscribeMarketUser, getMarketUser, getMarketUser);
+  const account = user ? getAccountPresentation(user) : null;
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <a className="sidebar-brand" onClick={followAppLink} href="/market" aria-label="Annodock 마켓">
-          <Brand inverse />
+      <header className="topbar">
+        <a className="topbar-brand" onClick={followAppLink} href="/market" aria-label="Annodock 마켓">
+          <Brand />
         </a>
-        <nav className="sidebar-nav" aria-label="마켓">
-          <a className="sidebar-link" onClick={followAppLink} href="/market" aria-current={active === "market" ? "page" : undefined}>
-            <Icon name="store" size={15} />
+        <nav className="topbar-nav" aria-label="마켓">
+          <a className="topbar-link" onClick={followAppLink} href="/market" aria-current={active === "market" ? "page" : undefined}>
+            <Icon name="store" size={17} />
             데이터셋 마켓
           </a>
-          <a className="sidebar-link" onClick={followAppLink} href="/labeling-market" aria-current={active === "labeling-market" ? "page" : undefined}>
-            <Icon name="polygon" size={15} />
+          <a className="topbar-link" onClick={followAppLink} href="/labeling-market" aria-current={active === "labeling-market" ? "page" : undefined}>
+            <Icon name="polygon" size={17} />
             라벨링 스튜디오
           </a>
         </nav>
-      </aside>
-      <div className="shell-content">
-        <header className="shell-header">
-          <div className="breadcrumbs">{breadcrumb}</div>
-          <div className="header-actions">
-            {appUrl ? <a className="btn btn-ghost btn-sm" href={appUrl}>Annodock 열기</a> : null}
-            {user && <>
-              <span>{getAccountPresentation(user).label}</span>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={logoutMarketUser}>로그아웃</button>
-            </>}
-            {user === null && appUrl && <a className="btn btn-ghost btn-sm" href={`${new URL("/login", appUrl).href}?next=${encodeURIComponent(window.location.href)}`}>로그인</a>}
-            <ThemeToggle />
-          </div>
-        </header>
-        <main className={mainClassName ? `shell-main ${mainClassName}` : "shell-main"}>{children}</main>
-      </div>
+        <div className="topbar-end">
+          {appUrl ? <a className="btn btn-secondary btn-sm" href={appUrl}>Annodock 열기<Icon name="arrow-up-right" size={16} /></a> : null}
+          <ThemeToggle />
+          {account && <>
+            <span className="topbar-sep" aria-hidden="true" />
+            {/* v3 사용자 자리: 아바타 + 이름. 로그아웃은 마켓에서 메뉴 대신 버튼 그대로 */}
+            <span className="avatar market-avatar" aria-hidden="true">{account.initials}</span>
+            <span className="topbar-user">{account.label}</span>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={logoutMarketUser}>로그아웃</button>
+          </>}
+          {user === null && appUrl && <>
+            <span className="topbar-sep" aria-hidden="true" />
+            <a className="btn btn-ghost btn-sm" href={`${new URL("/login", appUrl).href}?next=${encodeURIComponent(window.location.href)}`}>로그인</a>
+          </>}
+        </div>
+      </header>
+      <div className="breadcrumbs">{breadcrumb}</div>
+      <main className={mainClassName ? `shell-main ${mainClassName}` : "shell-main"}>{children}</main>
     </div>
   );
 }

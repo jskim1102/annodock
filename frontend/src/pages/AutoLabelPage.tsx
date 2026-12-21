@@ -5,14 +5,12 @@ import {
 } from "../api/autoLabel";
 import { runAutoLabels, webgpuSupportError } from "../api/webgpu";
 import { getDatasetImages, getProjects, imageResourceUrl, type ProjectDatasetRow, type ProjectRow } from "../api/client";
-import { Brand } from "../components/AppShell";
+import { AppShell } from "../components/AppShell";
 import { AuthenticatedImage } from "../components/AuthenticatedImage";
 import { Icon } from "../components/Icon";
 import { autoLabelState, useAutoLabels } from "../hooks/useAutoLabels";
 import { appHref, followAppLink, navigateWithinApp } from "../navigation";
-import { useAuthSession } from "../store/auth";
 import { useWorkspace } from "../store/workspace";
-import { getAccountPresentation } from "../utils/accountPresentation";
 import { getProjectSelectionRows } from "../utils/datasetSelectionSummary";
 import { useNearViewport } from "../utils/useNearViewport";
 
@@ -22,35 +20,31 @@ const modelLabel = (name: string) => name.replace(/^yolo/i, "YOLO").replace(/\.o
 // A copied URL never grants permission to begin GPU work.
 let pendingRun: { workspace: number; ids: number[] } | null = null;
 
+// deep-i v3 07 · 08: 위쪽 막대가 있는 일반 화면 (라이트 · 다크). 검수 화면(09 · 10)만 전용 다크다.
 export function AutoLabelPage({ datasetIds }: { datasetIds?: string }) {
   const { active } = useWorkspace();
-  const account = getAccountPresentation(useAuthSession().user);
   const canManage = active?.role === "owner" || active?.role === "admin";
   const setup = datasetIds !== undefined;
 
-  return <div className="auto-label-page">
-    <header className="al-head">
-      <a href={appHref("/projects")} onClick={followAppLink} aria-label="프로젝트로 돌아가기"><Brand inverse /></a>
-      {setup ? <a className="al-crumb" href={appHref("/auto-labeling")} onClick={followAppLink}>오토 라벨링</a>
-        : <span className="al-crumb">오토 라벨링</span>}
-      <Icon name="chevron-right" size={17} />
-      <strong>{setup ? "새 작업" : "검수 목록"}</strong>
-      <span className="al-save"><Icon name="cloud-check" size={19} />자동 저장</span>
-      <span className="al-avatar" title={account.label}>{account.initials}</span>
-    </header>
-    <main className="al-content">
-      <div className="al-caption">
+  return <AppShell active="projects" mainClassName={setup ? "auto-label-page is-setup" : "auto-label-page"}>
+    <header className="page-head">
+      <div>
+        <p className="kicker" aria-hidden="true">{setup ? "Auto labeling" : "Review queue"}</p>
         <h1>오토 라벨링 {setup ? "설정" : "검수"}</h1>
-        <p>{setup ? "선택한 원본은 그대로 두고, 검수할 임시 데이터셋을 각각 만듭니다."
+        <p className="page-head-sub">{setup ? "선택한 원본은 그대로 두고, 검수할 임시 데이터셋을 각각 만듭니다."
           : "임시 데이터셋을 선택하면 마지막으로 저장한 위치에서 이어집니다."}</p>
       </div>
-      {!canManage ? <p role="alert">워크스페이스 소유자와 관리자만 오토 라벨링을 사용할 수 있습니다.</p>
-        : setup ? <Setup datasetIds={datasetIds} workspace={active.id} /> : <ReviewList workspace={active.id} />}
-      <a className="al-back" href={appHref("/projects")} onClick={followAppLink}>
-        <Icon name="chevron-left" />프로젝트로 돌아가기
-      </a>
-    </main>
-  </div>;
+      <div className="page-head-actions">
+        {/* 전의 머리 경로(오토 라벨링 ›)가 하던 검수 목록 이동 */}
+        {setup ? <a className="btn btn-ghost" href={appHref("/auto-labeling")} onClick={followAppLink}>검수 목록</a> : null}
+        <a className="btn btn-ghost" href={appHref("/projects")} onClick={followAppLink}>
+          <Icon name="chevron-left" size={18} />프로젝트로 돌아가기
+        </a>
+      </div>
+    </header>
+    {!canManage ? <p className="al-alert" role="alert">워크스페이스 소유자와 관리자만 오토 라벨링을 사용할 수 있습니다.</p>
+      : setup ? <Setup datasetIds={datasetIds} workspace={active.id} /> : <ReviewList workspace={active.id} />}
+  </AppShell>;
 }
 
 function Preview({ imageId, datasetId }: { imageId?: number | null; datasetId?: number }) {
@@ -129,8 +123,8 @@ function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: numbe
   }, [datasetIds, attempt]);
 
   if (!data) return error ? <div className="al-alert" role="alert">{error}
-    <button onClick={() => setAttempt(value => value + 1)}>다시 시도</button>
-  </div> : <p role="status">설정을 불러오는 중…</p>;
+    <button className="btn btn-secondary btn-sm" onClick={() => setAttempt(value => value + 1)}>다시 시도</button>
+  </div> : <p className="al-status" role="status">설정을 불러오는 중…</p>;
 
   const { sources, models, classes } = data;
   const total = sources.reduce((sum, { dataset }) => sum + dataset.image_count, 0);
@@ -152,67 +146,86 @@ function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: numbe
   };
 
   return <form className="al-setup" onSubmit={submit}>
-    <section className="al-panel">
-      <h2>선택한 데이터셋<span>{sources.length}개 · {format(total)}장</span></h2>
+    <section className="card card-pad al-panel">
+      <div className="sec"><span className="sec-num">01</span><h2>선택한 데이터셋</h2>
+        <span className="al-count">{sources.length}개 · {format(total)}장</span></div>
       <div className="al-sources">
         {sources.map(({ dataset, project }) => (
           <article className="al-source" key={dataset.id}>
-            <Preview imageId={dataset.thumbnail_image_id} datasetId={dataset.id} />
-            <div>
-              <h3 title={project.name}>{dataset.name}</h3>
-              <p>{format(dataset.image_count)}장</p>
-              <div className="al-target"><Icon name="branch" size={17} />
-                <span>{dataset.name} (오토 라벨링)</span><span className="al-tag">임시</span>
+            <div className="al-source-main">
+              <Preview imageId={dataset.thumbnail_image_id} datasetId={dataset.id} />
+              <div className="al-source-text">
+                <small>{project.name}</small>
+                <h3>{dataset.name}</h3>
+                <p>{format(dataset.image_count)}장</p>
               </div>
+            </div>
+            <div className="al-target"><Icon name="branch" size={17} />
+              <span>{dataset.name} (오토 라벨링)</span><span className="tag tag-accent">임시</span>
             </div>
           </article>
         ))}
       </div>
     </section>
-    <section className="al-panel">
-      <h2>추론 설정</h2>
+    <section className="card card-pad al-panel">
+      <div className="sec"><span className="sec-num">02</span><h2>추론 설정</h2>
+        <span className="tag tag-accent"><span className="dot" />WebGPU</span></div>
       <fieldset className="al-options" disabled={busy}>
-        <label htmlFor="al-model">모델</label>
-        <div className="al-select">
-          <Icon name="cpu" size={18} />
-          <select id="al-model" value={model} onChange={e => setModel(e.currentTarget.value)}>
-            {models.map(name => <option key={name} value={name}>
-              {modelLabel(name)}{name.toLowerCase() === "yolo26x.onnx" ? "   기본" : ""}
-            </option>)}
-          </select>
-          <Icon name="chevron-down" size={17} />
+        {/* 보이는 칸은 v3 모양으로 그리고, 고르기는 그 위에 투명하게 겹친 기본 select 가 맡는다 */}
+        <div className="field">
+          <label htmlFor="al-model">모델</label>
+          <div className="al-select">
+            <Icon name="cpu" size={18} />
+            <span className="al-select-value">{modelLabel(model)}
+              {model.toLowerCase() === "yolo26x.onnx" ? <span className="tag">기본</span> : null}</span>
+            <select id="al-model" value={model} onChange={e => setModel(e.currentTarget.value)}>
+              {models.map(name => <option key={name} value={name}>
+                {modelLabel(name)}{name.toLowerCase() === "yolo26x.onnx" ? "   기본" : ""}
+              </option>)}
+            </select>
+            <Icon name="chevron-down" size={17} />
+          </div>
         </div>
-        <label htmlFor="al-class">탐지할 클래스</label>
-        <div className="al-select">
-          <i />
-          <select id="al-class" value={classId} onChange={e => setClassId(Number(e.currentTarget.value))}>
-            {classes.map((name, i) => <option key={i} value={i}>{name}</option>)}
-          </select>
-          <Icon name="chevron-down" size={17} />
+        <div className="field">
+          <label htmlFor="al-class">탐지할 클래스</label>
+          <div className="al-select">
+            <i style={{ background: `var(--color-class-${classId % 8})` }} />
+            <span className="al-select-value">{classes[classId]}</span>
+            <select id="al-class" value={classId} onChange={e => setClassId(Number(e.currentTarget.value))}>
+              {classes.map((name, i) => <option key={i} value={i}>{name}</option>)}
+            </select>
+            <Icon name="chevron-down" size={17} />
+          </div>
         </div>
-        <label htmlFor="al-threshold">신뢰도 임계값</label>
-        <div className="al-level">
+        <div className="field al-level">
+          <div className="al-level-head">
+            <label htmlFor="al-threshold">신뢰도 임계값</label>
+            <output className="code-text" htmlFor="al-threshold">{threshold.toFixed(2)}</output>
+          </div>
           <input id="al-threshold" type="range" min={.1} max={1} step={.01} value={threshold}
-            style={{ background: `linear-gradient(to right, #44d5b6 ${(threshold - .1) / .9 * 100}%, #424d5b 0)` }}
+            style={{ background: `linear-gradient(to right, var(--color-accent) ${(threshold - .1) / .9 * 100}%, var(--color-line) 0)` }}
             onChange={e => setThreshold(Number(e.currentTarget.value))} />
-          <output htmlFor="al-threshold">{threshold.toFixed(2)}</output>
+          <div className="al-level-ends" aria-hidden="true"><span>0.10</span><span>1.00</span></div>
         </div>
-        <p>{threshold.toFixed(2)} 이상인 박스를 표시합니다. 검수 중에도 조절할 수 있습니다.</p>
+        <p className="note"><Icon name="tune" size={18} />
+          <span>{threshold.toFixed(2)} 이상인 박스를 표시합니다. 검수 중에도 조절할 수 있습니다.</span></p>
       </fieldset>
     </section>
     {unsupported && <div className="al-alert" role="alert">{unsupported}</div>}
     {error && <div className="al-alert" role="alert">{error}
-      <a href={appHref("/auto-labeling")} onClick={followAppLink}>검수 목록 보기</a>
+      <a className="btn btn-secondary btn-sm" href={appHref("/auto-labeling")} onClick={followAppLink}>검수 목록 보기</a>
     </div>}
-    <div className="al-send">
-      <span><Icon name="cloud-check" size={19} />이 브라우저에서 WebGPU로 추론합니다. 검수 목록을 벗어나면 추론이 일시 중지됩니다.</span>
-      <button type="button" disabled={busy} onClick={() => navigateWithinApp(appHref("/projects"))}>취소</button>
-      <button type="submit" className="al-primary" disabled={busy || Boolean(unsupported)}>
+    <div className="card al-send">
+      <Icon name="cpu" size={22} />
+      <span className="al-send-text"><strong>이 브라우저에서 WebGPU로 추론합니다.</strong>
+        <small>검수 목록을 벗어나면 추론이 일시 중지됩니다.</small></span>
+      <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => navigateWithinApp(appHref("/projects"))}>취소</button>
+      <button type="submit" className="btn btn-primary btn-lg" disabled={busy || Boolean(unsupported)}>
         <Icon name="auto-label" size={19} />{busy ? "시작하는 중…" : "오토 라벨링 시작"}
       </button>
     </div>
     <details className="al-info">
-      <summary>검수 결과와 클래스는 어떻게 저장되나요?</summary>
+      <summary>검수 결과와 클래스는 어떻게 저장되나요?<Icon name="chevron-down" size={18} /></summary>
       <p>검수를 완료하면 _pass에는 판정 당시 임계값 이상의 박스가 저장됩니다. _fail에는 라벨 없이 이미지만 담깁니다.</p>
       <p>프로젝트에 같은 이름의 클래스가 있으면 사용하고, 없으면 새로 만듭니다.
         {classId === 0 && classes[0] === "person" && " person이 없고 이름이 0인 클래스가 있으면 그 클래스를 사용합니다."}</p>
@@ -321,23 +334,23 @@ function ReviewList({ workspace }: { workspace: number }) {
   };
 
   return <>
-    {error && <div className="al-alert" role="alert">{error}<button onClick={refresh}>다시 시도</button></div>}
+    {error && <div className="al-alert" role="alert">{error}<button className="btn btn-secondary btn-sm" onClick={refresh}>다시 시도</button></div>}
     {actionError && <div className="al-alert" role="alert">{actionError}</div>}
     {(failure || unsupported) && <div className="al-alert" role="alert">{failure || unsupported}</div>}
     {progress ? <div className="al-notice" role="status">
       WebGPU로 추론 중입니다. 이 목록을 벗어나면 추론이 멈추고, 저장한 위치에서 이어갈 수 있습니다.
-      <button onClick={pause}>추론 일시 중지</button>
+      <button className="btn btn-secondary btn-sm" onClick={pause}>추론 일시 중지</button>
     </div> : remaining.length > 1 && <div className="al-notice">
       이 브라우저에서 추론할 작업이 {remaining.length}개 있습니다.
-      <button disabled={busy !== null || Boolean(unsupported)} onClick={() => void run(remaining)}>모두 추론 계속</button>
+      <button className="btn btn-secondary btn-sm" disabled={busy !== null || Boolean(unsupported)} onClick={() => void run(remaining)}>모두 추론 계속</button>
     </div>}
-    {!jobs && !error && <p role="status">검수 목록을 불러오는 중…</p>}
-    {jobs?.length === 0 && !error && <section className="al-empty">
+    {!jobs && !error && <p className="al-status" role="status">검수 목록을 불러오는 중…</p>}
+    {jobs?.length === 0 && !error && <section className="card al-empty">
       <h2>검수할 임시 데이터셋이 없습니다.</h2>
       <p>프로젝트에서 원본 데이터셋을 선택한 뒤 오토 라벨링을 시작하세요.</p>
-      <a className="al-button al-primary" href={appHref("/projects")} onClick={followAppLink}>데이터셋 선택</a>
+      <a className="btn btn-primary" href={appHref("/projects")} onClick={followAppLink}>데이터셋 선택</a>
     </section>}
-    {jobs?.map(job => {
+    {jobs?.length ? <div className="al-jobs">{jobs.map(job => {
       const ready = job.status === "ready";
       const resume = Boolean(job.reviewed || job.cursor);
       const running = progress?.id === job.id;
@@ -345,32 +358,35 @@ function ReviewList({ workspace }: { workspace: number }) {
       const percent = job.total ? (done / job.total) * 100 : 0;
       const href = appHref(`/auto-labeling/${job.id}`);
       const name = `${job.dataset_name} (오토 라벨링)`;
-      return <article className="al-job" key={job.id} aria-busy={busy === job.id}>
+      // v3: 검수 중 = 강조, 추론 중 = 정보, 그 밖 = 기본 tag
+      const tone = running && !ready ? " tag-info" : ready && resume ? " tag-accent" : "";
+      return <article className="card al-job" key={job.id} aria-busy={busy === job.id}>
         <Preview imageId={job.thumbnail_image_id} />
         <div className="al-description">
-          <div className="al-title">
-            <h2>{ready ? <a href={href} onClick={followAppLink}>{name}</a> : name}</h2>
-            <span className={`al-tag${running || (ready && resume) ? "" : " al-muted"}`}>{running && !ready ? "추론 중" : autoLabelState(job)}</span>
-            <button className="al-trash" aria-label={`${name} 삭제`} title="임시 작업 삭제"
-              disabled={busy !== null || Boolean(progress)} onClick={() => void discard(job)}><Icon name="trash" size={17} /></button>
+          <div className="al-meta">
+            <span className={`tag${tone}`}><span className="dot" />{running && !ready ? "추론 중" : autoLabelState(job)}</span>
+            <span>{modelLabel(job.model)} · {job.class_name} · 신뢰도 임계값 {job.threshold.toFixed(2)}</span>
           </div>
-          <p>{modelLabel(job.model)} · {job.class_name} · 신뢰도 임계값 {job.threshold.toFixed(2)}</p>
+          <h2>{ready ? <a href={href} onClick={followAppLink}>{name}</a> : name}</h2>
           <div className="al-progress">{ready ? "검수" : "추론"}<strong>{format(done)} / {format(job.total)}장</strong>
             <b>{done === job.total ? 100 : Math.min(99, Math.round(percent))}%</b>
           </div>
-          <div className="al-bar"><i style={{ width: `${percent}%` }} /></div>
-          <div className="al-resume">
-            <Icon name={ready && !resume ? "check" : "clock"} size={17} />
-            <span>{running && !ready ? "이 브라우저에서 추론 중" : resumeText(job)}</span>
-            {ready && <a className={`al-button${resume ? " al-primary" : ""}`} onClick={followAppLink} href={href}>
-              <Icon name="play" size={16} />{resume ? "이어서 검수" : "검수 시작"}
-            </a>}
-            {!ready && !progress && <button disabled={busy !== null || Boolean(unsupported)} onClick={() => void run([job])}>
-              <Icon name="play" />추론 계속
-            </button>}
-          </div>
+          <span className="bar al-bar"><i style={{ width: `${percent}%` }} /></span>
         </div>
+        <div className="al-resume">
+          {ready && <a className={`btn ${resume ? "btn-primary" : "btn-secondary"}`} onClick={followAppLink} href={href}>
+            <Icon name="play" size={16} />{resume ? "이어서 검수" : "검수 시작"}
+          </a>}
+          {!ready && running && <button className="btn btn-secondary" type="button" disabled><Icon name="cpu" size={18} />추론 중</button>}
+          {!ready && !progress && <button className="btn btn-secondary" disabled={busy !== null || Boolean(unsupported)} onClick={() => void run([job])}>
+            <Icon name="play" size={16} />추론 계속
+          </button>}
+          <small>{running && !ready ? "이 브라우저에서 추론 중" : resumeText(job)}</small>
+        </div>
+        <button className="btn btn-ghost btn-sm icon-button al-trash" aria-label={`${name} 삭제`} title="임시 작업 삭제"
+          disabled={busy !== null || Boolean(progress)} onClick={() => void discard(job)}><Icon name="trash" size={18} /></button>
       </article>;
-    })}
+    })}</div> : null}
+    {jobs?.length ? <p className="al-saved"><Icon name="cloud-check" size={19} />자동 저장</p> : null}
   </>;
 }

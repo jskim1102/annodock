@@ -1,7 +1,7 @@
 import { useWorkspace } from "../store/workspace";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
-import { ApiError } from "../api/client";
+import { ApiError, getDatasetImages, imageResourceUrl } from "../api/client";
 import {
   getModels,
   getTrainingInputs,
@@ -13,7 +13,8 @@ import {
   type TrainingRecommendation,
   type TrainingOptimizer,
 } from "../api/training";
-import { AppShell, BreadcrumbLink } from "../components/AppShell";
+import { AuthenticatedImage } from "../components/AuthenticatedImage";
+import { AppShell } from "../components/AppShell";
 import { Icon } from "../components/Icon";
 import { SelectMenu } from "../components/SelectMenu";
 import { useDialog } from "../hooks/useDialog";
@@ -205,6 +206,11 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
   const [setupError, setSetupError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [retryRecommendation, setRetryRecommendation] = useState(0);
+  const [thumbnailId, setThumbnailId] = useState<number | null>(null);
+  const advanced = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (advanced.current?.querySelector('[aria-invalid="true"]')) advanced.current.open = true;
+  }, [fieldErrors]);
   const starting = useRef(false);
   const manualSettings = useRef(false);
   const [customized, setCustomized] = useState(false);
@@ -220,6 +226,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     const { signal } = controller;
     setSetupError(null);
     setInputs(null);
+    setThumbnailId(null);
     setMatching(false);
     setModels([]);
     setWeights("");
@@ -238,6 +245,11 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     void getTrainingInputs(datasetId, extraDatasetIds, signal).then(async inputs => {
       if (signal.aborted) return;
       setInputs(inputs);
+      if (inputs.datasets.length === 1 && inputs.datasets[0].image_count) {
+        void getDatasetImages(datasetId, 0, 1, null, { signal, includeTotal: false }).then(({ items }) => {
+          if (!signal.aborted) setThumbnailId(items[0]?.id ?? null);
+        }).catch(() => { /* 미리보기를 못 불러와도 학습 설정은 계속할 수 있다. */ });
+      }
       const type = inputs.label_type;
       const presets = await getModels(type, signal);
       if (signal.aborted) return;
@@ -457,6 +469,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
       return;
     }
     if (compile && Number(multiScale) > 0) {
+      if (advanced.current) advanced.current.open = true;
       setError("Compile과 Multi-scale은 동시에 사용할 수 없습니다.");
       return;
     }
@@ -531,33 +544,43 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     }
   };
 
-  if (!canManage) return <AppShell active="projects" breadcrumb="학습"><p className="banner-info">관리자 이상만 학습을 시작할 수 있어요</p></AppShell>;
+  const heading = (
+    <header className="page-head">
+      <div>
+        <p className="kicker" aria-hidden="true">AI training</p>
+        <h1>학습 설정</h1>
+      </div>
+      <div className="page-head-actions">
+        <a className="btn btn-ghost" href={appHref("/projects")} onClick={followAppLink}><Icon name="chevron-left" size={16} />프로젝트로 돌아가기</a>
+      </div>
+    </header>
+  );
+
+  if (!canManage) return <AppShell active="runs">{heading}<p className="banner-info">관리자 이상만 학습을 시작할 수 있어요</p></AppShell>;
 
   if (setupError) return (
-    <AppShell active="projects" breadcrumb="학습">
+    <AppShell active="runs">
+      {heading}
       <p className="training-error" role="alert">{setupError}</p>
       {extraDatasetIds.length <= 199 ? <button className="btn btn-secondary" type="button"
         onClick={() => setLoadAttempt(value => value + 1)}>다시 시도</button> : null}
-      <a className="btn btn-ghost" onClick={followAppLink} href={appHref("/projects")}>프로젝트로 돌아가기</a>
     </AppShell>
   );
 
   const page = (
-    <AppShell
-      active="projects"
-      breadcrumb={<><BreadcrumbLink href="/projects">프로젝트</BreadcrumbLink><span>/</span><BreadcrumbLink href="/projects">{datasetLabel ?? `데이터셋 ${datasetId}`}</BreadcrumbLink><span>/</span><strong>학습</strong></>}
-    >
-      <h1 className="page-title">학습 설정</h1>
+    <AppShell active="runs" mainClassName="training-page">
+      {heading}
       <form noValidate onSubmit={submit}>
         <div className="training-layout">
-          <section className="card training-form-card">
+          <section className="card card-pad training-form-card">
+            <div className="sec"><span className="sec-num">01</span><h2>학습 데이터</h2></div>
             <div className="field">
-              <label className="training-section-label" htmlFor="run-name">run</label>
+              <label className="training-section-label" htmlFor="run-name">Run 이름</label>
               <input className="input" id="run-name" value={datasetLabel ? `${datasetLabel} · 자동 생성` : "자동 생성"} disabled readOnly />
             </div>
             <div className="field">
               <span className="field-label training-section-label">분할</span>
-              <div className="seg">
+              <div className="seg" role="group" aria-label="분할">
                 <button className="seg-opt" type="button" aria-pressed={splitMode === "2way"} onClick={() => setMode("2way")}>2-way · train/valid</button>
                 <button className="seg-opt" type="button" aria-pressed={splitMode === "3way"} onClick={() => setMode("3way")}>3-way · train/valid/test</button>
               </div>
@@ -566,7 +589,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
                   const field = RATIO_FIELD_BY_KEY[key];
                   return (
                     <label key={key}>
-                      <span className="sr-only">{key} %</span>
+                      <span>{key} %</span>
                       <input
                         {...numericInputProps(field, ratioTotal !== 100)}
                         data-numeric
@@ -638,9 +661,24 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
                 </label>
               </div>
             </div>
+            <div className="sec recommendation-title-row">
+              <span className="sec-num">02</span><h2>기본 파라미터</h2>
+              <button
+                className="btn btn-tint"
+                type="button"
+                disabled={!dataset || !weights || !validRecommendation || recommendationLoading || submitting || runId !== null}
+                onClick={() => {
+                  if (recommendation && recommendedFor.current === currentKey) applyRecommendation(recommendation);
+                  else setRetryRecommendation(value => value + 1);
+                }}
+              >
+                <Icon name="cpu" size={16} />{recommendationLoading ? "계산 중…" : "RTX 3090 추천값 적용"}
+              </button>
+            </div>
             <div className="field">
-              <label className="training-section-label" htmlFor="preset">Model</label>
+              <label className="training-section-label" htmlFor="preset">모델</label>
               <SelectMenu
+                className="code-text"
                 id="preset"
                 value={weights}
                 options={models.map((model) => ({
@@ -650,19 +688,10 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
                 onChange={setWeights}
               />
             </div>
-            <div className="recommendation-title-row">
-              <h2 className="training-section-label training-parameter-title">기본 파라미터</h2>
-              <button
-                className="btn btn-secondary btn-sm"
-                type="button"
-                disabled={!dataset || !weights || !validRecommendation || recommendationLoading || submitting || runId !== null}
-                onClick={() => {
-                  if (recommendation && recommendedFor.current === currentKey) applyRecommendation(recommendation);
-                  else setRetryRecommendation(value => value + 1);
-                }}
-              >
-                {recommendationLoading ? "계산 중…" : "RTX 3090 추천값 적용"}
-              </button>
+            <div className="training-numbers">
+              <div className="field"><label htmlFor="epochs">epochs</label><input {...numericInputProps("epochs")} id="epochs" data-numeric required type="number" min="1" value={epochs} onChange={(event) => { setEpochs(event.target.value); clearFieldError("epochs"); }} />{numericFieldError("epochs")}</div>
+              <div className="field"><label htmlFor="imgsz">imgsz</label><input {...numericInputProps("imgsz")} id="imgsz" data-numeric required type="number" min="1" value={imgsz} onChange={(event) => { setImgsz(event.target.value); clearFieldError("imgsz"); }} />{numericFieldError("imgsz")}</div>
+              <div className="field"><label htmlFor="batch">batch</label><input {...numericInputProps("batch")} id="batch" data-numeric required type="number" min="-1" value={batch} onChange={(event) => { setBatch(event.target.value); clearFieldError("batch"); }} />{numericFieldError("batch")}<div className="hint">{Number(batch) === -1 ? "-1 = 학습 시작 때 GPU 메모리를 재서 자동으로 정함" : "모델·최대 해상도 기준 RTX 3090 권장값"}</div></div>
             </div>
             {recommendation && recommendedFor.current === currentKey && validRecommendation ? (
               <div className="training-recommendation" role="status">
@@ -677,99 +706,107 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
               </div>
             ) : null}
             {recommendationError ? <p className="training-recommendation-error" role="alert">{recommendationError}</p> : null}
-            <div className="two-field-grid">
-              <div className="field"><label htmlFor="epochs">epochs</label><input {...numericInputProps("epochs")} id="epochs" data-numeric required type="number" min="1" value={epochs} onChange={(event) => { setEpochs(event.target.value); clearFieldError("epochs"); }} />{numericFieldError("epochs")}</div>
-              <div className="field"><label htmlFor="imgsz">imgsz</label><input {...numericInputProps("imgsz")} id="imgsz" data-numeric required type="number" min="1" value={imgsz} onChange={(event) => { setImgsz(event.target.value); clearFieldError("imgsz"); }} />{numericFieldError("imgsz")}</div>
-            </div>
-            <div className="two-field-grid">
-              <div className="field"><label htmlFor="batch">batch</label><input {...numericInputProps("batch")} id="batch" data-numeric required type="number" min="-1" value={batch} onChange={(event) => { setBatch(event.target.value); clearFieldError("batch"); }} />{numericFieldError("batch")}<div className="hint">{Number(batch) === -1 ? "-1 = 학습 시작 때 GPU 메모리를 재서 자동으로 정함" : "모델·최대 해상도 기준 RTX 3090 권장값"}</div></div>
-            </div>
-            <div className="training-parameter-sections">
-              <section className="training-parameter-section">
-                <h2 className="training-section-label training-parameter-title">최적화 파라미터</h2>
-                <div className="training-parameter-panel">
-                  <div className="two-field-grid">
-                    <div className="field"><label htmlFor="optimizer">optimizer</label><SelectMenu id="optimizer" value={optimizer} options={["AdamW", "Adam", "Adamax", "NAdam", "RAdam", "RMSProp", "SGD", "MuSGD", "auto"].map((item) => ({ value: item, label: item }))} onChange={(nextValue) => { markCustomized(); setOptimizer(nextValue as TrainingOptimizer); }} /></div>
-                    <div className="field"><label htmlFor="lr0">lr0</label><input {...numericInputProps("lr0")} id="lr0" data-numeric required type="number" min="0.000001" max="1" step="any" value={lr0} onChange={(event) => { setLr0(event.target.value); clearFieldError("lr0"); }} />{numericFieldError("lr0")}</div>
+            <details className="training-advanced" ref={advanced}>
+              <summary>고급 설정 <span>최적화 · 성능 · 증강 · 운영</span><Icon name="chevron-down" size={17} /></summary>
+              <div className="training-parameter-sections">
+                <section className="training-parameter-section">
+                  <h2 className="training-section-label training-parameter-title">최적화 파라미터</h2>
+                  <div className="training-parameter-panel">
+                    <div className="two-field-grid">
+                      <div className="field"><label htmlFor="optimizer">optimizer</label><SelectMenu id="optimizer" value={optimizer} options={["AdamW", "Adam", "Adamax", "NAdam", "RAdam", "RMSProp", "SGD", "MuSGD", "auto"].map((item) => ({ value: item, label: item }))} onChange={(nextValue) => { markCustomized(); setOptimizer(nextValue as TrainingOptimizer); }} /></div>
+                      <div className="field"><label htmlFor="lr0">lr0</label><input {...numericInputProps("lr0")} id="lr0" data-numeric required type="number" min="0.000001" max="1" step="any" value={lr0} onChange={(event) => { setLr0(event.target.value); clearFieldError("lr0"); }} />{numericFieldError("lr0")}</div>
+                    </div>
+                    <div className="two-field-grid">
+                      <div className="field"><label htmlFor="lrf">lrf</label><input {...numericInputProps("lrf")} id="lrf" data-numeric required type="number" min="0" max="1" step="any" value={lrf} onChange={(event) => { setLrf(event.target.value); clearFieldError("lrf"); }} />{numericFieldError("lrf")}</div>
+                      <div className="field"><label htmlFor="warmup-epochs">warmup epochs</label><input {...numericInputProps("warmupEpochs")} id="warmup-epochs" data-numeric required type="number" min="0" step="any" value={warmupEpochs} onChange={(event) => { setWarmupEpochs(event.target.value); clearFieldError("warmupEpochs"); }} />{numericFieldError("warmupEpochs")}</div>
+                    </div>
+                    <div className="two-field-grid">
+                      <div className="field"><label htmlFor="patience">patience</label><input {...numericInputProps("patience")} id="patience" data-numeric required type="number" min="0" value={patience} onChange={(event) => { setPatience(event.target.value); clearFieldError("patience"); }} />{numericFieldError("patience")}</div>
+                    </div>
+                    <div className="training-option-list">
+                      <label><input type="checkbox" checked={cosLr} onChange={(event) => setCosLr(event.target.checked)} /><span><b>Cosine LR</b><small>후반 학습률을 부드럽게 낮춤</small></span></label>
+                    </div>
                   </div>
-                  <div className="two-field-grid">
-                    <div className="field"><label htmlFor="lrf">lrf</label><input {...numericInputProps("lrf")} id="lrf" data-numeric required type="number" min="0" max="1" step="any" value={lrf} onChange={(event) => { setLrf(event.target.value); clearFieldError("lrf"); }} />{numericFieldError("lrf")}</div>
-                    <div className="field"><label htmlFor="warmup-epochs">warmup epochs</label><input {...numericInputProps("warmupEpochs")} id="warmup-epochs" data-numeric required type="number" min="0" step="any" value={warmupEpochs} onChange={(event) => { setWarmupEpochs(event.target.value); clearFieldError("warmupEpochs"); }} />{numericFieldError("warmupEpochs")}</div>
+                </section>
+                <section className="training-parameter-section">
+                  <h2 className="training-section-label training-parameter-title">성능 파라미터</h2>
+                  <div className="training-parameter-panel">
+                    <div className="two-field-grid">
+                      <div className="field"><label htmlFor="device">device</label><input className="input" id="device" data-numeric type="number" value="0" disabled readOnly /><div className="hint">RTX 3090 단일 GPU</div></div>
+                      <div className="field"><label htmlFor="workers">workers</label><input {...numericInputProps("workers")} id="workers" data-numeric required type="number" min="0" max="128" value={workers} onChange={(event) => { setWorkers(event.target.value); clearFieldError("workers"); }} />{numericFieldError("workers")}</div>
+                    </div>
+                    <div className="two-field-grid">
+                      <div className="field"><label htmlFor="cache">cache</label><SelectMenu id="cache" value={cache} options={[{ value: "none", label: "사용 안 함" }, { value: "ram", label: "RAM" }, { value: "disk", label: "Disk" }]} onChange={(nextValue) => setCache(nextValue as "none" | "ram" | "disk")} /><div className="hint">시스템 메모리 여유 시 RAM 권장</div></div>
+                    </div>
+                    <div className="training-option-list">
+                      <label><input type="checkbox" checked={amp} onChange={(event) => { markCustomized(); setAmp(event.target.checked); }} /><span><b>AMP</b><small>켜짐 권장</small></span></label>
+                      <label><input type="checkbox" checked={compile} onChange={(event) => { markCustomized(); setCompile(event.target.checked); }} /><span><b>Compile</b><small>Multi-scale과 동시 사용 불가</small></span></label>
+                      <label><input type="checkbox" checked={deterministic} onChange={(event) => setDeterministic(event.target.checked)} /><span><b>재현 가능한 학습</b><small>끄면 3090 처리량 우선</small></span></label>
+                    </div>
                   </div>
-                  <div className="two-field-grid">
-                    <div className="field"><label htmlFor="patience">patience</label><input {...numericInputProps("patience")} id="patience" data-numeric required type="number" min="0" value={patience} onChange={(event) => { setPatience(event.target.value); clearFieldError("patience"); }} />{numericFieldError("patience")}</div>
+                </section>
+                <section className="training-parameter-section">
+                  <h2 className="training-section-label training-parameter-title">증강 파라미터</h2>
+                  <div className="training-parameter-panel">
+                    <div className="training-option-list">
+                      <label><input type="checkbox" checked={augment} onChange={(event) => setAugment(event.target.checked)} /><span><b>Augment</b><small>학습 데이터 증강 사용</small></span></label>
+                    </div>
+                    <div className="two-field-grid">
+                      <div className="field"><label htmlFor="mosaic">mosaic</label><input {...numericInputProps("mosaic")} id="mosaic" data-numeric required type="number" min="0" max="1" step="any" value={mosaic} onChange={(event) => { setMosaic(event.target.value); clearFieldError("mosaic"); }} />{numericFieldError("mosaic")}</div>
+                      <div className="field"><label htmlFor="mixup">mixup</label><input {...numericInputProps("mixup")} id="mixup" data-numeric required type="number" min="0" max="1" step="any" value={mixup} onChange={(event) => { setMixup(event.target.value); clearFieldError("mixup"); }} />{numericFieldError("mixup")}</div>
+                    </div>
+                    <div className="two-field-grid">
+                      <div className="field"><label htmlFor="hsv-h">hsv h</label><input {...numericInputProps("hsvH")} id="hsv-h" data-numeric required type="number" min="0" max="1" step="any" value={hsvH} onChange={(event) => { setHsvH(event.target.value); clearFieldError("hsvH"); }} />{numericFieldError("hsvH")}</div>
+                    </div>
+                    <div className="two-field-grid">
+                      <div className="field"><label htmlFor="hsv-s">hsv s</label><input {...numericInputProps("hsvS")} id="hsv-s" data-numeric required type="number" min="0" max="1" step="any" value={hsvS} onChange={(event) => { setHsvS(event.target.value); clearFieldError("hsvS"); }} />{numericFieldError("hsvS")}</div>
+                      <div className="field"><label htmlFor="hsv-v">hsv v</label><input {...numericInputProps("hsvV")} id="hsv-v" data-numeric required type="number" min="0" max="1" step="any" value={hsvV} onChange={(event) => { setHsvV(event.target.value); clearFieldError("hsvV"); }} />{numericFieldError("hsvV")}</div>
+                    </div>
+                    <div className="two-field-grid">
+                      <div className="field"><label htmlFor="fliplr">fliplr</label><input {...numericInputProps("fliplr")} id="fliplr" data-numeric required type="number" min="0" max="1" step="any" value={fliplr} onChange={(event) => { setFliplr(event.target.value); clearFieldError("fliplr"); }} />{numericFieldError("fliplr")}</div>
+                      <div className="field"><label htmlFor="scale">scale</label><input {...numericInputProps("scale")} id="scale" data-numeric required type="number" min="0" max="1" step="any" value={scale} onChange={(event) => { setScale(event.target.value); clearFieldError("scale"); }} />{numericFieldError("scale")}</div>
+                    </div>
+                    <div className="two-field-grid">
+                      <div className="field"><label htmlFor="translate">translate</label><input {...numericInputProps("translate")} id="translate" data-numeric required type="number" min="0" max="1" step="any" value={translate} onChange={(event) => { setTranslate(event.target.value); clearFieldError("translate"); }} />{numericFieldError("translate")}</div>
+                      <div className="field"><label htmlFor="multi-scale">multi scale</label><input {...numericInputProps("multiScale")} id="multi-scale" data-numeric required type="number" min="0" max="1" step="any" value={multiScale} onChange={(event) => { const value = event.target.value; setMultiScale(value); clearFieldError("multiScale"); if (Number(value) > 0) setCompile(false); }} />{numericFieldError("multiScale")}<div className="hint">0 = 꺼짐 · 켜면 최대 해상도로 batch 계산</div></div>
+                    </div>
                   </div>
-                  <div className="training-option-list">
-                    <label><input type="checkbox" checked={cosLr} onChange={(event) => setCosLr(event.target.checked)} /><span><b>Cosine LR</b><small>후반 학습률을 부드럽게 낮춤</small></span></label>
+                </section>
+                <section className="training-parameter-section">
+                  <h2 className="training-section-label training-parameter-title">운영 파라미터</h2>
+                  <div className="training-parameter-panel">
+                    <div className="two-field-grid">
+                      <div className="field"><label htmlFor="save-period">save period</label><input {...numericInputProps("savePeriod")} id="save-period" data-numeric required type="number" min="-1" value={savePeriod} onChange={(event) => { setSavePeriod(event.target.value); clearFieldError("savePeriod"); }} />{numericFieldError("savePeriod")}<div className="hint">25 epoch마다 중간 저장</div></div>
+                      <div className="field"><label htmlFor="seed">seed</label><input {...numericInputProps("seed")} id="seed" data-numeric type="number" value={seed} placeholder="비우면 서버 생성" onChange={(event) => { setSeed(event.target.value); clearFieldError("seed"); }} />{numericFieldError("seed")}<div className="hint">비우면 서버가 자동 생성</div></div>
+                    </div>
                   </div>
-                </div>
-              </section>
-              <section className="training-parameter-section">
-                <h2 className="training-section-label training-parameter-title">성능 파라미터</h2>
-                <div className="training-parameter-panel">
-                  <div className="two-field-grid">
-                    <div className="field"><label htmlFor="device">device</label><input className="input" id="device" data-numeric type="number" value="0" disabled readOnly /><div className="hint">RTX 3090 단일 GPU</div></div>
-                    <div className="field"><label htmlFor="workers">workers</label><input {...numericInputProps("workers")} id="workers" data-numeric required type="number" min="0" max="128" value={workers} onChange={(event) => { setWorkers(event.target.value); clearFieldError("workers"); }} />{numericFieldError("workers")}</div>
-                  </div>
-                  <div className="two-field-grid">
-                    <div className="field"><label htmlFor="cache">cache</label><SelectMenu id="cache" value={cache} options={[{ value: "none", label: "사용 안 함" }, { value: "ram", label: "RAM" }, { value: "disk", label: "Disk" }]} onChange={(nextValue) => setCache(nextValue as "none" | "ram" | "disk")} /><div className="hint">시스템 메모리 여유 시 RAM 권장</div></div>
-                  </div>
-                  <div className="training-option-list">
-                    <label><input type="checkbox" checked={amp} onChange={(event) => { markCustomized(); setAmp(event.target.checked); }} /><span><b>AMP</b><small>켜짐 권장</small></span></label>
-                    <label><input type="checkbox" checked={compile} onChange={(event) => { markCustomized(); setCompile(event.target.checked); }} /><span><b>Compile</b><small>Multi-scale과 동시 사용 불가</small></span></label>
-                    <label><input type="checkbox" checked={deterministic} onChange={(event) => setDeterministic(event.target.checked)} /><span><b>재현 가능한 학습</b><small>끄면 3090 처리량 우선</small></span></label>
-                  </div>
-                </div>
-              </section>
-              <section className="training-parameter-section">
-                <h2 className="training-section-label training-parameter-title">증강 파라미터</h2>
-                <div className="training-parameter-panel">
-                  <div className="training-option-list">
-                    <label><input type="checkbox" checked={augment} onChange={(event) => setAugment(event.target.checked)} /><span><b>Augment</b><small>학습 데이터 증강 사용</small></span></label>
-                  </div>
-                  <div className="two-field-grid">
-                    <div className="field"><label htmlFor="mosaic">mosaic</label><input {...numericInputProps("mosaic")} id="mosaic" data-numeric required type="number" min="0" max="1" step="any" value={mosaic} onChange={(event) => { setMosaic(event.target.value); clearFieldError("mosaic"); }} />{numericFieldError("mosaic")}</div>
-                    <div className="field"><label htmlFor="mixup">mixup</label><input {...numericInputProps("mixup")} id="mixup" data-numeric required type="number" min="0" max="1" step="any" value={mixup} onChange={(event) => { setMixup(event.target.value); clearFieldError("mixup"); }} />{numericFieldError("mixup")}</div>
-                  </div>
-                  <div className="two-field-grid">
-                    <div className="field"><label htmlFor="hsv-h">hsv h</label><input {...numericInputProps("hsvH")} id="hsv-h" data-numeric required type="number" min="0" max="1" step="any" value={hsvH} onChange={(event) => { setHsvH(event.target.value); clearFieldError("hsvH"); }} />{numericFieldError("hsvH")}</div>
-                  </div>
-                  <div className="two-field-grid">
-                    <div className="field"><label htmlFor="hsv-s">hsv s</label><input {...numericInputProps("hsvS")} id="hsv-s" data-numeric required type="number" min="0" max="1" step="any" value={hsvS} onChange={(event) => { setHsvS(event.target.value); clearFieldError("hsvS"); }} />{numericFieldError("hsvS")}</div>
-                    <div className="field"><label htmlFor="hsv-v">hsv v</label><input {...numericInputProps("hsvV")} id="hsv-v" data-numeric required type="number" min="0" max="1" step="any" value={hsvV} onChange={(event) => { setHsvV(event.target.value); clearFieldError("hsvV"); }} />{numericFieldError("hsvV")}</div>
-                  </div>
-                  <div className="two-field-grid">
-                    <div className="field"><label htmlFor="fliplr">fliplr</label><input {...numericInputProps("fliplr")} id="fliplr" data-numeric required type="number" min="0" max="1" step="any" value={fliplr} onChange={(event) => { setFliplr(event.target.value); clearFieldError("fliplr"); }} />{numericFieldError("fliplr")}</div>
-                    <div className="field"><label htmlFor="scale">scale</label><input {...numericInputProps("scale")} id="scale" data-numeric required type="number" min="0" max="1" step="any" value={scale} onChange={(event) => { setScale(event.target.value); clearFieldError("scale"); }} />{numericFieldError("scale")}</div>
-                  </div>
-                  <div className="two-field-grid">
-                    <div className="field"><label htmlFor="translate">translate</label><input {...numericInputProps("translate")} id="translate" data-numeric required type="number" min="0" max="1" step="any" value={translate} onChange={(event) => { setTranslate(event.target.value); clearFieldError("translate"); }} />{numericFieldError("translate")}</div>
-                    <div className="field"><label htmlFor="multi-scale">multi scale</label><input {...numericInputProps("multiScale")} id="multi-scale" data-numeric required type="number" min="0" max="1" step="any" value={multiScale} onChange={(event) => { const value = event.target.value; setMultiScale(value); clearFieldError("multiScale"); if (Number(value) > 0) setCompile(false); }} />{numericFieldError("multiScale")}<div className="hint">0 = 꺼짐 · 켜면 최대 해상도로 batch 계산</div></div>
-                  </div>
-                </div>
-              </section>
-              <section className="training-parameter-section">
-                <h2 className="training-section-label training-parameter-title">운영 파라미터</h2>
-                <div className="training-parameter-panel">
-                  <div className="two-field-grid">
-                    <div className="field"><label htmlFor="save-period">save period</label><input {...numericInputProps("savePeriod")} id="save-period" data-numeric required type="number" min="-1" value={savePeriod} onChange={(event) => { setSavePeriod(event.target.value); clearFieldError("savePeriod"); }} />{numericFieldError("savePeriod")}<div className="hint">25 epoch마다 중간 저장</div></div>
-                    <div className="field"><label htmlFor="seed">seed</label><input {...numericInputProps("seed")} id="seed" data-numeric type="number" value={seed} placeholder="비우면 서버 생성" onChange={(event) => { setSeed(event.target.value); clearFieldError("seed"); }} />{numericFieldError("seed")}<div className="hint">비우면 서버가 자동 생성</div></div>
-                  </div>
-                </div>
-              </section>
-            </div>
+                </section>
+              </div>
+            </details>
           </section>
 
-          <section className="card training-summary-card">
-            <h2 className="card-title">{datasetLabel ?? "데이터셋 로딩 중"}</h2>
-            {labelType !== null ? <p className="hint">{labelType === "polygon" ? "다각형 · 세그멘테이션 학습" : "박스 · 객체 탐지 학습"}</p> : null}
-            <div className="card-meta">학습 데이터 — {extraDatasetIds.length > 0 ? `데이터셋 ${(extraDatasetIds.length + 1).toLocaleString()}개` : "단일 데이터셋"}</div>
+          <section className="card card-pad training-summary-card">
+            <div className="sec">
+              <h2>{labelType === null ? "데이터셋 로딩 중" : labelType === "polygon" ? "다각형 · 세그멘테이션 학습" : "박스 · 객체 탐지 학습"}</h2>
+              <span className="tag tag-accent">데이터셋 {(extraDatasetIds.length + 1).toLocaleString()}개</span>
+            </div>
+            {extraDatasets.length > 0 && <strong>{datasetLabel}</strong>}
             <div className="training-dataset-list">
               {extraDatasets.length > 0 && dataset !== null ? [dataset, ...extraDatasets].map((item) => (
                 <div className="training-dataset-row" key={item.id}><span className="checkbox is-on"><Icon name="check" size={10} /></span><span>{item.name}</span><span className="mono">{item.image_count.toLocaleString()}</span></div>
               )) : (
-                <div className="training-dataset-row"><span className="checkbox is-on"><Icon name="check" size={10} /></span><span>{dataset?.name ?? `데이터셋 ${datasetId}`}</span><span className="mono">{countsKnown || includeUnlabeledImagesInTest ? selectedTotal.toLocaleString() : "—"}</span></div>
+                <div className="training-dataset-row">
+                  {thumbnailId !== null && <AuthenticatedImage resourcePath={imageResourceUrl(thumbnailId, "thumb")} alt="" />}
+                  <div>
+                    <strong>{dataset?.name ?? `데이터셋 ${datasetId}`}</strong>
+                    <span>{inputs?.projects[0]?.name} / {dataset?.image_count.toLocaleString() ?? "—"}장</span>
+                  </div>
+                </div>
               )}
+            </div>
+            <div className="training-summary-heading">
+              <h3>클래스별 이미지 수</h3>
+              {inputs && <span>{inputs.projects.reduce((sum, project) => sum + project.classes.length, 0)}개</span>}
             </div>
             <div className="training-class-image-list" aria-label="학습 데이터셋의 클래스 이미지 수 및 전체 이미지 수">
               {!inputs ? (
@@ -777,6 +814,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
               ) : inputs.projects.some(project => project.classes.length) ? (
                 inputs.projects.map(project => project.classes.map(item => (
                   <span className="training-class-stat" key={`${project.id}:${item.class_id}`}>
+                    <span className="checkbox is-on" aria-hidden="true"><Icon name="check" size={10} /></span>
                     <span className="training-class-stat-heading">
                       <i aria-hidden="true" style={{ background: item.color }} />
                       <span>{inputs.projects.length > 1 ? `${project.name} · ` : ""}{item.name}</span>
@@ -787,23 +825,26 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
               ) : (
                 <span className="training-class-image-message">등록된 클래스가 없습니다.</span>
               )}
-              <span className="training-class-stat is-total">
-                <span className="training-class-stat-heading">전체 이미지</span>
-                <strong className="training-class-stat-value mono">{countsKnown || includeUnlabeledImagesInTest ? `${selectedTotal.toLocaleString()}장` : "—"}</strong>
-              </span>
             </div>
-            <hr className="hr" />
-            <div className="summary-kicker">분할 미리보기</div>
-            <div className="split-preview">{splitKeys.map((key) => <div key={key}><span>{key}</span><span className="bar"><i style={{ width: `${ratios[key]}%` }} /></span><span className="mono">{counts?.[key].toLocaleString() ?? "—"}</span></div>)}</div>
+            <div className="training-summary-heading">
+              <h3>분할 미리보기</h3>
+              <strong><span className="sr-only">전체 이미지</span>{countsKnown || includeUnlabeledImagesInTest ? `${selectedTotal.toLocaleString()}장` : "—"}</strong>
+            </div>
+            <div className="training-split-bar" aria-hidden="true">
+              {counts && splitKeys.map(key => <i key={key} style={{ flex: counts[key] }} />)}
+            </div>
+            <div className="split-preview">{splitKeys.map(key => <div key={key}>
+              <span>{key}</span><strong>{counts?.[key].toLocaleString() ?? "—"}</strong>장
+            </div>)}</div>
+            <div className="training-actions">
+              <a className="btn btn-secondary btn-lg" onClick={followAppLink} href={appHref("/projects")}>취소</a>
+              <button className="btn btn-primary btn-lg" type="submit" disabled={submitting || runId !== null || waitingForDefaults || !dataset || models.length === 0}><Icon name="play" size={17} />{submitting ? "제출 중…" : runId !== null ? "학습 요청 완료" : "학습 시작"}</button>
+            </div>
+            {!matching && error ? <p className="training-error" role="alert">{error}
+              {error.includes("학습 중") ? <> · <a onClick={followAppLink} href={appHref("/runs")}>현재 run 보기</a></> : null}</p> : null}
+            {warnings.length > 0 && runId !== null ? <div className="banner-danger">{warnings.map((warning) => <div key={warning}>{warning}</div>)}<a onClick={followAppLink} href={appHref(`/runs/${runId}`)}>run 보기 →</a></div> : null}
           </section>
         </div>
-
-        <div className="training-actions">
-          {warnings.length > 0 && runId !== null ? <div className="banner-danger">{warnings.map((warning) => <div key={warning}>{warning}</div>)}<a onClick={followAppLink} href={appHref(`/runs/${runId}`)}>run 보기 →</a></div> : null}
-          <button className="btn btn-primary" type="submit" disabled={submitting || runId !== null || waitingForDefaults || !dataset || models.length === 0}><Icon name="cpu" size={14} />{submitting ? "제출 중…" : runId !== null ? "학습 요청 완료" : "학습 시작"}</button>
-        </div>
-        {!matching && error ? <p className="training-error" role="alert">{error}
-          {error.includes("학습 중") ? <> · <a onClick={followAppLink} href={appHref("/runs")}>현재 run 보기</a></> : null}</p> : null}
       </form>
     </AppShell>
   );

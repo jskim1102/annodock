@@ -24,7 +24,7 @@ const list = () => navigateWithinApp(appHref("/auto-labeling"), true);
 export function AutoLabelReview({ jobId }: { jobId: number }) {
   const { active, userId } = useWorkspace();
   if (active?.role !== "owner" && active?.role !== "admin") {
-    return <main className="alr alr-notice">
+    return <main className="alr alr-notice" data-theme="dark">
       관리자 이상만 오토 라벨링을 검수할 수 있어요.
       <a href={appHref("/projects")} onClick={followAppLink}>프로젝트로 돌아가기</a>
     </main>;
@@ -55,7 +55,7 @@ function LoadReview({ jobId }: { jobId: number }) {
   }, [jobId, attempt]);
 
   if (initial) return <Review initial={initial} reload={reload} />;
-  return <main className="alr alr-notice">
+  return <main className="alr alr-notice" data-theme="dark">
     <div role="status">{error || "저장한 검수 위치를 불러오는 중…"}</div>
     <div className="alr-row">
       <button onClick={list}>검수 목록</button>
@@ -327,22 +327,23 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
     }
   }
 
-  return <main ref={workspace} className="alr">
+  return <main ref={workspace} className="alr" data-theme="dark">
     <header className="alr-row alr-header">
       <Brand inverse /><span className="alr-divider" />
       <button className="alr-plain alr-name" onClick={exit} disabled={locked} aria-label="검수 목록" title={name}>
         <span>오토 라벨링</span><Icon name="chevron-right" size={17} />
-        <b>{name}</b><Icon name="chevron-down" size={17} />
+        <b>{name}</b>
       </button>
       <div className="alr-space" />
       <div className="alr-row alr-saved" role="status">
         <Icon name="cloud-check" size={19} />
         {failure ? "저장 확인 필요" : busy || dirty ? "저장 중…" : "자동 저장 완료"}
       </div>
-      <button onClick={exit} disabled={locked}>저장 후 나가기</button>
-      <button className="alr-finish" onClick={() => setConfirming(true)}
+      <span className="alr-divider" />
+      <button className="btn btn-secondary" onClick={exit} disabled={locked}>저장 후 나가기</button>
+      <button className="btn btn-primary alr-finish" onClick={() => setConfirming(true)}
         disabled={locked || dirty || counts.pending > 0}
-        title={counts.pending ? `미검수 ${number(counts.pending)}장 남음` : "결과 확인"}>검수 완료</button>
+        title={counts.pending ? `미검수 ${number(counts.pending)}장 남음` : "결과 확인"}><Icon name="check" size={16} />검수 완료</button>
     </header>
     {failure && <div className="alr-row alr-error" role="alert">
       <span>저장 결과를 확인하세요. {failure.error}</span>
@@ -354,7 +355,6 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
     </div>}
     <div className="alr-row alr-tools">
       <div className="alr-filter">
-        <Icon name="filter" />
         <SelectMenu ariaLabel="판정 필터" value={filter} disabled={locked}
           options={(Object.keys(labels) as ReviewFilter[]).filter(key => counts[key]).map(value => ({ value, label: labels[value] }))}
           onChange={value => {
@@ -362,8 +362,9 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
             move(selected === "all" ? cursor : adjacentFrame(frames, -1, 1, selected), selected);
           }} />
       </div>
-      <span className="alr-current">{number(cursor + 1)} / {number(total)}</span>
-      <span className="alr-file" title={current.filename}>{current.filename}</span>
+      <span className="alr-current">{number(cursor + 1)} <span>/ {number(total)}</span></span>
+      <span className="alr-divider" />
+      <span className="alr-file code-text" title={current.filename}>{current.filename}</span>
       <span aria-live="polite" className={`alr-chip alr-${current.decision ?? "pending"}`}
         title="판정 당시의 임계값을 변경하려면 다시 판정하세요.">
         {labels[current.decision ?? "pending"]}
@@ -375,8 +376,8 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
         <input type="range" aria-label="신뢰도 임계값" min={.1} max={1} step={.01} value={threshold}
           disabled={locked}
           onChange={event => setThreshold(event.currentTarget.valueAsNumber)}
-          style={{ background: `linear-gradient(to right, #36c6ad ${(threshold - .1) / .9 * 100}%, #414957 0)` }} />
-        <output>{threshold.toFixed(2)}</output>
+          style={{ backgroundImage: `linear-gradient(to right, var(--pass) ${(threshold - .1) / .9 * 100}%, #414957 0)` }} />
+        <output className="code-text">{threshold.toFixed(2)}</output>
       </label>
       <span className="alr-divider" />
       <button className="alr-plain alr-eye" onClick={() => setVisible(!visible)} aria-pressed={visible} aria-keyshortcuts="B">
@@ -389,14 +390,15 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
       <span className="alr-divider" />
       <div className="alr-row alr-zoom">
         <button className="alr-plain" aria-label="축소" disabled={zoom <= .5} onClick={() => setZoom(zoom - .25)}>
-          <Icon name="zoom-out" size={19} />
+          <Icon name="minus" size={16} />
         </button>
         <button className="alr-plain" aria-label="화면에 맞춤" onClick={() => setZoom(1)}>
-          {zoom === 1 ? "맞춤" : `${zoom * 100}%`}
+          {zoom * 100}%
         </button>
         <button className="alr-plain" aria-label="확대" disabled={zoom >= 3} onClick={() => setZoom(zoom + .25)}>
-          <Icon name="zoom-in" size={19} />
+          <Icon name="plus" size={16} />
         </button>
+        <span className="alr-divider" />
         <button className="alr-plain" aria-label="전체 화면" onClick={() => void toggleFullscreen()}>
           <Icon name="expand" size={18} />
         </button>
@@ -417,7 +419,7 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
     <footer className="alr-dock">
       <div>
         <div className="alr-row alr-progress">
-          <span>검수</span><strong>{number(reviewed)} <em>/</em> {number(total)}장</strong>
+          <span>검수</span><strong>{number(reviewed)} <em>/ {number(total)}장</em></strong>
           <b>{counts.pending ? Math.min(99, Math.round(percent)) : 100}%</b>
         </div>
         <div className="alr-row alr-sub">
@@ -433,13 +435,13 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
         </button>
       </div>
       <div className="alr-row alr-more">
-        <button className="alr-plain" disabled={locked || !undo.length} onClick={undoVote}
+        <button className="btn btn-secondary" disabled={locked || !undo.length} onClick={undoVote}
           aria-keyshortcuts="Backspace" title="판정 취소 (Backspace)">
           <Icon name="undo" size={17} /> 판정 취소
         </button>
         <span className="alr-divider" />
         <button className="alr-plain" role="switch" aria-checked={auto} onClick={() => setAuto(!auto)}>
-          <span className="alr-switch" /> 다음 미검수로 자동 이동
+          다음 미검수로 자동 이동 <span className="alr-switch" />
         </button>
       </div>
     </footer>
@@ -461,7 +463,6 @@ function FinishDialog({ name, pass, fail, busy, close, submit }: {
   return <dialog ref={dialog} className="alr-confirm" aria-labelledby="alr-confirm-title"
     onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
     <div className="alr-row alr-top">
-      <div className="alr-tile"><Icon name="check" size={24} /></div>
       <h2 id="alr-confirm-title">검수를 완료할까요?</h2>
       <div className="alr-space" />
       <button className="alr-plain" aria-label="닫기" disabled={busy} onClick={close}><Icon name="x" size={20} /></button>
@@ -481,15 +482,15 @@ function FinishDialog({ name, pass, fail, busy, close, submit }: {
           <b>{name}_{decision}</b><div className="alr-space" /><span>{number(decision === "pass" ? pass : fail)}장</span>
         </div>)}
       </div>
-      <div className="alr-row alr-info">
+      <div className="note alr-info">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
           strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 11v5m0-9v.3" /></svg>
-        <span>결과를 만든 뒤 <strong>{temporary}</strong>만 삭제합니다.<br />원본 데이터셋과 다른 검수 작업은 그대로 유지합니다.</span>
+        <span>결과를 만들면 검수용 임시 데이터셋만 삭제됩니다.<br />원본 데이터셋과 다른 검수 작업은 그대로 유지됩니다.</span>
       </div>
     </div>
     <div className="alr-row alr-actions">
-      <button autoFocus onClick={close} disabled={busy}>검수로 돌아가기</button>
-      <button className="alr-finish" onClick={submit} disabled={busy}>
+      <button className="btn btn-secondary" autoFocus onClick={close} disabled={busy}>검수로 돌아가기</button>
+      <button className="btn btn-primary alr-finish" onClick={submit} disabled={busy}>
         <Icon name="check" size={18} />{busy ? "결과 만드는 중…" : "완료하고 결과 만들기"}
       </button>
     </div>

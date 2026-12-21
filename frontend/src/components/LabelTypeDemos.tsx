@@ -15,10 +15,10 @@ import {
   type Point,
 } from "../utils/labelTypeDemo";
 
-const DEMOS: ReadonlyArray<{ kind: DemoKind; name: string; alt: string }> = [
-  { kind: "bbox", name: "박스", alt: "사람을 박스로 감싸 라벨링하는 예시" },
-  { kind: "polygon", name: "다각형", alt: "사람 윤곽을 따라 다각형으로 라벨링하는 예시" },
-  { kind: "keypoint", name: "키포인트", alt: "사람 관절에 점을 찍어 라벨링하는 예시" },
+const DEMOS: ReadonlyArray<{ kind: DemoKind; alt: string }> = [
+  { kind: "bbox", alt: "사람을 박스로 감싸 라벨링하는 예시" },
+  { kind: "polygon", alt: "사람 윤곽을 따라 다각형으로 라벨링하는 예시" },
+  { kind: "keypoint", alt: "사람 관절에 점을 찍어 라벨링하는 예시" },
 ];
 
 // 캔버스 안 좌표(200×160)를 3배로 그려 큰 화면 · 고해상도에서도 선명하게 한다.
@@ -183,9 +183,10 @@ function drawDemo(g: CanvasRenderingContext2D, kind: DemoKind, seconds: number, 
   g.globalAlpha = 1;
 }
 
-// 라벨 유형을 고를 때 참고하는 예시 세 칸 — 보기만 한다 (2026-12-04 사용자).
-export function LabelTypeDemos() {
-  const canvases = useRef<Array<HTMLCanvasElement | null>>([]);
+// 라벨 유형 카드 안의 예시 — 보기만 한다 (2026-12-04 사용자). v3 부터 유형 카드마다 한 칸.
+export function LabelTypeDemo({ kind }: { kind: DemoKind }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const alt = DEMOS.find((demo) => demo.kind === kind)?.alt ?? "";
 
   useEffect(() => {
     const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -194,32 +195,22 @@ export function LabelTypeDemos() {
     let opened = 0;
     const paint = (now: number) => {
       opened ||= now;
-      DEMOS.forEach(({ kind }, i) => {
-        const g = canvases.current[i]?.getContext("2d");
-        if (g) drawDemo(g, kind, still ? demoStillSeconds(kind) : (now - opened) / 1000, font);
-      });
+      const g = canvas.current?.getContext("2d");
+      if (g) drawDemo(g, kind, still ? demoStillSeconds(kind) : (now - opened) / 1000, font);
       if (!still) raf = requestAnimationFrame(paint);
     };
     raf = requestAnimationFrame(paint);
     return () => cancelAnimationFrame(raf);
-  }, []);
+  }, [kind]);
 
   return (
-    <div className="label-demos">
-      {DEMOS.map(({ kind, name, alt }, i) => (
-        <figure className="label-demo" key={kind}>
-          <canvas
-            ref={(node) => {
-              canvases.current[i] = node;
-            }}
-            width={DEMO_W * SCALE}
-            height={DEMO_H * SCALE}
-            role="img"
-            aria-label={alt}
-          />
-          <figcaption>{name}</figcaption>
-        </figure>
-      ))}
-    </div>
+    <canvas
+      className="label-type-demo"
+      ref={canvas}
+      width={DEMO_W * SCALE}
+      height={DEMO_H * SCALE}
+      role="img"
+      aria-label={alt}
+    />
   );
 }

@@ -73,6 +73,7 @@ async function harness(t, { path = "/projects", authUser = user, bootstrap, hydr
     export const useLayoutEffect = useEffect;
     export const AppShell = props => jsx("div", {className:"app-shell",children:jsx("main",{className:"shell-main",children:props.children})});
     export const Brand = () => jsx("span",{className:"brand"});
+    export const AuthCard = props => jsx("auth-card", props);
     export const useAdminNavigation = () => false, resetAdminProbe = () => {};
     export const selectKnownWorkspace = () => false;
     export const useAuthSession = () => h.session, getAuthSnapshot = () => h.session;
@@ -196,7 +197,8 @@ test("restored token session hydrates its missing user before workspace bootstra
   assert.deepEqual(h.mounted, ["ProjectsPage"]);
 });
 
-for (const [path, frame] of [["/invites/token", "auth-card-screen"], ["/datasets/3/viewer", "not-found"], ["/auto-labeling/7", "not-found"]]) {
+// v3: the invitation loads inside the same AuthCard frame (top row · orbit · card) as InviteAcceptPage.
+for (const [path, frame] of [["/invites/token", "invite-accept-card"], ["/datasets/3/viewer", "not-found"], ["/auto-labeling/7", "not-found"]]) {
   test(`${path} keeps its own frame through account and membership loading and errors`, async t => {
     let resolveProfile, failMembership;
     const h = await harness(t, {path, authUser: null,
@@ -206,11 +208,10 @@ for (const [path, frame] of [["/invites/token", "auth-card-screen"], ["/datasets
       })});
     const check = (role, message) => {
       const tree = h.render();
-      const main = elements(tree, node => node.type === "main")[0];
-      assert.equal(main.props.className, frame);
-      const body = frame === "auth-card-screen"
-        ? elements(main, node => node.props.className === "auth-card invite-accept-card")[0] : main;
-      if (frame === "auth-card-screen") assert.equal(body.props.children[0].props.className, "brand");
+      const body = frame === "invite-accept-card"
+        ? elements(tree, node => node.type === "auth-card")[0]
+        : elements(tree, node => node.type === "main")[0];
+      assert.equal(body.props.className, frame);
       assert.equal(text(elements(body, node => node.type === "p" && node.props.role === role)[0]), message);
     };
     check("status", "계정 정보를 불러오는 중…");

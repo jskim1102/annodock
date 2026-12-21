@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 
 import {
   jobPolygonSamplePath,
@@ -20,6 +20,8 @@ interface ClassConflictResolutionPanelProps {
   initialPolygonChoice: PolygonConversionAction | null;
   busy: boolean;
   error: string | null;
+  // 업로드 화면의 다른 단추(업로드 취소 등) — 이 줄 왼쪽에 놓아 단추 줄을 하나로 둔다 (v3 06)
+  actionsStart?: ReactNode;
   onSubmit: (resolutions: ClassResolutionChoice[]) => void;
 }
 
@@ -82,6 +84,7 @@ export function ClassConflictResolutionPanel({
   initialPolygonChoice,
   busy,
   error,
+  actionsStart,
   onSubmit,
 }: ClassConflictResolutionPanelProps) {
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -273,6 +276,7 @@ export function ClassConflictResolutionPanel({
 
         {error ? <p className="class-resolution-error" role="alert">{error}</p> : null}
         <div className="class-resolution-actions">
+          {actionsStart}
           <span>선택을 적용하기 전까지 업로드 처리가 일시 중지됩니다.</span>
           <button
             className="btn btn-primary"

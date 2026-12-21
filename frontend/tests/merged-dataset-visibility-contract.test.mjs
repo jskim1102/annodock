@@ -105,7 +105,7 @@ test("merged source details avoid decorative timelines and dots", () => {
 test("merged source checkboxes start at the parent thumbnail start line", () => {
   assert.match(
     appCss,
-    /\.merged-source-select-column\s*\{[^}]*width:\s*calc\(64px \+ var\(--space-5\) \+ 28px \+ var\(--space-7\) \+ 14px \+ var\(--space-6\)\);/,
+    /\.merged-source-select-column\s*\{[^}]*width:\s*calc\(64px \+ var\(--space-5\) \+ 28px \+ var\(--space-7\) \+ 17px \+ var\(--space-6\)\);/,
   );
   assert.match(
     appCss,

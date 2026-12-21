@@ -6,24 +6,24 @@ import { WorkspaceDialog } from "./InviteLinkDialog";
 
 export function DatasetProgressBar({ progress }: { progress: DatasetProgressSummary }) {
   const percent = (value: number) => progress.total ? Math.round(value / progress.total * 100) : 0;
-  return <div className="bar-stack" role="img" aria-label={`완료 ${percent(progress.labeled)}%, 작업 중 ${percent(progress.in_progress)}%, 남음 ${percent(progress.unlabeled)}%`}>
+  return <span className="bar-stack" role="img" aria-label={`완료 ${percent(progress.labeled)}%, 작업 중 ${percent(progress.in_progress)}%, 남음 ${percent(progress.unlabeled)}%`}>
     <span className="is-done" style={{ width: `${progress.total ? progress.labeled / progress.total * 100 : 0}%` }} />
     <span className="is-active" style={{ width: `${progress.total ? progress.in_progress / progress.total * 100 : 0}%` }} />
-  </div>;
+  </span>;
 }
 
+// The whole cell opens the progress panel: labeled / total and % over the bar (v3).
 export function DatasetProgressCell({ dataset, onOpen }: {
   dataset: { name: string; progress: DatasetProgressSummary }; onOpen: () => void;
 }) {
   const { progress } = dataset;
-  const summary = progress ? `${progress.labeled}/${progress.total} · ${progress.total ? Math.round(progress.labeled / progress.total * 100) : 0}%` : "—";
-  return <div className="dataset-progress-cell">
-    <div className="dataset-progress-summary">
-      {progress ? <DatasetProgressBar progress={progress} /> : null}
-      <span className="dataset-progress-count mono" title={summary}>{summary}</span>
-    </div>
-    <button className="btn btn-ghost btn-sm dataset-progress-open" onClick={onOpen} aria-label={`${dataset.name} 진행률`}>진행률 ›</button>
-  </div>;
+  const fraction = progress ? `${progress.labeled.toLocaleString()} / ${progress.total.toLocaleString()}` : "—";
+  const percent = progress ? `${progress.total ? Math.round(progress.labeled / progress.total * 100) : 0}%` : "";
+  return <button className="dataset-progress-cell" type="button" onClick={onOpen} title="진행률 보기"
+    aria-label={`${dataset.name} 진행률${progress ? ` ${fraction}, ${percent}` : ""}`}>
+    <span className="dataset-progress-line"><strong>{fraction}</strong>{percent ? <span>{percent}</span> : null}</span>
+    {progress ? <DatasetProgressBar progress={progress} /> : null}
+  </button>;
 }
 
 export function DatasetProgressPanel({ dataset, workspaceId, canManage, onClose, onChanged }: {

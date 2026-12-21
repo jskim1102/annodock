@@ -35,14 +35,13 @@ test("the API client exposes the authenticated storage quota endpoint", () => {
   assert.match(client, /requestJson<StorageQuota>\("\/api\/storage", \{ workspaceId \}\)/);
 });
 
-test("the shell fetches once and shares the result with both meter variants", () => {
+test("the shell fetches once and passes the result to the top bar meter", () => {
   assert.equal(
     appShell.match(/getStorageQuota\(/g)?.length,
     1,
     "the parent shell, not each meter, must start the cached request",
   );
-  assert.match(appShell, /<StorageMeter quota=\{storageQuota\} \/>/);
-  assert.match(appShell, /<StorageMeter compact quota=\{storageQuota\} \/>/);
+  assert.equal(appShell.match(/<StorageMeter quota=\{storageQuota\} \/>/g)?.length, 1);
 });
 
 test("quota loads with an access token and a known workspace", () => {

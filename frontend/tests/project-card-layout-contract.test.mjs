@@ -50,7 +50,7 @@ test("the expansion toggle and card body have a labelled ARIA relationship", () 
 });
 
 test("expanded project cards contain chips and a nested dataset table", () => {
-  assert.match(projectsPage, /className="project-chip-strip"/);
+  assert.match(projectsPage, /className="project-class-chips"/);
   assert.match(projectsPage, /className="class-image-count"/);
   assert.doesNotMatch(projectsPage, /class-image-count is-total|>전체 이미지</);
   assert.doesNotMatch(projectsPage, /클래스별 이미지/);
@@ -69,20 +69,18 @@ test("expanded project cards contain chips and a nested dataset table", () => {
   assert.doesNotMatch(projectsPage, /<td colSpan=\{6\}>\s*<div className="dataset-row-content">/);
 });
 
+// v3: only the open project's row carries the 3px accent rule over a pale wash.
 test("expanded cards use the approved pale accent treatment without hard-coded colors", () => {
   const listRule = appCss.match(/\.project-card-list\s*\{([^}]*)\}/)?.[1] ?? "";
   const groupRule = appCss.match(/\.project-card\s*\{([^}]*)\}/)?.[1] ?? "";
-  const expandedRule = appCss.match(/\.project-card\.is-expanded\s*\{([^}]*)\}/)?.[1] ?? "";
   const expandedHeaderRule = appCss.match(
     /\.project-card\.is-expanded\s*>\s*\.project-card-header\s*\{([^}]*)\}/,
   )?.[1] ?? "";
 
   assert.match(listRule, /gap:/);
   assert.match(groupRule, /border:/);
-  assert.match(expandedRule, /box-shadow:\s*inset 4px 0 0 var\(--color-accent\);/);
-  assert.match(expandedRule, /var\(--color-accent/);
-  assert.match(expandedHeaderRule, /background:/);
-  assert.match(expandedHeaderRule, /var\(--color-accent/);
-  assert.doesNotMatch(expandedRule + expandedHeaderRule, /#[0-9a-f]{3,8}|rgba?\(/i);
+  assert.match(expandedHeaderRule, /box-shadow:\s*inset 3px 0 0 var\(--color-accent\);/);
+  assert.match(expandedHeaderRule, /background:[^;]*var\(--color-pale\)/);
+  assert.doesNotMatch(expandedHeaderRule, /#[0-9a-f]{3,8}|rgba?\(/i);
   assert.match(appCss, /\.project-dataset-table\s*\{[^}]*width:\s*100%;/);
 });

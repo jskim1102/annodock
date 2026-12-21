@@ -68,10 +68,14 @@ test("every skeleton bone joins two keypoints, and every joint gets placed once"
   }
 });
 
-test("new project dialog shows three watch-only label demos under the label type menu", () => {
-  assert.match(dialog, /<SelectMenu\s+id="project-label-type"[\s\S]*?\/>\s*<\/div>\s*<LabelTypeDemos \/>[\s\S]*?<div className="dialog-actions">/);
-  // 키포인트는 예시 칸만 — 고르는 항목 · 타입은 그대로다
-  assert.doesNotMatch(dialog, /keypoint/);
+// v3: each label type is a card holding its own watch-only demo.
+test("new project dialog shows a watch-only label demo inside each label type card", () => {
+  assert.match(dialog, /<label className="label-type-option"[\s\S]*?<input\s+type="radio"[\s\S]*?<LabelTypeDemo kind=\{value\} \/>\s*<\/label>[\s\S]*?<div className="dialog-actions">/);
+  // 키포인트는 예시 카드만 있다 (2026-12-04 사용자 — 박스 · 다각형 · 키포인트 세 칸). 고르는 항목 · 타입은 박스 · 다각형 그대로다.
+  assert.match(dialog, /<div className="label-type-option is-demo-only"[\s\S]*?키포인트[\s\S]*?<LabelTypeDemo kind="keypoint" \/>\s*<\/div>/);
+  const radios = dialog.match(/<input\s+type="radio"/g) ?? [];
+  assert.equal(radios.length, 1, "only the LABEL_TYPES map renders radios");
+  assert.doesNotMatch(dialog, /value: "keypoint"/);
   for (const kind of KINDS) {
     assert.match(demos, new RegExp(`kind: "${kind}"`));
   }

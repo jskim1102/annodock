@@ -121,10 +121,11 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
   };
 }
 
-test("market page uses its shell, breadcrumb, heading and actual nine-item total", async t => {
+// v3: the page head (kicker + h1) replaces the shell's path line, so no breadcrumb is passed.
+test("market page uses its shell, page head and actual nine-item total", async t => {
   const h = await harness(t);
   assert.equal(h.render().props.active, "market");
-  assert.equal(h.render().props.breadcrumb, "데이터셋 마켓");
+  assert.equal(h.render().props.breadcrumb, undefined);
   assert.equal(h.render().props.mainClassName, "market-page");
   assert.equal(textOf(h.find(node => node.type === "h1")[0]), "데이터셋 마켓");
   assert.equal(h.summary(), "등록된 데이터셋 9개");
@@ -167,6 +168,14 @@ test("a card with its own cover shows the cover instead of its first photo", asy
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.deepEqual(h.context.calls.filter(call => Array.isArray(call)),
     [["cover", fixtureRows[0].id], ["preview", fixtureRows[1].id, 0]]);
+});
+
+// 4차 (lead 2026-12-21): 손님 목록 응답에는 상태가 없다 — 모든 카드가 공개라 초록 체크는 뜻이 없어 그리지 않는다
+test("customer cards without a status carry no published badge", async t => {
+  const h = await harness(t);
+  assert.ok(h.cards().length > 0);
+  assert.deepEqual(h.cards().map(card => elements(card, node => node.props?.className?.startsWith?.("market-published")).length),
+    h.cards().map(() => 0));
 });
 
 test("published store cards carry a green check, drafts an orange one, and private previews stay on the admin response", async t => {
@@ -277,9 +286,9 @@ test("search, filter group and grid expose their accessible names", async t => {
 });
 
 for (const [kind, role] of [["personal", "owner"], ["team", "viewer"], ["team", "editor"], ["team", "admin"], ["team", "owner"]]) {
-  test(`${kind} ${role} has no market link in the app sidebar`, async t => {
+  test(`${kind} ${role} has no market link in the app top bar`, async t => {
     const h = await harness(t, { shell: true, kind, role });
-    const links = h.find(node => node.props?.className === "sidebar-link");
+    const links = h.find(node => node.props?.className === "topbar-link");
     assert.deepEqual(links.map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71"]);
     const nav = h.find(node => node.type === "nav")[0];
     assert.equal(elements(nav, node => node.type === "hr" || node.props?.role === "separator").length, 0);
@@ -288,8 +297,8 @@ for (const [kind, role] of [["personal", "owner"], ["team", "viewer"], ["team", 
 
 test("site admin shell retains only management links and sends the brand to projects", async t => {
   const h = await harness(t, { shell: true, admin: true });
-  assert.deepEqual(h.find(node => node.props?.className === "sidebar-link").map(node => node.props.href), ["/admin?ws=71", "/admin/market?ws=71", "/runs?ws=71"]);
-  assert.equal(h.find(node => node.props?.className === "sidebar-brand")[0].props.href, "/projects?ws=71");
+  assert.deepEqual(h.find(node => node.props?.className === "topbar-link").map(node => node.props.href), ["/admin?ws=71", "/admin/market?ws=71", "/runs?ws=71"]);
+  assert.equal(h.find(node => node.props?.className === "topbar-brand")[0].props.href, "/projects?ws=71");
 });
 
 test("the scoped market route resolves to the new page", async () => {

@@ -62,14 +62,17 @@ for (const role of roles) {
   test(`UploadPage direct access by ${role} offers upload without any merge target choice`, async (t) => {
     const view = await harness(t, "UploadPage", role);
     assert.equal(Boolean(view.find((node) => node.type === "input" && node.props.type === "file")), upload);
-    assert.equal(Boolean(view.button("업로드")), upload);
+    // v3: 고르기는 놓는 칸 안의 두 단추 — 권한이 없으면 둘 다 없다
+    assert.equal(Boolean(view.button("파일 · ZIP 선택")), upload);
+    assert.equal(Boolean(view.button("폴더 선택")), upload);
     assert.equal(Boolean(view.find((node) => node.type === "input" && node.props.type === "radio")), false);
     assert.doesNotMatch(view.text(), /기존 병합 데이터셋에 포함/);
     if (upload) {
       assert.ok(view.find((node) => node.type === "input" && node.props.readOnly && node.props.value === "도로 프로젝트"));
-      assert.equal(Boolean(view.button("파일 · zip") || view.button("폴더")), false);
-      view.button("업로드").props.onClick();
-      assert.ok(view.button("파일 · zip") && view.button("폴더"));
+      // 펼침 목록 없이 곧바로 파일 · 폴더 창을 연다
+      assert.equal(Boolean(view.find((node) => node.props?.role === "menu")), false);
+      assert.equal(view.button("파일 · ZIP 선택").props.disabled, false);
+      assert.equal(view.button("폴더 선택").props.disabled, false);
     } else {
       assert.match(view.text(), /라벨러 이상만 업로드할 수 있어요/);
     }

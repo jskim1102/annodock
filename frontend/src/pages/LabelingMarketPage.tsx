@@ -30,46 +30,51 @@ export function LabelingMarketPage({ Shell = AppShell, loadStudio = getLabelingS
     : `${catalog.some(item => item.status === "draft" || item.status === "unlisted") ? "라벨링 항목" : "공개된 라벨링 항목"} ${datasets.length}개`;
 
   return (
-    <Shell active="labeling-market" breadcrumb="라벨링 스튜디오" mainClassName="market-page">
-      <div className="page-heading-row market-heading">
-        <div className="market-title">
+    <Shell active="labeling-market" mainClassName="market-page">
+      <header className="page-head">
+        <div>
+          <p className="kicker" aria-hidden="true">Labeling studio</p>
           <h1>라벨링 스튜디오</h1>
-          <p aria-live="polite">{summary}</p>
+          <p className="page-head-sub" aria-live="polite">{summary}</p>
         </div>
         <label className="search-field market-search">
-          <Icon name="search" size={15} />
+          <Icon name="search" size={17} />
           <span className="sr-only">라벨링 항목 검색</span>
           <input
             type="search"
-            placeholder="지게차, 화재, 토마토…"
+            placeholder="라벨링 항목 검색"
             autoComplete="off"
             value={search}
             onChange={event => setSearch(event.currentTarget.value)}
           />
         </label>
-      </div>
+      </header>
       {phase === "loading" ? <p role="status">라벨링 항목을 불러오는 중…</p> : null}
       {phase !== "loading" && error ? <div role="alert" className="error-text">{error} <button type="button" className="btn btn-ghost btn-sm" onClick={retry}>다시 시도</button></div> : null}
-      <div className="market-grid" aria-label="라벨링 항목 목록">
-        {phase === "ready" ? datasets.map(dataset => {
+      {/* v3: 번호 · 썸네일 · 설명이 두 줄로 놓이는 한 장의 목록 카드 */}
+      <div className="card studio-list" aria-label="라벨링 항목 목록" hidden={phase !== "ready" || datasets.length === 0}>
+        {phase === "ready" ? datasets.map((dataset, index) => {
           const preview = dataset.thumbnail ?? previews[dataset.id];
           const unlisted = dataset.status === "unlisted";
-          return <article className="card market-item" key={dataset.id} ref={previewRefs?.get(dataset)}>
-            {(dataset.status ?? "published") === "published" && <span className="market-published" role="img" aria-label="사용자에게 공개됨" title="사용자에게 공개됨"><Icon name="check" size={16} /></span>}
-            {!preview ? <div className="market-thumb market-media-placeholder" aria-hidden={true}>
-              {unlisted && dataset.media_type === "video" && <Icon name="film" size={32} />}
-            </div> : null}
-            <img
-              className="market-thumb"
-              loading="lazy"
-              src={preview}
-              hidden={!preview}
-              width={736}
-              height={322}
-              alt=""
-              aria-hidden={true}
-            />
-            <div className="market-item-body">
+          return <article className="studio-item" key={dataset.id} ref={previewRefs?.get(dataset)}>
+            <span className="code-text studio-index" aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
+            <div className="studio-thumb">
+              {/* 상태가 오는 관리자 목록에만 — 손님 목록은 모두 공개 */}{dataset.status === "published" && <span className="market-published" role="img" aria-label="사용자에게 공개됨" title="사용자에게 공개됨"><Icon name="check" size={14} /></span>}
+              {!preview ? <div className="market-thumb market-media-placeholder" aria-hidden={true}>
+                {unlisted && dataset.media_type === "video" && <Icon name="film" size={28} />}
+              </div> : null}
+              <img
+                className="market-thumb"
+                loading="lazy"
+                src={preview}
+                hidden={!preview}
+                width={736}
+                height={322}
+                alt=""
+                aria-hidden={true}
+              />
+            </div>
+            <div className="studio-item-body">
               <h3>{dataset.title}</h3>
               <p className="market-item-meta">
                 <span>{unlisted ? `NAS ${kindLabel(dataset)} 원본 · 미등록` : `${dataset.image_count.toLocaleString("ko-KR")}장 · ${kindLabel(dataset)}`}</span>

@@ -52,6 +52,10 @@ async function harness(t, { listingId = 7, listings = [listing(7)], projects = [
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx;
     export const AppShell = props => ({ type: "shell", props }), SelectMenu = props => ({ type: "select-menu", props });
     export const appHref = path => path, followAppLink = () => {}, navigateWithinApp = path => { h.went.push(path); };
+    // v3 상품 카드의 사진과 아이콘 — 사진은 없는 것으로 둔다.
+    export const Icon = () => null;
+    export const getMarketCover = () => Promise.reject(new Error("no cover"));
+    export const getMarketPreview = () => Promise.reject(new Error("no preview"));
   `);
   const source = await readFile(new URL("../src/pages/MarketImportPage.tsx", import.meta.url), "utf8");
   const code = ts.transpileModule(source, transpile)

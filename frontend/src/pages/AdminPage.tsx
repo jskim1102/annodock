@@ -43,10 +43,10 @@ import { PreviewLabels } from "../components/PreviewLabels";
 import { useNearViewport } from "../utils/useNearViewport";
 import { formatBytes } from "../utils/formatBytes";
 import { quotaBytesFromGiB, quotaGiBFromBytes } from "../utils/quotaLimit";
-import { WORKSPACE_ROLE_LABELS } from "../store/workspace";
+import { useWorkspace, WORKSPACE_ROLE_LABELS } from "../store/workspace";
 
 const adminDate = new Intl.DateTimeFormat("ko-KR", {
-  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  year: "numeric", month: "2-digit", day: "2-digit",
 });
 
 function formatDate(iso: string): string {
@@ -138,21 +138,16 @@ function actionErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-const STACK_STYLE = {
-  display: "flex",
-  flexDirection: "column",
-  gap: "var(--space-6)",
-} as const;
-
-const STAT_ROW_STYLE = {
-  display: "flex",
-  gap: "var(--space-4)",
-  flexWrap: "wrap",
-} as const;
-
-const STAT_CARD_STYLE = { flex: "1 1 220px" } as const;
+const accountTitle = <div><p className="kicker" aria-hidden="true">Administration</p><h1>계정 관리</h1></div>;
+const marketTitle = <div>
+  <p className="kicker" aria-hidden="true">Catalog management</p>
+  <h1>마켓 관리</h1>
+  <p className="page-head-sub">NAS 원본 폴더로 마켓 상품을 만들고, 손님에게 보일지 정합니다.</p>
+</div>;
 
 export function AdminPage() {
+  const { userId } = useWorkspace();
+  const [search, setSearch] = useState("");
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -373,178 +368,203 @@ export function AdminPage() {
   if (state.phase === "loading") {
     const access = cachedAdminAccess();
     if (access === false) return <NotFoundScreen />;
-    return access === true ? <AppShell active="admin" breadcrumb="계정 관리"><p role="status">불러오는 중…</p></AppShell> : null;
+    return access === true ? <AppShell active="admin"><header className="page-head">{accountTitle}</header><p role="status">불러오는 중…</p></AppShell> : null;
   }
   if (state.phase === "error") {
     return (
-      <AppShell active="admin" breadcrumb="계정 관리">
+      <AppShell active="admin">
+        <header className="page-head">{accountTitle}</header>
         <p className="card-meta" role="alert">{state.message}</p>
         <button className="btn btn-secondary" type="button" onClick={refresh}>다시 시도</button>
       </AppShell>
     );
   }
 
-  const { overview, users, workspaces } = state;
-  const emails = new Map(users.map((user) => [user.id, user.email]));
+  const { overview } = state;
+  const emails = new Map(state.users.map((user) => [user.id, user.email]));
+  const query = search.trim().toLowerCase();
+  const users = state.users.filter(user => !query || user.username?.toLowerCase().includes(query)
+    || user.email?.toLowerCase().includes(query));
+  const workspaces = state.workspaces.filter(workspace => !query || workspace.name.toLowerCase().includes(query)
+    || (workspace.owner_user_id != null && emails.get(workspace.owner_user_id)?.toLowerCase().includes(query)));
+  const changeView = (next: typeof view) => {
+    if (next === view) return;
+    setView(next);
+    setSearch("");
+    setSelectedUserIds(new Set());
+  };
   const selectedUsers = users.filter((user) => selectedUserIds.has(user.id));
   const allUsersSelected = users.length > 0
     && selectedUsers.length === users.length;
   const someUsersSelected = selectedUsers.length > 0 && !allUsersSelected;
   const operationBusy = deleting || updatingQuota || refreshing;
   return (
-    <AppShell active="admin" breadcrumb="계정 관리">
-      <div style={STACK_STYLE}>
-        {refreshError ? <div className="error-text" role="alert">
-          계정 목록과 통계를 새로고침하지 못했습니다. 일부 정보가 이전 값일 수 있습니다.
-          <button type="button" className="btn btn-ghost btn-sm" onClick={refresh}>다시 시도</button>
+    <AppShell active="admin">
+      <header className="page-head">
+        {accountTitle}
+        {view === "users" ? <div className="page-head-actions">
+          <button className="btn btn-danger" type="button" aria-label="선택한 사용자 삭제"
+            disabled={selectedUsers.length === 0 || operationBusy}
+            onClick={() => void prepareSelectedUsersDelete(selectedUsers)}>
+            <Icon name="trash" size={17} />
+            {deleting && confirmations === null ? "확인 중…" : "사용자 삭제"}
+          </button>
         </div> : null}
-        <section style={STAT_ROW_STYLE} aria-label="서비스 현황">
-          <div className="card" style={STAT_CARD_STYLE}>
-            <div className="card-meta">전체 가입자</div>
-            <div className="card-title mono">
-              {overview.user_count.toLocaleString()}명
-            </div>
-          </div>
-          <div className="card" style={STAT_CARD_STYLE}>
-            <div className="card-meta">저장 용량 합계</div>
-            <div className="card-title mono">
-              {formatBytes(overview.storage_total_bytes)}
-            </div>
-          </div>
-        </section>
+      </header>
+      {refreshError ? <div className="error-text" role="alert">
+        계정 목록과 통계를 새로고침하지 못했습니다. 일부 정보가 이전 값일 수 있습니다.
+        <button type="button" className="btn btn-ghost btn-sm" onClick={refresh}>다시 시도</button>
+      </div> : null}
+      <section className="tiles admin-summary" aria-label="서비스 현황">
+        <div className="card tile">
+          <span className="icon-tile"><Icon name="users" size={24} /></span>
+          <div className="tile-text"><span className="tile-label">전체 가입자</span>
+            <strong className="tile-value">{overview.user_count.toLocaleString()}명</strong></div>
+        </div>
+        <div className="card tile">
+          <span className="icon-tile"><Icon name="layers" size={24} /></span>
+          <div className="tile-text"><span className="tile-label">저장 용량 합계</span>
+            <strong className="tile-value">{formatBytes(overview.storage_total_bytes)}</strong></div>
+        </div>
+      </section>
 
-        <section className="card admin-users-card" aria-label={view === "users" ? "전체 사용자" : "전체 워크스페이스"}>
-          <header className="admin-users-header">
-            <h2 className="card-title">{view === "users" ? "전체 사용자" : "전체 워크스페이스"} (용량 내림차순)</h2>
-            <div className="seg" role="group" aria-label="관리 보기" style={{ marginLeft: "auto" }}>
-              <button type="button" className="seg-opt"
-                aria-pressed={view === "users"} onClick={() => setView("users")}>사용자</button>
-              <button type="button" className="seg-opt"
-                aria-pressed={view === "workspaces"} onClick={() => setView("workspaces")}>워크스페이스</button>
-            </div>
-            {view === "users" ? <button
-              className="btn btn-danger btn-sm"
-              style={{ marginLeft: 0 }}
-              type="button"
-              aria-label="선택한 사용자 삭제"
-              disabled={selectedUsers.length === 0 || operationBusy}
-              onClick={() => void prepareSelectedUsersDelete(selectedUsers)}
-            >
-              <Icon name="trash" size={14} />
-              {deleting && confirmations === null ? "확인 중…" : "삭제"}
-            </button> : null}
-          </header>
-          {deleteError && !confirmations ? (
-            <p className="error-text" role="alert">{deleteError}</p>
-          ) : null}
-          {view === "users" ? <table className="table admin-users-table">
-            <colgroup>
-              <col className="admin-user-select-column" />
-              <col />
-              <col />
-              <col />
-              <col />
-              <col />
-            </colgroup>
-            <thead>
-              <tr>
-                <th className="admin-user-select-cell" scope="col">
+      <section className="card admin-users-card" aria-label={view === "users" ? "전체 사용자" : "전체 워크스페이스"}>
+        <header className="admin-users-header">
+          <h2 className="sr-only">{view === "users" ? "전체 사용자" : "전체 워크스페이스"} (용량 내림차순)</h2>
+          <div className="seg" role="group" aria-label="관리 보기">
+            <button className="seg-opt" type="button" aria-pressed={view === "users"} onClick={() => changeView("users")}>사용자</button>
+            <button className="seg-opt" type="button" aria-pressed={view === "workspaces"} onClick={() => changeView("workspaces")}>워크스페이스</button>
+          </div>
+          <label className="search-field">
+            <Icon name="search" size={17} />
+            <input type="search" value={search} disabled={operationBusy}
+              aria-label={view === "users" ? "사용자 검색" : "워크스페이스 검색"}
+              placeholder={view === "users" ? "이름 또는 이메일 검색" : "이름 또는 소유자 이메일 검색"}
+              onChange={event => { setSearch(event.target.value); setSelectedUserIds(new Set()); }} />
+          </label>
+        </header>
+        {deleteError && !confirmations ? (
+          <p className="error-text" role="alert">{deleteError}</p>
+        ) : null}
+        {view === "users" ? <table className="table admin-users-table">
+          <colgroup>
+            <col className="admin-user-select-column" />
+            <col />
+            <col />
+            <col />
+            <col />
+            <col />
+          </colgroup>
+          <thead>
+            <tr>
+              <th className="admin-user-select-cell" scope="col">
+                <button
+                  className={`checkbox${allUsersSelected ? " is-on" : someUsersSelected ? " is-mixed" : ""}`}
+                  type="button"
+                  role="checkbox"
+                  disabled={users.length === 0 || operationBusy}
+                  aria-checked={someUsersSelected ? "mixed" : allUsersSelected}
+                  aria-label="전체 사용자 선택"
+                  onClick={() => setSelectedUserIds(
+                    allUsersSelected
+                      ? new Set()
+                      : new Set(users.map((user) => user.id)),
+                  )}
+                >
+                  {allUsersSelected ? <Icon name="check" size={10} /> : someUsersSelected ? <Icon name="minus" size={10} /> : null}
+                </button>
+              </th>
+              <th>사용자</th>
+              <th>로그인 방식</th>
+              <th>가입일</th>
+              <th>사용 용량</th>
+              <th>할당 용량</th>
+            </tr>
+          </thead>
+          <tbody>
+            {users.map((user) => (
+              <Fragment key={user.id}><tr aria-selected={selectedUserIds.has(user.id)}>
+                <td className="admin-user-select-cell">
                   <button
-                    className={`checkbox${allUsersSelected ? " is-on" : ""}`}
+                    className={`checkbox${selectedUserIds.has(user.id) ? " is-on" : ""}`}
                     type="button"
                     role="checkbox"
-                    disabled={users.length === 0 || operationBusy}
-                    aria-checked={someUsersSelected ? "mixed" : allUsersSelected}
-                    aria-label="전체 사용자 선택"
-                    onClick={() => setSelectedUserIds(
-                      allUsersSelected
-                        ? new Set()
-                        : new Set(users.map((user) => user.id)),
-                    )}
+                    disabled={operationBusy}
+                    aria-checked={selectedUserIds.has(user.id)}
+                    aria-label={`${displayName(user)} 선택`}
+                    onClick={() => toggleUserSelected(user.id)}
                   >
-                    {allUsersSelected ? <Icon name="check" size={10} /> : null}
+                    {selectedUserIds.has(user.id)
+                      ? <Icon name="check" size={10} />
+                      : null}
                   </button>
-                </th>
-                <th>이메일</th>
-                <th>로그인 방식</th>
-                <th>가입일</th>
-                <th>사용 용량</th>
-                <th>할당 용량</th>
-              </tr>
-            </thead>
-            <tbody>
-              {users.map((user) => (
-                <Fragment key={user.id}><tr aria-selected={selectedUserIds.has(user.id)}>
-                  <td className="admin-user-select-cell">
-                    <button
-                      className={`checkbox${selectedUserIds.has(user.id) ? " is-on" : ""}`}
-                      type="button"
-                      role="checkbox"
-                      disabled={operationBusy}
-                      aria-checked={selectedUserIds.has(user.id)}
-                      aria-label={`${displayName(user)} 선택`}
-                      onClick={() => toggleUserSelected(user.id)}
-                    >
-                      {selectedUserIds.has(user.id)
-                        ? <Icon name="check" size={10} />
-                        : null}
-                    </button>
-                  </td>
-                  <td><button className="btn btn-ghost btn-sm" type="button"
+                </td>
+                <td><div className="member-identity">
+                  <button className="btn btn-ghost btn-sm" type="button"
                     aria-label={`${displayName(user)} 워크스페이스`} aria-expanded={expandedUsers.has(user.id)}
                     onClick={() => setExpandedUsers((current) => {
                       const next = new Set(current);
                       if (next.has(user.id)) next.delete(user.id); else next.add(user.id);
                       return next;
-                    })}>{expandedUsers.has(user.id) ? "▾" : "▸"}</button>{displayName(user)}</td>
-                  <td>{user.login_methods.length ? user.login_methods.join(" · ") : "—"}</td>
-                  <td className="mono">{formatDate(user.created_at)}</td>
-                  <td className="mono">{formatBytes(user.bytes_used)}</td>
-                  <td>
-                    <div className="admin-user-quota">
-                      <span className="mono">{formatBytes(user.limit_bytes)}</span>
-                      <button
-                        className="btn btn-primary btn-sm"
-                        type="button"
-                        disabled={operationBusy}
-                        aria-label={`${displayName(user)} 할당 용량 변경`}
-                        onClick={() => {
-                          setQuotaError(null);
-                          setQuotaTarget(user);
-                        }}
-                      >변경</button>
-                    </div>
-                  </td>
-                </tr>
-                {expandedUsers.has(user.id) ? user.workspaces.map((workspace) => <tr className="subrow" key={workspace.id}>
-                  <td />
-                  <td>{workspace.name}</td>
-                  <td>{workspace.kind === "personal" ? "개인" : "팀"}</td>
-                  <td>{WORKSPACE_ROLE_LABELS[workspace.role]}</td>
-                  <td className="mono">{workspace.bytes_used == null ? "—" : formatBytes(workspace.bytes_used)}</td>
-                  <td className="mono">{workspace.limit_bytes == null ? "—" : formatBytes(workspace.limit_bytes)}</td>
-                </tr>) : null}</Fragment>
-              ))}
-              {users.length === 0 ? (
-                <tr><td colSpan={6}>등록된 사용자가 없습니다.</td></tr>
-              ) : null}
-            </tbody>
-          </table> : <table className="table admin-users-table">
-            <thead><tr><th>이름</th><th>종류</th><th>소유자</th><th>멤버</th><th>사용 용량</th><th>할당 용량</th><th>변경</th></tr></thead>
-            <tbody>{workspaces.map((workspace) => <tr key={workspace.id}>
-              <td>{workspace.name}</td>
-              <td>{workspace.kind === "personal" ? "개인" : "팀"}</td>
-              <td>{workspace.owner_user_id == null ? "—" : emails.get(workspace.owner_user_id) ?? "—"}</td>
-              <td className="mono">{workspace.member_count?.toLocaleString() ?? "—"}</td>
-              <td className="mono">{workspace.bytes_used == null ? "—" : formatBytes(workspace.bytes_used)}</td>
-              <td className="mono">{workspace.limit_bytes == null ? "—" : formatBytes(workspace.limit_bytes)}{workspace.quota_override ? " *" : ""}</td>
-              <td><button type="button" className="btn btn-primary btn-sm" disabled={operationBusy}
-                aria-label={`${workspace.name} 할당 용량 변경`}
-                onClick={() => { setQuotaError(null); setQuotaTarget(workspace); }}>변경</button></td>
-            </tr>)}{workspaces.length === 0 ? <tr><td colSpan={7}>등록된 워크스페이스가 없습니다.</td></tr> : null}</tbody>
-          </table>}
-        </section>
-      </div>
+                    })}><Icon name={expandedUsers.has(user.id) ? "chevron-down" : "chevron-right"} size={14} /></button>
+                  <span className={`member-avatar${user.id === userId ? " is-me" : ""}`} aria-hidden="true">
+                    {Array.from(user.username || displayName(user))[0]?.toUpperCase()}
+                  </span>
+                  <span className="member-name">
+                    <span className="member-name-line"><strong>{user.username || displayName(user)}</strong>
+                      {user.id === userId ? <span className="tag tag-accent">나</span> : null}</span>
+                    {user.email && user.username ? <span className="member-email">{user.email}</span> : null}
+                  </span>
+                </div></td>
+                <td>{user.login_methods.length ? user.login_methods.join(" · ") : "—"}</td>
+                <td><time dateTime={user.created_at} title={new Date(user.created_at).toLocaleString("ko-KR")}>{formatDate(user.created_at)}</time></td>
+                <td><strong>{formatBytes(user.bytes_used)}</strong>
+                  <div className="bar" aria-hidden="true"><i style={{ width: `${user.limit_bytes > 0 ? Math.min(100, user.bytes_used / user.limit_bytes * 100) : 0}%` }} /></div>
+                </td>
+                <td>
+                  <div className="admin-user-quota">
+                    <span className="mono">{formatBytes(user.limit_bytes)}</span>
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      type="button"
+                      disabled={operationBusy}
+                      aria-label={`${displayName(user)} 할당 용량 변경`}
+                      onClick={() => {
+                        setQuotaError(null);
+                        setQuotaTarget(user);
+                      }}
+                    >변경</button>
+                  </div>
+                </td>
+              </tr>
+              {expandedUsers.has(user.id) ? user.workspaces.map((workspace) => <tr className="subrow" key={workspace.id}>
+                <td />
+                <td>{workspace.name}</td>
+                <td>{workspace.kind === "personal" ? "개인" : "팀"}</td>
+                <td>{WORKSPACE_ROLE_LABELS[workspace.role]}</td>
+                <td className="mono">{workspace.bytes_used == null ? "—" : formatBytes(workspace.bytes_used)}</td>
+                <td className="mono">{workspace.limit_bytes == null ? "—" : formatBytes(workspace.limit_bytes)}</td>
+              </tr>) : null}</Fragment>
+            ))}
+            {users.length === 0 ? (
+              <tr><td colSpan={6}>{query ? "검색 결과가 없습니다." : "등록된 사용자가 없습니다."}</td></tr>
+            ) : null}
+          </tbody>
+        </table> : <table className="table admin-users-table">
+          <thead><tr><th>이름</th><th>종류</th><th>소유자</th><th>멤버</th><th>사용 용량</th><th>할당 용량</th><th>변경</th></tr></thead>
+          <tbody>{workspaces.map((workspace) => <tr key={workspace.id}>
+            <td>{workspace.name}</td>
+            <td>{workspace.kind === "personal" ? "개인" : "팀"}</td>
+            <td>{workspace.owner_user_id == null ? "—" : emails.get(workspace.owner_user_id) ?? "—"}</td>
+            <td className="mono">{workspace.member_count?.toLocaleString() ?? "—"}</td>
+            <td className="mono">{workspace.bytes_used == null ? "—" : formatBytes(workspace.bytes_used)}</td>
+            <td className="mono">{workspace.limit_bytes == null ? "—" : formatBytes(workspace.limit_bytes)}{workspace.quota_override ? " *" : ""}</td>
+            <td><button type="button" className="btn btn-secondary btn-sm" disabled={operationBusy}
+              aria-label={`${workspace.name} 할당 용량 변경`}
+              onClick={() => { setQuotaError(null); setQuotaTarget(workspace); }}>변경</button></td>
+          </tr>)}{workspaces.length === 0 ? <tr><td colSpan={7}>{query ? "검색 결과가 없습니다." : "등록된 워크스페이스가 없습니다."}</td></tr> : null}</tbody>
+        </table>}
+      </section>
 
       {ownershipBlock ? <TeamOwnerDeleteDialog target={ownershipBlock} onClose={() => setOwnershipBlock(null)} /> : null}
 
@@ -821,7 +841,8 @@ export function AdminMarketPage({ inspectPath = null }: { inspectPath?: string |
 
   if (state.phase === "denied") return <NotFoundScreen />;
   if (state.phase === "loading") return cachedAdminAccess() === false ? <NotFoundScreen /> : null;
-  if (state.phase === "error") return <AppShell active="admin-market" breadcrumb="마켓 관리">
+  if (state.phase === "error") return <AppShell active="admin-market">
+    <header className="page-head">{marketTitle}</header>
     <p className="card-meta" role="alert">{state.message}</p>
   </AppShell>;
   return <MarketAdminPanel inspectPath={inspectPath} />;
@@ -858,11 +879,10 @@ function marketEdit(kind: ListingKind, listing: MarketEntry): MarketEdit {
 }
 function MarketTag({ status }: { status: "draft" | "published" | "unlisted" }) {
   if (status === "unlisted") return <span className="tag tag-neutral">미등록</span>;
-  return <span className={`tag tag-${status === "published" ? "ok" : "warn"}`}>{status === "published" ? <Icon name="check" size={12} /> : <span className="dot" />}{status === "published" ? "공개" : "초안"}</span>;
+  return <span className={`tag tag-${status === "published" ? "ok" : "warn"}`}><span className="dot" />{status === "published" ? "공개" : "초안"}</span>;
 }
-// A table cell shows only the last folder of the source path; the full path is in the tooltip.
 function MarketFolder({ path }: { path: string }) {
-  return <span className="admin-market-folder" title={path}>{path.split("/").pop()}</span>;
+  return <span className="admin-market-folder" title={path}>{path.split("/").join(" / ")}</span>;
 }
 function MarketLock() {
   // The lock glyph from the approved screen, without extending the shared icon set.
@@ -1223,10 +1243,14 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
     labeling: ["아직 라벨링 항목이 없습니다", "원본 폴더 탭에서 “라벨링 스튜디오로 불러오기”를 누르면 초안 항목이 생깁니다."] };
   if (inspectPath) return <MarketSourceViewer key={inspectPath} path={inspectPath} />;
   return <>
-    <AppShell active="admin-market" breadcrumb="마켓 관리" mainClassName="admin-market">
-      <div className="page-heading-row"><div className="admin-market-title"><h1>마켓 관리</h1><p>NAS 원본 폴더로 마켓 상품을 만들고, 손님에게 보일지 정합니다.</p></div>
-        <button className="btn btn-secondary btn-sm" type="button" onClick={() => setReload(value => value + 1)}><Icon name="refresh" size={14} />새로고침</button></div>
-      <div className="admin-market-tabs" role="tablist" aria-label="마켓 관리 보기">{MARKET_TABS.map((item, index) => <button className="admin-market-tab" type="button" role="tab" id={`amk-tab-${item.id}`} aria-controls="amk-panel" aria-selected={tab === item.id} tabIndex={tab === item.id ? 0 : -1} key={item.id}
+    <AppShell active="admin-market" mainClassName="admin-market">
+      <header className="page-head">
+        {marketTitle}
+        <div className="page-head-actions">
+          <button className="btn btn-secondary" type="button" onClick={() => setReload(value => value + 1)}><Icon name="refresh" size={17} />새로고침</button>
+        </div>
+      </header>
+      <div className="seg admin-market-tabs" role="tablist" aria-label="마켓 관리 보기">{MARKET_TABS.map((item, index) => <button className="seg-opt admin-market-tab" type="button" role="tab" id={`amk-tab-${item.id}`} aria-controls="amk-panel" aria-selected={tab === item.id} tabIndex={tab === item.id ? 0 : -1} key={item.id}
         onClick={() => changeTab(item.id)} onKeyDown={event => {
           const count = MARKET_TABS.length;
           const next = event.key === "ArrowRight" ? (index + 1) % count : event.key === "ArrowLeft" ? (index + count - 1) % count : event.key === "Home" ? 0 : event.key === "End" ? count - 1 : null;
@@ -1234,7 +1258,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
         }}>{item.title} <span className="admin-market-count">{(item.id === "sources" ? !columns[""] || columns[""].revision !== reload || columns[""].error : loading[item.id] || errors[item.id]) ? "–" : lengths[item.id]}</span></button>)}</div>
       {pollError ? <div className="banner-danger" role="alert">{pollError}</div> : null}
       {actionError ? <div className="banner-danger" role="alert">{actionError}</div> : null}
-      <section role="tabpanel" id="amk-panel" aria-labelledby={`amk-tab-${tab}`}>
+      <section className={tab === "sources" ? undefined : "card admin-market-list"} role="tabpanel" id="amk-panel" aria-labelledby={`amk-tab-${tab}`}>
         {tab === "sources" ? <div className="nas-browser" aria-label="NAS 원본 폴더 탐색기">
           <nav className="nas-breadcrumb" aria-label="NAS 경로">
             <Icon name="layers" size={16} />
@@ -1298,17 +1322,17 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
         </div> : loading[tab] && !lengths[tab] ? <><span className="sr-only" role="status">불러오는 중…</span><table className="table admin-market-table" aria-busy="true"><tbody>{[0, 1, 2, 3].map(i => <tr className="admin-market-skeleton" key={i}>{[0, 1, 2, 3, 4].map(j => <td key={j}><i /></td>)}</tr>)}</tbody></table></>
         : errors[tab] ? <div className="banner-danger" role="alert">{errors[tab]} <button className="btn btn-ghost btn-sm" type="button" onClick={() => void loadListings(tab)}>다시 시도</button></div>
         : lengths[tab] === 0 ? <div className="empty admin-market-empty"><b>{empty[tab][0]}</b><span>{empty[tab][1]}</span></div>
-        : <><div className="admin-market-toolbar" role="group" aria-label="상태">{filters.map(value => <button className="chip" type="button" key={value} aria-pressed={filter === value} onClick={() => guard(() => { closeSheet(); setFilter(value); })}>
-          {{all: "전체", unlisted: "미등록", draft: "초안", published: "공개"}[value]} <span className="mono">{counts[value]}</span></button>)}<p className="hint">초안은 손님에게 보이지 않습니다. 줄을 눌러 다듬고 공개하세요.</p></div>
+        : <><div className="admin-market-toolbar"><div className="seg" role="group" aria-label="상태">{filters.map(value => <button className="seg-opt" type="button" key={value} aria-pressed={filter === value} onClick={() => guard(() => { closeSheet(); setFilter(value); })}>
+          {{all: "전체", unlisted: "미등록", draft: "초안", published: "공개"}[value]} <span>{counts[value]}</span></button>)}</div><p className="hint">초안은 손님에게 보이지 않습니다. 줄을 눌러 다듬고 공개하세요.</p></div>
           <table className="table admin-market-table" aria-busy={loading[tab]} aria-label={`${tab === "dataset" ? "데이터셋 상품" : "라벨링 항목"} 목록`}>
-            <colgroup><col />{[90, 110, ...(tab === "dataset" ? [110] : []), 96, 260, 100].map((width, i) => <col key={i} style={{ width }} />)}</colgroup>
+            <colgroup><col />{[90, 110, ...(tab === "dataset" ? [130] : []), 110, 230, 138].map((width, i) => <col key={i} style={{ width }} />)}</colgroup>
             <thead><tr><th>{tab === "dataset" ? "상품" : "항목"}</th><th>종류</th><th className="num">장수</th>{tab === "dataset" ? <th className="num">가격</th> : null}<th>상태</th><th>출처 폴더</th><th className="num">수정</th></tr></thead>
             <tbody>{filtered.map(item => <tr key={`${tab}:${item.id}`} tabIndex={0} aria-selected={editor?.kind === tab && editor.listing.id === item.id} onClick={() => openRow(tab, item)} onKeyDown={event => rowKey(event, () => openRow(tab, item))}>
               <td><div className="admin-market-item">{item.status === "unlisted" && item.thumbnail ? <img className="admin-market-thumb" src={item.thumbnail} alt="" />
                 : item.status !== "unlisted" && item.preview_count ? <MarketPreview key={item.updated_at} lazy kind={tab} id={item.id} className="admin-market-thumb" /> : <div className="admin-market-thumb" aria-hidden="true" />}
                 <div style={{ minWidth: 0 }}><strong>{item.title || "제목 없음"}</strong><span className="admin-market-sub">{item.status === "unlisted" ? "NAS 원본" : tab === "labeling" ? "라벨 없는 그림" : "field" in item ? item.field || "분야 미지정" : "분야 미지정"}</span></div></div></td>
               <td>{item.status === "unlisted" ? (item.media_type === "video" ? "영상" : "이미지") : marketKind(item.label_type)}</td><td className="num">{item.image_count === null ? "—" : `${marketNumber(item.image_count)}장`}</td>{tab === "dataset" ? <td className="num">{"price" in item && item.price !== null ? marketPrice(item.price) : <span className="is-faint">미정</span>}</td> : null}
-              <td><MarketTag status={item.status} /></td><td><MarketFolder path={item.status === "unlisted" ? item.id : item.source_folder} /></td><td className="num">{item.status === "unlisted" ? "—" : marketDate(item.updated_at)}</td>
+              <td><MarketTag status={item.status} /></td><td><MarketFolder path={item.status === "unlisted" ? item.id : item.source_folder} /></td><td className="num">{item.status === "unlisted" ? "—" : marketDate(item.updated_at)}<Icon name="chevron-right" size={15} /></td>
             </tr>)}{!filtered.length ? <tr><td colSpan={tab === "dataset" ? 7 : 6} style={{ textAlign: "center", color: "var(--color-muted)" }}>이 상태의 {tab === "dataset" ? "상품" : "항목"}이 없습니다</td></tr> : null}</tbody></table></>}
       </section>
     </AppShell>

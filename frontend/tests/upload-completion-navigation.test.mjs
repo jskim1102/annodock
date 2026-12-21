@@ -42,7 +42,8 @@ test("the drop zone shows live collection and upload progress", () => {
   assert.ok(uploadPage.includes(
     'style={{ width: `${collectionProgress.filePercentage}%` }}',
   ));
-  assert.match(uploadPage, /\{collecting \? \(/);
+  // v3 05: 올릴 곳이 정해진 전송은 먼저 전송 판, 그다음 모으기 · 처리 진행
+  assert.match(uploadPage, /\{transferring \? \([\s\S]*?\) : collecting \? \(/);
   assert.match(uploadPage, /\) : busy \|\| done \? \(/);
   assert.match(appCss, /\.drop-live-progress \.bar/);
   assert.doesNotMatch(appCss, /\.drop-live-progress \.bar\.is-indeterminate > i/);
@@ -282,7 +283,8 @@ const classDialog = view => view.find(node => node.type === "EditProjectClassesD
 
 test("an image-only upload puts 클래스 설정 left of 업로드 완료", async t => {
   const view = await finishedPage(t, { overrides: imageOnly });
-  assert.equal(textOf(view.find(node => node.props?.className === "drop-actions")), "클래스 설정업로드 완료");
+  // v3 06 (4차): 같은 줄 맨 왼쪽에 업로드 취소 (지금 동작, 전에는 줄 밖)
+  assert.equal(textOf(view.find(node => node.props?.className === "drop-actions")), "업로드 취소클래스 설정업로드 완료");
   assert.equal(classDialog(view), undefined);
 });
 
@@ -503,6 +505,18 @@ test("a legacy pause refreshes the plan and a changed project prompts again with
   assert.equal(firstMenu().props.value, "0");
 });
 
+// 4차 (v3 06): 클래스 확인을 기다리는 동안 서버는 아직 이미지 · 라벨을 넣지 않았다 — 0 대신 "—", "확인할 항목이 없습니다" 도 아직 말하지 않는다.
+// 단추 줄은 클래스 표의 한 줄 — 왼쪽 업로드 취소, 오른쪽 계속 (놓는 칸의 두 번째 단추 줄은 없다)
+test("while a class choice waits, counts read — and 업로드 취소 shares the class table's button row", async t => {
+  const view = await uploadingPage(t, {
+    pollUploadJob: () => ({ state: "awaiting_class_resolution", class_resolution: mappingPlan }),
+  });
+  assert.equal(textOf(view.find(n => n.props?.className === "upload-stats")), "유효 이미지—라벨—확인 필요—");
+  assert.doesNotMatch(view.text(), /확인할 항목이 없습니다/);
+  assert.match(textOf(view.find(n => n.props?.className === "class-resolution-actions")), /^업로드 취소.*선택대로 업로드 계속$/);
+  assert.equal(view.find(n => n.props?.className === "drop-actions"), undefined);
+});
+
 test("a lost class choice response rechecks the job before resuming and prevents duplicate submission", async t => {
   let polls = 0;
   const plan = mappingPlan;
@@ -646,13 +660,14 @@ test("preparation, transfer and processing never share a percentage or a clock",
   await view.flush();
   progress(3, 0);
   tick({ bytesPerSecond: 2, etaBytesPerSecond: null, stalled: false, retryInSeconds: 0 });
-  assert.equal(view.text().match(/전송 남은 시간 계산 중…/g).length, 2);
+  // v3 05: 전송 중 진행은 왼쪽 전송 판 한 곳에 모인다 (오른쪽은 전송 내역) — 이름과 값은 나뉜 칸
+  assert.equal(view.text().match(/전송 남은 시간계산 중…/g).length, 1);
   tick({ bytesPerSecond: 2, etaBytesPerSecond: 1, stalled: false, retryInSeconds: 0 });
   assert.equal(meter(), 37.5);
-  assert.equal(view.text().match(/37\.5%/g).length, 2, "main and tray agree");
-  assert.equal(view.text().match(/서버 수신 확인 3 B \/ 8 B/g).length, 2);
-  assert.equal(view.text().match(/2 B\/s/g).length, 2);
-  assert.equal(view.text().match(/전송 남은 시간 약 5초/g).length, 2);
+  assert.equal(view.text().match(/37\.5%/g).length, 1);
+  assert.equal(view.text().match(/서버 수신 확인3 B \/ 8 B/g).length, 1);
+  assert.equal(view.text().match(/2 B\/s/g).length, 1);
+  assert.equal(view.text().match(/전송 남은 시간약 5초/g).length, 1);
   tick({ bytesPerSecond: 2, etaBytesPerSecond: 1, stalled: true, retryInSeconds: 0 });
   assert.doesNotMatch(view.text(), /남은 시간/);
   progress(8, 1);
@@ -666,4 +681,27 @@ test("preparation, transfer and processing never share a percentage or a clock",
   finish({ state: "done", datasets: [readyRow(11)] });
   await view.flush();
   assert.match(view.text(), /처리 완료100%/);
+});
+
+test("a later bundle's class check shows that bundle, not the counts of the bundle already finished (annodock-10)", async t => {
+  const answered = new Set();
+  const plan = (id, names) => ({ ...mappingPlan, revision: String(id), mappings: names.map((name, index) => ({
+    key: `upload:${index}`, uploaded_class_id: index, uploaded_name: name, source_path: "labels.txt",
+    default: { action: "map", project_class_id: 0 },
+  })) });
+  const view = await uploadingPage(t, {
+    // 첫 묶음은 4,500장으로 끝나고, 둘째 묶음은 클래스 구성이 달라 다시 묻는다.
+    pollUploadJob: id => answered.has(id)
+      ? { state: "done", datasets: [{ ...readyRow(id), image_count: 4500 }] }
+      : { state: "awaiting_class_resolution", class_resolution: plan(id, id === 11 ? ["a"] : ["b", "c"]) },
+    resolveJobClassConflicts: id => answered.add(id),
+  }, ["walk_one_photo.jpg", "gate_two.zip"]);
+  view.find(n => n.type === "form" && n.props.onSubmit).props.onSubmit({ preventDefault() {} });
+  await view.flush();
+  const preview = view.find(n => n.props?.className?.includes?.("upload-preview") && n.type === "section");
+  assert.match(textOf(preview), /gate_two/, "the bundle being checked is named");
+  assert.doesNotMatch(textOf(view.render()), /4,500장/, "the finished bundle's count is not shown as this bundle's");
+  // 사진 · 용량도 이 묶음 것이다 — ZIP 하나뿐인 묶음이면 앞 묶음의 사진이 보이지 않고 용량은 ZIP 크기(12 B)다
+  assert.equal(view.find(n => n.props?.className === "upload-preview-image"), undefined, "no photo of another bundle");
+  assert.match(textOf(preview), /용량12 B/);
 });

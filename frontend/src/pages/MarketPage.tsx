@@ -48,14 +48,15 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
       : `${fieldLabel(field)} 데이터셋 ${datasets.length}개`;
 
   return (
-    <Shell active="market" breadcrumb="데이터셋 마켓" mainClassName="market-page">
-      <div className="page-heading-row market-heading">
-        <div className="market-title">
+    <Shell active="market" mainClassName="market-page">
+      <header className="page-head">
+        <div>
+          <p className="kicker" aria-hidden="true">Dataset market</p>
           <h1>데이터셋 마켓</h1>
-          <p aria-live="polite">{summary}</p>
+          <p className="page-head-sub" aria-live="polite">{summary}</p>
         </div>
         <label className="search-field market-search">
-          <Icon name="search" size={15} />
+          <Icon name="search" size={17} />
           <span className="sr-only">데이터셋 검색</span>
           <input
             type="search"
@@ -65,7 +66,7 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
             onChange={event => setSearch(event.currentTarget.value)}
           />
         </label>
-      </div>
+      </header>
       <div className="market-filter" role="group" aria-label="분야">
         {["전체", ...fields].map(item => (
           <button className="chip" type="button" key={item} aria-pressed={field === item} onClick={() => setField(item)}>
@@ -95,7 +96,8 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
           return <article className={clickable ? "card market-item is-clickable" : "card market-item"} key={dataset.id} ref={previewRefs?.get(dataset)}
             role={clickable ? "button" : undefined} tabIndex={clickable ? 0 : undefined} aria-haspopup={clickable ? "dialog" : undefined}
             onClick={clickable ? event => open(event.currentTarget) : undefined} onKeyDown={clickable ? openKey : undefined}>
-            {published ? <span className="market-published" role="img" aria-label="사용자에게 공개됨" title="사용자에게 공개됨">
+            {/* 공개 · 초안 표시는 상태가 오는 관리자 목록에만 — 손님 목록은 모두 공개라 뜻이 없다 (4차) */}
+            {dataset.status === "published" ? <span className="market-published" role="img" aria-label="사용자에게 공개됨" title="사용자에게 공개됨">
               <Icon name="check" size={16} />
             </span> : dataset.status === "draft" ? <span className="market-published is-draft" role="img" aria-label="초안 · 사용자에게 보이지 않음" title="초안 · 사용자에게 보이지 않음">
               <Icon name="check" size={16} />
@@ -112,10 +114,13 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
               aria-hidden={true}
             />
             <div className="market-item-body">
-              <h3>{dataset.title}</h3>
+              <div className="market-item-title">
+                <h3>{dataset.title}</h3>
+                {clickable ? <Icon name="arrow-up-right" size={17} /> : null}
+              </div>
               <p className="market-item-meta">
                 <span>{dataset.image_count == null ? "NAS 원본" : `${dataset.image_count.toLocaleString("ko-KR")}장`}{dataset.label_type && ` · ${dataset.label_type}`}</span>
-                <b className="mono">{dataset.status === "unlisted" ? "미등록" : priceLabel(dataset.price)}</b>
+                <b>{dataset.status === "unlisted" ? "미등록" : priceLabel(dataset.price)}</b>
               </p>
             </div>
           </article>;

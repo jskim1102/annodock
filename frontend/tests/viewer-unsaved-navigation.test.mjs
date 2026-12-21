@@ -159,6 +159,7 @@ async function harness(t, save) {
     export const useAuthenticatedObjectUrl = () => ({ url: null });
     export const prepareAuthenticatedImage = async (src) => ({ image: { src }, release() {} });
     export const appHref = (path) => path;
+    export const getAccountPresentation = () => ({ initials: "TU" });
     export const CLASS_COLOR_PRESETS = [];
     export const getDataset = () => {}, getDatasetClasses = () => {},
       getProject = () => {}, getDatasetImages = () => {}, getImageAnnotations = () => {},

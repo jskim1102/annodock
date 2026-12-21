@@ -15,10 +15,8 @@ interface ThumbStripProps {
   onRangeRequest?: (from: number, to: number) => void;
 }
 
-// 썸네일 한 칸의 기준 폭 (기본 86px + gap 6px) — 실제 폭은 목록을 채우도록 늘어난다
-const THUMB_SLOT_WIDTH = 86 + 6;
+const THUMB_SLOT_WIDTH = 90 + 10;
 const MAX_VISIBLE_THUMBS = 17;
-const FALLBACK_VISIBLE_THUMBS = 9;
 
 function clamp(value: number, minimum: number, maximum: number) {
   return Math.min(maximum, Math.max(minimum, value));
@@ -36,46 +34,34 @@ export function ThumbStrip({
 }: ThumbStripProps) {
   const wheelDeltaRef = useRef(0);
   const lastWheelAtRef = useRef(0);
-  const listRef = useRef<HTMLDivElement>(null);
-  const [visibleCount, setVisibleCount] = useState(FALLBACK_VISIBLE_THUMBS);
+  const [list, setList] = useState<HTMLDivElement | null>(null);
+  const [visibleCount, setVisibleCount] = useState(0);
+  const [scrubValue, setScrubValue] = useState<number | null>(null);
 
-  // 스트립 폭에 맞춰 표시 개수를 계산한다 — 창 크기가 바뀌면 다시 잰다.
   useEffect(() => {
-    const list = listRef.current;
     if (!list) return;
     const measure = () => {
-      const count = clamp(Math.floor((list.clientWidth + 6) / THUMB_SLOT_WIDTH), 1, MAX_VISIBLE_THUMBS);
-      setVisibleCount(count);
+      setVisibleCount(clamp(Math.round((list.clientWidth + 10) / THUMB_SLOT_WIDTH), 1, MAX_VISIBLE_THUMBS));
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(list);
     return () => observer.disconnect();
-  }, []);
+  }, [list]);
 
-  // 현재 이미지가 창 안에 있으면 창을 움직이지 않는다 — 보이는 썸네일을
-  // 클릭했을 때 목록이 밀리지 않도록. 창 밖으로 나가면 페이지 단위로 넘긴다:
-  // 오른쪽 끝을 넘으면 다음 이미지가 첫 칸에, 왼쪽 끝을 넘으면 마지막 칸에.
-  const [start, setStart] = useState(0);
-  const [scrubValue, setScrubValue] = useState<number | null>(null);
-  const maxStart = Math.max(0, total - visibleCount);
+  const count = Math.min(visibleCount, total);
+  const start = clamp(currentIndex - Math.floor(count / 2), 0, total - count);
+  const visible = Array.from({ length: count }, (_, offset) => start + offset);
   useEffect(() => {
-    setStart((current) => {
-      const clamped = clamp(current, 0, maxStart);
-      if (currentIndex < clamped) {
-        return clamp(currentIndex - visibleCount + 1, 0, maxStart);
-      }
-      if (currentIndex >= clamped + visibleCount) {
-        return clamp(currentIndex, 0, maxStart);
-      }
-      return clamped;
-    });
-  }, [currentIndex, visibleCount, maxStart]);
-  const visible = Array.from({ length: Math.min(visibleCount, total) }, (_, offset) => start + offset);
+    if (count) onRangeRequest?.(start, start + count);
+  }, [onRangeRequest, start, count]);
 
-  useEffect(() => {
-    onRangeRequest?.(start, Math.min(total, start + visibleCount));
-  }, [onRangeRequest, start, total, visibleCount]);
+  // 드래그 중에는 번호만 미리 보여 주고, 놓을 때 한 번만 저장과 이동을 요청한다.
+  const position = scrubValue ?? currentIndex;
+  const commit = () => {
+    if (scrubValue !== null && scrubValue !== currentIndex) onSelect(scrubValue);
+    setScrubValue(null);
+  };
 
   const onWheel = (event: WheelEvent<HTMLElement>) => {
     if (event.ctrlKey || event.metaKey || Math.abs(event.deltaY) < Math.abs(event.deltaX)) return;
@@ -89,63 +75,53 @@ export function ThumbStrip({
 
   return (
     <footer className="thumb-strip" aria-label="이미지 썸네일" onWheel={onWheel}>
-      <div className="thumb-scrub-column">
+      <div className="thumb-position">
+        <strong>{total ? (position + 1).toLocaleString() : 0} / {total.toLocaleString()}</strong>
         <input
           className="thumb-scrub"
           type="range"
           min={0}
           max={Math.max(0, total - 1)}
-          value={scrubValue ?? currentIndex}
+          value={position}
+          style={{ backgroundImage: `linear-gradient(to right, var(--color-accent) ${total > 1 ? position / (total - 1) * 100 : 0}%, var(--color-line) 0)` }}
           aria-label="이미지 위치 이동"
-          disabled={total === 0}
-          onChange={(event) => setScrubValue(Number(event.target.value))}
-          onPointerUp={() => {
-            if (scrubValue !== null) onSelect(scrubValue);
-            setScrubValue(null);
-          }}
-          onKeyUp={() => {
-            if (scrubValue !== null) onSelect(scrubValue);
-            setScrubValue(null);
-          }}
+          aria-valuetext={`${total}장 중 ${total ? position + 1 : 0}번째`}
+          disabled={total <= 1}
+          onChange={event => setScrubValue(event.currentTarget.valueAsNumber)}
+          onPointerUp={commit}
+          onPointerCancel={() => setScrubValue(null)}
+          onKeyUp={commit}
         />
-      <div className="thumb-list" ref={listRef}>
-        {visible.map((index) => {
-          const image = items?.get(index);
-          const thumbnail = thumbnailAt?.(index) ?? (image && imageResourceUrl(image.id, "thumb"));
-          return (
-          <button
-            className={`viewer-thumb${currentIndex === index ? " is-current" : ""}`}
-            type="button"
-            key={index}
-            aria-label={`${index + 1}번 이미지`}
-            aria-current={currentIndex === index ? "true" : undefined}
-            onClick={() => onSelect(index)}
-          >
-            {thumbnail ? <AuthenticatedImage resourcePath={thumbnail} alt="" draggable="false" /> : null}
-            {image && statusLabel ? <span className="thumb-status">{statusLabel(image)}</span> : null}
-            {image?.is_modified ? <span className="thumb-warning">●</span> : null}
-          </button>
-          );
-        })}
-      </div>
+        <span>{total.toLocaleString()}장</span>
       </div>
       <div className="thumb-pager">
-        <button
-          type="button"
-          aria-label="이전 이미지"
-          disabled={currentIndex === 0}
-          onClick={() => onNavigate(-1)}
-        >
-          <Icon name="chevron-left" size={14} />
+        <button type="button" aria-label="이전 이미지" disabled={currentIndex === 0} onClick={() => onNavigate(-1)}>
+          <Icon name="chevron-left" size={20} />
         </button>
-        <span className="mono">{total === 0 ? 0 : currentIndex + 1} / {total}</span>
-        <button
-          type="button"
-          aria-label="다음 이미지"
-          disabled={total === 0 || currentIndex === total - 1}
-          onClick={() => onNavigate(1)}
-        >
-          <Icon name="chevron-right" size={14} />
+        <div className="thumb-list" ref={setList}>
+          {visible.map(index => {
+            const image = items?.get(index);
+            const thumbnail = thumbnailAt?.(index) ?? (image && imageResourceUrl(image.id, "thumb"));
+            const status = image && statusLabel?.(image);
+            return (
+              <button
+                className="viewer-thumb"
+                type="button"
+                key={index}
+                aria-label={`${index + 1}번 이미지`}
+                aria-current={currentIndex === index ? "true" : undefined}
+                onClick={() => onSelect(index)}
+              >
+                {thumbnail ? <AuthenticatedImage resourcePath={thumbnail} alt="" draggable="false" /> : null}
+                <span className="thumb-number">{index + 1}</span>
+                {status && <span className="thumb-status" title={status}>{status}</span>}
+                {image?.is_modified && <span className="thumb-warning" title="수정됨">●</span>}
+              </button>
+            );
+          })}
+        </div>
+        <button type="button" aria-label="다음 이미지" disabled={currentIndex >= total - 1} onClick={() => onNavigate(1)}>
+          <Icon name="chevron-right" size={20} />
         </button>
       </div>
     </footer>

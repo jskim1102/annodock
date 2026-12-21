@@ -24,7 +24,7 @@ for (const endpoint of ["getRunStatus", "getRunMetrics", "getRunLog"]) {
       getRunMetrics: [], getRunLog: "", [endpoint]: () => fail(status),
     });
     assert.equal(view.find(node => node.props?.role === "alert").props.children, `요청 실패 (${status})`);
-    assert.ok(view.find(node => node.props?.className === "card run-progress-card"));
+    assert.ok(view.find(node => node.props?.className?.split(" ").includes("run-progress-card")));
   });
 }
 

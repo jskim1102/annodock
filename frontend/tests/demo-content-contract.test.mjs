@@ -27,7 +27,7 @@ test("the sidebar has no fixed demo counters", () => {
 
 test("the project dashboard uses lifecycle summaries without a hard-coded sample project", () => {
   for (const label of ["전체", "진행 중", "완료", "보관함"]) {
-    assert.match(projectsPage, new RegExp(`<span>${label}</span>`));
+    assert.match(projectsPage, new RegExp(`label: "${label}"`));
   }
   assert.match(projectsPage, /project-card-list/);
   assert.doesNotMatch(projectsPage, /<strong>Annodock<\/strong>/);

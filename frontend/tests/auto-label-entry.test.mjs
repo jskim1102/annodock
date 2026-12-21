@@ -19,7 +19,7 @@ const submit = view => view.find(node => node.type === "form").props.onSubmit({ 
 
 test("project entry requires a dataset selection and disables again when cleared", async t => {
   const view = await harness(t, "ProjectsPage", "owner", {}, { getProjects });
-  assert.match(textOf(view.find(node => node.props.className === "project-heading-actions")), /오토 라벨링.*AI 학습/);
+  assert.match(textOf(view.find(node => node.props.className === "page-head-actions")), /오토 라벨링.*AI 학습/);
   assert.equal(view.button("오토 라벨링").props.disabled, true);
   assert.equal(link(view, "오토 라벨링"), undefined);
   click(view, "도로 프로젝트 펼치기");

@@ -171,7 +171,8 @@ for (const role of MEMBER_ROLES) {
   test(`members controls follow the ${role} workspace role`, async (t) => {
     const view = await renderHarness(t, { role });
     const manage = ["owner", "admin"].includes(role);
-    assert.equal(Boolean(view.button("＋ 초대 링크 만들기")), manage);
+    // v3: the "＋" is an icon now, so the button text is the label alone.
+    assert.equal(Boolean(view.button("초대 링크 만들기")), manage);
     assert.equal(Boolean(view.button("변경")), manage);
     assert.equal(Boolean(view.button("넘기기")), role === "owner");
     assert.equal(Boolean(view.button("삭제")), role === "owner");
@@ -304,7 +305,7 @@ test("ownership transfer retains the team and removes former owner controls", as
   assert.deepEqual(view.context.switched, []);
   assert.equal(view.button("삭제"), undefined);
   assert.equal(view.button("넘기기"), undefined);
-  assert.ok(view.button("＋ 초대 링크 만들기"));
+  assert.ok(view.button("초대 링크 만들기"));
 });
 
 test("self demotion reloads permissions and hides management controls", async (t) => {
@@ -312,7 +313,7 @@ test("self demotion reloads permissions and hides management controls", async (t
   view.context.onReload = () => { view.context.workspace.active = { ...view.context.workspace.active, role: "editor" }; };
   view.find((node) => node.type === "select" && node.props["aria-label"] === "admin 역할").props.onChange({ target: { value: "editor" } });
   await settle(); view.render(); await settle();
-  assert.equal(view.button("＋ 초대 링크 만들기"), undefined);
+  assert.equal(view.button("초대 링크 만들기"), undefined);
   assert.equal(view.button("변경"), undefined);
   assert.equal(view.find((node) => node.type === "select" && node.props["aria-label"] === "viewer 역할"), undefined);
 });

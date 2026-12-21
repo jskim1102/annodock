@@ -29,7 +29,7 @@ test("one training action beside new project includes checked datasets even in c
     datasets: [{ ...dataset, id: 91 + i, name: `데이터${i}`, project_id: 31 + i }],
   }));
   const view = await harness(t, "ProjectsPage", "owner", {}, { getProjects: { items } });
-  const heading = () => view.find(node => node.props.className === "page-heading-row");
+  const heading = () => view.find(node => node.props.className === "page-head");
   const action = () => view.find(node => node.type === "a" && textOf(node).trim() === "AI 학습");
   const click = label => view.find(node => node.props["aria-label"] === label).props.onClick();
   assert.match(textOf(heading()), /AI 학습.*새 프로젝트/);

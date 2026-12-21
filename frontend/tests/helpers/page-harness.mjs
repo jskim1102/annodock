@@ -215,7 +215,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}, moduleO
     return { ...node, props: { ...node.props, children: expand(node.props?.children, `${path}/children`) } };
   };
   const render = () => {
-    const tree = evaluate(loaded[page], props, "root");
+    const tree = evaluate(loaded[page.split("/").at(-1)], props, "root");
     pendingEffects.splice(0).forEach((effect) => effect());
     return tree;
   };

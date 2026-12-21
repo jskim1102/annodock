@@ -25,3 +25,10 @@ test("new-project focus is mount-only and Escape remains subscribed to onClose",
     /window\.addEventListener\("keydown", onKeyDown\)[\s\S]*?\}, \[onClose\]\);/,
   );
 });
+
+// 5차 (규칙 검사): 창이 열린 동안 Tab 은 창 안에서 돌고, 닫히면 연 단추로 돌아간다 (새 팀 만들기 창과 같은 방식)
+test("new-project Tab stays inside the dialog and closing returns focus to the opener", () => {
+  assert.match(newProjectDialog, /const opener = document\.activeElement[\s\S]*?return \(\) => opener\?\.focus\(\);\s*\}, \[\]\);/);
+  assert.match(newProjectDialog, /if \(event\.key !== "Tab"\) return;[\s\S]*?dialogRef\.current\?\.querySelectorAll[\s\S]*?last\?\.focus\(\)[\s\S]*?first\?\.focus\(\)/);
+  assert.match(newProjectDialog, /<section\s+ref=\{dialogRef\}/);
+});

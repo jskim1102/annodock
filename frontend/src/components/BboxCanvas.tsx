@@ -246,6 +246,7 @@ export function BboxCanvas({
   const [renameBusy, setRenameBusy] = useState(false);
   const [renameError, setRenameError] = useState("");
   const [colorClassId, setColorClassId] = useState<number | null>(null);
+  const [fullscreenError, setFullscreenError] = useState(false);
   const [fitScale, setFitScale] = useState(1);
 
   useEffect(() => {
@@ -739,11 +740,14 @@ export function BboxCanvas({
       if (event.key === "Delete" || event.key === "Backspace") {
         event.preventDefault();
         deleteSelected();
-      } else if (event.key === "Tab" && !inspection && boxes.length > 0) {
-        event.preventDefault();
+      } else if (event.key === "Tab" && !event.shiftKey && !inspection && event.target === stageRef.current && boxes.length > 0) {
         if (dragRef.current?.kind === "draw") cancelDrag();
         const index = boxes.findIndex((box) => box.id === selectedId);
-        const next = boxes[(index + 1) % boxes.length];
+        // 마지막 라벨 다음부터는 브라우저의 기본 Tab 순서를 따른다 (키보드를 캔버스에 가두지 않는다).
+        // 그때 초점이 가는 박스 단추는 onFocus 에서 고른 박스가 된다 — Delete 가 초점 박스를 지운다.
+        const next = boxes[index + 1];
+        if (!next) return;
+        event.preventDefault();
         setSelectedId(next.id);
         setSelectedClass(next.classId);
       } else if (/^[0-9]$/.test(event.key)) {
@@ -796,20 +800,55 @@ export function BboxCanvas({
     }
   };
 
+  async function toggleFullscreen() {
+    setFullscreenError(false);
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await stageRef.current?.closest(".viewer-screen")?.requestFullscreen();
+    } catch {
+      setFullscreenError(true);
+    }
+  }
+
   const saveLabel = saveState === "saved" ? "저장됨" : saveState === "saving" ? "저장 중" : saveState === "rejected" ? "저장할 수 없음" : "재시도";
 
   return (
     <div className="viewer-body">
       <aside className="tool-rail" aria-label="라벨링 도구">
-        <button className="rail-button" type="button" disabled={readOnly && !inspection} aria-label="선택·팬" title="선택·팬" aria-pressed={tool === "select"} onClick={() => { updatePolygonDraft([]); setTool("select"); }}><Icon name="mouse" size={17} /></button>
+        <button className="rail-button" type="button" disabled={readOnly && !inspection} aria-label="선택·팬" title="선택·팬" aria-pressed={tool === "select"} onClick={() => { updatePolygonDraft([]); setTool("select"); }}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinejoin="round" aria-hidden="true">
+            <path d="m4 3 16 9-7 1 4 7-3 1-4-7-5 5Z" />
+          </svg>
+        </button>
         {labelType !== null ? <button className="rail-button" type="button" disabled={readOnly} aria-label={creationLabel} title={creationLabel} aria-pressed={tool === "draw"} onClick={() => { setSelectedId(0); setTool("draw"); }}><Icon name={labelType === "polygon" ? "polygon" : "box"} size={17} /></button> : null}
+        {labelType !== null && <kbd>N</kbd>}
       </aside>
+
+      <div className="viewer-toolbar">
+        {inspection && statusBadge}
+        <strong className="code-text" title={imageAlt}>{imageAlt.split("/").at(-1)}</strong>
+        {!inspection && <span>{imageWidth.toLocaleString()} × {imageHeight.toLocaleString()}</span>}
+        <div className="viewer-zoom">
+          <button type="button" aria-label="축소" onClick={() => applyZoom(zoom - 8)}><Icon name="minus" size={16} /></button>
+          <span>{Math.round(zoom / FIT_ZOOM * 100)}%</span>
+          <button type="button" aria-label="확대" onClick={() => applyZoom(zoom + 8)}><Icon name="plus" size={16} /></button>
+          <span className="viewer-divider" />
+          <button type="button" aria-label="전체 화면" title="전체 화면" onClick={toggleFullscreen}><Icon name="expand" size={17} /></button>
+          <span className="viewer-divider" />
+          <button type="button" aria-label="화면 초기화" title="화면 초기화" onClick={resetView}><Icon name="refresh" size={17} /></button>
+        </div>
+      </div>
+      {fullscreenError && <div className="viewer-load-notice" role="alert">
+        전체 화면으로 전환할 수 없습니다.
+        <button type="button" className="btn btn-secondary" onClick={() => setFullscreenError(false)}>닫기</button>
+      </div>}
 
       <section
         ref={stageRef}
         className={`viewer-stage${tool === "draw" ? " is-drawing" : ""}${draft ? " is-placing-box" : ""}${spaceDown ? " is-pan-ready" : ""}${isPanning ? " is-panning" : ""}`}
         aria-label={inspection ? "이미지와 라벨" : "라벨 편집 캔버스"}
         tabIndex={0}
+        onPointerDownCapture={event => event.currentTarget.focus({ preventScroll: true })}
         onPointerDown={onStagePointerDown}
         onPointerMove={onStagePointerMove}
         onPointerUp={finishPointer}
@@ -817,7 +856,6 @@ export function BboxCanvas({
         onLostPointerCapture={cancelPointer}
         onDoubleClick={onStageDoubleClick}
       >
-        {statusBadge ? <div className="viewer-status-badge">{statusBadge}</div> : null}
         <div
           ref={frameRef}
           className="image-frame"
@@ -860,9 +898,18 @@ export function BboxCanvas({
                 key={box.id}
                 aria-label={`${editorClass?.name ?? "미지정"} 바운딩 박스`}
                 style={boxStyle(box, editorClass?.color)}
+                // 키보드(Shift+Tab 등)로 초점이 온 박스를 고른다 — 초점 박스와 Delete 대상이 어긋나지 않게
+                onFocus={() => {
+                  if (inspection || box.id === selectedId) return;
+                  setSelectedId(box.id);
+                  setSelectedClass(box.classId);
+                }}
                 onPointerDown={(event) => beginBoxDrag(event, box)}
               >
-                <span className="box-label" style={{ background: editorClass?.color }}>{editorClass?.name ?? "미지정"}{box.score ? ` ${box.score}` : ""}</span>
+                <span className="box-label" style={{
+                  background: editorClass?.color,
+                  transform: box.y * visualScale < 24 ? undefined : "translateY(-100%)",
+                }}>{editorClass?.name ?? "미지정"}{box.score ? ` ${box.score}` : ""}</span>
                 {selected && !readOnly ? HANDLES.map((handle) => (
                   <i
                     className={`resize-handle handle-${handle}`}
@@ -887,22 +934,15 @@ export function BboxCanvas({
               x={value - handleSize / 2} y={polygonDraft[index + 1] - handleSize / 2} width={handleSize} height={handleSize} />)}
           </svg> : null}
         </div>
-        <div className="zoom-pill">
-          <button type="button" aria-label="축소" onClick={() => applyZoom(zoom - 8)}>−</button>
-          <span className="mono">{zoom}%</span>
-          <button type="button" aria-label="확대" onClick={() => applyZoom(zoom + 8)}>＋</button>
-          <span className="zoom-divider" />
-          <button type="button" onClick={resetView}>화면 초기화</button>
-        </div>
       </section>
 
       <aside className="inspector">
         <section>
-          <h2>클래스</h2>
+          <h2>클래스 <span>{classes.length.toLocaleString()}개</span></h2>
           <div className="inspector-class-list">
             {classes.map((item) => rename?.id === item.id ? (
               <form className="inspector-class is-renaming" key={item.id} onSubmit={(event) => void submitRename(event)}>
-                <span className="class-index" style={{ background: item.color }}>{item.id}</span>
+                <span className="class-index">{item.id}</span>
                 <input
                   autoFocus
                   value={rename.value}
@@ -922,7 +962,7 @@ export function BboxCanvas({
             ) : (
               <div
                 className="inspector-class"
-                aria-pressed={selectedClass === item.id}
+                aria-pressed={selectedClass === item.id && (!inspection || selectedId !== 0)}
                 role="button"
                 tabIndex={0}
                 key={item.id}
@@ -939,13 +979,12 @@ export function BboxCanvas({
                   disabled={!canManageClasses}
                   type="button"
                   aria-label={`${item.name} 색상 변경`}
-                  style={{ background: item.color }}
                   onClick={(event) => {
                     event.stopPropagation();
                     setColorClassId((current) => current === item.id ? null : item.id);
                   }}
-                >{item.id}</button> : <span className="class-index" style={{ background: item.color }}>{inspection ? item.sourceId : item.id}</span>}
-                <span>{item.name}</span>
+                >{item.id}</button> : <span className="class-index">{inspection ? item.sourceId : item.id}</span>}
+                <span className="viewer-class-name" title={item.name}><i style={{ background: item.color }} />{item.name}</span>
                 {canManageClasses ? <button
                   className="class-rename-trigger"
                   type="button"
@@ -961,7 +1000,7 @@ export function BboxCanvas({
                   <ClassColorPicker
                     className={item.name}
                     color={item.color}
-                    top={36}
+                    top={44}
                     onChange={(color) => onChangeClassColor?.(item.id, color)}
                     onClose={() => setColorClassId(null)}
                   />
@@ -971,12 +1010,15 @@ export function BboxCanvas({
           </div>
           {renameError ? <p className="class-rename-error" role="alert">{renameError}</p> : null}
         </section>
-        {imageInspector}
+        {imageInspector && <section className="image-inspector">
+          <h2>이 이미지 {!inspection && statusBadge}</h2>
+          {imageInspector}
+        </section>}
         <section className="shortcut-section">
           <h2>단축키</h2>
           <dl className="shortcut-list">
             <div><dt>팬</dt><dd><kbd>Space</kbd></dd></div>
-            <div><dt>줌</dt><dd>휠</dd></div>
+            <div><dt>줌</dt><dd><kbd>휠</kbd></dd></div>
             {labelType !== null ? <div><dt>{creationLabel}</dt><dd><kbd>N</kbd></dd></div> : null}
             {labelType === "bbox" && tool === "draw" && !readOnly ? <>
               <div><dt>박스 그리기</dt><dd>두 모서리 클릭 또는 드래그</dd></div>
@@ -989,11 +1031,11 @@ export function BboxCanvas({
               <div><dt>꼭짓점 추가</dt><dd>변 더블클릭</dd></div>
               <div><dt>꼭짓점 삭제</dt><dd><kbd>Alt</kbd>+클릭</dd></div>
             </> : null}
-            <div><dt>이전·다음 이미지</dt><dd><kbd>←</kbd><kbd>→</kbd></dd></div>
+            <div><dt>이전·다음 이미지</dt><dd><kbd>← →</kbd></dd></div>
             {!inspection && <><div><dt>{labelType === "polygon" ? "다음 다각형" : "다음 박스"}</dt><dd><kbd>Tab</kbd></dd></div>
             <div><dt>클래스</dt><dd><kbd>0–9</kbd></dd></div>
             <div><dt>삭제</dt><dd><kbd>Del</kbd></dd></div>
-            <div><dt>실행취소 50단계</dt><dd><kbd>Ctrl</kbd>+<kbd>Z</kbd></dd></div></>}
+            <div><dt>실행취소 50단계</dt><dd><kbd>Ctrl + Z</kbd></dd></div></>}
           </dl>
         </section>
         {!inspection && <footer className="inspector-footer">
@@ -1002,8 +1044,8 @@ export function BboxCanvas({
             type="button"
             disabled={saveState !== "error"}
             onClick={onRetrySave}
-          ><span />{saveLabel}</button>
-          <button className="btn btn-ghost btn-sm" type="button" disabled={readOnly || undoDepth === 0} onClick={onUndo}><Icon name="undo" size={13} />실행취소</button>
+          ><Icon name="cloud-check" size={19} />{saveLabel}</button>
+          <button className="btn btn-secondary btn-sm" type="button" disabled={readOnly || undoDepth === 0} onClick={onUndo}><Icon name="undo" size={13} />실행취소</button>
           {completionAction ? <div className="viewer-completion-action">{completionAction}</div> : null}
         </footer>}
       </aside>

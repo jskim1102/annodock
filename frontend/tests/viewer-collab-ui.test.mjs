@@ -186,6 +186,7 @@ async function harness(t, {
   const components = moduleUrl(`
     export const jsx = (type,props) => ({type,props}), jsxs = jsx, Fragment = "fragment";
     export function BboxCanvas() {} export function ThumbStrip() {} export function WorkspaceDialog() {}
+    export const getAccountPresentation = () => ({ initials: "TU" });
     export function Brand() {} export function ThemeToggle() {}
     const fixture = globalThis[${JSON.stringify(key)}];
     export const prepareAuthenticatedImage = (...args) => fixture.invoke("prepareAuthenticatedImage", args);

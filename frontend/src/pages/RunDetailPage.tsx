@@ -16,10 +16,9 @@ import {
   type RunMetric,
   type RunState,
 } from "../api/training";
-import { AppShell, BreadcrumbLink } from "../components/AppShell";
+import { AppShell } from "../components/AppShell";
 import { AuthenticatedImage } from "../components/AuthenticatedImage";
 import { Icon } from "../components/Icon";
-import { SelectMenu } from "../components/SelectMenu";
 import { appHref, followAppLink } from "../navigation";
 import { createInferenceQueue } from "../utils/inferenceQueue";
 import { useNearViewport } from "../utils/useNearViewport";
@@ -32,14 +31,14 @@ import {
 
 const ACTIVE_STATES = new Set<RunState>(["queued", "running", "canceling"]);
 const INFERENCE_PAGE_SIZE = 16;
-const CHART_PLOT_LEFT = 38;
-const CHART_PLOT_RIGHT = 374;
-const CHART_VIEW_WIDTH = 440;
-const CHART_VALUE_X = 414;
-const CHART_VALUE_CONNECT_X = 388;
-const CHART_VALUE_GAP = 11;
-const CHART_TOP = 12;
-const CHART_BOTTOM = 150;
+const CHART_PLOT_LEFT = 44;
+const CHART_PLOT_RIGHT = 584;
+const CHART_VIEW_WIDTH = 600;
+const CHART_VALUE_X = 552;
+const CHART_VALUE_CONNECT_X = 522;
+const CHART_VALUE_GAP = 19;
+const CHART_TOP = 14;
+const CHART_BOTTOM = 186;
 
 type MetricKey = "box_loss" | "cls_loss" | "dfl_loss" | "seg_loss" | "map50" | "map5095" | "mask_map50" | "mask_map5095";
 
@@ -77,26 +76,26 @@ function errorMessage(reason: unknown, fallback: string) {
 function statusTag(state: RunState | null) {
   if (state === null) return <span className="tag tag-neutral">불러오는 중</span>;
   if (state === "failed") return <span className="tag tag-danger"><span className="dot" />실패</span>;
-  if (state === "canceled") return <span className="tag tag-neutral">취소됨</span>;
+  if (state === "canceled") return <span className="tag tag-warn"><span className="dot" />취소됨</span>;
   if (state === "done") return <span className="tag tag-ok"><span className="dot" />완료</span>;
   if (state === "canceling") return <span className="tag tag-warn"><span className="dot" />취소 중</span>;
-  return <span className="tag tag-accent"><span className="dot dot-pulse" />{state === "queued" ? "대기" : "실행중"}</span>;
+  return <span className="tag tag-accent"><span className="dot dot-pulse" />{state === "queued" ? "대기" : "실행 중"}</span>;
 }
 
 function formatDuration(milliseconds: number) {
   const minutes = Math.max(0, Math.round(milliseconds / 60_000));
-  if (minutes < 60) return `${minutes}m`;
-  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  if (minutes < 60) return `${minutes}분`;
+  return `${Math.floor(minutes / 60)}시간 ${minutes % 60}분`;
 }
 
 function timingText(run: RunStatus | null) {
-  if (!run?.started_at) return run?.state === "queued" ? "시작 대기 중" : "소요 —";
+  if (!run?.started_at) return run?.state === "queued" ? "시작 대기 중" : "—";
   const end = run.finished_at ? new Date(run.finished_at).getTime() : Date.now();
   const elapsed = Math.max(0, end - new Date(run.started_at).getTime());
-  if (!ACTIVE_STATES.has(run.state)) return `소요 ${formatDuration(elapsed)}`;
-  if (run.epoch <= 0 || run.epochs <= 0) return `경과 ${formatDuration(elapsed)} · 예상 계산 중`;
+  if (!ACTIVE_STATES.has(run.state)) return formatDuration(elapsed);
+  if (run.epoch <= 0 || run.epochs <= 0) return <>{formatDuration(elapsed)}<small>예상 계산 중</small></>;
   const estimatedTotal = elapsed * run.epochs / Math.min(run.epoch, run.epochs);
-  return `경과 ${formatDuration(elapsed)} · 예상 ${formatDuration(estimatedTotal)}`;
+  return <>{formatDuration(elapsed)}<small>예상 {formatDuration(estimatedTotal)}</small></>;
 }
 
 function lossAxisMax(maxValue: number) {
@@ -163,45 +162,34 @@ function ChartCard({ type, metrics, totalEpochs, segmentation = false }: { type:
   ), [lines]);
 
   return (
-    <section className="card chart-card">
+    <section className="card card-pad chart-card">
       <header className="chart-card-header">
         <div className="chart-card-heading">
-          <h2>{loss ? "loss" : "mAP (valid)"}</h2>
-          <p>{loss ? "Training loss by epoch" : "Validation mAP by epoch"}</p>
+          <h2>{loss ? "Loss" : "mAP (valid)"}</h2>
+          <p className="sr-only">{loss ? "Training loss by epoch" : "Validation mAP by epoch"}</p>
         </div>
-        <div className="chart-legend">
-          {series.map(({ label, color }) => <span key={label}><i style={{ background: color }} />{label}</span>)}
+        <div className="chart-legend" aria-label="최신 측정값">
+          {lines.map(({ key, label, color, currentValue }) => (
+            <span className="chart-latest-value" key={key}>
+              <i style={{ background: color }} />{label}
+              <strong className="code-text">{currentValue === null ? "—" : formatMetricValue(currentValue)}</strong>
+            </span>
+          ))}
         </div>
       </header>
-      <div className="chart-latest">
-        <span>Latest</span>
-        <div className="chart-latest-values">
-          {series.map(({ key, label, color }) => {
-            const currentValue = latestMetricValue(metrics, key);
-            return (
-              <span className="chart-latest-value" key={key}>
-                <i style={{ background: color }} />
-                <span>{label}</span>
-                <strong className="mono">{currentValue === null ? "—" : formatMetricValue(currentValue)}</strong>
-              </span>
-            );
-          })}
-        </div>
-      </div>
-      <svg className="metric-chart" viewBox="0 0 440 190" role="img" aria-label={loss ? "실제 loss 차트" : "실제 mAP 차트"}>
+      <svg className="metric-chart" viewBox="0 0 600 218" tabIndex={0} role="img" aria-label={loss ? "실제 loss 차트" : "실제 mAP 차트"}>
         {yTicks.map(({ value, y }) => (
           <g key={`y-${value}`}>
             <line className="chart-grid-line" x1={CHART_PLOT_LEFT} x2={CHART_PLOT_RIGHT} y1={y} y2={y} />
             <text className="chart-axis-label" x={CHART_PLOT_LEFT - 8} y={y} textAnchor="end" dominantBaseline="middle">
-              {value.toFixed(loss ? 1 : 2)}
+              {value.toFixed(2)}
             </text>
           </g>
         ))}
         {xTicks.map((value) => {
           const x = CHART_PLOT_LEFT + value / xMax * (CHART_PLOT_RIGHT - CHART_PLOT_LEFT);
-          return <text className="chart-axis-label" x={x} y={CHART_BOTTOM + 18} textAnchor="middle" key={`x-${value}`}>{value}</text>;
+          return <text className="chart-axis-label" x={x} y={CHART_BOTTOM + 25} textAnchor="middle" key={`x-${value}`}>{value}</text>;
         })}
-        <text className="chart-axis-title" x={(CHART_PLOT_LEFT + CHART_PLOT_RIGHT) / 2} y="187" textAnchor="middle">epoch</text>
         {lines.map((line) => line.points.length > 1
           ? <polyline key={line.key} points={line.points.map(({ x, y }) => `${x},${y}`).join(" ")} stroke={line.color} />
           : line.points.length === 1
@@ -215,9 +203,9 @@ function ChartCard({ type, metrics, totalEpochs, segmentation = false }: { type:
             : null;
           return current ? (
             <g key={`${line.key}-current`}>
-              <circle className="chart-current-point" cx={current.x} cy={current.y} r="3.5" fill={line.color} />
+              <circle className="chart-current-point" cx={current.x} cy={current.y} r="4" fill={line.color} />
               <path className="chart-current-connector" d={`M${current.x + 3} ${current.y}L${CHART_VALUE_CONNECT_X} ${current.labelY}`} stroke={line.color} />
-              <rect className="chart-current-badge" x={CHART_VALUE_CONNECT_X} y={current.labelY - 6} width="50" height="12" rx="2" stroke={line.color} />
+              <rect className="chart-current-badge" x={CHART_VALUE_CONNECT_X} y={current.labelY - 9} width="60" height="18" rx="4" stroke={line.color} />
               <text className="chart-current-value" x={CHART_VALUE_X} y={current.labelY} textAnchor="middle" dominantBaseline="middle" fill={line.color}>
                 {formatMetricValue(current.value)}
               </text>
@@ -240,7 +228,7 @@ interface ParsedLogLine {
 function parseLog(log: string): ParsedLogLine[] {
   return log.split(/\r?\n/).flatMap((line, index) => {
     if (line.length === 0) return [];
-    const timestamp = line.match(/^\[?(\d{2}:\d{2}:\d{2})\]?\s*(.*)$/);
+    const timestamp = line.match(/^\[?(\d{2}:\d{2}:\d{2}|\d+\/\d+)\]?\s*(.*)$/);
     const text = timestamp?.[2] ?? line;
     return [{
       key: `${index}-${line}`,
@@ -286,6 +274,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
   const [predictionAttempt, setPredictionAttempt] = useState(0);
   const queueRef = useRef<ReturnType<typeof createInferenceQueue> | null>(null);
   const [predictionLoading, setPredictionLoading] = useState(false);
+  const selectedThumb = useRef<HTMLButtonElement>(null);
   const [inferenceZoom, setInferenceZoom] = useState(100);
   const pendingInferenceSelectionRef = useRef<"first" | "last">("first");
 
@@ -483,6 +472,15 @@ export function RunDetailPage({ runId }: { runId: number }) {
 
   const selectedInferenceImage = inferencePage?.items[selectedImage];
   const imageId = selectedInferenceImage?.id;
+  useEffect(() => {
+    const thumb = selectedThumb.current;
+    const strip = thumb?.parentElement;
+    if (!thumb || !strip) return;
+    if (thumb.offsetTop < strip.scrollTop) strip.scrollTop = thumb.offsetTop;
+    else if (thumb.offsetTop + thumb.offsetHeight > strip.scrollTop + strip.clientHeight) {
+      strip.scrollTop = thumb.offsetTop + thumb.offsetHeight - strip.clientHeight;
+    }
+  }, [imageId]);
   const inferenceImageUrl = prediction && prediction.id === imageId ? prediction.url : null;
 
   useEffect(() => {
@@ -659,15 +657,19 @@ export function RunDetailPage({ runId }: { runId: number }) {
   };
 
   return (
-    <AppShell
-      active="runs"
-      breadcrumb={<><BreadcrumbLink href="/runs">AI 학습</BreadcrumbLink><span>/</span><strong className="mono">run {runId}</strong></>}
-    >
-      <div className="run-title-row">
-        <h1 className="mono">run {runId}</h1>
-        {statusTag(run?.state ?? null)}
-      </div>
-
+    <AppShell active="runs" mainClassName="run-detail">
+      <header className="page-head">
+        <div>
+          <p className="kicker" aria-hidden="true">AI Training / Run details</p>
+          <div className="run-title-row"><h1>run {runId}</h1>{statusTag(run?.state ?? null)}</div>
+        </div>
+        <div className="page-head-actions">
+          <a className="btn btn-ghost" href={appHref("/runs")} onClick={followAppLink}><Icon name="chevron-left" size={16} />AI 학습으로 돌아가기</a>
+          {canManage ? <button className="btn btn-danger" type="button" disabled={!canCancel || canceling} onClick={() => void handleCancel()}>{canceling ? "취소 중…" : "취소"}</button> : null}
+          {canManage ? <button className="btn btn-secondary" type="button" disabled={!canClean || cleaning || downloading} onClick={() => void handleCleanup()}><Icon name="broom" size={17} />{run?.artifacts_deleted_at ? "정리됨" : cleaning ? "정리 중…" : "산출물 정리"}</button> : null}
+          <button className="btn btn-primary" type="button" disabled={!canDownload || downloading || cleaning} onClick={() => void handleDownload()}><Icon name="download" size={17} />{downloading ? "다운로드 중…" : "best.pt 다운로드"}</button>
+        </div>
+      </header>
       {loadError ? <div className="run-notice" role="alert">{loadError}</div> : null}
       {metricError ? <div className="run-notice" role="alert">{metricError}</div> : null}
       {logError ? <div className="run-notice" role="alert">{logError}</div> : null}
@@ -677,83 +679,41 @@ export function RunDetailPage({ runId }: { runId: number }) {
       {run?.error ? <div className="run-notice" role="alert">{run.error}</div> : null}
       {notice ? <div className="run-notice" role="status">{notice}</div> : null}
 
-      <section className="card run-progress-card">
-        <div className="run-progress-copy">
-          <strong className="mono"><b>{run?.epoch ?? 0}</b> / {run?.epochs ?? 0} epoch</strong>
-          <div className="run-progress-line"><span className="bar"><i style={{ width: `${progress}%` }} /></span><span className="mono">{progress}%</span></div>
-          <span>{timingText(run)}</span>
+      <section className="card card-pad run-progress-card">
+        <span className="icon-tile"><Icon name="cpu" size={27} /></span>
+        <div className="run-stat">학습 진행률<strong>{progress}%</strong></div>
+        <div className="run-progress-line">
+          <strong>{run?.epoch ?? 0} / {run?.epochs ?? 0} epoch</strong>
+          <span className="code-text">{run?.weights?.replace(".pt", "")}</span>
+          <span className="bar"><i style={{ width: `${progress}%` }} /></span>
         </div>
-        <div className="run-detail-actions">
-          {canManage ? <button className="btn btn-secondary" type="button" disabled={!canCancel || canceling} onClick={() => void handleCancel()}>{canceling ? "취소 중…" : "취소"}</button> : null}
-          <button className="btn btn-primary" type="button" disabled={!canDownload || downloading || cleaning} onClick={() => void handleDownload()}><Icon name="download" size={14} />{downloading ? "다운로드 중…" : "best.pt 다운로드"}</button>
-          {canManage ? <button className="btn btn-ghost" type="button" disabled={!canClean || cleaning || downloading} onClick={() => void handleCleanup()}><Icon name="broom" size={14} />{run?.artifacts_deleted_at ? "정리됨" : cleaning ? "정리 중…" : "산출물 정리"}</button> : null}
-        </div>
+        <div className="run-stat">소요 시간<strong>{timingText(run)}</strong></div>
+        <div className="run-stat">데이터셋<strong title={run?.dataset_name}>{run?.dataset_name ?? "—"}</strong></div>
       </section>
 
-      {run?.class_map?.length ? (
-        <section className="run-class-section" aria-labelledby="run-classes-title">
-          <h2 id="run-classes-title">결과 클래스</h2>
-          <table className="table run-class-table">
-            <thead><tr><th>번호</th><th>결과 클래스</th><th>원본 클래스</th></tr></thead>
-            <tbody>
-              {run.class_map.map((row, index) => (
-                <tr key={index}>
-                  <td className="mono">{index}</td>
-                  <td>{row.name}</td>
-                  <td>{row.sources.map(source => `${source.project_name} · ${source.class_name}`).join(", ")}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </section>
-      ) : null}
-
-      {charts}
-
-      <section className="card log-card">
-        <header className="log-toolbar">
-          <h2>로그 <span>(마지막 200줄)</span></h2>
-          <SelectMenu className="log-tail-select" ariaLabel="로그 범위" value="200" options={[{ value: "200", label: "마지막 200줄" }]} disabled />
-          <label className="log-search"><Icon name="search" size={14} /><span className="sr-only">로그 검색</span><input className="input" placeholder="로그 검색" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
-          <button className="chip" type="button" aria-pressed={follow} onClick={() => setFollow((current) => !current)}><span className="follow-dot" />따라가기</button>
+      {canInfer ? <section ref={inferenceSection} className="card card-pad inference-section" aria-labelledby="inference-title">
+        <header className="sec inference-heading">
+          <h2 id="inference-title">best.pt 추론</h2>
+          <span className="tag tag-accent">{inferencePage?.split ?? (run?.split_mode === "3way" ? "test" : "valid")} · {inferenceTotal?.toLocaleString() ?? "—"}장</span>
         </header>
-        <div className="console" aria-live="polite" ref={consoleRef}>
-          {visibleLogs.map((row) => <div className={row.isError ? "line-error" : undefined} key={row.key}><span className="ts">{row.timestamp}</span>{row.text}</div>)}
-          {visibleLogs.length === 0 ? <div>{search.trim() ? "검색 결과가 없습니다." : "로그가 없습니다."}</div> : null}
-        </div>
-      </section>
-
-      {canInfer ? <section ref={inferenceSection} className="inference-section" aria-labelledby="inference-title">
-        <header className="inference-heading">
-          <div><h2 id="inference-title">best.pt 추론</h2><p>{inferencePage?.split ?? (run?.split_mode === "3way" ? "test" : "valid")} 분할 이미지를 선택하면 실제 {run?.weights.endsWith("-seg.pt") ? "세그멘테이션" : "bbox"} 추론 결과를 표시합니다</p></div>
-          <div className="inference-selection-meta"><span className="mono">{selectedPosition || 0} / {inferenceTotal ?? "—"}</span>{selectedInferenceImage ? <span>{selectedInferenceImage.filename}</span> : null}</div>
-        </header>
+        <p className="sr-only">{inferencePage?.split ?? (run?.split_mode === "3way" ? "test" : "valid")} 분할 이미지를 선택하면 실제 {run?.weights.endsWith("-seg.pt") ? "세그멘테이션" : "bbox"} 추론 결과를 표시합니다</p>
         {inferenceError ? <div className="run-notice" role="alert">{inferenceError}
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => {
             if (selectedInferenceImage) setPredictionAttempt(value => value + 1);
             else setPageAttempt(value => value + 1);
           }}>다시 시도</button>
         </div> : null}
-        <article className="card inference-viewer" aria-busy={inferenceLoading || predictionLoading}>
+        <article className="inference-viewer" aria-busy={inferenceLoading || predictionLoading}>
           <div className="inference-stage" aria-busy={predictionLoading}>
-            <button className="inference-arrow left" type="button" aria-label="이전 이미지" disabled={!hasPreviousInference || inferenceLoading} onClick={() => navigateInferenceImage(-1)}><Icon name="chevron-left" size={18} /></button>
             <div className="inference-image-viewport">
-              {inferenceImageUrl && selectedInferenceImage ? <img key={selectedInferenceImage.id} className="inference-result-image" src={inferenceImageUrl} alt={`${selectedInferenceImage.filename} best.pt 추론 결과`} style={{ transform: `scale(${inferenceZoom / 100})` }} /> : <span>{inferenceError ? "추론 결과를 불러오지 못했습니다."
+              {inferenceImageUrl && selectedInferenceImage ? <img key={selectedInferenceImage.id} className="inference-result-image" src={inferenceImageUrl} alt={`${selectedInferenceImage.filename} best.pt 추론 결과`} style={{ width: `${inferenceZoom}%`, height: `${inferenceZoom}%` }} /> : <span>{inferenceError ? "추론 결과를 불러오지 못했습니다."
                 : inferencePage?.items.length === 0 ? "추론할 이미지가 없습니다." : "추론 중…"}</span>}
-            </div>
-            <button className="inference-arrow right" type="button" aria-label="다음 이미지" disabled={!hasNextInference || inferenceLoading} onClick={() => navigateInferenceImage(1)}><Icon name="chevron-right" size={18} /></button>
-            <div className="zoom-pill inference-zoom-pill">
-              <button type="button" aria-label="축소" disabled={inferenceZoom <= 50} onClick={() => setInferenceZoom((value) => Math.max(50, value - 10))}>−</button>
-              <span className="mono">{inferenceZoom}%</span>
-              <button type="button" aria-label="확대" disabled={inferenceZoom >= 200} onClick={() => setInferenceZoom((value) => Math.min(200, value + 10))}>＋</button>
-              <span className="zoom-divider" />
-              <button type="button" onClick={() => setInferenceZoom(100)}>화면 초기화</button>
             </div>
           </div>
           <div className="inference-timeline">
-            <div className="inference-scrub" role="progressbar" aria-label="추론 이미지 위치" aria-valuemin={1} aria-valuemax={(inferenceTotal ?? pageEnd) || 1} aria-valuenow={selectedPosition || 1}>
-              <i style={{ width: `${inferenceProgress}%` }} />
-              <b style={{ left: `${inferenceProgress}%` }} />
+            <div className="inference-selection-meta">
+              <h3>추론 이미지</h3>
+              <span>{selectedPosition} / {inferenceTotal?.toLocaleString() ?? "—"}</span>
             </div>
             <div className="inference-thumb-strip">
               {inferencePage?.items.map((item, index) => (
@@ -761,15 +721,66 @@ export function RunDetailPage({ runId }: { runId: number }) {
                   type="button"
                   className={`inference-thumb${selectedImage === index ? " is-selected" : ""}`}
                   key={item.id}
+                  ref={selectedImage === index ? selectedThumb : null}
                   aria-label={`${item.filename} 추론`}
                   aria-current={selectedImage === index ? "true" : undefined}
                   onClick={() => setSelectedImage(index)}
                 ><AuthenticatedImage resourcePath={runInferenceThumbUrl(runId, item.id)} alt="" /></button>
               ))}
             </div>
+            <div className="inference-controls">
+              <button type="button" aria-label="축소" disabled={inferenceZoom <= 50} onClick={() => setInferenceZoom(value => Math.max(50, value - 10))}><Icon name="minus" size={16} /></button>
+              <button type="button" aria-label="화면 초기화" title="화면 초기화" onClick={() => setInferenceZoom(100)}>{inferenceZoom}%</button>
+              <button type="button" aria-label="확대" disabled={inferenceZoom >= 200} onClick={() => setInferenceZoom(value => Math.min(200, value + 10))}><Icon name="plus" size={16} /></button>
+              <span className="viewer-divider" />
+              <button type="button" aria-label="전체 화면" onClick={async event => {
+                try {
+                  if (document.fullscreenElement) await document.exitFullscreen();
+                  else await event.currentTarget.closest(".inference-section")?.requestFullscreen();
+                } catch { setActionError("전체 화면으로 전환할 수 없습니다."); }
+              }}><Icon name="expand" size={17} /></button>
+              <button className="inference-arrow left" type="button" aria-label="이전 이미지" disabled={!hasPreviousInference || inferenceLoading} onClick={() => navigateInferenceImage(-1)}><Icon name="chevron-left" size={18} /></button>
+              <button className="inference-arrow right" type="button" aria-label="다음 이미지" disabled={!hasNextInference || inferenceLoading} onClick={() => navigateInferenceImage(1)}><Icon name="chevron-right" size={18} /></button>
+            </div>
+            <div className="inference-scrub" role="progressbar" aria-label="추론 이미지 위치" aria-valuemin={1} aria-valuemax={(inferenceTotal ?? pageEnd) || 1} aria-valuenow={selectedPosition || 1}>
+              <i style={{ width: `${inferenceProgress}%` }} />
+            </div>
+            <span className="code-text">{selectedInferenceImage?.filename}</span>
           </div>
         </article>
       </section> : null}
+      {charts}
+      <div className="run-output">
+        {run?.class_map?.length ? (
+          <section className="card card-pad run-class-section" aria-labelledby="run-classes-title">
+            <div className="sec"><h2 id="run-classes-title">결과 클래스</h2><span>{run.class_map.length}개</span></div>
+            <table className="table run-class-table">
+              <thead><tr><th>번호</th><th>결과 클래스</th><th>원본 클래스</th></tr></thead>
+              <tbody>
+                {run.class_map.map((row, index) => (
+                  <tr key={index}>
+                    <td className="mono">{index}</td>
+                    <td><i className="run-class-dot" style={{ background: `var(--color-class-${index % 8})` }} />{row.name}</td>
+                    <td>{row.sources.map(source => `${source.project_name} · ${source.class_name}`).join(", ")}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+        ) : null}
+
+        <section className="card card-pad log-card">
+          <header className="log-toolbar">
+            <h2>로그 <span>마지막 200줄</span></h2>
+            <label className="search-field log-search"><Icon name="search" size={14} /><span className="sr-only">로그 검색</span><input type="search" placeholder="로그 검색" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
+            <button className="log-follow" type="button" aria-pressed={follow} onClick={() => setFollow((current) => !current)}><span className="follow-dot" />따라가기</button>
+          </header>
+          <div className="console code-text" aria-live="polite" ref={consoleRef}>
+            {visibleLogs.map((row) => <div className={row.isError ? "line-error" : undefined} key={row.key}><span className="ts">{row.timestamp}</span>{row.text}</div>)}
+            {visibleLogs.length === 0 ? <div>{search.trim() ? "검색 결과가 없습니다." : "로그가 없습니다."}</div> : null}
+          </div>
+        </section>
+      </div>
     </AppShell>
   );
 }

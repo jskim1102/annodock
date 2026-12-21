@@ -20,7 +20,7 @@ test("training summary loads class image counts with the selected projects", asy
 });
 
 test("training summary presents class and total image counts as one stat panel", () => {
-  const summaryStart = trainPage.indexOf('className="card training-summary-card"');
+  const summaryStart = trainPage.indexOf('className="card card-pad training-summary-card"');
   const summaryEnd = trainPage.indexOf('className="training-actions"', summaryStart);
   const summaryMarkup = trainPage.slice(summaryStart, summaryEnd);
 
@@ -29,47 +29,22 @@ test("training summary presents class and total image counts as one stat panel",
   assert.match(summaryMarkup, /className="training-class-stat-heading"[\s\S]*<i[\s\S]*item\.name/);
   assert.match(summaryMarkup, /className="training-class-stat-value mono"/);
   assert.match(summaryMarkup, /item\.image_count\.toLocaleString\(\).*장/);
-  assert.match(summaryMarkup, /className="training-class-stat is-total"/);
+  assert.match(summaryMarkup, /<h3>분할 미리보기<\/h3>[\s\S]*전체 이미지/);
+  assert.match(summaryMarkup, /className="training-split-bar"[\s\S]*flex: counts\[key\]/);
   assert.match(summaryMarkup, />전체 이미지</);
   assert.match(summaryMarkup, /selectedTotal\.toLocaleString\(\).*장/);
   assert.doesNotMatch(summaryMarkup, /합계 이미지[\s\S]*클래스/);
 });
 
-test("training image stats use equal centered columns with clear dividers", () => {
-  const cardRule = appCss.match(/\.training-summary-card\s*\{([^}]*)\}/)?.[1] ?? "";
+test("class counts use a scrollable vertical list with colored dots and right-aligned values", () => {
   const listRule = appCss.match(/\.training-class-image-list\s*\{([^}]*)\}/)?.[1] ?? "";
   const statRule = appCss.match(/\.training-class-stat\s*\{([^}]*)\}/)?.[1] ?? "";
-  const totalRule = appCss.match(/\.training-class-stat\.is-total\s*\{([^}]*)\}/)?.[1] ?? "";
-  const dividedRule = appCss.match(/\.training-class-stat \+ \.training-class-stat\s*\{([^}]*)\}/)?.[1] ?? "";
-  const headingRule = appCss.match(/\.training-class-stat-heading\s*\{([^}]*)\}/)?.[1] ?? "";
-  const dotRule = appCss.match(/\.training-class-stat-heading i\s*\{([^}]*)\}/)?.[1] ?? "";
-  const valueRule = appCss.match(/\.training-class-stat-value\s*\{([^}]*)\}/)?.[1] ?? "";
-  const titleRule = appCss.match(/\.training-summary-card \.card-title\s*\{([^}]*)\}/)?.[1] ?? "";
-  const splitTitleRule = appCss.match(/\.training-summary-card \.summary-kicker\s*\{([^}]*)\}/)?.[1] ?? "";
-
-  assert.match(cardRule, /width:\s*400px/);
   assert.match(listRule, /display:\s*grid/);
-  assert.match(listRule, /grid-auto-flow:\s*column/);
-  assert.match(listRule, /grid-auto-columns:\s*minmax\(max-content, 1fr\)/);
-  assert.match(listRule, /overflow-x:\s*auto/);
-  assert.match(totalRule, /position:\s*sticky/);
-  assert.match(totalRule, /right:\s*0;/);
-  assert.match(totalRule, /background:\s*var\(--color-surface\)/);
-  assert.match(listRule, /border:\s*1px solid var\(--color-divider-strong\)/);
-  assert.match(statRule, /display:\s*grid/);
-  assert.match(statRule, /min-height:\s*72px/);
-  assert.match(statRule, /padding:\s*var\(--space-4\) var\(--space-3\)/);
-  assert.match(statRule, /place-items:\s*center/);
-  assert.match(dividedRule, /border-left:\s*1px solid var\(--color-divider\)/);
-  assert.match(headingRule, /display:\s*inline-flex/);
-  assert.match(headingRule, /align-items:\s*center/);
-  assert.match(dotRule, /width:\s*8px/);
-  assert.match(dotRule, /height:\s*8px/);
-  assert.match(headingRule, /font-size:\s*var\(--text-xs\)/);
-  assert.match(valueRule, /font-size:\s*var\(--text-lg\)/);
-  assert.match(titleRule, /font-size:\s*var\(--text-xl\)/);
-  assert.match(splitTitleRule, /font-size:\s*var\(--text-lg\)/);
-  assert.match(splitTitleRule, /text-transform:\s*none/);
+  assert.match(listRule, /max-height:[^}]*overflow:\s*auto/);
+  assert.match(statRule, /display:\s*flex/);
+  assert.match(statRule, /overflow-wrap:\s*anywhere/);
+  assert.match(appCss, /\.training-class-stat-heading i\s*\{[^}]*border-radius:\s*50%/);
+  assert.match(appCss, /\.training-class-stat-value\s*\{[^}]*margin-left:\s*auto/);
 });
 
 test("several datasets train together without creating a dataset the user can see", async (t) => {
@@ -86,7 +61,8 @@ test("several datasets train together without creating a dataset the user can se
     assert.equal(id, 91);
     assert.deepEqual(options.extraDatasetIds, [15, 19]);
   }
-  assert.match(view.text(), /학습 데이터 — 데이터셋 3개/);
+  assert.match(view.text(), /데이터셋 3개/);
+  assert.equal(calls("getDatasetImages").length, 0);
   assert.match(view.text(), /set-91 외 2개/);
   // 데이터셋마다 한 줄, 전체 수는 합
   assert.match(view.text(), /set-9191set-1515set-1919/);
@@ -104,7 +80,8 @@ test("several datasets train together without creating a dataset the user can se
 test("one dataset trains exactly as before", async (t) => {
   const view = await harness(t, "TrainPage", "owner", { datasetId: 91 });
   assert.deepEqual(view.context.calls.filter(([name]) => name === "getTrainingInputs").map(([, id]) => id), [91]);
-  assert.match(view.text(), /학습 데이터 — 단일 데이터셋/);
+  assert.match(view.text(), /데이터셋 1개/);
+  assert.deepEqual(view.context.calls.filter(([name]) => name === "getDatasetImages").map(call => call.slice(1, 4)), [[91, 0, 1]]);
   assert.doesNotMatch(view.text(), /외 \d+개/);
   const [, , body] = await submitTraining(view);
   assert.equal("extra_dataset_ids" in body, false);

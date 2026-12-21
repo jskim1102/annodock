@@ -32,6 +32,7 @@ import { ThemeToggle } from "../components/ThemeToggle";
 import { ThumbStrip } from "../components/ThumbStrip";
 import { type EditorBox, useAnnotationEdit } from "../hooks/useAnnotationEdit";
 import { appHref, isAppLinkClick, navigateWithinApp } from "../navigation";
+import { getAccountPresentation } from "../utils/accountPresentation";
 import { CLASS_COLOR_PRESETS } from "../utils/classColors";
 import * as adminAccess from "../utils/adminAccess";
 
@@ -869,26 +870,32 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
   const completedName = memberName(loadedImage?.labeled_by);
   const completedDate = loadedImage?.labeled_at ? new Date(loadedImage.labeled_at).toLocaleDateString("ko-KR", { month: "numeric", day: "numeric" }) : "";
   const statusText = status === "labeled" ? (loadedImage?.labeled_by == null ? "✓ 가져온 라벨" : `✓ 완료${completedName ? ` · ${completedName}` : ""}${completedDate ? ` · ${completedDate}` : ""}`)
-    : status === "in_progress" ? `● ${loadedImage?.assignee_id === user?.id ? "나" : memberName(loadedImage?.assignee_id) || "다른 작업자"} · 작업 중` : "미배정";
+    : status === "in_progress" ? `${loadedImage?.assignee_id === user?.id ? "나" : memberName(loadedImage?.assignee_id) || "다른 작업자"} · 작업 중` : "미배정";
   const canComplete = !readOnly && (status === "unlabeled" || (status === "in_progress" && loadedImage?.assignee_id === user?.id));
   const canUncomplete = status === "labeled" && canEdit && (canManage || loadedImage?.labeled_by === user?.id);
-  const imageInspector = <section><h2>이 이미지</h2><p>{statusText}</p>
-    {status === "in_progress" ? <p>담당 · {memberName(loadedImage?.assignee_id) || "이름 없음"}</p> : null}
+  const assignee = memberName(loadedImage?.assignee_id) || "이름 없음";
+  const imageInspector = <div className="image-assignment">
+    {status === "in_progress" ? <p title={assignee}>
+      <span className="assignee-avatar" aria-hidden="true">{loadedImage?.assignee_id === user?.id
+        ? getAccountPresentation(user).initials : Array.from(assignee)[0]}</span>
+      <span className="sr-only">담당 </span>{assignee}
+    </p> : null}
     {loadedImage?.labeled_at ? <p>완료 {completedName} · {new Date(loadedImage.labeled_at).toLocaleString("ko-KR")}</p> : null}
     {canManage && status !== "labeled" ? <button className="btn btn-ghost btn-sm" disabled={actionBlocked} onClick={() => setChangingAssignee(!changingAssignee)}>바꾸기 ⌄</button> : null}
     {canManage && changingAssignee && status !== "labeled" ? <select className="select" aria-label="이미지 담당 변경" disabled={actionBlocked} value={loadedImage?.assignee_id ?? ""} onChange={(event) => void changeAssignee(event.target.value ? Number(event.target.value) : null)}>
       <option value="">회수</option>{members.filter((member) => ["owner", "admin", "editor"].includes(member.role)).map((member) => <option key={member.user_id} value={member.user_id}>{memberName(member.user_id)}</option>)}</select> : null}
-  </section>;
+  </div>;
 
   return (
     <main className="viewer-screen" data-screen-label="07 라벨링 에디터">
       <header className="viewer-header">
         <a className="viewer-brand" href={appHref(homePath)} onClick={(event) => void leaveViewer(event)}><Brand /></a>
-        <div className="breadcrumbs"><span>{projectName ?? ""}</span><span>/</span><strong>{dataset?.name ?? `데이터셋 ${datasetId}`}</strong></div>
-        <div className="viewer-filters">
-          <button className="chip" type="button" aria-pressed={split === null} onClick={() => void changeSplit(null)}>전체 <b>{dataset?.image_count ?? 0}</b></button>
-          {dataset?.splits.map((item) => <button className="chip" type="button" key={item.split} aria-pressed={split === item.split} onClick={() => void changeSplit(item.split)}>{item.split} <b>{item.image_count}</b></button>)}
+        <div className="breadcrumbs"><span title={projectName ?? ""}>{projectName ?? ""}</span><span aria-hidden="true">›</span><strong title={dataset?.name}>{dataset?.name ?? `데이터셋 ${datasetId}`}</strong></div>
+        <div className="seg viewer-filters" role="group" aria-label="데이터 분할">
+          <button className="seg-opt" type="button" aria-pressed={split === null} onClick={() => void changeSplit(null)}>전체 <b>{(dataset?.image_count ?? 0).toLocaleString()}</b></button>
+          {dataset?.splits.map((item) => <button className="seg-opt" type="button" key={item.split} aria-pressed={split === item.split} onClick={() => void changeSplit(item.split)}>{item.split} <b>{item.image_count.toLocaleString()}</b></button>)}
         </div>
+        <span className="viewer-divider" />
         <ThemeToggle />
         {canEdit ? <button className="btn btn-primary" disabled={actionBlocked} onClick={() => void claimNext()}>다음 이미지 →</button> : null}
       </header>
@@ -902,10 +909,11 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
           readOnly={switching || readOnly || labelType === null || busy || reloadPending || !!annotation.conflict}
           catalogVersion={appliedCatalogVersionRef.current}
           canManageClasses={canManage && labelType !== null && !switching && !reloadPending}
-          statusBadge={<span className={`tag ${status === "labeled" ? "tag-ok" : status === "in_progress" ? (loadedImage.assignee_id === user?.id ? "tag-accent" : "tag-warn") : "tag-neutral"}`} title={loadedImage.labeled_at ? new Date(loadedImage.labeled_at).toLocaleString("ko-KR") : undefined}>{statusText}</span>}
+          statusBadge={<span className={`tag ${status === "labeled" ? "tag-ok" : status === "in_progress" ? (loadedImage.assignee_id === user?.id ? "tag-accent" : "tag-warn") : "tag-neutral"}`} title={loadedImage.labeled_at ? new Date(loadedImage.labeled_at).toLocaleString("ko-KR") : undefined}>{status === "in_progress" && <span className="dot" />}{statusText}</span>}
           imageInspector={imageInspector}
-          completionAction={canComplete ? <button className="btn btn-primary" disabled={actionBlocked} onClick={() => void complete(false)}>완료 ✓</button> : canUncomplete ? <button className="btn btn-secondary" disabled={actionBlocked} onClick={() => void complete(true)}>완료 취소</button> : null}
+          completionAction={canComplete ? <button className="btn btn-primary" disabled={actionBlocked} onClick={() => void complete(false)}><span aria-hidden="true">✓</span> 완료</button> : canUncomplete ? <button className="btn btn-secondary" disabled={actionBlocked} onClick={() => void complete(true)}>완료 취소</button> : null}
           imageSrc={loadedImage.media.image.src}
+          imageAlt={loadedImage.filename}
           decodedImage={loadedImage.media.image}
           imageWidth={loadedImage.width}
           imageHeight={loadedImage.height}

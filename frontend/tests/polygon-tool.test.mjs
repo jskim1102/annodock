@@ -29,7 +29,7 @@ test("new-project dialog defaults to bbox and submits the selected polygon type"
   t.after(() => delete globalThis[key]);
   const dependency = moduleUrl(`export const {useState,useRef,useEffect}=globalThis[${JSON.stringify(key)}];
     export const jsx=(type,props)=>({type,props}),jsxs=jsx,Fragment="fragment";
-    export const Icon=()=>null,ClassColorPicker=()=>null,SelectMenu=()=>null,LabelTypeDemos=()=>null;
+    export const Icon=()=>null,ClassColorPicker=()=>null,SelectMenu=()=>null,LabelTypeDemos=()=>null,LabelTypeDemo=()=>null;
     export const CLASS_COLOR_PRESETS=[{value:"#EF4444"}];`);
   const source = await readFile(new URL("../src/components/NewProjectDialog.tsx", import.meta.url), "utf8");
   const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX } }).outputText
@@ -39,9 +39,10 @@ test("new-project dialog defaults to bbox and submits the selected polygon type"
   const render = () => { cursor = 0; return elements(NewProjectDialog({ projects: [], onClose() {}, onCreate: async value => { created.push(value); } })); };
   const find = predicate => render().find(predicate);
   find(node => node.props.id === "project-name").props.onChange({ target: { value: "shapes" } });
-  const type = find(node => node.props.id === "project-label-type");
-  assert.equal(type.props.value, "bbox");
-  assert.deepEqual(type.props.options.map(option => option.label), ["박스 — 객체 탐지", "다각형 — 세그멘테이션"]);
+  // v3: the label type is two radio cards named like the old menu options.
+  const types = () => render().filter(node => node.props.name === "project-label-type");
+  assert.deepEqual(types().map(node => [node.props.value, node.props.checked]), [["bbox", true], ["polygon", false]]);
+  assert.deepEqual(types().map(node => node.props["aria-label"]), ["박스 — 객체 탐지", "다각형 — 세그멘테이션"]);
   const submit = find(node => node.type === "form").props.onSubmit;
   const pending = submit({ preventDefault() {} });
   submit({ preventDefault() {} });
@@ -49,7 +50,8 @@ test("new-project dialog defaults to bbox and submits the selected polygon type"
   await pending;
   assert.equal(created.length, 1);
   assert.equal(created[0].label_type, "bbox");
-  type.props.onChange("polygon");
+  types().find(node => node.props.value === "polygon").props.onChange();
+  assert.deepEqual(types().map(node => node.props.checked), [false, true]);
   await find(node => node.type === "form").props.onSubmit({ preventDefault() {} });
   assert.equal(created[1].label_type, "polygon");
 });

@@ -27,7 +27,7 @@ test("all dropdown selections use the shared custom menu instead of native selec
   }
   assert.equal(
     componentSources.reduce((count, source) => count + (source.match(/<SelectMenu\b/g)?.length ?? 0), 0),
-    7,  // 클래스 맞추기 창의 결과 클래스 선택 포함
+    5,  // 학습 설정 4개와 프로젝트 정렬. 고정된 로그 줄 수는 제목에 표시
   );
 });
 

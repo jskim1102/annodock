@@ -92,7 +92,7 @@ test("admin quota updates use a dedicated PATCH endpoint", () => {
 
 test("each user quota can be changed from an accessible dialog", () => {
   assert.match(adminPage, /aria-label=\{`\$\{displayName\(user\)\} 할당 용량 변경`\}/);
-  assert.match(adminPage, /className="btn btn-primary btn-sm"/);
+  assert.match(adminPage, /className="admin-user-quota"[\s\S]*?className="btn btn-secondary btn-sm"/);
   assert.match(
     appStyles,
     /\.admin-user-quota\s*\{[^}]*justify-content:\s*space-between;[^}]*width:\s*100%;/s,
@@ -152,13 +152,13 @@ test("admin API client exposes user deletion with confirm phase", () => {
   assert.match(client, /confirm=true/);
 });
 
-test("user deletion is selected by row checkboxes and started from the card header", () => {
+test("user deletion is selected by row checkboxes and started from the page header", () => {
   assert.match(adminPage, /selectedUserIds/);
   assert.match(adminPage, /aria-label="전체 사용자 선택"/);
   assert.match(adminPage, /aria-checked=\{someUsersSelected \? "mixed" : allUsersSelected\}/);
   assert.match(adminPage, /aria-label=\{`\$\{displayName\(user\)\} 선택`\}/);
   assert.match(adminPage, /className="admin-users-header"/);
-  assert.match(adminPage, /aria-label="선택한 사용자 삭제"/);
+  assert.match(adminPage, /className="page-head-actions"[\s\S]*?aria-label="선택한 사용자 삭제"/);
   assert.doesNotMatch(adminPage, /aria-label=\{`\$\{displayName\(user\)\} 사용자 삭제`\}/);
 });
 
@@ -185,8 +185,9 @@ test("bulk deletion refreshes canonical data and preserves failed selections", (
   assert.match(adminPage, /for \(const id of completedIds\) next\.delete\(id\)/);
 });
 
-test("account-management breadcrumbs and fallback distinguish the page from team roles", () => {
-  assert.equal((adminPage.match(/breadcrumb="계정 관리"/g) ?? []).length, 3);
+test("account-management headings and fallback distinguish the page from team roles", () => {
+  assert.match(adminPage, /<h1>계정 관리<\/h1>/);
+  assert.equal((adminPage.match(/\{accountTitle\}/g) ?? []).length, 3);
   assert.match(adminPage, /계정 관리 정보를 불러오지 못했습니다\./);
   assert.doesNotMatch(adminPage, /breadcrumb="관리자"|"관리자 정보를 불러오지 못했습니다\."/);
 });

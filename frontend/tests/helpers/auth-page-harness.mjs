@@ -116,6 +116,7 @@ export async function harness(t, path, handle) {
   const { pages, store, navigation, workspace, client, auth } = loadAuthPages({
     react: hooks, "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" },
     "../theme": { useTheme: () => ({ theme: "light" }) }, "../components/AppShell": { Brand: () => null },
+    "../components/Icon": { Icon: () => null }, "../components/ThemeToggle": { ThemeToggle: () => null },
   });
   Object.assign(h, { store, navigation, workspace, client, auth });
   h.unmount = () => {

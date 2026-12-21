@@ -350,21 +350,39 @@ test("source changes preserve a dataset name entered by the user", async () => {
   assert.equal(datasetNameAfterSourceChange("", [folder], true), "");
 });
 
-test("the one upload button picks when nothing is selected and otherwise starts, validating on click", () => {
+// v3 (2026-12-21 lead): 고르기는 놓는 칸 안의 두 단추 — 고르면 지금처럼 바로 올린다. 고른 것이 있으면 같은 자리에 시작 단추.
+test("two pick buttons choose files or a folder when nothing is selected; otherwise one button starts, validating on click", () => {
+  // 4차: 놓는 칸은 상수(dropZone)로 빠졌고 숨은 파일 입력은 칸 밖 — 단추 줄은 칸 바로 뒤 오류 글 상수 앞까지
   const actionsStart = uploadPage.indexOf('className="drop-actions"');
-  const actionsEnd = uploadPage.indexOf("<input ref={fileRef}", actionsStart);
-  const buttonStart = uploadPage.indexOf("<button", uploadPage.indexOf(") : (", actionsStart));
-  const buttonEnd = uploadPage.indexOf("</button>", buttonStart);
+  const actionsEnd = uploadPage.indexOf("const errorLine = ", actionsStart);
+  assert.notEqual(actionsEnd, -1);
+  const actions = uploadPage.slice(actionsStart, actionsEnd);
+  const pickStart = actions.indexOf(") : !startsOnClick ? (");
+  const startButtonEnd = actions.indexOf("</button>", actions.indexOf("onClick={() => void startUpload()}"));
+  const buttonStart = actions.lastIndexOf("<button", startButtonEnd);
+  const buttonEnd = startButtonEnd;
   assert.notEqual(actionsStart, -1);
+  assert.notEqual(pickStart, -1);
   assert.notEqual(buttonStart, -1);
   assert.notEqual(buttonEnd, -1);
-  // 선택과 시작은 같은 버튼이고, 전송 도중 정지와 취소가 가능하다. 끝난 뒤에는 "업로드 완료" 와, 이미지만 올린 관리자에게 그 왼쪽의 "클래스 설정"
-  assert.match(uploadPage.slice(actionsStart, buttonStart), /\{done \? \(\s*<>[\s\S]*?\{canManage && stats\.annotations === 0 \? \(\s*<button className="btn btn-secondary"[^\n]*>클래스 설정<\/button>\s*\) : null\}\s*[\s\S]*?<button className="btn btn-primary".*?>업로드 완료<\/button>\s*<\/>\s*\) : \(/);
-  assert.equal(uploadPage.slice(actionsStart, actionsEnd).match(/className="btn /g).length, 5);
-  assert.match(uploadPage.slice(actionsStart, actionsEnd), /일시 정지[\s\S]*업로드 취소/);
+  // 전송 도중 정지와 취소가 가능하다. 끝난 뒤에는 "업로드 완료" 와, 이미지만 올린 관리자에게 그 왼쪽의 "클래스 설정"
+  assert.match(actions.slice(0, pickStart + 4), /\{done \? \(\s*<>[\s\S]*?\{canManage && stats\.annotations === 0 \? \(\s*<button className="btn btn-secondary"[^\n]*>클래스 설정<\/button>\s*\) : null\}\s*[\s\S]*?<button className="btn btn-primary".*?>업로드 완료<\/button>\s*<\/>\s*\) : /);
+  // 일시 정지 · 업로드 취소(멈춘 뒤) · 업로드 취소(끝난 뒤, 같은 줄 왼쪽) · 클래스 설정 · 업로드 완료 · 파일 · ZIP 선택 · 폴더 선택 · 시작
+  assert.equal(actions.match(/className="btn /g).length, 8);
+  assert.match(actions, /일시 정지[\s\S]*업로드 취소/);
+  assert.match(actions, /\{done \? \(\s*<>[\s\S]*?<button type="button" className="btn btn-secondary drop-action-start" onClick=\{\(\) => void cancelUpload\(\)\}>업로드 취소<\/button>[\s\S]*?클래스 설정[\s\S]*?업로드 완료/);
 
-  const uploadStartButton = uploadPage.slice(buttonStart, buttonEnd);
-  assert.match(uploadStartButton, /if \(startsOnClick\) void startUpload\(\);\s*else setPickOpen\(/);
+  // 두 고르기 단추는 지금 펼침 목록의 두 항목과 같은 일을 한다 (파일 창 · 폴더 창)
+  const picks = actions.slice(pickStart, actions.indexOf(") : pendingClassResolution ? null : (", pickStart));
+  assert.match(picks, /onClick=\{\(\) => fileRef\.current\?\.click\(\)\}>\s*<Icon name="upload" size=\{18\} \/>파일 · ZIP 선택/);
+  assert.match(picks, /onClick=\{\(\) => folderRef\.current\?\.click\(\)\}>\s*<Icon name="folder-up" size=\{18\} \/>폴더 선택/);
+  assert.equal(picks.match(/disabled=\{project === null \|\| busy \|\| collecting\}/g).length, 2);
+  assert.doesNotMatch(uploadPage, /role="menu" aria-label="올릴 것 고르기"|setPickOpen/);
+  // 5차: 숨은 파일 · 폴더 입력은 Tab 에서 빠진다 — 두 단추가 연다
+  assert.equal(uploadPage.match(/className="sr-only" type="file" multiple tabIndex=\{-1\}/g)?.length, 2);
+
+  const uploadStartButton = actions.slice(buttonStart, buttonEnd);
+  assert.match(uploadStartButton, /onClick=\{\(\) => void startUpload\(\)\}/);
   assert.match(uploadStartButton, /project === null[\s\S]*?\|\| busy[\s\S]*?\|\| collecting[\s\S]*?\|\| pendingClassResolution !== null/);
   assert.doesNotMatch(uploadStartButton, /!datasetName\.trim\(\)|uploadPlan\.length === 0/);
 

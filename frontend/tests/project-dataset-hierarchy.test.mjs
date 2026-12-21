@@ -66,22 +66,23 @@ test("project card headers present real aggregates as metadata", () => {
   assert.match(projectsPage, /dateLabel\(project\.created_at\)/);
 });
 
-test("project cards use a folder mark and regular-weight name", () => {
-  assert.match(projectsPage, /<Icon className="project-folder-icon" name="folder-solid" size=\{30\}/);
+// v3: 46px folder tile; the project name is heavier than dataset names and meta (DESIGN.md).
+test("project cards use a folder mark and a heavier project name", () => {
+  assert.match(projectsPage, /<Icon className="project-folder-icon" name="folder-solid" size=\{23\}/);
   assert.match(
     appCss,
     /\.project-folder-icon\s*\{[^}]*color:\s*var\(--color-accent\)/,
   );
   assert.match(
     appCss,
-    /\.project-card-title\s*\{[^}]*font-size:\s*var\(--text-lg\);[^}]*font-weight:\s*400;/,
+    /\.project-card-title\s*\{[^}]*font-size:\s*18px;[^}]*font-weight:\s*760;/,
   );
 });
 
 test("the page heading keeps the training and new-project actions, with no selection summary", () => {
   assert.match(
     projectsPage,
-    /page-heading-row[\s\S]*AI 학습[\s\S]*새 프로젝트/,
+    /className="page-head"[\s\S]*AI 학습[\s\S]*새 프로젝트/,
   );
   assert.doesNotMatch(projectsPage, /selectionSummary|전체 이미지/);
   assert.doesNotMatch(projectsPage, /project-selection-summary/);
@@ -90,9 +91,10 @@ test("the page heading keeps the training and new-project actions, with no selec
 
 // 프로젝트의 클래스 이름은 늘 보이고, 데이터셋을 고르면 그 장수가 이름 옆에 붙는다 (2026-12-18 사용자)
 test("an expanded project always lists its class names; selected datasets add per-class image counts", () => {
+  // v3: the expanded project's class names sit on the right of its row.
   const strip = projectsPage.slice(
-    projectsPage.indexOf('className="project-chip-strip"'),
-    projectsPage.indexOf('<table className="project-dataset-table">'),
+    projectsPage.indexOf('className="project-class-chips"'),
+    projectsPage.indexOf('<span className="dataset-actions">'),
   );
 
   assert.match(strip, /project\.classes\.map\(\(item\) => \(/);
@@ -141,13 +143,13 @@ test("project cards keep a relaxed row rhythm and approved expanded treatment", 
   const cardHeaderRule = appCss.match(/\.project-card-header\s*\{([^}]*)\}/)?.[1] ?? "";
   const datasetRowRule = appCss.match(/\.dataset-row\s*>\s*td\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(toolbarRule, /padding:\s*var\(--space-6\);/);
+  assert.match(toolbarRule, /padding:\s*0 26px;/);
   assert.match(cardHeaderRule, /min-height:/);
-  assert.match(datasetRowRule, /height:\s*84px;/);
+  assert.match(datasetRowRule, /height:\s*78px;/);
   assert.doesNotMatch(appCss, /\.project-work-list::before/);
   assert.doesNotMatch(appCss, /\.dataset-timeline-marker/);
   assert.doesNotMatch(projectsPage, /dataset-timeline-marker/);
-  assert.match(appCss, /\.project-card\.is-expanded\s*\{[^}]*box-shadow:\s*inset 4px 0 0/);
+  assert.match(appCss, /\.project-card\.is-expanded\s*>\s*\.project-card-header\s*\{[^}]*box-shadow:\s*inset 3px 0 0/);
 });
 
 test("project toolbar keeps the sort menu fixed-width beside intrinsic controls", () => {
@@ -186,7 +188,8 @@ test("new project dialog has no class input — classes come from the first data
   assert.match(newProjectDialog, /onCreate:\s*\(project:/);
   assert.match(newProjectDialog, /const canCreate = Boolean\(name\.trim\(\)\);/);
   assert.match(newProjectDialog, /classes: \[\]/);
-  assert.doesNotMatch(newProjectDialog, /type="radio"|class-editor-row|ClassColorPicker|클래스 추가/);
+  // The label type is two radio cards now (v3); classes are still not entered here.
+  assert.doesNotMatch(newProjectDialog, /class-editor-row|ClassColorPicker|클래스 추가/);
   assert.match(projectsPage, /projects=\{projects\}/);
 });
 

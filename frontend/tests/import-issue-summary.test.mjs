@@ -86,10 +86,9 @@ test("issue details group every reason by kind, dataset, and file path", async (
 });
 
 test("issue rows expand accessible file details below the selected category", () => {
-  const issueSection = uploadPage.slice(
-    uploadPage.indexOf('<div className="issue-list">'),
-    uploadPage.indexOf('<div className="upload-result-actions"'),
-  );
+  // 문제 목록은 검사 결과 카드의 마지막 덩어리다 — 카드가 닫히는 곳까지만 본다
+  const issueListStart = uploadPage.indexOf('<div className="issue-list">');
+  const issueSection = uploadPage.slice(issueListStart, uploadPage.indexOf("</section>", issueListStart));
 
   assert.match(uploadPage, /groupImportIssueDetails/);
   assert.match(uploadPage, /const \[expandedIssueKind, setExpandedIssueKind\] = useState<IssueKind \| null>\(null\)/);

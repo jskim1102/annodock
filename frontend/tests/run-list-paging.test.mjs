@@ -14,7 +14,11 @@ test("changing pages clears the previous page's selection", async t => {
       ? { total: 0, other_total: 51, items: [] }
       : { total: 51, other_total: 0, items: [row(offset + 1)] },
   });
-  view.button("종료 51").props.onClick();
+  assert.match(view.text(), /최근 종료한 학습/);
+  select(view, 1);
+  assert.equal(view.button("선택한 run 삭제").props.disabled, false);
+  view.button("전체 보기").props.onClick();
+  assert.equal(view.button("선택한 run 삭제").props.disabled, true);
   await view.flush();
   select(view, 1);
   assert.equal(view.button("선택한 run 삭제").props.disabled, false);
@@ -23,7 +27,27 @@ test("changing pages clears the previous page's selection", async t => {
   assert.match(view.text(), /데이터셋-51/);
   assert.equal(view.button("선택한 run 삭제").props.disabled, true);
   assert.deepEqual(view.context.calls.filter(([name]) => name === "getRuns")
-    .map(call => call.slice(1, 4)), [["running", 0, 50], ["ended", 0, 50], ["ended", 50, 50]]);
+    .map(call => call.slice(1, 4)), [["running", 0, 50], ["ended", 0, 6], ["ended", 0, 50], ["ended", 50, 50]]);
+});
+
+test("a slow recent list does not stall live polling or duplicate a run that just ended", async t => {
+  let release;
+  const recent = new Promise(resolve => { release = resolve; });
+  let polls = 0;
+  const view = await harness(t, "RunsPage", "owner", {}, {
+    getRuns: group => group === "running"
+      ? { total: 1, other_total: 3, items: [{ ...row(5), state: "running", epoch: ++polls, epochs: 10 }] }
+      : recent,
+  });
+  const poll = [...view.context.timers.values()].find(timer => timer.delay === 2500);
+  poll.fire();
+  await view.flush();
+  assert.match(view.text(), /2 \/ 10/);
+  release({ total: 3, other_total: 0, items: [row(5), row(4), row(3)] });
+  await view.flush();
+  assert.equal(view.text().split("데이터셋-5").length, 2);
+  assert.match(view.text(), /데이터셋-4/);
+  assert.equal(view.context.calls.filter(([name, group]) => name === "getRuns" && group === "ended").length, 1);
 });
 
 test("after partial deletion and a failed refresh, retry targets only the remaining record", async t => {

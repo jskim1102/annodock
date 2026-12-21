@@ -39,12 +39,12 @@ import {
   transferUploadBatch,
   withUploadBatchRestart,
 } from "../api/upload";
-import { AppShell, BreadcrumbLink } from "../components/AppShell";
+import { AppShell } from "../components/AppShell";
 import { ClassConflictResolutionPanel } from "../components/ClassConflictResolutionPanel";
 import { EditProjectClassesDialog } from "../components/EditProjectClassesDialog";
 import { Icon } from "../components/Icon";
 import { formatBytes } from "../utils/formatBytes";
-import { appHref, navigateWithinApp } from "../navigation";
+import { appHref, followAppLink, navigateWithinApp } from "../navigation";
 import {
   choicesWithRememberedPreferences,
   rememberClassResolutions,
@@ -80,6 +80,26 @@ import {
   type UploadSource,
   type UploadSourceDraft,
 } from "../utils/uploadGrouping";
+
+// v3 업로드 단계 — 지금 상태에서 읽기만 한다 (고르기 · 전송 · 서버 검사와 클래스 확인).
+const UPLOAD_STEPS = ["데이터셋 정보", "파일 전송", "검사 및 클래스 설정"] as const;
+
+// v3 놓는 칸 그림 (specs/design/deep-i-v3/render.cjs cloud) — 놓을 수 있을 때만 보인다.
+function UploadArt() {
+  return (
+    <svg className="upload-art" viewBox="0 0 140 94" width="132" height="89" fill="none" strokeWidth={1.5}
+      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path opacity=".32" d="M18 28h8m-4-4v8M117 21h7m-3-3v7M9 77h13m98 0h9" />
+      <circle cx="112" cy="47" r="2" opacity=".4" />
+      <path className="upload-art-weak" d="M33 72V18q0-5 6-5h18l10 11h31q6 0 6 6v42" />
+      <rect className="upload-art-paper" x="50" y="13" width="42" height="51" rx="4" transform="rotate(11 71 39)" />
+      <path d="m55 29 24 5m-26 3 16 4" />
+      <path className="upload-art-paper" d="m28 40 5 32q1 6 7 6h57q6 0 7-6l6-32q0-3-5-3H32q-5 0-4 3Z" />
+      <path className="upload-art-weak" d="m28 40 5 32q1 6 7 6h57q6 0 7-6l6-32q0-3-5-3H32q-5 0-4 3Z" />
+      <path d="M69 67V48m-7 7 7-7 7 7" strokeWidth={2.4} />
+    </svg>
+  );
+}
 
 const ISSUE_LABELS: Record<IssueKind, string> = {
   image_without_label: "라벨 없는 이미지 파일",
@@ -159,8 +179,6 @@ export function UploadPage() {
   }, []);
   const fileRef = useRef<HTMLInputElement>(null);
   const folderRef = useRef<HTMLInputElement>(null);
-  const pickRef = useRef<HTMLDivElement>(null);
-  const firstPickRef = useRef<HTMLButtonElement>(null);
   // 방금 고른 것을 바로 올릴 차례인지 — 고르거나 끌어 놓으면 자동으로 올린다 (2026-12-04 사용자)
   const autoStartRef = useRef(false);
   const sourceSequence = useRef(0);
@@ -180,8 +198,8 @@ export function UploadPage() {
   const datasetNameEditedRef = useRef(false);
   const classResolutionPreferencesRef = useRef<ClassResolutionPreferences>({});
   const [dragging, setDragging] = useState(false);
-  const [pickOpen, setPickOpen] = useState(false);
-  const [trayOpen, setTrayOpen] = useState(false);
+  // v3: 진행 상황은 펼친 채로 보인다 (접기는 그대로 — 전송 판 왼쪽 아래 · 진행 카드 머리)
+  const [trayOpen, setTrayOpen] = useState(true);
   const [datasetName, setDatasetName] = useState("");
   const [sources, setSources] = useState<UploadSource[]>([]);
   const targetsRef = useRef<Record<string, number>>({});
@@ -216,6 +234,8 @@ export function UploadPage() {
   const [canResume, setCanResume] = useState(false);
   const [pendingClassResolution, setPendingClassResolution] = useState<ClassResolutionPlan | null>(null);
   const [pendingClassResolutionJobId, setPendingClassResolutionJobId] = useState<number | null>(null);
+  // 여러 묶음 업로드에서 지금 클래스를 확인하는 묶음(key) — 미리보기가 이미 끝난 앞 묶음이 아니라 이 묶음을 보이게 한다
+  const [pendingClassResolutionUnitKey, setPendingClassResolutionUnitKey] = useState<string | null>(null);
   const [classResolutionBusy, setClassResolutionBusy] = useState(false);
   const [classResolutionError, setClassResolutionError] = useState<string | null>(null);
   const [project, setProject] = useState<UploadProject | null>(null);
@@ -230,23 +250,6 @@ export function UploadPage() {
     folderRef.current?.setAttribute("webkitdirectory", "");
     return () => controller.abort();
   }, []);
-
-  useEffect(() => {
-    if (!pickOpen) return;
-    firstPickRef.current?.focus();
-    const closeOnOutsidePointer = (event: PointerEvent) => {
-      if (!pickRef.current?.contains(event.target as Node)) setPickOpen(false);
-    };
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setPickOpen(false);
-    };
-    document.addEventListener("pointerdown", closeOnOutsidePointer);
-    document.addEventListener("keydown", closeOnEscape);
-    return () => {
-      document.removeEventListener("pointerdown", closeOnOutsidePointer);
-      document.removeEventListener("keydown", closeOnEscape);
-    };
-  }, [pickOpen]);
 
   const workspaceId = active?.id;
   useEffect(() => {
@@ -844,6 +847,7 @@ export function UploadPage() {
                 const pauseLabel = resolutionLabel(terminal.class_resolution);
                 setPendingClassResolution(terminal.class_resolution);
                 setPendingClassResolutionJobId(activeJobId);
+                setPendingClassResolutionUnitKey(unit.key);
                 setProgress((current) => ({
                   ...current,
                   current: `${unit.name} · ${pauseLabel}`,
@@ -1018,6 +1022,7 @@ export function UploadPage() {
       }
       setPendingClassResolution(null);
       setPendingClassResolutionJobId(null);
+      setPendingClassResolutionUnitKey(null);
       setProgress((current) => ({
         ...current,
         current: "선택 적용 완료 · 처리 재개",
@@ -1066,9 +1071,26 @@ export function UploadPage() {
     : canResume ? "일시 정지" : !busy ? "업로드 준비"
     : processing || liveProgress.stage === "finishing" ? "서버 처리 중"
     : pausing ? "일시 정지 중" : transfer ? "파일 전송 중" : "전송 준비 중";
+  // v3 단계: 0 고르기 · 1 전송 · 2 서버 검사 · 클래스 확인 · 끝 — 상태에서 읽기만 한다
+  const uploadStep = done || pendingClassResolution !== null || processing || liveProgress.stage === "finishing" ? 2
+    : busy || collecting || hasUploadTargets ? 1 : 0;
+  // 올릴 곳이 정해진 뒤의 전송(멈춤 · 재시도 대기 포함)은 왼쪽 카드 전체가 v3 05 전송 판이다
+  const transferring = uploadStep === 1 && hasUploadTargets && !collecting;
+  const nameLocked = project === null
+    || busy || finishing || commitUnconfirmed
+    || pendingClassResolution !== null
+    || (hasUploadTargets && uploadableSourceCount <= 1);
+  // v3 05 세 칸 — 지금 계산하는 값을 수치와 단위로 나눠 보인다 (계산 중이면 지금 글)
+  const rateParts = rateLabel && /^\d/.test(rateLabel) ? rateLabel.split(" ") : null;
+  const transferEta = transferNotice || pausing ? null
+    : transfer && !summary.complete ? formatRemainingTime(summary.etaSeconds) : null;
+  const transferNote = transferNotice
+    ?? (retryDelay > 0 ? "연결이 복구되면 자동으로 이어 올립니다."
+      : busy ? "업로드가 진행 중이에요. 일시 정지하거나 처리가 끝난 뒤 이동해 주세요." : null);
   // 끌어다 놓으라는 말 · 화살표는 놓은 것을 받을 수 있을 때만 보인다 (2026-12-04 사용자 — 올리는 중 · 끝난 뒤에는 이상하다)
   const acceptsDrop = !collecting && pendingClassResolution === null && !busy && !done && !hasUploadTargets;
-  const dropTitle = acceptsDrop
+  // 전송 판은 자기 제목이 있고, 3단계 상태 줄은 위 결과 카드가 말한다 — 같은 말을 두 번 쓰지 않는다
+  const dropTitle = transferring || uploadStep === 2 ? null : acceptsDrop
     ? "파일 · 폴더 · zip 을 끌어다 놓으세요"
     : collecting
       ? "파일을 읽는 중"
@@ -1096,95 +1118,38 @@ export function UploadPage() {
     if (datasetName.trim()) void startUpload();
   }, [sources, datasetName, collecting]);
 
+  const pendingUnit = pendingClassResolution
+    ? uploadPlan.find((unit) => unit.key === pendingClassResolutionUnitKey) ?? null : null;
+  const pendingUnitFiles = useMemo(() => pendingUnit?.batches.flat() ?? null, [pendingUnit]);
+  // 전송 판 · 미리보기의 그림 — 고른 첫 이미지 파일을 이 탭 안에서만 보인다 (서버에 묻지 않는다).
+  // 클래스 확인 중에는 그 묶음의 파일에서만 고른다.
+  const previewFile = useMemo(
+    () => (pendingUnitFiles ?? sources.flatMap((source) => source.files)).find((file) => file.kind === "image")?.file ?? null,
+    [sources, pendingUnitFiles],
+  );
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!previewFile) {
+      setPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(previewFile);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [previewFile]);
+
   if (!canUpload) return <AppShell active="projects" breadcrumb="데이터셋 추가"><p className="banner-info">라벨러 이상만 업로드할 수 있어요</p></AppShell>;
 
-  return (
+  // 이름을 고칠 수 없는 전송 · 검사 단계에서는 입력 칸을 접는다
+  const fieldsShown = !((transferring || uploadStep === 2) && nameLocked);
+  // 검사 결과 카드는 올리기 시작한 뒤부터 (v3 04 는 고르는 칸만 있다)
+  const showResult = uploadStep === 2 || issueSummary.total > 0 || stats.images > 0;
+
+  // 놓는 칸 — 고르기 · 모으기 · 전송 판 · 진행 · 단추 줄. 3단계에서는 검사 결과 카드 맨 아래 상태 줄이 된다 (v3 06)
+  const dropZone = (
     <>
-      <AppShell
-        active="projects"
-        breadcrumb={
-          <>
-            <BreadcrumbLink href="/projects">프로젝트</BreadcrumbLink><span>/</span>
-            {project ? <><strong>{project.name}</strong><span>/</span></> : null}
-            <strong>데이터셋 추가</strong>
-          </>
-        }
-      >
-        <h1 className="page-title">데이터셋 추가</h1>
-        {!hasUploadTargets && !busy && savedDrafts.length > 0 ? (
-          <section className="card upload-drafts">
-            <strong>이어 올릴 수 있는 업로드</strong>
-            <span>아래에서 처음과 같은 폴더나 파일을 선택하면 서버에 저장된 부분을 확인하고 이어 올립니다.</span>
-            {savedDrafts.map(draft => (
-              <div key={draft.batch_id}>
-                <span><b>{draft.name}</b> · {formatBytes(draft.received_bytes)} / {formatBytes(draft.total_size)}
-                  {" · "}{draft.file_count.toLocaleString()}개 파일 · {new Date(draft.expires_at).toLocaleString("ko-KR")} 만료 예정</span>
-                <button type="button" className="btn btn-secondary" disabled={collecting} onClick={() => void cancelUpload(draft)}>임시 파일 삭제</button>
-              </div>
-            ))}
-          </section>
-        ) : null}
-        <section className="card upload-source-card">
-          <div className="two-field-grid">
-            <div className="field">
-              <label htmlFor="project-name">프로젝트</label>
-              <input
-                className="input"
-                id="project-name"
-                value={projectLoading ? "불러오는 중…" : project?.name ?? ""}
-                disabled
-                readOnly
-              />
-              <span className="hint">현재 프로젝트 · 변경할 수 없습니다.</span>
-            </div>
-            <div className="field">
-              <label htmlFor="dataset-name">데이터셋 이름</label>
-              <input
-                className={`input${datasetNameMissing ? " is-error" : ""}`}
-                id="dataset-name"
-                value={datasetName}
-                maxLength={255}
-                aria-invalid={datasetNameMissing}
-                aria-describedby="dataset-name-hint"
-                disabled={
-                  project === null
-                  || busy || finishing || commitUnconfirmed
-                  || pendingClassResolution !== null
-                  || (hasUploadTargets && uploadableSourceCount <= 1)
-                }
-                placeholder="데이터셋 이름 입력"
-                onChange={(event) => {
-                  datasetNameEditedRef.current = true;
-                  setDatasetName(event.target.value);
-                  setError((current) => (
-                    current === "데이터셋 이름을 입력하세요." ? null : current
-                  ));
-                }}
-              />
-              <span
-                className={datasetNameMissing ? "error-text" : "hint"}
-                id="dataset-name-hint"
-              >
-                {datasetNameMissing
-                  ? "데이터셋 이름을 입력해야 업로드를 시작할 수 있습니다."
-                  : uploadableSourceCount > 200
-                  ? "한 번에 올릴 수 있는 항목은 최대 200개입니다."
-                  : uploadableSourceCount > 1
-                    ? `${uploadableSourceCount.toLocaleString()}개 항목을 데이터셋 하나로 올립니다.`
-                    : "선택한 항목을 이 데이터셋으로 업로드합니다."}
-              </span>
-              {uploadableSourceCount > 1 ? null : (
-                <span className="hint upload-partition-hint">
-                  데이터셋당 최대 5,000장 · 5,000장 초과 시 자동 분할
-                  {partitionPreview
-                    ? ` · ${partitionPreview.imageCount.toLocaleString()}장을 ${partitionPreview.partCount.toLocaleString()}개 데이터셋으로 자동 분할 (${partitionPreview.sizes.map((size, index) => `${partitionPreview.names[index]} ${size.toLocaleString()}장`).join(" · ")})`
-                    : " · ZIP은 서버에서 이미지 수를 확인한 뒤 분할합니다."}
-                </span>
-              )}
-            </div>
-          </div>
           <div
-            className={`drop-zone${dragging ? " is-dragging" : ""}${collecting ? " is-collecting" : ""}${busy || done ? " is-progressing" : ""}`}
+            className={`drop-zone${dragging ? " is-dragging" : ""}${collecting ? " is-collecting" : ""}${busy || done ? " is-progressing" : ""}${transferring ? " is-transfer" : ""}`}
             onDragEnter={(event) => { event.preventDefault(); setDragging(true); }}
             onDragOver={(event) => event.preventDefault()}
             onDragLeave={(event) => {
@@ -1218,9 +1183,62 @@ export function UploadPage() {
                 .finally(() => setCollecting(false));
             }}
           >
-            {acceptsDrop ? <Icon name="upload" size={28} /> : null}
+            {acceptsDrop ? <UploadArt /> : null}
             {dropTitle ? <strong>{dropTitle}</strong> : null}
-            {collecting ? (
+            {acceptsDrop ? <p className="drop-zone-sub">이미지와 라벨 파일을 함께 올릴 수 있습니다.</p> : null}
+            {transferring ? (
+              // v3 05 전송 판 — 값은 지금 계산하는 것만 쓴다
+              <div className="upload-transfer">
+                <div className="upload-transfer-head">
+                  <div>
+                    <p className="kicker" aria-hidden="true">File transfer</p>
+                    <h2 id="upload-transfer-title">{trayTitle}</h2>
+                  </div>
+                  <strong className="upload-transfer-percent">
+                    {!done && summary.complete ? percentageLabel : <>{percentage}<small>%</small></>}
+                  </strong>
+                </div>
+                <span className="bar upload-transfer-bar" role="progressbar" aria-label="파일 전송률"
+                  aria-valuemin={0} aria-valuemax={100} aria-valuenow={percentage}>
+                  <i style={{ width: `${percentage}%` }} />
+                </span>
+                <div className="upload-transfer-received">
+                  <span>서버 수신 확인</span>
+                  <span><b>{formatBytes(progress.processed)}</b> / {formatBytes(progress.total)}</span>
+                </div>
+                {trayOpen ? (
+                  <div className="upload-transfer-details" id="upload-transfer-details">
+                    <dl className="upload-transfer-metrics">
+                      <div>
+                        <dt>전송한 이미지</dt>
+                        <dd>{liveProgress.imageTotal > 0
+                          ? <>{liveProgress.imageProcessed.toLocaleString()}<small> / {liveProgress.imageTotal.toLocaleString()}장</small></>
+                          : "—"}</dd>
+                      </div>
+                      <div>
+                        <dt>전송 속도</dt>
+                        <dd>{rateParts ? <>{rateParts[0]}<small> {rateParts[1]}</small></> : rateLabel ?? "—"}</dd>
+                      </div>
+                      {/* 준비 · 멈춤 · 지연 중에는 시계를 보이지 않는다 (지금 규칙) */}
+                      {transferEta ? (
+                        <div>
+                          <dt>전송 남은 시간</dt>
+                          <dd className="is-accent">{transferEta}</dd>
+                        </div>
+                      ) : null}
+                    </dl>
+                    <div className="upload-transfer-dataset">
+                      {previewUrl ? <img src={previewUrl} alt="" /> : <span className="icon-tile"><Icon name="folder" size={22} /></span>}
+                      <div>
+                        <strong>{datasetName || "—"}</strong>
+                        <span>{project ? `${project.name} / ` : ""}{uploadableSourceCount.toLocaleString()}개 항목 · {fileCount.toLocaleString()}개 파일</span>
+                      </div>
+                    </div>
+                    {transferNote ? <p className="note" role="status"><Icon name="info" size={18} />{transferNote}</p> : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : collecting ? (
               <div className="drop-live-progress">
                 <div className="drop-progress-stage">
                   <div className="drop-live-progress-copy">
@@ -1303,11 +1321,18 @@ export function UploadPage() {
                 {project ? `${project.label_type === "polygon" ? "YOLO / COCO / LabelMe" : "YOLO / COCO / VOC / LabelMe"} 자동 감지 · ` : ""}{uploadableSourceCount.toLocaleString()}개 항목 · {fileCount.toLocaleString()}개 파일 선택됨
               </span>
             )}
-            {!busy && receivedLabel ? <span className="hint">{receivedLabel}</span> : null}
-            {transferNotice ? <span role="status">{transferNotice}</span> : null}
-            {retryDelay > 0 ? <span role="status">연결이 복구되면 자동으로 이어 올립니다.</span> : null}
+            {!transferring && !busy && receivedLabel ? <span className="hint">{receivedLabel}</span> : null}
+            {!transferring && transferNotice ? <span role="status">{transferNotice}</span> : null}
+            {!transferring && retryDelay > 0 ? <span role="status">연결이 복구되면 자동으로 이어 올립니다.</span> : null}
             {/* 다 올린 뒤에는 "업로드 완료" 가 된다 — 누르면 프로젝트로 돌아간다 (2026-12-04 사용자) */}
             <div className="drop-actions">
+              {transferring ? (
+                <button className="upload-transfer-toggle" type="button" aria-expanded={trayOpen}
+                  aria-controls="upload-transfer-details" onClick={() => setTrayOpen((current) => !current)}>
+                  {trayOpen ? "진행 창 접기" : "진행 창 펼치기"}
+                  <Icon name={trayOpen ? "chevron-down" : "chevron-up"} size={16} />
+                </button>
+              ) : null}
               {hasUploadTargets && (retryDelay > 0 || (busy && ["preparing", "transferring"].includes(liveProgress.stage))) ? (
                 <button type="button" className="btn btn-secondary" disabled={pausing} onClick={() => {
                   pauseRequested.current = true;
@@ -1316,10 +1341,14 @@ export function UploadPage() {
                 }}>{pausing ? "전송 중인 요청 마치는 중…" : retryDelay > 0 ? "자동 재시도 중지" : "일시 정지"}</button>
               ) : null}
               {hasUploadTargets && !done && !busy && !finishing && !commitUnconfirmed && !classResolutionBusy ? (
-                <button type="button" className="btn btn-secondary" onClick={() => void cancelUpload()}>업로드 취소</button>
+                <button type="button" className="btn btn-danger" onClick={() => void cancelUpload()}>업로드 취소</button>
               ) : null}
               {done ? (
                 <>
+                  {/* 끝난 뒤에도 공개 전에는 올린 것을 지울 수 있다 — 같은 단추 줄 왼쪽 (v3 에는 없는 지금 동작) */}
+                  {!busy && !finishing && !commitUnconfirmed && !classSettingsLoading && !classSettingsProject ? (
+                    <button type="button" className="btn btn-secondary drop-action-start" onClick={() => void cancelUpload()}>업로드 취소</button>
+                  ) : null}
                   {/* 클래스 수정은 관리자만 된다. 라벨이 함께 올라온 업로드는 클래스가 이미 정해져 있다. */}
                   {canManage && stats.annotations === 0 ? (
                     <button className="btn btn-secondary" type="button" disabled={finishing || commitUnconfirmed || classSettingsLoading} aria-busy={classSettingsLoading} onClick={() => void openClassSettings()}>클래스 설정</button>
@@ -1327,81 +1356,62 @@ export function UploadPage() {
                   {/* 클래스를 정하는 동안에는 공개하지 않는다 — 창 뒤의 버튼도 키보드로는 눌린다 */}
                   <button className="btn btn-primary" type="button" disabled={finishing || classSettingsLoading || classSettingsProject !== null} aria-busy={finishing} onClick={() => void finishUpload()}>업로드 완료</button>
                 </>
-              ) : (
-                <div className="project-row-menu" ref={pickRef}>
-                  <button
-                    className="btn btn-primary"
-                    type="button"
-                    aria-haspopup={startsOnClick ? undefined : "menu"}
-                    aria-expanded={startsOnClick ? undefined : pickOpen}
-                    disabled={
-                      project === null
-                      || busy
-                      || collecting
-                      || pendingClassResolution !== null
-                    }
-                    onClick={() => {
-                      if (startsOnClick) void startUpload();
-                      else setPickOpen((current) => !current);
-                    }}
-                  >
-                    {pendingClassResolution
-                      ? resolutionLabel(pendingClassResolution)
-                      : busy
-                        ? "처리 중…"
-                        : hasUploadTargets
-                          ? failedUnitKey !== null ? "실패 항목 다시 올리기" : canResume ? "이어 올리기" : "다시 시도"
-                          : startsOnClick
-                            ? "업로드 시작"
-                            : <><Icon name="upload" size={14} /> 업로드</>}
+              ) : !startsOnClick ? (
+                // 브라우저의 파일 창은 파일과 폴더를 한 번에 고르게 하지 못해서 둘로 나눈다 — 고르면 바로 올린다 (2026-12-04 사용자 · v3 두 단추)
+                <>
+                  <button className="btn btn-primary" type="button" disabled={project === null || busy || collecting}
+                    onClick={() => fileRef.current?.click()}>
+                    <Icon name="upload" size={18} />파일 · ZIP 선택
                   </button>
-                  {pickOpen && !startsOnClick ? (
-                    // 브라우저의 파일 창은 파일과 폴더를 한 번에 고르게 하지 못해서 둘로 나눈다
-                    <div className="project-row-menu-popover upload-pick-menu" role="menu" aria-label="올릴 것 고르기">
-                      <button className="project-row-menu-item" type="button" role="menuitem" ref={firstPickRef} onClick={() => { setPickOpen(false); fileRef.current?.click(); }}>
-                        <Icon name="upload" size={14} /> 파일 · zip
-                      </button>
-                      <button className="project-row-menu-item" type="button" role="menuitem" onClick={() => { setPickOpen(false); folderRef.current?.click(); }}>
-                        <Icon name="folder-up" size={14} /> 폴더
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
+                  <button className="btn btn-secondary" type="button" disabled={project === null || busy || collecting}
+                    onClick={() => folderRef.current?.click()}>
+                    <Icon name="folder-up" size={18} />폴더 선택
+                  </button>
+                </>
+              ) : pendingClassResolution ? null : (
+                // 여럿을 고르고 이름을 기다릴 때 시작 · 멈춘 전송을 이어 가기 · 올리는 동안은 꺼진 "처리 중…"
+                // (클래스 확인 중에는 위 클래스 표의 단추가 이어 간다 — 꺼진 단추를 또 두지 않는다)
+                <button
+                  className="btn btn-primary"
+                  type="button"
+                  disabled={
+                    project === null
+                    || busy
+                    || collecting
+                    || pendingClassResolution !== null
+                  }
+                  onClick={() => void startUpload()}
+                >
+                  {busy
+                    ? "처리 중…"
+                    : hasUploadTargets
+                      ? failedUnitKey !== null ? "실패 항목 다시 올리기" : canResume ? "이어 올리기" : "다시 시도"
+                      : "업로드 시작"}
+                </button>
               )}
             </div>
-            <input ref={fileRef} className="sr-only" type="file" multiple disabled={busy || collecting || hasUploadTargets} accept="image/*,.zip,.txt,.json,.xml,.yaml,.yml" onChange={(event) => { collectInput(event.target.files, false); event.target.value = ""; }} />
-            <input ref={folderRef} className="sr-only" type="file" multiple disabled={busy || collecting || hasUploadTargets} onChange={(event) => { collectInput(event.target.files, true); event.target.value = ""; }} />
           </div>
-          {done && !busy && !finishing && !commitUnconfirmed && !classSettingsLoading && !classSettingsProject ? (
-            <button type="button" className="btn btn-secondary" onClick={() => void cancelUpload()}>업로드 취소</button>
-          ) : null}
-          {error ? <p className="class-rename-error" role="alert">{error}</p> : null}
-        </section>
+    </>
+  );
+  const errorLine = error ? <p className="class-rename-error" role="alert">{error}</p> : null;
 
-        <section className="card upload-result-card" aria-labelledby="upload-result-title">
-          <h2 className="sr-only" id="upload-result-title">업로드 검사 결과</h2>
-          <div className="upload-stats">
-            <div><span>유효 이미지</span><strong className="mono">{stats.images.toLocaleString()}</strong></div>
-            <div><span>라벨</span><strong className="mono">{stats.annotations.toLocaleString()}</strong></div>
-            <div><span>확인 필요</span><strong className="mono issue-total">{issueSummary.total.toLocaleString()}</strong></div>
+  // 3단계(검사 · 클래스 확인)에서는 검사 결과가 먼저 온다 (v3 06)
+  // 집계는 서버가 이미지 · 라벨을 넣은 뒤에 정해진다 — 아직 하나도 안 끝났으면(클래스 확인 대기 등) 0 대신 "—"
+  // 클래스 확인 중인 묶음은 아직 하나도 넣지 않았다 — 앞 묶음들의 합계를 이 묶음 수치처럼 보이지 않는다
+  const countsPending = uploadStep === 2 && !done && (stats.images === 0 || pendingClassResolution !== null);
+  const resultCard = showResult ? (
+<section className="card card-pad upload-result-card" aria-labelledby="upload-result-title">
+          <div className="sec">
+            <span className="sec-num">01</span><h2 id="upload-result-title">검사 결과</h2>
+            {done ? <span className="tag tag-ok"><span className="dot" />검사 완료</span> : null}
           </div>
-          {pendingClassResolution && pendingClassResolutionJobId !== null ? (
-            <ClassConflictResolutionPanel
-              key={pendingClassResolution.revision}
-              jobId={pendingClassResolutionJobId}
-              plan={pendingClassResolution}
-              initialChoices={choicesWithRememberedPreferences(
-                pendingClassResolution,
-                classResolutionPreferencesRef.current,
-              )}
-              initialPolygonChoice={rememberedPolygonConversion(
-                classResolutionPreferencesRef.current,
-              )}
-              busy={classResolutionBusy}
-              error={classResolutionError}
-              onSubmit={(resolutions) => void continueUploadAfterClassResolution(resolutions)}
-            />
-          ) : null}
+          <div className="upload-stats">
+            <div><span>유효 이미지</span><strong className={countsPending ? "is-pending" : undefined}>{countsPending ? "—" : <>{stats.images.toLocaleString()}<small>장</small></>}</strong></div>
+            <div><span>라벨</span><strong className={countsPending ? "is-pending" : undefined}>{countsPending ? "—" : <>{stats.annotations.toLocaleString()}<small>개</small></>}</strong></div>
+            <div><span>확인 필요</span><strong className={countsPending ? "is-pending" : `issue-total${issueSummary.total === 0 ? " is-clear" : ""}`}>{countsPending ? "—" : <>{issueSummary.total.toLocaleString()}<small>건</small></>}</strong></div>
+          </div>
+          {/* 검사 문제는 01 검사 결과에 딸린다 — 집계 전에는 "없습니다" 를 미리 말하지 않는다 */}
+          {countsPending ? null : (
           <div className="issue-list">
             {/* 건수가 있는 종류만 보인다 — 12가지를 늘 0 으로 늘어놓지 않는다 (2026-12-18 사용자) */}
             {issueSummary.counts.size === 0 ? <p className="issue-empty">확인할 항목이 없습니다.</p> : null}
@@ -1464,13 +1474,229 @@ export function UploadPage() {
               );
             })}
           </div>
+          )}
+          {pendingClassResolution && pendingClassResolutionJobId !== null ? <>
+            <div className="sec upload-class-sec">
+              <span className="sec-num">02</span><h2>클래스 설정</h2>
+              {pendingClassResolution.uploaded_classes ? <span className="upload-sec-note">업로드 클래스 {pendingClassResolution.uploaded_classes.length.toLocaleString()}개</span> : null}
+            </div>
+            <ClassConflictResolutionPanel
+              key={pendingClassResolution.revision}
+              jobId={pendingClassResolutionJobId}
+              plan={pendingClassResolution}
+              initialChoices={choicesWithRememberedPreferences(
+                pendingClassResolution,
+                classResolutionPreferencesRef.current,
+              )}
+              initialPolygonChoice={rememberedPolygonConversion(
+                classResolutionPreferencesRef.current,
+              )}
+              busy={classResolutionBusy}
+              error={classResolutionError}
+              actionsStart={hasUploadTargets && !busy && !finishing && !commitUnconfirmed && !classResolutionBusy ? (
+                <button type="button" className="btn btn-danger" onClick={() => void cancelUpload()}>업로드 취소</button>
+              ) : null}
+              onSubmit={(resolutions) => void continueUploadAfterClassResolution(resolutions)}
+            />
+          </> : null}
+          {/* 3단계 상태 줄 — 클래스 확인 중에는 위 클래스 표의 단추 줄이 대신한다 (단추 줄은 하나) */}
+          {uploadStep === 2 ? pendingClassResolution ? errorLine : <div className="upload-result-footer">{dropZone}{errorLine}</div> : null}
         </section>
+  ) : null;
 
-        <aside className={`card upload-tray${trayOpen ? "" : " is-collapsed"}`} aria-label="업로드 진행률">
+  return (
+    <>
+      <AppShell active="projects" mainClassName="upload-page">
+        <header className="page-head">
+          <div>
+            <p className="kicker" aria-hidden="true">Dataset upload</p>
+            <h1>데이터셋 추가</h1>
+          </div>
+          <div className="page-head-actions">
+            <a className="btn btn-ghost" onClick={followAppLink} href={appHref("/projects")}>
+              <Icon name="chevron-left" size={18} />프로젝트로 돌아가기
+            </a>
+          </div>
+        </header>
+        <ol className="card upload-steps" aria-label="업로드 단계">
+          {UPLOAD_STEPS.map((label, index) => (
+            <li key={label} className={index < uploadStep ? "is-done" : index === uploadStep ? "is-current" : undefined}
+              aria-current={index === uploadStep ? "step" : undefined}>
+              <span className="upload-step-mark" aria-hidden="true">
+                {index < uploadStep ? <Icon name="check" size={14} strokeWidth={2.6} /> : index + 1}
+              </span>
+              {label}
+            </li>
+          ))}
+        </ol>
+        <div className="upload-layout">
+        <div className="upload-main">
+        {/* 파일 · 폴더 창 — 단계와 상관없이 늘 이 자리 (폴더 창 속성은 처음 한 번만 붙는다) */}
+        {/* 숨은 입력은 Tab 에서 뺀다 — 두 고르기 단추가 연다 */}
+        <input ref={fileRef} className="sr-only" type="file" multiple tabIndex={-1} disabled={busy || collecting || hasUploadTargets} accept="image/*,.zip,.txt,.json,.xml,.yaml,.yml" onChange={(event) => { collectInput(event.target.files, false); event.target.value = ""; }} />
+        <input ref={folderRef} className="sr-only" type="file" multiple tabIndex={-1} disabled={busy || collecting || hasUploadTargets} onChange={(event) => { collectInput(event.target.files, true); event.target.value = ""; }} />
+        {uploadStep === 2 ? resultCard : null}
+        {!hasUploadTargets && !busy && savedDrafts.length > 0 ? (
+          <section className="card upload-drafts">
+            <strong>이어 올릴 수 있는 업로드</strong>
+            <span>아래에서 처음과 같은 폴더나 파일을 선택하면 서버에 저장된 부분을 확인하고 이어 올립니다.</span>
+            {savedDrafts.map(draft => (
+              <div key={draft.batch_id}>
+                <span><b>{draft.name}</b> · {formatBytes(draft.received_bytes)} / {formatBytes(draft.total_size)}
+                  {" · "}{draft.file_count.toLocaleString()}개 파일 · {new Date(draft.expires_at).toLocaleString("ko-KR")} 만료 예정</span>
+                <button type="button" className="btn btn-secondary" disabled={collecting} onClick={() => void cancelUpload(draft)}>임시 파일 삭제</button>
+              </div>
+            ))}
+          </section>
+        ) : null}
+        {/* 전송 중에는 카드가 전송 판이 되고(v3 05), 3단계에서는 결과 카드 하나만 남는다(v3 06).
+            이름을 고칠 수 있을 때(여럿을 올리다 멈춤 등)만 입력 칸이 남는다 */}
+        {uploadStep === 2 && !fieldsShown ? null : (
+        <section className={`card card-pad upload-source-card${transferring ? " is-transfer" : ""}`}
+          aria-labelledby={transferring ? "upload-transfer-title" : "upload-info-title"}>
+          {fieldsShown ? <>
+          <div className="sec"><span className="sec-num">01</span><h2 id="upload-info-title">데이터셋 정보</h2></div>
+          <div className="two-field-grid">
+            <div className="field">
+              <label htmlFor="project-name">프로젝트</label>
+              <div className="upload-project-input">
+                <Icon name="folder" size={17} />
+                <input
+                  className="input"
+                  id="project-name"
+                  value={projectLoading ? "불러오는 중…" : project?.name ?? ""}
+                  disabled
+                  readOnly
+                />
+                <Icon name="lock" size={17} />
+              </div>
+              <span className="hint">현재 프로젝트 · 변경할 수 없습니다.</span>
+            </div>
+            <div className="field">
+              <label htmlFor="dataset-name">데이터셋 이름</label>
+              <input
+                className={`input${datasetNameMissing ? " is-error" : ""}`}
+                id="dataset-name"
+                value={datasetName}
+                maxLength={255}
+                aria-invalid={datasetNameMissing}
+                aria-describedby="dataset-name-hint"
+                disabled={nameLocked}
+                placeholder="데이터셋 이름 입력"
+                onChange={(event) => {
+                  datasetNameEditedRef.current = true;
+                  setDatasetName(event.target.value);
+                  setError((current) => (
+                    current === "데이터셋 이름을 입력하세요." ? null : current
+                  ));
+                }}
+              />
+              <span
+                className={datasetNameMissing ? "error-text" : "hint"}
+                id="dataset-name-hint"
+              >
+                {datasetNameMissing
+                  ? "데이터셋 이름을 입력해야 업로드를 시작할 수 있습니다."
+                  : uploadableSourceCount > 200
+                  ? "한 번에 올릴 수 있는 항목은 최대 200개입니다."
+                  : uploadableSourceCount > 1
+                    ? `${uploadableSourceCount.toLocaleString()}개 항목을 데이터셋 하나로 올립니다.`
+                    : "선택한 항목을 이 데이터셋으로 업로드합니다."}
+              </span>
+              {uploadableSourceCount > 1 ? null : (
+                <span className="hint upload-partition-hint">
+                  데이터셋당 최대 5,000장 · 5,000장 초과 시 자동 분할
+                  {partitionPreview
+                    ? ` · ${partitionPreview.imageCount.toLocaleString()}장을 ${partitionPreview.partCount.toLocaleString()}개 데이터셋으로 자동 분할 (${partitionPreview.sizes.map((size, index) => `${partitionPreview.names[index]} ${size.toLocaleString()}장`).join(" · ")})`
+                    : " · ZIP은 서버에서 이미지 수를 확인한 뒤 분할합니다."}
+                </span>
+              )}
+            </div>
+          </div>
+          <hr className="hr upload-divider" />
+          <div className="sec">
+            <span className="sec-num">02</span><h2>업로드 파일</h2>
+            <span className="upload-sec-note">이미지 · 라벨 · ZIP</span>
+          </div>
+          </> : null}
+          {uploadStep === 2 ? null : <>{dropZone}{errorLine}</>}
+        </section>
+        )}
+
+        {uploadStep === 2 ? null : resultCard}
+        </div>
+
+        <div className="upload-side">
+        {uploadStep === 0 ? (
+          <section className="card card-pad upload-guide" aria-labelledby="upload-guide-title">
+            <h2 className="upload-side-title" id="upload-guide-title">업로드 안내</h2>
+            <ul className="upload-guide-list">
+              <li><span className="icon-tile"><Icon name="folder" size={19} /></span>
+                <div><h3>지원 형식</h3><p>이미지와 라벨 파일, ZIP 압축 파일을 지원합니다.</p></div></li>
+              {/* 형식 목록은 프로젝트 라벨 유형을 안 뒤에만 말한다 (지금 규칙) */}
+              {project ? <li><span className="icon-tile"><Icon name="box" size={19} /></span>
+                <div><h3>라벨 자동 감지</h3><p>{project.label_type === "polygon" ? "YOLO, COCO, LabelMe" : "YOLO, COCO, VOC, LabelMe"} 형식을 자동으로 구분합니다.</p></div></li> : null}
+              <li><span className="icon-tile"><Icon name="layers" size={19} /></span>
+                <div><h3>대용량 데이터셋</h3><p>이미지가 5,000장을 넘으면 여러 데이터셋으로 나누어 저장합니다.</p></div></li>
+            </ul>
+          </section>
+        ) : transferring ? (
+          // v3 05 오른쪽: 전송 내역 + 다음 단계 (라벨 파일은 따로 세지 않아 이미지 파일만)
+          <section className="card card-pad upload-history" aria-labelledby="upload-history-title">
+            <h2 className="upload-side-title" id="upload-history-title">전송 내역</h2>
+            <div className="upload-history-row">
+              <div><span>이미지 파일</span><b>{liveProgress.imageTotal > 0
+                ? `${liveProgress.imageProcessed.toLocaleString()} / ${liveProgress.imageTotal.toLocaleString()}장` : "—"}</b></div>
+              <span className="bar"><i style={{ width: `${liveProgress.imageTotal > 0 ? Math.min(100, liveProgress.imageProcessed / liveProgress.imageTotal * 100) : 0}%` }} /></span>
+            </div>
+            {uploadPlan.length > 1 ? (
+              <div className="upload-history-row">
+                <div><span>항목</span><b>{completedUploadItemCount}/{uploadPlan.length}개 완료</b></div>
+                <span className="bar"><i style={{ width: `${completedUploadItemCount / uploadPlan.length * 100}%` }} /></span>
+              </div>
+            ) : null}
+            <p className="upload-history-file" title={progress.current}>{progress.current || sources[0]?.files[0]?.relPath || "—"}</p>
+            <div className="upload-next">
+              <h3>다음 단계</h3>
+              <ul className="upload-guide-list">
+                <li><span className="icon-tile"><Icon name="search" size={19} /></span>
+                  <div><h4>파일 검사</h4><p>유효 이미지와 라벨을 확인합니다.</p></div></li>
+                <li><span className="icon-tile"><Icon name="layers" size={19} /></span>
+                  <div><h4>클래스 설정</h4><p>프로젝트 클래스와 연결합니다.</p></div></li>
+              </ul>
+            </div>
+          </section>
+        ) : (<>
+        {uploadStep === 2 ? (
+          // v3 06 오른쪽 데이터셋 미리보기 — 이 화면이 이미 가진 값만 (라벨 형식은 몰라서 뺀다)
+          <section className="card card-pad upload-preview" aria-labelledby="upload-preview-title">
+            <h2 className="upload-side-title" id="upload-preview-title">데이터셋 미리보기</h2>
+            {previewUrl ? <img className="upload-preview-image" src={previewUrl} alt="" /> : null}
+            <div className="upload-preview-name">
+              <strong>{pendingUnit ? pendingUnit.name
+                : completedDatasets.length > 1 ? completedDatasets.map((dataset) => dataset.name).join(" · ") : datasetName || completedDatasets[0]?.name || "—"}</strong>
+              {project ? <span>{project.name} · {project.label_type === "polygon" ? "다각형 · 세그멘테이션" : "박스 · 객체 탐지"}</span> : null}
+            </div>
+            <dl className="upload-preview-facts">
+              <div><dt>용량</dt><dd>{pendingUnitFiles ? formatBytes(pendingUnitFiles.reduce((sum, { file }) => sum + file.size, 0))
+                : progress.total > 0 ? formatBytes(progress.total) : "—"}</dd></div>
+              <div><dt>이미지</dt><dd>{countsPending ? "—" : `${stats.images.toLocaleString()}장`}</dd></div>
+              <div><dt>라벨</dt><dd>{countsPending ? "—" : `${stats.annotations.toLocaleString()}개`}</dd></div>
+              {pendingClassResolution?.uploaded_classes ? (
+                <div><dt>업로드 클래스</dt><dd>{pendingClassResolution.uploaded_classes.length.toLocaleString()}개</dd></div>
+              ) : project?.classes ? (
+                <div><dt>프로젝트 클래스</dt><dd>{project.classes.length.toLocaleString()}개</dd></div>
+              ) : null}
+            </dl>
+          </section>
+        ) : null}
+        {/* 진행 카드는 전송 전 · 서버 처리 중일 때만 — 클래스 확인 · 끝난 뒤에는 미리보기가 대신한다 */}
+        {uploadStep === 2 && !busy ? null : (
+        <aside className={`card card-pad upload-tray${trayOpen ? "" : " is-collapsed"}`} aria-label="업로드 진행률">
           <button className="upload-tray-head" type="button" aria-expanded={trayOpen}
             aria-label={`${trayTitle} · 진행 상황 ${trayOpen ? "접기" : "펼치기"}`} onClick={() => setTrayOpen((current) => !current)}>
             <span><strong>{trayTitle}</strong>{uploadPlan.length > 1 && <span className="mono">{completedUploadItemCount}/{uploadPlan.length}개 완료</span>}</span>
-            <Icon name={trayOpen ? "chevron-down" : "chevron-up"} size={15} />
+            <Icon name={trayOpen ? "chevron-up" : "chevron-down"} size={17} />
           </button>
           {trayOpen ? (
             <>
@@ -1490,7 +1716,22 @@ export function UploadPage() {
               </div>
             </>
           ) : null}
+          {uploadStep === 1 ? (
+            <div className="upload-next">
+              <h3>다음 단계</h3>
+              <ul className="upload-guide-list">
+                <li><span className="icon-tile"><Icon name="search" size={19} /></span>
+                  <div><h4>파일 검사</h4><p>유효 이미지와 라벨을 확인합니다.</p></div></li>
+                <li><span className="icon-tile"><Icon name="layers" size={19} /></span>
+                  <div><h4>클래스 설정</h4><p>프로젝트 클래스와 연결합니다.</p></div></li>
+              </ul>
+            </div>
+          ) : null}
         </aside>
+        )}
+        </>)}
+        </div>
+        </div>
       </AppShell>
       {classSettingsProject ? (
         <EditProjectClassesDialog

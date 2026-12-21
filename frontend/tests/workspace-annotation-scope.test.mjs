@@ -297,6 +297,7 @@ test("Viewer's captured save callback keeps the original image, workspace, and c
     export const appHref = (path) => path;
     export const adminHomePath = async () => "/projects";
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx;
+    export const getAccountPresentation = () => ({ initials: "TU" });
     export const CLASS_COLOR_PRESETS = [];
     export const renameDatasetClass = () => {}, updateProjectClass = () => {},
       prefetchAuthenticatedResource = () => {}, Brand = () => {}, BboxCanvas = () => {},

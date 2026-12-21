@@ -60,17 +60,17 @@ test("nearby current values are separated without leaving the chart", async () =
 test("metric cards expose a title, explanation, legend, and latest values", () => {
   assert.match(runDetailPage, /Training loss by epoch/);
   assert.match(runDetailPage, /Validation mAP by epoch/);
-  assert.match(runDetailPage, /className="chart-latest"/);
-  assert.match(runDetailPage, />Latest</);
+  assert.match(runDetailPage, /className="chart-legend"/);
+  assert.match(runDetailPage, /aria-label="최신 측정값"/);
   assert.match(runDetailPage, /className="chart-latest-value"/);
   assert.match(runDetailPage, /formatMetricValue\(currentValue\)/);
 });
 
 test("each metric line renders axes, its latest point, and a right-edge value badge", () => {
-  assert.match(runDetailPage, /const CHART_PLOT_LEFT = 38;/);
-  assert.match(runDetailPage, /const CHART_PLOT_RIGHT = 374;/);
-  assert.match(runDetailPage, /const CHART_VIEW_WIDTH = 440;/);
-  assert.match(runDetailPage, /viewBox="0 0 440 190"/);
+  assert.match(runDetailPage, /const CHART_PLOT_LEFT = 44;/);
+  assert.match(runDetailPage, /const CHART_PLOT_RIGHT = 584;/);
+  assert.match(runDetailPage, /const CHART_VIEW_WIDTH = 600;/);
+  assert.match(runDetailPage, /viewBox="0 0 600 218"/);
   assert.match(runDetailPage, /className="chart-grid-line"/);
   assert.match(runDetailPage, /className="chart-axis-label"/);
   assert.match(runDetailPage, /className="chart-current-point"/);
@@ -81,18 +81,13 @@ test("each metric line renders axes, its latest point, and a right-edge value ba
 });
 
 test("chart hierarchy and current value badges remain visually distinct", () => {
-  const cardRule = appCss.match(/\.chart-card\s*\{(?<body>[\s\S]*?)\}/)?.groups?.body ?? "";
-  const legendRule = appCss.match(/\.chart-legend\s*\{(?<body>[\s\S]*?)\}/)?.groups?.body ?? "";
-  const latestRule = appCss.match(/\.chart-latest-values\s*\{(?<body>[\s\S]*?)\}/)?.groups?.body ?? "";
-  const gridRule = appCss.match(/\.metric-chart \.chart-grid-line\s*\{(?<body>[\s\S]*?)\}/)?.groups?.body ?? "";
-  const badgeRule = appCss.match(/\.chart-current-badge\s*\{(?<body>[\s\S]*?)\}/)?.groups?.body ?? "";
-  const rule = appCss.match(/\.chart-current-value\s*\{(?<body>[\s\S]*?)\}/)?.groups?.body ?? "";
-
-  assert.match(cardRule, /padding:\s*var\(--space-7\)/);
-  assert.match(legendRule, /border:\s*1px solid var\(--color-divider\)/);
-  assert.match(latestRule, /display:\s*flex/);
-  assert.match(gridRule, /stroke-dasharray:/);
-  assert.match(badgeRule, /fill:\s*var\(--color-bg\)/);
-  assert.match(rule, /font-size:\s*7px/);
-  assert.match(rule, /font-weight:\s*600/);
+  assert.match(runDetailPage, /className="card card-pad chart-card"/);
+  assert.match(appCss, /\.chart-legend\s*\{[^}]*justify-content:\s*end/);
+  assert.match(appCss, /\.metric-chart\s*\{[^}]*var\(--font-num\)/);
+  assert.match(appCss, /\.metric-chart polyline\s*\{[^}]*stroke-width:\s*2\.15/);
+  assert.match(appCss, /\.chart-grid-line\s*\{[^}]*stroke:\s*var\(--color-line\)/);
+  assert.match(runDetailPage, /className="metric-chart"[^>]*tabIndex=\{0\}/);
+  assert.match(appCss, /\.metric-chart:not\(:hover\):not\(:focus-visible\) \.chart-current-point ~ \*/);
+  assert.match(appCss, /\.chart-current-badge\s*\{[^}]*fill:\s*var\(--color-card\)/);
+  assert.match(appCss, /\.chart-current-value\s*\{[^}]*font-size:\s*12px/);
 });

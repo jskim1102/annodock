@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
 
-import { AppShell, Brand, useAdminNavigation } from "./components/AppShell";
-import { LoginPage, OAuthCallbackPage, PasswordResetPage, SignupPage, VerifyEmailPage } from "./pages/AuthPages";
+import { AppShell, useAdminNavigation } from "./components/AppShell";
+import { AuthCard, LoginPage, OAuthCallbackPage, PasswordResetPage, SignupPage, VerifyEmailPage } from "./pages/AuthPages";
 import {
   AdminMarketPage, AdminPage, AutoLabelPage, AutoLabelReview, InviteAcceptPage, LabelingMarketPage, MarketPage,
   MembersPage, ProjectsPage, RunDetailPage, RunsPage, TrainPage, UploadPage, ViewerPage,
@@ -22,9 +22,7 @@ function LoadingFrame({ section, placeholder, children }: {
   section: RouteSection; placeholder?: "loading" | "error"; children: ReactNode;
 }) {
   if (section === "viewer") return <main className="not-found">{children}</main>;
-  if (section === "invite") return <main className="auth-card-screen">
-    <section className="auth-card invite-accept-card"><Brand />{children}</section>
-  </main>;
+  if (section === "invite") return <AuthCard className="invite-accept-card">{children}</AuthCard>;
   return <AppShell active={section} breadcrumb="" workspacePlaceholder={placeholder}>{children}</AppShell>;
 }
 
@@ -166,10 +164,11 @@ function WorkspaceScreen({ userId, requestedId, section, waitingForAdmin, childr
 function matchRoute(path: string, search: URLSearchParams): AppRoute {
   if (path === "/" || path === "/projects" || path === "/datasets") return { section: "projects", page: <ProjectsPage /> };
   if (path === "/projects/new") return { section: "projects", page: <ProjectsPage key="new" initialDialogOpen /> };
-  if (path === "/auto-labeling") return { section: "viewer", page: <AutoLabelPage /> };
+  // 설정 · 검수 목록은 v3 부터 셸 화면이다 — 로딩 틀도 셸로 (검수 화면만 셸 없는 전용 다크)
+  if (path === "/auto-labeling") return { section: "projects", page: <AutoLabelPage /> };
   if (path === "/auto-labeling/new") {
     const ids = search.get("dataset_ids") ?? "";
-    return { section: "viewer", page: <AutoLabelPage key={ids} datasetIds={ids} /> };
+    return { section: "projects", page: <AutoLabelPage key={ids} datasetIds={ids} /> };
   }
   const reviewMatch = path.match(/^\/auto-labeling\/([1-9]\d*)$/);
   if (reviewMatch && Number.isSafeInteger(Number(reviewMatch[1]))) {
@@ -182,7 +181,8 @@ function matchRoute(path: string, search: URLSearchParams): AppRoute {
   if (path === "/market") return { section: "market", page: <MarketPage /> };
   if (path === "/labeling-market") return { section: "labeling-market", page: <LabelingMarketPage /> };
   const importMatch = path.match(/^\/market\/import\/(\d{1,9})$/);
-  if (importMatch) return { section: "market", page: <MarketImportPage key={importMatch[1]} listingId={Number(importMatch[1])} /> };
+  // 산 데이터셋을 내 프로젝트로 가져오는 화면 — 막대에서는 프로젝트 탭이 켜진다 (v3 19)
+  if (importMatch) return { section: "projects", page: <MarketImportPage key={importMatch[1]} listingId={Number(importMatch[1])} /> };
   const inviteMatch = path.match(/^\/invites\/([^/]+)$/);
   if (inviteMatch) return { section: "invite", page: <InviteAcceptPage token={inviteMatch[1]} /> };
   const datasetMatch = path.match(/^\/datasets\/(\d+)\/(viewer|train)$/);

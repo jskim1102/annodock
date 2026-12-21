@@ -114,7 +114,26 @@
   --shadow-sm: 0 1px 2px rgba(23, 24, 29, .06);
   --shadow-md: 0 8px 24px rgba(23, 24, 29, .10);
   --shadow-lg: 0 12px 32px rgba(23, 24, 29, .14);
-  --color-backdrop: rgba(23, 24, 29, .40);
+  --color-backdrop: #0b121b75;
+
+  /* deep-i v3 layers (specs/design/deep-i-v3/layers.css): page, card and rule colours. */
+  --font-num: "JetBrains Mono", var(--font-body);
+  --color-base: #f1f4f2;
+  --color-wash: #f5f8f6;
+  --color-glow: #9bd2c640;
+  --color-grid: rgba(15, 118, 110, .042);
+  --color-card: #ffffff;
+  --color-edge: #d0dad5;
+  --color-line: color-mix(in srgb, var(--color-divider), var(--color-accent-600) 6%);
+  --color-fill: #f8faf9;
+  --color-pale: #f1f9f7;
+  --color-chrome: #f1f4f2;
+  --color-secondary: #545e62;
+  --color-accent-2: #158878;
+  --color-btn-line: color-mix(in srgb, var(--color-line), var(--color-neutral-600) 14%);
+  --shadow-card: 0 2px 5px -2px #16332b10, 0 12px 30px -20px #142d2738;
+  --shadow-modal: 0 37px 100px #0b121b55;
+  --size-field: 46px;
 }
 
 [data-theme="dark"] {
@@ -155,7 +174,20 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, .40);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, .50);
   --shadow-lg: 0 12px 32px rgba(0, 0, 0, .55);
-  --color-backdrop: rgba(0, 0, 0, .60);
+
+  --color-base: #04060b;
+  --color-wash: #070a11;
+  --color-glow: #0f766e2d;
+  --color-grid: rgba(155, 210, 198, .041);
+  --color-card: #1b212c;
+  --color-edge: #303949;
+  --color-line: #2e3543;
+  --color-fill: #222a37;
+  --color-pale: #173234;
+  --color-chrome: #0b1019;
+  --color-secondary: #abb3c6;
+  --color-accent-2: #4fd0b8;
+  --shadow-card: 0 2px 4px #0001, 0 12px 26px -20px #0008;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -117,6 +117,7 @@ async function harness(t, options = {}) {
   const shared = moduleUrl(`${bridge}
     export const {useState,useRef,useEffect,useMemo,useCallback,useId}=c.hooks;
     export const jsx=(type,props,key)=>({type,props,key}),jsxs=jsx,Fragment="fragment";
+    export const useWorkspace=()=>({userId: 1});
     export const WORKSPACE_ROLE_LABELS={owner:"소유자",admin:"관리자",editor:"라벨러",viewer:"보기 전용"};
   `);
   const cache = new Map();
@@ -224,7 +225,7 @@ function sheet(h){return h.find(n=>n.type==='aside'&&n.props.className==='admin-
 
 test('labeling tab lists only registered items with the same filters as the dataset tab', async t => {
   const h = await market(t);
-  const chips = () => elements(h.render()).filter(n => n.type === 'button' && n.props.className === 'chip').map(textOf);
+  const chips = () => elements(h.find(n => n.props?.['aria-label'] === '상태')).filter(n => n.type === 'button').map(textOf);
   tab(h,'데이터셋 마켓'); const dataset = chips();
   tab(h,'라벨링 스튜디오');
   assert.deepEqual(chips(), ['전체 1','초안 1','공개 0']);
@@ -308,7 +309,7 @@ test('a false admin verdict hides the market and performs no catalog calls',asyn
  assert.match(h.text(),/페이지를 찾을 수 없습니다/);assert.equal(h.find(n=>n.type==='app-shell'),undefined);assert.equal(h.context.calls.some(([n])=>n==='getAdminMarketSources'),false);
 });
 test('late access verdict never updates an unmounted page',async t=>{const d=deferred();const h=await market(t,{probeAdminAccess:()=>d.promise});assert.equal(h.render(),null);h.unmount();d.resolve(overview);await h.flush();assert.equal(h.context.updatesAfterUnmount,0);});
-test('access errors retain the market management breadcrumb',async t=>{const h=await market(t,{probeAdminAccess:()=>{throw {unavailable:true};}});assert.match(h.text(),/마켓 관리 정보를 불러오지 못했습니다/);assert.equal(h.find(n=>n.type==='app-shell').props.breadcrumb,'마켓 관리');});
+test('access errors retain the market management heading',async t=>{const h=await market(t,{probeAdminAccess:()=>{throw {unavailable:true};}});assert.match(h.text(),/마켓 관리 정보를 불러오지 못했습니다/);assert.equal(h.find(n=>n.type==='h1').props.children,'마켓 관리');});
 test('each tab handles loading, failed fetch and an empty list independently',async t=>{
  const d=deferred();const h=await market(t,{getAdminMarketSources:()=>d.promise,getAdminMarketListings:()=>{throw Error('상품 오류');},getAdminLabelingListings:()=>({listings:[]})});
  assert.equal(String(h.find(n=>n.props?.className==='nas-column').props['aria-busy']),'true');d.resolve({sources:[]});await h.flush();assert.match(h.text(),/NAS에 원본 폴더가 없습니다/);

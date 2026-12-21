@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { type FormEvent, type InputHTMLAttributes, type ReactNode, useEffect, useRef, useState } from "react";
 
 import {
   AuthApiError,
@@ -16,6 +16,8 @@ import {
   type OAuthProvider,
 } from "../api/auth";
 import { Brand } from "../components/AppShell";
+import { Icon, type IconName } from "../components/Icon";
+import { ThemeToggle } from "../components/ThemeToggle";
 import { appHref, marketReturnUrl, navigate } from "../navigation";
 import { getAuthSnapshot } from "../store/auth";
 import { useTheme } from "../theme";
@@ -127,13 +129,12 @@ function resumeAccount(path: string): number | undefined {
 
 function SignedInAgain() {
   useEffect(() => { window.close(); }, []);
-  return <AuthCard><Brand /><p role="status">로그인했습니다. 이 탭을 닫고 원래 작업 탭으로 돌아가세요.</p></AuthCard>;
+  return <AuthCard><p role="status">로그인했습니다. 이 탭을 닫고 원래 작업 탭으로 돌아가세요.</p></AuthCard>;
 }
 
 export function LoginPage() {
   const resumeUserId = resumeAccount(pathAfterLogin());
   const [resumed, setResumed] = useState(false);
-  const { theme } = useTheme();
   const [error, setError] = useState<string | null>(null);
   const [unverified, setUnverified] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -166,22 +167,7 @@ export function LoginPage() {
 
   if (resumed) return <SignedInAgain />;
   return (
-    <main className="login-screen" data-screen-label="01 로그인">
-      <section className="login-hero" aria-label="Annodock 소개">
-        <img
-          src={theme === "dark" ? "/assets/login-hero-dark.png" : "/assets/login-hero-bright.png"}
-          alt="Annodock — 데이터 레이어 비주얼"
-        />
-        <div className="login-hero-fade" />
-        <div className="login-hero-copy">
-          <Brand inverse />
-          <p>이미지 라벨링부터 모델 학습까지, 한 곳에서</p>
-        </div>
-      </section>
-
-      <section className="auth-pane">
-        <div className="auth-form-wrap">
-          <Brand />
+    <AuthSplit kicker="Sign in" label="01 로그인">
           <h1>{resumeUserId === undefined ? "계정에 로그인하세요" : "작업하던 계정으로 로그인하세요"}</h1>
 
           <div className="oauth-stack">
@@ -230,9 +216,12 @@ export function LoginPage() {
               />
             </div>
             <div className="field">
-              <label htmlFor="login-password">비밀번호</label>
-              <input
-                className="input"
+              {/* v3: 비밀번호 찾기 링크는 비밀번호 이름표 오른쪽 */}
+              <div className="auth-label-row">
+                <label htmlFor="login-password">비밀번호</label>
+                <a href={appHref("/password-reset")}>비밀번호를 잊으셨나요?</a>
+              </div>
+              <PasswordInput
                 id="login-password"
                 name="password"
                 type="password"
@@ -241,7 +230,7 @@ export function LoginPage() {
                 disabled={submitting}
               />
             </div>
-            <button className="btn btn-primary auth-submit" type="submit" disabled={submitting}>{submitting ? "로그인 중…" : "로그인"}</button>
+            <button className="btn btn-primary auth-submit" type="submit" disabled={submitting}>{submitting ? "로그인 중…" : <>로그인<Icon name="arrow-right" size={17} /></>}</button>
           </form>
 
           {error ? <div className="banner-danger auth-banner" role="alert">{error}</div> : null}
@@ -250,20 +239,95 @@ export function LoginPage() {
             <ResendVerification email={unverified.includes("@") ? unverified : undefined} />
           </> : null}
 
-          <div className="auth-links">
-            {resumeUserId === undefined && <span>계정이 없으신가요? <a href={appHref(authPathWithNext("/signup"))}>회원가입</a></span>}
-            <a href={appHref("/password-reset")}>비밀번호를 잊으셨나요?</a>
-          </div>
-        </div>
+          {resumeUserId === undefined && <p className="auth-links">계정이 없으신가요? <a href={appHref(authPathWithNext("/signup"))}>회원가입</a></p>}
+    </AuthSplit>
+  );
+}
+
+// v3 인증 화면 위 줄 — 로고(누르지 않는다)와 테마 버튼.
+function AuthTop() {
+  return <div className="auth-top"><Brand /><ThemeToggle /></div>;
+}
+
+// v3 궤도 그림 (render.cjs orbit) — 꾸밈이라 읽지 않는다.
+function AuthOrbit() {
+  return (
+    <svg className="auth-orbit" viewBox="0 0 730 680" aria-hidden="true">
+      <g transform="translate(365,340)" fill="none">
+        <circle r="310" strokeWidth=".75" />
+        <circle r="284" strokeDasharray="1 7" strokeWidth="2" />
+        <ellipse rx="364" ry="165" transform="rotate(-23)" strokeWidth=".75" />
+        <ellipse rx="357" ry="193" transform="rotate(21)" strokeWidth=".65" />
+        <g className="auth-orbit-dots">
+          <circle cx="0" cy="310" r="4" />
+          <circle cx="249" cy="-184" r="4" />
+          <circle cx="-310" cy="0" r="5" />
+          <circle cx="-150" cy="-271" r="3" />
+          <circle cx="287" cy="117" r="4" />
+        </g>
+      </g>
+    </svg>
+  );
+}
+
+// 로그인 · 가입 · 재설정 (v3 mainAuth) — 왼쪽 소개 그림, 오른쪽 카드.
+function AuthSplit({ kicker, label, children }: { kicker: string; label?: string; children: ReactNode }) {
+  const { theme } = useTheme();
+  return (
+    <main className="auth-screen" data-screen-label={label}>
+      <AuthTop />
+      <section className="auth-hero" aria-label="Annodock 소개">
+        <p className="kicker" aria-hidden="true">{"Annodock\u00a0 / \u00a0Vision AI"}</p>
+        <p className="auth-hero-title">이미지 라벨링부터<br />모델 학습까지, <span>한 곳에서</span></p>
+        <AuthOrbit />
+        <img
+          className="auth-hero-illu"
+          src={theme === "dark" ? "/assets/login-hero-dark.png" : "/assets/login-hero-bright.png"}
+          alt="Annodock — 데이터 레이어 비주얼"
+        />
+      </section>
+      <section className="card auth-panel">
+        <p className="kicker" aria-hidden="true">{kicker}</p>
+        {children}
       </section>
     </main>
   );
 }
 
-function AuthCard({ children }: { children: ReactNode }) {
+// 비밀번호 칸 + 보기 단추 (v3 눈 아이콘). type 은 부르는 쪽이 "password" 로 넘긴다.
+function PasswordInput({ type, ...props }: InputHTMLAttributes<HTMLInputElement>) {
+  const [shown, setShown] = useState(false);
+  return (
+    <div className="password-input">
+      <input className="input" type={shown ? "text" : type} {...props} />
+      <button
+        className="password-toggle"
+        type="button"
+        aria-label={shown ? "비밀번호 숨기기" : "비밀번호 보기"}
+        aria-pressed={shown}
+        disabled={props.disabled}
+        onClick={() => setShown((value) => !value)}
+      >
+        <Icon name="eye" size={18} />
+      </button>
+    </div>
+  );
+}
+
+// 가운데 카드 하나 (v3 simpleAuth) — 이메일 인증 · 초대 · SNS 돌아옴 · 다시 로그인함.
+// 초대 화면과 그 로딩 틀(App.tsx)도 이 틀을 쓴다.
+export function AuthCard({ icon, kicker, className, busy, children }: {
+  icon?: IconName; kicker?: string; className?: string; busy?: boolean; children: ReactNode;
+}) {
   return (
     <main className="auth-card-screen">
-      <section className="card auth-card">{children}</section>
+      <AuthTop />
+      <AuthOrbit />
+      <section className={`card auth-card${className ? ` ${className}` : ""}`} aria-busy={busy}>
+        {icon ? <span className="icon-tile auth-card-icon" aria-hidden="true"><Icon name={icon} size={32} /></span> : null}
+        {kicker ? <p className="kicker" aria-hidden="true">{kicker}</p> : null}
+        {children}
+      </section>
     </main>
   );
 }
@@ -404,7 +468,7 @@ function VerifyToken({ token }: { token: string }) {
       </div>
       <div className="field">
         <label htmlFor="verify-password">비밀번호</label>
-        <input className="input" id="verify-password" name="password" type="password" autoComplete="current-password" required disabled={step === "logging-in"} />
+        <PasswordInput id="verify-password" name="password" type="password" autoComplete="current-password" required disabled={step === "logging-in"} />
       </div>
       <button className="btn btn-primary auth-submit" type="submit" disabled={step === "logging-in"}>
         {step === "logging-in" ? "인증 중…" : "로그인하고 인증하기"}
@@ -412,7 +476,7 @@ function VerifyToken({ token }: { token: string }) {
     </form>}
     {(step === "ready" || step === "verifying") &&
       <button className="btn btn-primary auth-submit" type="button" onClick={verifySession} disabled={step === "verifying"}>
-        {step === "verifying" ? "인증 중…" : "이메일 인증하기"}
+        {step === "verifying" ? "인증 중…" : <>이메일 인증하기<Icon name="arrow-right" size={17} /></>}
       </button>}
     {error && <div className="banner-danger auth-banner" role="alert">{error}</div>}
   </>;
@@ -421,11 +485,10 @@ function VerifyToken({ token }: { token: string }) {
 export function VerifyEmailPage() {
   const token = new URLSearchParams(window.location.search).get("token");
   return (
-    <AuthCard>
-      <Brand />
+    <AuthCard icon="mail" kicker="Verify email">
       <h1>이메일 인증</h1>
       {token ? <VerifyToken key={token} token={token} /> : <ResendVerification />}
-      <p className="auth-card-link"><a href={appHref(authPathWithNext("/login"))}>로그인으로 돌아가기</a></p>
+      <p className="auth-card-link"><a href={appHref(authPathWithNext("/login"))}>로그인으로 돌아가기<Icon name="arrow-right" size={16} /></a></p>
     </AuthCard>
   );
 }
@@ -465,21 +528,20 @@ export function SignupPage() {
     }
   };
 
+  // 가입 완료는 같은 카드에서 폼 대신 보인다.
   if (registeredEmail !== null) return (
-    <AuthCard>
-      <Brand />
+    <AuthSplit kicker="Create account">
       <h1 tabIndex={-1} ref={doneHeadingRef}>가입 완료</h1>
       <div className="banner-info auth-lead" role="status">
         <strong>{registeredEmail}</strong>로 보낸 메일의 링크로 인증하세요. 인증을 마치면 로그인할 수 있어요. 7일 안에 인증하지 않으면 가입이 취소돼요.
       </div>
       <ResendVerification email={registeredEmail} />
       <p className="auth-card-link"><a href={appHref(authPathWithNext("/login"))}>로그인하기</a></p>
-    </AuthCard>
+    </AuthSplit>
   );
 
   return (
-    <AuthCard>
-      <Brand />
+    <AuthSplit kicker="Create account">
       <h1>회원가입</h1>
       <form onSubmit={(event) => void submitSignup(event)}>
         <div className="field">
@@ -503,8 +565,7 @@ export function SignupPage() {
         </div>
         <div className="field">
           <label htmlFor="signup-password">비밀번호</label>
-          <input
-            className="input"
+          <PasswordInput
             id="signup-password"
             name="password"
             type="password"
@@ -518,8 +579,7 @@ export function SignupPage() {
         </div>
         <div className="field">
           <label htmlFor="signup-password-confirm">비밀번호 확인</label>
-          <input
-            className="input"
+          <PasswordInput
             id="signup-password-confirm"
             name="confirmation"
             type="password"
@@ -530,11 +590,11 @@ export function SignupPage() {
             disabled={submitting}
           />
         </div>
-        <button className="btn btn-primary auth-submit" type="submit" disabled={submitting}>{submitting ? "가입 중…" : "회원가입"}</button>
+        <button className="btn btn-primary auth-submit" type="submit" disabled={submitting}>{submitting ? "가입 중…" : <>회원가입<Icon name="arrow-right" size={17} /></>}</button>
       </form>
       {error ? <div className="banner-danger auth-banner" role="alert">{error}</div> : null}
-      <p className="auth-card-link">이미 계정이 있으신가요? <a href={appHref(authPathWithNext("/login"))}>로그인</a></p>
-    </AuthCard>
+      <p className="auth-links">이미 계정이 있으신가요? <a href={appHref(authPathWithNext("/login"))}>로그인</a></p>
+    </AuthSplit>
   );
 }
 
@@ -586,8 +646,7 @@ export function PasswordResetPage() {
   };
 
   return (
-    <AuthCard>
-      <Brand />
+    <AuthSplit kicker="Account recovery">
       <h1>비밀번호 재설정</h1>
       <div className="auth-step-label">1단계 — 요청</div>
       <form onSubmit={(event) => void submitRequest(event)}>
@@ -604,11 +663,12 @@ export function PasswordResetPage() {
             disabled={requesting}
           />
         </div>
-        <button className="btn btn-primary auth-submit" type="submit" disabled={requesting}>{requesting ? "보내는 중…" : "재설정 링크 보내기"}</button>
+        {/* v3: 1단계 버튼은 보조(tint) — 이 화면의 주 버튼은 2단계 '변경' */}
+        <button className="btn btn-tint auth-submit" type="submit" disabled={requesting}>{requesting ? "보내는 중…" : <><Icon name="mail" size={18} />재설정 링크 보내기</>}</button>
       </form>
       {sent ? <div className="banner-info auth-banner" role="status">메일을 보냈습니다. 받은편지함을 확인하세요.</div> : null}
 
-      <div className="auth-dashed-divider" />
+      <div className="auth-rule" />
       <div className="auth-step-label">2단계 — 확정 · 메일 링크로 진입</div>
       <form onSubmit={(event) => void submitReset(event)}>
         <div className="field">
@@ -617,16 +677,16 @@ export function PasswordResetPage() {
         </div>
         <div className="field">
           <label htmlFor="reset-password">새 비밀번호</label>
-          <input className="input" id="reset-password" name="new-password" type="password" placeholder="••••••••" autoComplete="new-password" minLength={8} required disabled={resetting} />
+          <PasswordInput id="reset-password" name="new-password" type="password" placeholder="••••••••" autoComplete="new-password" minLength={8} required disabled={resetting} />
         </div>
         <div className="field">
           <label htmlFor="reset-confirm">새 비밀번호 확인</label>
-          <input className="input" id="reset-confirm" name="confirmation" type="password" placeholder="••••••••" autoComplete="new-password" minLength={8} required disabled={resetting} />
+          <PasswordInput id="reset-confirm" name="confirmation" type="password" placeholder="••••••••" autoComplete="new-password" minLength={8} required disabled={resetting} />
         </div>
-        <button className="btn btn-primary auth-submit" type="submit" disabled={resetting}>{resetting ? "변경 중…" : "변경"}</button>
+        <button className="btn btn-primary auth-submit" type="submit" disabled={resetting}>{resetting ? "변경 중…" : <>변경<Icon name="arrow-right" size={17} /></>}</button>
       </form>
       {error ? <div className="banner-danger auth-banner" role="alert">{error}</div> : null}
-    </AuthCard>
+    </AuthSplit>
   );
 }
 
@@ -677,14 +737,13 @@ export function OAuthCallbackPage() {
 
   if (resumed) return <SignedInAgain />;
   return (
-    <AuthCard>
-      <Brand />
+    <AuthCard kicker="Sign in">
       <h1>소셜 로그인</h1>
       {error
         ? <div className="banner-danger auth-lead" role="alert">{error}</div>
         : <div className="banner-info auth-lead" role="status">로그인을 완료하는 중입니다…</div>}
       {needsRecovery && <a className="btn btn-primary auth-submit" href={appHref("/password-reset")}>비밀번호 찾기</a>}
-      <p className="auth-card-link"><a href={appHref(authPathWithNext("/login", returnPath))}>로그인으로 돌아가기</a></p>
+      <p className="auth-card-link"><a href={appHref(authPathWithNext("/login", returnPath))}>로그인으로 돌아가기<Icon name="arrow-right" size={16} /></a></p>
     </AuthCard>
   );
 }

@@ -92,9 +92,12 @@ function SourceImage({ path, snapshot, position, catalog, navigate, retry }: {
       imageSrc={media.image.src} decodedImage={media.image} imageAlt={image.path}
       imageWidth={image.width} imageHeight={image.height}
       boxes={boxes} classes={classes} onNavigate={navigate}
-      statusBadge={<span className={`tag tag-${image.state === "invalid" ? "warn" : boxes.length ? "ok" : "neutral"}`}>{labelStates[image.state]}</span>}
-      imageInspector={<section><h2>이 이미지</h2><p className="nas-preview-filename">{image.path}</p>
-        <p className="hint">{image.width} × {image.height} · {labelStates[image.state]}</p></section>}
+      statusBadge={<span className={`tag tag-${image.state === "invalid" ? "warn" : boxes.length ? "ok" : "neutral"}`}><span className="dot" />{labelStates[image.state]}</span>}
+      imageInspector={<div className="nas-preview-file">
+        <strong className="code-text">{image.path.split("/").at(-1)}</strong>
+        <span>{[path, ...image.path.split("/").slice(0, -1)].join(" / ")}</span>
+        <span>{image.width.toLocaleString()} × {image.height.toLocaleString()} · {labelStates[image.state]}</span>
+      </div>}
     />
     {frame.position !== position && <div className="viewer-load-notice is-pending" role="status">
       {position + 1}번 이미지 불러오는 중…
@@ -139,8 +142,8 @@ export function MarketSourceViewer({ path }: { path: string }) {
   return <main className="viewer-screen nas-preview" aria-label="데이터 확인">
     <header className="viewer-header">
       <a className="viewer-brand" href={home} onClick={followAppLink} aria-label="마켓 관리로 돌아가기"><Brand /></a>
-      <div className="breadcrumbs"><a href={home} onClick={followAppLink}>마켓 관리</a><span>/</span><strong title={path}>{path.split("/").at(-1)}</strong></div>
-      <div className="viewer-filters">{preview && <span className="chip">전체 {total.toLocaleString("ko-KR")}장</span>}</div>
+      <div className="breadcrumbs"><a href={home} onClick={followAppLink}>마켓 관리</a><span aria-hidden="true">›</span><strong title={path}>{path.split("/").at(-1)}</strong></div>
+      <div className="viewer-filters">{preview && <span className="tag tag-accent">전체 {total.toLocaleString("ko-KR")}장</span>}</div>
       <ThemeToggle />
       <button className="btn btn-primary" type="button" disabled={position + 1 >= total} onClick={() => navigate(1)}>다음 이미지 <Icon name="chevron-right" size={15} /></button>
     </header>
