@@ -25,11 +25,57 @@ function clock(t) {
 test("speed uses newly confirmed bytes only, with a warm-up and a bounded window", () => {
   const rate = new TransferRate();
   const resumed = 8_000_000_000;
-  assert.equal(rate.read(0, resumed), null);
-  assert.equal(rate.read(4000, resumed + 20_000_000), null);
-  assert.equal(rate.read(5000, resumed + 25_000_000), 5_000_000);
-  assert.equal(rate.read(10000, resumed + 25_000_000), 2_500_000);
-  assert.equal(rate.read(25000, resumed + 25_000_000), null);
+  assert.equal(rate.read(0, resumed).bytesPerSecond, null);
+  assert.equal(rate.read(4000, resumed + 20_000_000).bytesPerSecond, null);
+  assert.deepEqual(rate.read(5000, resumed + 25_000_000), { bytesPerSecond: 5_000_000, etaBytesPerSecond: null });
+  assert.equal(rate.read(10000, resumed + 25_000_000).bytesPerSecond, 2_500_000);
+  assert.equal(rate.read(25000, resumed + 25_000_000).bytesPerSecond, null);
+});
+
+test("the recorded 127.4 GiB upload keeps live speeds while ETA varies by at most three minutes", () => {
+  const rate = new TransferRate();
+  const speeds = [7.29, 7.96, 7.97, 8.16, 8.30, 8.84, 8.84, 8.97, 8.64, 8.65];
+  const mib = 1024 ** 2;
+  const total = 127.4 * 1024 * mib;
+  const restored = 2.9 * 1024 * mib - 20 * speeds[0] * mib;
+  for (let t = 0; t < 20; t++) {
+    assert.equal(rate.read(t * 1000, restored + t * speeds[0] * mib).etaBytesPerSecond, null);
+  }
+  const remaining = speeds.map((speed, i) => {
+    // Reconstruct the acknowledged byte count from each 20-second speed reading.
+    const received = restored + (i * speeds[0] + 20 * speed) * mib;
+    const sample = rate.read((20 + i) * 1000, received);
+    assert.equal((sample.bytesPerSecond / mib).toFixed(2), speed.toFixed(2));
+    assert.ok(sample.etaBytesPerSecond > 0);
+    return Math.ceil((total - received) / sample.etaBytesPerSecond);
+  });
+  assert.ok(Math.max(...remaining) - Math.min(...remaining) <= 180);
+});
+
+test("a sustained 50% slowdown brings ETA within 5% of the new duration in three minutes", () => {
+  const rate = new TransferRate();
+  const mib = 1024 ** 2;
+  let sample;
+  for (let t = 0; t <= 240; t += 0.5) {
+    const received = (8 * Math.min(t, 60) + 4 * Math.max(0, t - 60)) * mib;
+    sample = rate.read(t * 1000, received);
+  }
+  assert.ok(Math.abs(4 * mib / sample.etaBytesPerSecond - 1) <= 0.05);
+});
+
+test("ETA warms up again after a long login wait with running or suspended timers", () => {
+  for (const suspended of [false, true]) {
+    const rate = new TransferRate();
+    for (let t = 0; t < 20; t++) rate.read(t * 1000, t * 1000);
+    assert.equal(rate.read(20_000, 20_000).etaBytesPerSecond, 1000);
+    if (!suspended) {
+      for (let t = 21; t <= 49; t++) rate.read(t * 1000, 20_000);
+    }
+    for (let t = 0; t < 20; t++) {
+      assert.equal(rate.read(50_000 + t * 1000, 21_000 + t * 500).etaBytesPerSecond, null);
+    }
+    assert.equal(rate.read(70_000, 31_000).etaBytesPerSecond, 500);
+  }
 });
 
 test("stable responses grow the window from two to four without losing any work", async () => {

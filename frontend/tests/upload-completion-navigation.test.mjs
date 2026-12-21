@@ -645,12 +645,15 @@ test("preparation, transfer and processing never share a percentage or a clock",
   prepared();
   await view.flush();
   progress(3, 0);
-  tick({ bytesPerSecond: 1, stalled: false, retryInSeconds: 0 });
+  tick({ bytesPerSecond: 2, etaBytesPerSecond: null, stalled: false, retryInSeconds: 0 });
+  assert.equal(view.text().match(/전송 남은 시간 계산 중…/g).length, 2);
+  tick({ bytesPerSecond: 2, etaBytesPerSecond: 1, stalled: false, retryInSeconds: 0 });
   assert.equal(meter(), 37.5);
   assert.equal(view.text().match(/37\.5%/g).length, 2, "main and tray agree");
   assert.equal(view.text().match(/서버 수신 확인 3 B \/ 8 B/g).length, 2);
+  assert.equal(view.text().match(/2 B\/s/g).length, 2);
   assert.equal(view.text().match(/전송 남은 시간 약 5초/g).length, 2);
-  tick({ bytesPerSecond: 1, stalled: true, retryInSeconds: 0 });
+  tick({ bytesPerSecond: 2, etaBytesPerSecond: 1, stalled: true, retryInSeconds: 0 });
   assert.doesNotMatch(view.text(), /남은 시간/);
   progress(8, 1);
   transferred();

@@ -1039,7 +1039,7 @@ export function UploadPage() {
   const commitUnconfirmed = mergeJobRef.current !== null || commitUncertainRef.current;
   const transfer = liveProgress.stage === "transferring" ? transferStats : null;
   const speed = transfer?.bytesPerSecond;
-  const summary = transferSummary(progress.processed, progress.total, speed);
+  const summary = transferSummary(progress.processed, progress.total, transfer?.etaBytesPerSecond);
   const percentage = done ? 100 : summary.percentage;
   const percentageLabel = !done && summary.complete ? "전송 완료" : `${percentage}%`;
   const activeProgressLabel = progress.current || (done ? "처리 완료" : "업로드 준비 중…");

@@ -731,7 +731,7 @@ export async function transferUploadBatch(
     }),
     onStats ? stats => onStats({
       ...stats,
-      bytesPerSecond: rate.read(performance.now(), uploadedBytes),
+      ...rate.read(performance.now(), uploadedBytes),
     }) : undefined,
   );
 }

@@ -3,13 +3,19 @@
 const MAX_TRANSFERS = 4;
 const MAX_ATTEMPTS = 3;
 const STALL_WARNING_MS = 12_000;
+const RATE_WINDOW_MS = 20_000;
+const ETA_TIME_CONSTANT_MS = 30_000;
 
-export interface TransferStats {
-  bytesPerSecond: number | null;
+interface QueueStats {
   active: number;
   limit: number;
   stalled: boolean;
   retryInSeconds: number;
+}
+
+export interface TransferStats extends QueueStats {
+  bytesPerSecond: number | null;
+  etaBytesPerSecond: number | null;
 }
 
 export interface TransferControl {
@@ -43,14 +49,36 @@ function retryDelay(error: unknown, attempt: number): number | null {
 // contribute to the rate, even when a request is retried or partly rejected.
 export class TransferRate {
   private samples: { at: number; received: number }[] = [];
+  private lastProgressAt = 0;
+  private etaStartedAt = 0;
+  private smoothedRate: number | null = null;
+  private etaRate: number | null = null;
 
-  read(at: number, received: number): number | null {
+  read(at: number, received: number) {
+    const previous = this.samples.at(-1);
+    // Login can suspend the timer too. Check the gap before counting the next acknowledgement.
+    if (!previous || at - this.lastProgressAt >= RATE_WINDOW_MS) {
+      this.etaStartedAt = at;
+      this.smoothedRate = this.etaRate = null;
+    }
+    if (!previous || received > previous.received) this.lastProgressAt = at;
+
     this.samples.push({ at, received });
-    while (this.samples.length > 1 && this.samples[1].at <= at - 20_000) this.samples.shift();
+    while (this.samples.length > 1 && this.samples[1].at <= at - RATE_WINDOW_MS) this.samples.shift();
     const first = this.samples[0];
     const elapsed = at - first.at;
-    if (elapsed < 5_000 || received <= first.received) return null;
-    return (received - first.received) * 1000 / elapsed;
+    const bytesPerSecond = elapsed < 5_000 || received <= first.received
+      ? null : (received - first.received) * 1000 / elapsed;
+
+    // Only the ETA uses two exponential averages. Actual elapsed time accounts for throttled tabs.
+    if (previous && bytesPerSecond !== null && at - this.etaStartedAt >= RATE_WINDOW_MS) {
+      const weight = 1 - Math.exp(-(at - previous.at) / ETA_TIME_CONSTANT_MS);
+      this.smoothedRate ??= bytesPerSecond;
+      this.smoothedRate += (bytesPerSecond - this.smoothedRate) * weight;
+      this.etaRate ??= this.smoothedRate;
+      this.etaRate += (this.smoothedRate - this.etaRate) * weight;
+    }
+    return { bytesPerSecond, etaBytesPerSecond: this.etaRate };
   }
 }
 
@@ -64,7 +92,7 @@ export async function runTransferQueue<T>(
   control: TransferControl,
   check: () => void,
   send: (value: T, report: (bytes: number, sent: boolean) => void) => Promise<void>,
-  onStats?: (stats: Omit<TransferStats, "bytesPerSecond">) => void,
+  onStats?: (stats: QueueStats) => void,
 ): Promise<void> {
   const iterator = pending[Symbol.iterator]();
   const retries: Task<T>[] = [];
