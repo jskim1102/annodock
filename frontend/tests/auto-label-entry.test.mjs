@@ -17,15 +17,20 @@ const click = (view, label) => view.find(node => node.props["aria-label"] === la
 const calls = (view, api) => view.context.calls.filter(([name]) => name === api);
 const submit = view => view.find(node => node.type === "form").props.onSubmit({ preventDefault() {} });
 
-test("project entry opens the list by default, selects in order, and leaves AI training independent", async t => {
+test("project entry requires a dataset selection and disables again when cleared", async t => {
   const view = await harness(t, "ProjectsPage", "owner", {}, { getProjects });
   assert.match(textOf(view.find(node => node.props.className === "project-heading-actions")), /오토 라벨링.*AI 학습/);
-  assert.equal(link(view, "오토 라벨링"), "/auto-labeling");
+  assert.equal(view.button("오토 라벨링").props.disabled, true);
+  assert.equal(link(view, "오토 라벨링"), undefined);
   click(view, "도로 프로젝트 펼치기");
   click(view, "출입구 B 선택");
+  assert.equal(link(view, "오토 라벨링"), "/auto-labeling/new?dataset_ids=2");
   click(view, "산책로 A 선택");
   assert.equal(link(view, "오토 라벨링"), "/auto-labeling/new?dataset_ids=2,1");
   assert.equal(link(view, "AI 학습"), "/datasets/2/train?with=1");
+  click(view, "출입구 B 선택");
+  click(view, "산책로 A 선택");
+  assert.equal(view.button("오토 라벨링").props.disabled, true);
   assert.equal(calls(view, "startAutoLabels").length, 0);
 });
 
@@ -37,6 +42,7 @@ test("temporary rows for merged and source datasets link to review or queue and 
   });
   click(view, "도로 프로젝트 펼치기");
   click(view, "산책로 A 원본 데이터셋 펼치기");
+  assert.equal(view.button("오토 라벨링").props.disabled, true);
   const resume = name => view.find(node => node.type === "a" && textOf(node).startsWith(name + " (오토 라벨링)"));
   assert.equal(resume(first.name).props.href, "/auto-labeling/101");
   assert.equal(resume(second.name).props.href, "/auto-labeling");

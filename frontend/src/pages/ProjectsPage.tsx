@@ -307,8 +307,8 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     : trainingIds.length > MAX_SELECTED_DATASETS ? `데이터셋은 최대 ${MAX_SELECTED_DATASETS}개까지 함께 학습할 수 있습니다`
     : selectedTypes.size > 1 ? "박스와 다각형 데이터셋은 함께 학습할 수 없습니다"
     : null;
-  const autoLabelDisabledReason = trainingIds.length > MAX_SELECTED_DATASETS
-    ? `최대 ${MAX_SELECTED_DATASETS}개까지 선택할 수 있습니다.`
+  const autoLabelDisabledReason = !trainingIds.length ? "오토 라벨링할 데이터셋을 선택하세요"
+    : trainingIds.length > MAX_SELECTED_DATASETS ? `최대 ${MAX_SELECTED_DATASETS}개까지 선택할 수 있습니다.`
     : selectedTypes.has("polygon") ? "오토 라벨링은 박스 데이터셋만 지원합니다."
     : trainingIds.some(id => autoLabelsByDataset.has(id)) ? "진행 중인 오토 라벨링이 있습니다."
     : null;
@@ -526,8 +526,8 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
                 </button>
               ) : (
                 <a className="btn btn-secondary auto-label-entry" onClick={followAppLink}
-                  title={trainingIds.length ? "선택한 데이터셋으로 오토 라벨링 설정" : "오토 라벨링 검수 목록"}
-                  href={appHref(trainingIds.length ? `/auto-labeling/new?dataset_ids=${trainingIds.join(",")}` : "/auto-labeling")}>
+                  title="선택한 데이터셋으로 오토 라벨링 설정"
+                  href={appHref(`/auto-labeling/new?dataset_ids=${trainingIds.join(",")}`)}>
                   <Icon name="auto-label" size={17} /> 오토 라벨링
                 </a>
               )}

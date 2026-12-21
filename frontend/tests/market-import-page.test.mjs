@@ -16,7 +16,8 @@ function textOf(tree) {
 }
 const listing = (id, label_type = "bbox") => ({ id, title: `상품 ${id}`, field: null, price: 30000, label_type,
   seller_name: "AnnoDock", description: "", image_count: 4017, class_names: ["bolt"], preview_count: 6 });
-const project = (id, name, label_type = "bbox") => ({ id, name, label_type });
+const project = (id, name, label_type = "bbox", classes = []) => ({ id, name, label_type,
+  classes: classes.map((className, class_id) => ({ class_id, name: className, color: "#000000" })) });
 
 // Renders the real page with hooks, the API and navigation replaced at the boundary.
 async function harness(t, { listingId = 7, listings = [listing(7)], projects = [], load = null, save = null } = {}) {
@@ -38,18 +39,22 @@ async function harness(t, { listingId = 7, listings = [listing(7)], projects = [
     getProjects: () => Promise.resolve({ items: projects, total: projects.length }),
     importMarketListing: (id, target) => { context.saved.push([id, target]); return save ? save() : Promise.resolve({ project_id: 1, dataset_id: 2 }); },
   };
+  const transpile = { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } };
+  // The real palette, so the test pins the colors the page shows.
+  const palette = await readFile(new URL("../src/utils/classColors.ts", import.meta.url), "utf8");
+  context.CLASS_COLOR_PRESETS = (await import(moduleUrl(ts.transpileModule(palette, transpile).outputText))).CLASS_COLOR_PRESETS;
   globalThis[key] = context;
   t.after(() => { delete globalThis[key]; });
   const dependency = moduleUrl(`
     const h = globalThis[${JSON.stringify(key)}];
-    export const { useState, useEffect, getMarketListings, getProjects, importMarketListing } = h;
+    export const { useState, useEffect, getMarketListings, getProjects, importMarketListing, CLASS_COLOR_PRESETS } = h;
     export const invalidateStorageQuotaCache = () => { h.invalidated++; };
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx;
     export const AppShell = props => ({ type: "shell", props }), SelectMenu = props => ({ type: "select-menu", props });
     export const appHref = path => path, followAppLink = () => {}, navigateWithinApp = path => { h.went.push(path); };
   `);
   const source = await readFile(new URL("../src/pages/MarketImportPage.tsx", import.meta.url), "utf8");
-  const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } })
+  const code = ts.transpileModule(source, transpile)
     .outputText.replace(/from "([^"]+)"/g, `from "${dependency}"`);
   const { MarketImportPage } = await import(moduleUrl(code));
   const render = () => {
@@ -81,6 +86,27 @@ test("projects of the same label type are offered first; the listing goes into t
   assert.deepEqual(h.context.saved, [[7, { project_id: 5, dataset_name: "상품 7" }]]);
   assert.deepEqual(h.context.went, ["/projects"]);
   assert.equal(h.context.invalidated, 1);
+});
+
+test("choosing a project announces the classes the listing adds to it", async t => {
+  const h = await harness(t, {
+    listings: [{ ...listing(7), class_names: ["crack", "double", "person"] }],
+    projects: [project(3, "사람", "bbox", ["person", "full_body", "upper_body"]), project(5, "볼트", "bbox", ["person", "double", "crack"])],
+  });
+  const notice = () => h.find(node => node.props?.role === "status" && /추가됩니다/.test(textOf(node)))[0];
+  const pick = id => h.find(node => node.type?.name === "SelectMenu")[0].props.onChange(id);
+  assert.match(textOf(notice()), /^이 프로젝트에 클래스 2개가 추가됩니다 \(3개 → 5개\)/);
+  // The added classes are drawn like the project page's class chips, in the colors their new ids (3, 4) will get.
+  const chips = elements(notice(), node => node.props?.className === "class-image-count");
+  assert.deepEqual(chips.map(chip => [textOf(chip), chip.props.children[0].props.style.background]),
+    [["crack", "#3b82f6"], ["double", "#8b5cf6"]]);
+  // The notice follows the chosen project; a project that already has every class gets none.
+  pick("5");
+  assert.equal(notice(), undefined);
+  pick("3");
+  assert.match(textOf(notice()), /2개가 추가됩니다/);
+  h.button("새 프로젝트").props.onClick();
+  assert.equal(notice(), undefined);
 });
 
 test("without a project of that label type the listing goes into a new project named after it", async t => {
