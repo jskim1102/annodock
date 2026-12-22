@@ -103,26 +103,29 @@ function DeleteRunsDialog({
 }
 
 export function RunsPage() {
-  const { active } = useWorkspace();
+  const { active, viewCache } = useWorkspace();
+  const cached = viewCache.runs;
   const canManage = active?.role === "admin" || active?.role === "owner";
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [chip, setChip] = useState<RunGroup>("running");
   const [page, setPage] = useState(0);
-  const [counts, setCounts] = useState({ running: 0, ended: 0 });
-  const [loading, setLoading] = useState(true);
+  const [counts, setCounts] = useState<{ running: number; ended: number } | null>(
+    cached ? { running: cached.running, ended: cached.ended } : null,
+  );
+  const [loading, setLoading] = useState(!cached);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
   const listRequest = useRef<AbortController | null>(null);
   const mutating = useRef(false);
-  const [runs, setRuns] = useState<RunSummary[]>([]);
-  const [recent, setRecent] = useState<RunSummary[]>([]);
+  const [runs, setRuns] = useState<RunSummary[]>(cached?.items ?? []);
+  const [recent, setRecent] = useState<RunSummary[]>(viewCache.recentRuns ?? []);
   const [recentError, setRecentError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteTargets, setDeleteTargets] = useState<RunSummary[] | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const mountedRef = useRef(true);
-  const previousCounts = useRef<typeof counts | null>(null);
+  const previousCounts = useRef(counts);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -142,6 +145,10 @@ export function RunsPage() {
     };
     const refresh = async () => {
       if (signal.aborted) return;
+      if (document.hidden) {
+        document.addEventListener("visibilitychange", refresh, { once: true, signal });
+        return;
+      }
       try {
         const response = await getRuns(chip, page * PAGE_SIZE, PAGE_SIZE, signal);
         if (signal.aborted) return;
@@ -150,6 +157,10 @@ export function RunsPage() {
         const previous = previousCounts.current;
         if (previous && (running < previous.running || ended > previous.ended)) invalidateStorageQuotaCache();
         previousCounts.current = { running, ended };
+        if (chip === "running" && page === 0) viewCache.runs = { items: response.items, running, ended };
+        else if (viewCache.runs?.running !== running) delete viewCache.runs;
+        else viewCache.runs.ended = ended;
+        if (!ended) delete viewCache.recentRuns;
         setCounts({ running, ended });
         setLoadError(null);
         const lastPage = Math.max(0, Math.ceil(response.total / PAGE_SIZE) - 1);
@@ -160,8 +171,8 @@ export function RunsPage() {
           return;
         }
         setRuns(response.items);
-        delay = chip === "running" ? 2500 : 10000;
-        if (running > 0 || (chip === "running" && response.items.length > 0)) scheduleRefresh();
+        delay = running === 0 ? 15_000 : chip === "running" ? 2500 : 10000;
+        scheduleRefresh();
       } catch (reason: unknown) {
         if (signal.aborted) return;
         setLoadError(reason instanceof Error ? reason.message : "run 목록을 불러오지 못했습니다.");
@@ -178,11 +189,12 @@ export function RunsPage() {
       controller.abort();
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [chip, page, revision]);
+  }, [chip, page, revision, viewCache]);
 
   // 최근 종료 목록이 느려도 실행 중인 학습은 계속 갱신한다.
   useEffect(() => {
     setRecentError(null);
+    if (!counts) return;
     if (chip !== "running" || !counts.ended) {
       setRecent([]);
       return;
@@ -191,12 +203,14 @@ export function RunsPage() {
     if (!signal || signal.aborted) return;
     let stale = false;
     void getRuns("ended", 0, 6, signal).then(result => {
-      if (!stale && !signal.aborted) setRecent(result.items);
+      if (stale || signal.aborted) return;
+      viewCache.recentRuns = result.items;
+      setRecent(result.items);
     }).catch((reason: unknown) => {
       if (!stale && !signal.aborted) setRecentError(reason instanceof Error ? reason.message : "최근 종료한 학습을 불러오지 못했습니다.");
     });
     return () => { stale = true; };
-  }, [chip, page, revision, counts.ended]);
+  }, [chip, page, revision, counts?.ended, viewCache]);
 
   useEffect(() => {
     const ids = new Set([...runs, ...recent].map(run => run.id));
@@ -222,7 +236,9 @@ export function RunsPage() {
     const updateRows = (current: RunSummary[]) => current.filter(run => !completedIds.has(run.id));
     setRuns(updateRows);
     setRecent(updateRows);
-    setCounts(current => ({ ...current, ended: Math.max(0, current.ended - completedIds.size) }));
+    if (viewCache.recentRuns) viewCache.recentRuns = updateRows(viewCache.recentRuns);
+    if (viewCache.runs) viewCache.runs.ended = Math.max(0, viewCache.runs.ended - completedIds.size);
+    setCounts(current => current && ({ ...current, ended: Math.max(0, current.ended - completedIds.size) }));
     setSelected(current => {
       const next = new Set(current);
       for (const id of completedIds) next.delete(id);
@@ -315,9 +331,13 @@ export function RunsPage() {
   );
 
   return (
-    <AppShell active="runs">
+    <AppShell active="runs" mainClassName="workspace-list" trainingActive={counts && counts.running > 0}>
       <header className="page-head">
-        <div><p className="kicker" aria-hidden="true">Training runs</p><h1>AI 학습</h1></div>
+        <div>
+          <p className="kicker" aria-hidden="true">Training runs</p>
+          <h1>AI 학습</h1>
+          <p className="page-head-sub">전체 학습 기록 <b>{counts ? (counts.running + counts.ended).toLocaleString() : "—"}</b>개</p>
+        </div>
         {canManage ? <div className="page-head-actions">
           <button
             className="btn btn-danger"
@@ -339,14 +359,14 @@ export function RunsPage() {
 
       <section className="card runs-card">
         <div className="runs-toolbar">
-          <div className="seg" role="group" aria-label="학습 상태">
-            <button className="seg-opt" type="button" aria-pressed={chip === "running"} disabled={deleting} onClick={() => showPage("running", 0)}>실행중 <b>{counts.running}</b></button>
-            <button className="seg-opt" type="button" aria-pressed={chip === "ended"} disabled={deleting} onClick={() => showPage("ended", 0)}>종료 <b>{counts.ended}</b></button>
+          <div className="list-filter" role="group" aria-label="학습 상태">
+            <button type="button" aria-pressed={chip === "running"} disabled={deleting} onClick={() => showPage("running", 0)}>실행 중 <b>{counts?.running ?? "—"}</b></button>
+            <button type="button" aria-pressed={chip === "ended"} disabled={deleting} onClick={() => showPage("ended", 0)}>종료 <b>{counts?.ended ?? "—"}</b></button>
           </div>
-          <button className="btn btn-secondary" type="button" disabled={deleting || loading} onClick={() => setRevision(value => value + 1)}><Icon name="refresh" size={16} />새로고침</button>
+          <button className="btn btn-secondary btn-sm" type="button" disabled={deleting || loading} onClick={() => setRevision(value => value + 1)}><Icon name="refresh" size={16} />새로고침</button>
         </div>
         {runTable(runs, chip === "running" ? "실행 중인 학습" : "종료한 학습")}
-        {counts[chip] > PAGE_SIZE && <div className="table-footer"><span className="mono">총 {counts[chip].toLocaleString()}개</span>
+        {counts && counts[chip] > PAGE_SIZE && <div className="table-footer"><span className="mono">총 {counts[chip].toLocaleString()}개</span>
           <div className="pagi">
             <button className="btn btn-ghost btn-sm" type="button" disabled={page === 0 || deleting}
               onClick={() => showPage(chip, page - 1)}>이전</button>

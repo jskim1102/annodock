@@ -1,6 +1,8 @@
 import { useSyncExternalStore } from "react";
 
-import { invalidateStorageQuotaCache, requestJson } from "../api/client";
+import { invalidateStorageQuotaCache, requestJson, type ProjectRow } from "../api/client";
+import type { RunSummary } from "../api/training";
+import type { WorkspaceInviteRow, WorkspaceMemberRow } from "../api/workspaces";
 import { navigateWithinApp } from "../navigation";
 import { clearAuthenticatedResourceCache } from "../utils/authenticatedResourceCache";
 import { readStoredString, writeStoredString } from "../utils/storage";
@@ -16,7 +18,18 @@ export const WORKSPACE_ROLE_LABELS: Partial<Record<WorkspaceRole, string>> = {
   viewer: "보기 전용", editor: "라벨러", admin: "관리자", owner: "소유자",
 };
 
+// Only seed the first paint on a return visit. Each page still refreshes from the server.
+interface WorkspaceViewCache {
+  trainingActive?: boolean;
+  projects?: ProjectRow[];
+  runs?: { items: RunSummary[]; running: number; ended: number };
+  recentRuns?: RunSummary[];
+  members?: WorkspaceMemberRow[];
+  invites?: WorkspaceInviteRow[];
+}
+
 interface WorkspaceSnapshot {
+  viewCache: WorkspaceViewCache;
   userId: number | null;
   items: WorkspaceRow[];
   active: WorkspaceRow | null;
@@ -26,6 +39,7 @@ interface WorkspaceSnapshot {
   error: string | null;
 }
 const EMPTY: WorkspaceSnapshot = {
+  viewCache: {},
   userId: null, items: [], active: null, status: "idle", notFound: false,
   message: null, error: null,
 };
@@ -35,7 +49,8 @@ const listeners = new Set<() => void>();
 
 function publish(next: WorkspaceSnapshot) {
   const changed = snapshot.active?.id !== next.active?.id || snapshot.userId !== next.userId;
-  snapshot = next;
+  snapshot = changed || snapshot.active?.role !== next.active?.role || next.notFound
+    ? { ...next, viewCache: {} } : next;
   if (changed) {
     clearAuthenticatedResourceCache();
     invalidateStorageQuotaCache();

@@ -13,6 +13,7 @@ import { getWorkspaceSnapshot, reloadWorkspaces, switchWorkspace, useWorkspace, 
 
 type Confirmation = { kind: "remove" | "transfer"; member: WorkspaceMemberRow } | { kind: "leave" | "delete" };
 const memberName = (member: WorkspaceMemberRow) => member.username || member.email || "이름 없음";
+const accessDenied = (reason: unknown) => reason instanceof ApiError && [401, 403, 404].includes(reason.status);
 const date = (value: string) => new Date(value).toLocaleDateString("ko-KR");
 function remaining(value: string) {
   const expiry = new Date(value), today = new Date();
@@ -22,10 +23,10 @@ function remaining(value: string) {
 }
 
 export function MembersPage() {
-  const { active, userId } = useWorkspace();
-  const [members, setMembers] = useState<WorkspaceMemberRow[]>([]);
-  const [invites, setInvites] = useState<WorkspaceInviteRow[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { active, userId, viewCache } = useWorkspace();
+  const [members, setMembers] = useState<WorkspaceMemberRow[]>(viewCache.members ?? []);
+  const [invites, setInvites] = useState(viewCache.invites);
+  const [loading, setLoading] = useState(!viewCache.members);
   const [memberError, setMemberError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
@@ -43,24 +44,52 @@ export function MembersPage() {
   const canManage = active?.role === "owner" || active?.role === "admin";
   const isOwner = active?.role === "owner";
 
+  const saveMembers = (rows: WorkspaceMemberRow[]) => {
+    viewCache.members = rows;
+    setMembers(rows);
+  };
+  const saveInvites = (rows: WorkspaceInviteRow[]) => {
+    // Keep only list metadata. The one-time acceptance URL belongs to the dialog.
+    const metadata = rows.map(({ id, role, expires_at, max_uses, uses, created_by, created_at }) =>
+      ({ id, role, expires_at, max_uses, uses, created_by, created_at }));
+    viewCache.invites = metadata;
+    setInvites(metadata);
+  };
+
   useEffect(() => {
     let alive = true;
-    setMembers([]); setInvites([]); setMemberError(null); setError(null); setNotFound(false);
+    // A write may finish while a cached list is refreshing.
+    const previousMembers = viewCache.members, previousInvites = viewCache.invites;
+    setMembers(previousMembers ?? []); setInvites(canManage ? previousInvites : undefined);
+    setMemberError(null); setError(null); setNotFound(false);
     setMenuUser(null); setConfirmation(null); setBlockedResources(null); setNextOwner("");
     if (!active || active.kind === "personal") { setLoading(false); return; }
-    setLoading(true);
+    setLoading(!previousMembers);
     void getWorkspaceMembers(active.id).then(({ items }) => {
-      if (alive) setMembers(items);
+      if (alive && viewCache.members === previousMembers) saveMembers(items);
     }).catch((reason: unknown) => {
       if (!alive) return;
-      if (reason instanceof ApiError && reason.status === 404) setNotFound(true);
-      else setMemberError("멤버 정보를 불러오지 못했어요 — 잠시 뒤 다시 시도");
+      if (accessDenied(reason)) {
+        alive = false;
+        delete viewCache.members;
+        delete viewCache.invites;
+        setMembers([]); setInvites(undefined); setLoading(false);
+        if (reason instanceof ApiError && reason.status === 404) setNotFound(true);
+      }
+      setMemberError("멤버 정보를 불러오지 못했어요 — 잠시 뒤 다시 시도");
     }).finally(() => { if (alive) setLoading(false); });
     if (canManage) void getWorkspaceInvites(active.id).then((rows) => {
-      if (alive) setInvites(rows);
-    }).catch((reason: unknown) => { if (alive) setError(workspaceErrorMessage(reason)); });
+      if (alive && viewCache.invites === previousInvites) saveInvites(rows);
+    }).catch((reason: unknown) => {
+      if (!alive) return;
+      if (accessDenied(reason)) {
+        delete viewCache.invites;
+        setInvites(undefined);
+      }
+      setError(workspaceErrorMessage(reason));
+    });
     return () => { alive = false; };
-  }, [active?.id, active?.kind, canManage, version]);
+  }, [active?.id, active?.kind, canManage, version, viewCache]);
 
   const run = async (operation: () => Promise<void>) => {
     if (busyRef.current) return;
@@ -68,7 +97,11 @@ export function MembersPage() {
     try { await operation(); }
     catch (reason: unknown) {
       setError(workspaceErrorMessage(reason));
-      if (reason instanceof ApiError && reason.status === 404) setNotFound(true);
+      if (reason instanceof ApiError && reason.status === 404) {
+        delete viewCache.members;
+        delete viewCache.invites;
+        setNotFound(true);
+      }
       if (workspaceErrorCode(reason) === "workspace_not_empty" && reason instanceof ApiError) {
         setBlockedResources(reason.detail as WorkspaceNotEmpty);
       }
@@ -85,7 +118,7 @@ export function MembersPage() {
     void run(async () => {
       if (action.kind === "remove") {
         await removeWorkspaceMember(workspaceId, action.member.user_id);
-        setMembers((rows) => rows.filter((row) => row.user_id !== action.member.user_id));
+        saveMembers((viewCache.members ?? []).filter((row) => row.user_id !== action.member.user_id));
       } else if (action.kind === "transfer") {
         await transferWorkspaceOwner(workspaceId, action.member.user_id);
         setConfirmation(null);
@@ -105,28 +138,30 @@ export function MembersPage() {
   };
 
   if (notFound) return <main className="empty"><h1>페이지를 찾을 수 없습니다</h1><p>접근할 수 없는 워크스페이스입니다.</p></main>;
-  return <AppShell active="members" mainClassName="members-page">
+  return <AppShell active="members" mainClassName="workspace-list members-page">
     <header className="page-head">
       <div>
         <p className="kicker" aria-hidden="true">Team members</p>
         <h1>멤버</h1>
-        <p className="page-head-sub">{active?.name ?? ""}{active?.kind === "team" && !loading && !memberError ? ` · ${members.length}명` : ""}</p>
+        <p className="page-head-sub" title={active?.name}>
+          {active?.name}{active?.kind === "team" && <span> · 멤버 <b>{loading || memberError ? "—" : members.length.toLocaleString()}</b>명</span>}
+        </p>
       </div>
-      {/* v3: 팀 화면 머리에도 새 팀 만들기 (개인 공간은 아래 빈 칸의 단추) */}
-      {active?.kind === "team" ? <div className="page-head-actions">
-        <button type="button" className="btn btn-primary" onClick={() => setNewTeamOpen(true)}><Icon name="plus" size={18} />새 팀</button>
-      </div> : null}
+      <div className="page-head-actions">
+        <button type="button" className="btn btn-secondary" onClick={() => setNewTeamOpen(true)}><Icon name="plus" size={18} />새 팀</button>
+      </div>
     </header>
-    {!active ? <p role="status">워크스페이스를 불러오는 중…</p> : active.kind === "personal" ? <div className="empty">
-      <p>나만 쓰는 공간 — 팀을 만들면 함께 작업할 수 있어요</p>
-      <button type="button" className="btn btn-primary" onClick={() => setNewTeamOpen(true)}>＋ 새 팀</button>
+    {!active ? <p role="status">워크스페이스를 불러오는 중…</p> : active.kind === "personal" ? <div className="card members-empty-state">
+      <Icon name="users" size={24} />
+      <strong>나만 쓰는 공간</strong>
+      <span>팀을 만들면 함께 작업할 수 있어요.</span>
     </div> : <>
       {error && !confirmation ? <p className="banner-danger members-banner" role="alert">{error}</p> : null}
-      <div className={`members-layout${canManage ? " has-side" : ""}`}>
+      <div className="members-layout">
         <section className="card members-card" aria-label="멤버 목록">
           <header className="members-card-head">
-            <h2>{active.name}</h2>
-            {!loading && !memberError ? <span className="tag tag-accent">{members.length}명</span> : null}
+            <h2>멤버 목록</h2>
+            {canManage && <button type="button" className="btn btn-secondary btn-sm" onClick={() => setInviteOpen(true)}><Icon name="plus" size={16} />초대 링크 만들기</button>}
           </header>
           {loading ? <p className="members-status" role="status">멤버를 불러오는 중…</p> : memberError ? <div className="empty" role="alert">
             <p>{memberError}</p><button type="button" className="btn btn-secondary" onClick={() => setVersion((value) => value + 1)}>다시 시도</button>
@@ -144,7 +179,7 @@ export function MembersPage() {
                 const role = event.target.value as InvitableRole;
                 void run(async () => {
                   const updated = await changeWorkspaceMemberRole(active.id, member.user_id, role);
-                  setMembers((rows) => rows.map((row) => row.user_id === updated.user_id ? { ...row, role: updated.role } : row));
+                  saveMembers((viewCache.members ?? []).map((row) => row.user_id === updated.user_id ? { ...row, role: updated.role } : row));
                   await reloadWorkspaces();
                 });
               }}>{(["admin", "editor"] as const).map((role) => <option key={role} value={role}>{WORKSPACE_ROLE_LABELS[role]}</option>)}</select>
@@ -166,21 +201,20 @@ export function MembersPage() {
         </section>
         {canManage ? <div className="members-side">
           <section className="card card-pad members-invites" aria-label="초대 링크">
-            <div className="sec"><h2>초대 링크</h2>
-              <button type="button" className="btn btn-tint btn-sm" onClick={() => setInviteOpen(true)}><Icon name="plus" size={16} />초대 링크 만들기</button></div>
-            {invites.length ? <div className="invite-list">{invites.map((invite) => <div className="invite-item" key={invite.id}>
+            <div className="sec"><h2>초대 링크</h2></div>
+            {invites?.length ? <div className="invite-list">{invites.map((invite) => <div className="invite-item" key={invite.id}>
               <div className="invite-line">
                 <span className={`tag${invite.role === "editor" ? " tag-accent" : ""}`}>{WORKSPACE_ROLE_LABELS[invite.role]}</span>
                 <span>{date(invite.expires_at)} 만료 ({remaining(invite.expires_at)})</span>
                 <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void run(async () => {
                   try { await revokeWorkspaceInvite(active.id, invite.id); }
                   catch (reason: unknown) { if (!(reason instanceof ApiError && reason.status === 404)) throw reason; }
-                  setInvites((rows) => rows.filter((row) => row.id !== invite.id));
+                  saveInvites((viewCache.invites ?? []).filter((row) => row.id !== invite.id));
                 })}>철회</button>
               </div>
               <div className="invite-meta"><span>사용 {invite.uses} / {invite.max_uses ?? "제한 없음"}</span>
                 <span>만든 사람 {members.find((member) => member.user_id === invite.created_by)?.username ?? "—"}</span></div>
-            </div>)}</div> : <p className="invite-empty">활성 초대 링크가 없어요</p>}
+            </div>)}</div> : invites && <p className="invite-empty">활성 초대 링크가 없어요</p>}
             <p className="hint">쓸 수 있는 링크만 보여요. 링크 주소는 만들 때 한 번만 볼 수 있어요.</p>
           </section>
           <section className="card card-pad members-management" aria-label="팀 관리">
@@ -209,7 +243,10 @@ export function MembersPage() {
     </>}
     {newTeamOpen ? <NewWorkspaceDialog onClose={() => setNewTeamOpen(false)} /> : null}
     {inviteOpen && active && canManage ? <InviteLinkDialog workspaceId={active.id} onClose={() => setInviteOpen(false)}
-      onCreated={(invite) => setInvites((rows) => [invite, ...rows])} /> : null}
+      onCreated={(invite) => {
+        if (!viewCache.invites) setVersion((value) => value + 1);
+        saveInvites([invite, ...(viewCache.invites ?? [])]);
+      }} /> : null}
     {confirmation ? <WorkspaceDialog title={confirmation.kind === "remove" ? "멤버 내보내기" : confirmation.kind === "transfer" ? "소유권 위임" : confirmation.kind === "leave" ? "팀 탈퇴" : "팀 삭제"}
       busy={busy} onClose={() => setConfirmation(null)}>
       <p>{confirmation.kind === "remove" ? `${memberName(confirmation.member)} 님을 내보낼까요? 작업 중이던 이미지는 다시 미배정이 돼요.`

@@ -26,18 +26,18 @@ test("project API client follows the PATCH and confirmed DELETE contract", () =>
   assert.match(client, /confirm=true/);
 });
 
-test("dataset rows expose a confirmed delete flow backed by the dataset DELETE API", () => {
-  assert.match(client, /export function deleteDataset\(datasetId: number\): Promise<void>/);
-  assert.match(client, /`\/api\/datasets\/\$\{datasetId\}`[\s\S]*jsonInit\("DELETE"\)/);
+test("dataset deletion uses one confirmed request for either one or many datasets", () => {
+  assert.match(client, /export function deleteDatasets\(datasetIds: number\[\]\): Promise<void>/);
+  assert.match(client, /datasetIds\.length === 1[\s\S]*?\/api\/datasets\/\$\{datasetIds\[0\]\}.*jsonInit\("DELETE"\)/);
+  assert.match(client, /"\/api\/datasets\/bulk-delete", jsonInit\("POST", \{ dataset_ids: datasetIds \}\)/);
   assert.match(projectsPage, /function DatasetRowMenu/);
   assert.match(projectsPage, /aria-haspopup="menu"/);
   assert.match(projectsPage, /aria-controls=\{`dataset-row-menu-\$\{datasetId\}`\}/);
   assert.match(projectsPage, /function DeleteDatasetDialog/);
   assert.match(
     projectsPage,
-    /await deleteDataset\(dataset\.id\)[\s\S]*?reloadProjects\(\)/,
+    /await deleteDatasets\(\[\.\.\.ids\]\)[\s\S]*?withoutDeletedDatasets\(current, ids\)[\s\S]*?reloadProjects\(\)/,
   );
-  assert.match(projectsPage, /next\.delete\(dataset\.id\)/);
   assert.match(projectsPage, /const liveDatasetIds = new Set/);
   assert.match(projectsPage, /setProjects\(response\.items\)/);
   assert.match(projectsPage, /liveDatasetIds\.has\(datasetId\)/);
@@ -74,6 +74,6 @@ test("successful project and dataset deletions invalidate storage quota", () => 
   );
   assert.match(
     datasetDeleteHandler,
-    /await deleteDataset\(dataset\.id\);\s*invalidateStorageQuotaCache\(\);/,
+    /await deleteDatasets\(\[\.\.\.ids\]\);\s*invalidateStorageQuotaCache\(\);/,
   );
 });

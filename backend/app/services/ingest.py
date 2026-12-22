@@ -504,6 +504,8 @@ async def _apply_chunk_counts(
             annotation_count=Dataset.annotation_count + annotations,
             class_count=Dataset.class_count + classes,
             status=case((Dataset.status == "ready", "ready"), else_="processing"),
+            # Uploaded images arrive labelled without anyone looking, so a person confirms again.
+            **({"labeling_confirmed_at": None} if images else {}),
         )
         .returning(Dataset.id)
         .execution_options(synchronize_session=False)

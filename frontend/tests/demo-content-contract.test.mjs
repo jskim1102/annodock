@@ -26,7 +26,7 @@ test("the sidebar has no fixed demo counters", () => {
 });
 
 test("the project list filters by labelling state without a hard-coded sample project", () => {
-  for (const label of ["전체", "라벨링 필요", "작업 중", "라벨 완료"]) {
+  for (const label of ["전체", "진행 중", "완료"]) {
     assert.match(projectsPage, new RegExp(`: "${label}",`));
   }
   assert.doesNotMatch(projectsPage, /보관함|className="tiles"/);
@@ -40,7 +40,8 @@ test("an empty project collection hides list controls and selection actions", ()
     /\{loading \? \([\s\S]*?project-loading-state[\s\S]*?\) : projects\.length === 0 \? \([\s\S]*?project-empty-state[\s\S]*?\) : \(\s*<section className="card project-list-card"/,
   );
   assert.match(projectsPage, /프로젝트가 없습니다\./);
-  assert.match(projectsPage, /검색 결과가 없습니다\./);
+  assert.match(projectsPage, /해당하는 프로젝트가 없습니다\./);
+  assert.doesNotMatch(projectsPage, /검색 결과가 없습니다/);
   assert.doesNotMatch(projectsPage, /표시할 데이터셋이 없습니다\./);
 });
 

@@ -569,7 +569,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
   };
 
   return (
-    <AppShell active="runs" mainClassName="run-detail">
+    <AppShell active="runs" mainClassName="run-detail" trainingActive={run && ACTIVE_STATES.has(run.state) ? true : undefined}>
       <header className="page-head">
         <div>
           <p className="kicker" aria-hidden={!run?.run_name}>AI Training / {run?.run_name ? `run ${runId}` : "Run details"}</p>

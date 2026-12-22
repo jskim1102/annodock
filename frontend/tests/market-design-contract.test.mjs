@@ -3,16 +3,25 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const read = path => readFile(new URL(path, import.meta.url), "utf8");
-const pages = await Promise.all(["MarketPage", "LabelingMarketPage", "MarketImportPage", "ProjectsPage"]
+const pages = await Promise.all(["MarketPage", "LabelingMarketPage", "MarketImportPage"]
   .map(name => read(`../src/pages/${name}.tsx`)));
 const appCss = await read("../src/styles/app.css");
 
-// 2026-12-21 사용자: 마켓도 프로젝트 화면과 같은 디자인으로 — 머리표 · 그라데이션 단추 없이, 굵기는 한 단계 낮게.
-test("project and market screens carry no kicker above the heading", () => {
+test("market screens carry no kicker above the heading", () => {
   for (const page of pages) {
     assert.doesNotMatch(page, /className="kicker"/);
     assert.match(page, /<header className="page-head">\s*<div>\s*<h1>/);
   }
+});
+
+test("workspace lists keep the same heading rows and toolbar dimensions", async () => {
+  for (const page of ["ProjectsPage", "RunsPage", "MembersPage"]) {
+    const source = await read(`../src/pages/${page}.tsx`);
+    assert.match(source, /mainClassName="workspace-list\b/);
+    assert.match(source, /<header className="page-head">\s*<div>\s*<p className="kicker"[^>]*>[^<]+<\/p>\s*<h1>[^<]+<\/h1>\s*<p className="page-head-sub"/);
+  }
+  assert.match(appCss, /\.members-card-head,\s*\.runs-toolbar,\s*\.project-toolbar\s*\{[^}]*min-height:\s*79px/);
+  assert.doesNotMatch(appCss, /\.members-page\s*\{[^}]*max-width/);
 });
 
 // 2026-12-21 사용자 "격자 다시 보이게": 배경 격자 · 빛은 어느 화면에서도 끄지 않는다 (base.css body::before · ::after).

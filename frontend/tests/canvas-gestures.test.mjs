@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { BOX, harness } from "./helpers/canvas-harness.mjs";
+import { BOX, harness, textOf } from "./helpers/canvas-harness.mjs";
 
 function startCorner(h, x = 80, y = 70) {
   h.click(h.labeled("박스 생성"));
@@ -11,6 +11,17 @@ function startCorner(h, x = 80, y = 70) {
 }
 
 const draft = h => h.find(node => node.props.className === "editor-box draft-box");
+
+test("the box shortcut list stays the same when switching between select and draw", async t => {
+  const h = await harness(t);
+  const shortcuts = () => textOf(h.find(node => node.props.className === "shortcut-list"));
+  const initial = shortcuts();
+  assert.match(initial, /박스 생성N.*박스 그리기.*그리기 취소Esc/);
+  h.click(h.labeled("박스 생성"));
+  assert.equal(shortcuts(), initial);
+  h.keydown("Escape");
+  assert.equal(shortcuts(), initial);
+});
 
 test("a click anchors a box, hover previews it, and a second click over another box commits once", async t => {
   const h = await harness(t);

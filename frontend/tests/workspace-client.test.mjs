@@ -51,6 +51,24 @@ test("boot without ws selects personal even when the saved workspace is a team",
   assert.equal(w.h.values.get("workspace:8"), "101");
 });
 
+test("last rendered lists only survive navigation in the same account, workspace and role", async t => {
+  const w = await harness(t);
+  await w.initializeWorkspaces(7);
+  const views = () => w.getWorkspaceSnapshot().viewCache;
+  views().trainingActive = true;
+  assert.ok(w.selectKnownWorkspace(7, null));
+  assert.equal(views().trainingActive, true);
+  w.switchWorkspace(202);
+  assert.deepEqual(views(), {});
+  views().members = [{ user_id: 1 }];
+  w.h.items = [personal, { ...team, role: "viewer" }];
+  await w.reloadWorkspaces();
+  assert.deepEqual(views(), {});
+  views().projects = [{ id: 55 }];
+  await w.initializeWorkspaces(8, "202");
+  assert.deepEqual(views(), {});
+});
+
 test("switch clears blobs and quota and navigates within document to unmount Viewer", async (t) => {
   const w = await harness(t);
   await w.initializeWorkspaces(7);

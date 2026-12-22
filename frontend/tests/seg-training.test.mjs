@@ -15,6 +15,7 @@ for (const labelType of ["bbox", "polygon"]) {
       getTrainingInputs: () => pending.promise,
     });
     assert.doesNotMatch(h.text(), /박스 · 객체 탐지 학습|다각형 · 세그멘테이션 학습/);
+    assert.equal(h.button("클래스 맞추기"), undefined);
     pending.resolve(trainingInputs(labelType));
     await h.flush();
     assert.ok(h.text().includes(labelType === "polygon" ? "다각형 · 세그멘테이션 학습" : "박스 · 객체 탐지 학습"));
@@ -85,6 +86,7 @@ for (const labelType of ["bbox", "polygon"]) {
     const select = h.find(node => node.type === "SelectMenu" && node.props.value === `yolo26s${suffix}.pt`);
     assert.ok(select);
     assert.deepEqual(select.props.options.map(option => option.value), models.map(model => model.name));
+    assert.equal(h.button("학습 시작").props.disabled, false);
     const submit = await submitTraining(h);
     assert.equal(submit[2].weights, `yolo26s${suffix}.pt`);
   });

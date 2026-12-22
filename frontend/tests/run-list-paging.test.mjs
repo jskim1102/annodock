@@ -32,6 +32,36 @@ test("changing pages clears the previous page's selection", async t => {
     .map(call => call.slice(1, 4)), [["running", 0, 50], ["ended", 0, 6], ["ended", 0, 50], ["ended", 50, 50]]);
 });
 
+test("a return visit keeps active and recent rows visible until the fresh response", async t => {
+  let reply = { total: 1, other_total: 1, items: [{ ...row(3), state: "running" }] };
+  const view = await harness(t, "RunsPage", "owner", {}, {
+    getRuns: group => group === "running" ? reply : { items: [row(2)] },
+  });
+  view.unmount();
+  let finish;
+  reply = new Promise(resolve => { finish = resolve; });
+  assert.match(view.text(), /데이터셋-3/);
+  assert.match(view.text(), /데이터셋-2/);
+  assert.doesNotMatch(view.text(), /학습 기록을 불러오는 중/);
+  finish({ total: 0, other_total: 1, items: [] });
+  await view.flush();
+  assert.doesNotMatch(view.text(), /데이터셋-3/);
+  assert.equal(view.find(node => node.type === "AppShell").props.trainingActive, false);
+});
+
+test("an idle list keeps the sidebar in sync when a new run starts elsewhere", async t => {
+  let running = false;
+  const view = await harness(t, "RunsPage", "owner", {}, {
+    getRuns: () => ({ total: running ? 1 : 0, other_total: 0, items: running ? [{ ...row(1), state: "running" }] : [] }),
+  });
+  const shell = () => view.find(node => node.type === "AppShell");
+  assert.equal(shell().props.trainingActive, false);
+  running = true;
+  [...view.context.timers.values()].find(timer => timer.delay === 15000).fire();
+  await view.flush();
+  assert.equal(shell().props.trainingActive, true);
+});
+
 test("a slow recent list does not stall live polling or duplicate a run that just ended", async t => {
   let release;
   const recent = new Promise(resolve => { release = resolve; });

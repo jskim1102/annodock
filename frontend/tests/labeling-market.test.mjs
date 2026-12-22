@@ -76,6 +76,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
     export const canLeave = () => true, followAppLink = () => {}, getCachedStorageQuota = () => null, cachedAdminAccess = () => ${admin};
     export const probeAdminAccess = async () => ${admin}, resetAdminProbe = () => {};
     export const getStorageQuota = async () => ({ used_bytes: 0, limit_bytes: 1024 }), resetStorageQuotaCache = () => {};
+    export const getRuns = async () => ({ total: 0 });
     export const STORAGE_QUOTA_INVALIDATED_EVENT = "quota", logoutCurrentSession = async () => {};
     export const getAccountPresentation = () => ({ label: "Test", initials: "T" }), formatBytes = String;
   `);

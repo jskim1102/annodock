@@ -56,19 +56,23 @@ test("selecting a merged dataset or one of its sources clears the other side", a
 });
 
 test("deleting a merge restores all originals, deleting a source detaches the surviving rows", async () => {
-  const { withoutDeletedDataset } = await loadDatasetSelectionSummary();
+  const { withoutDeletedDatasets } = await loadDatasetSelectionSummary();
   const source = { id: 11, project_id: 1, image_count: 12, annotation_count: 6 };
   const other = { id: 12, project_id: 1, image_count: 18, annotation_count: 9 };
   const merged = { id: 10, project_id: 1, image_count: 30, annotation_count: 15, source_datasets: [source, other] };
   const projects = [{ id: 1, datasets: [merged] }];
-  const [restored] = withoutDeletedDataset(projects, 10);
+  const [restored] = withoutDeletedDatasets(projects, new Set([10]));
   assert.deepEqual(restored.datasets.map(row => row.id), [11, 12]);
   assert.equal(restored.image_count, 30);
-  const [detached] = withoutDeletedDataset(projects, 11);
+  const [detached] = withoutDeletedDatasets(projects, new Set([11]));
   assert.deepEqual(detached.datasets.map(row => row.id), [10, 12]);
   assert.deepEqual(detached.datasets[0].source_datasets, []);
   assert.equal(detached.dataset_count, 2);
   assert.equal(detached.image_count, 48);
   assert.equal(detached.annotation_count, 24);
+  const [both] = withoutDeletedDatasets(projects, new Set([11, 12]));
+  assert.deepEqual(both.datasets.map(row => row.id), [10]);
+  assert.deepEqual(both.datasets[0].source_datasets, []);
+  assert.equal(both.image_count, 30);
   assert.equal(merged.source_datasets.length, 2);
 });

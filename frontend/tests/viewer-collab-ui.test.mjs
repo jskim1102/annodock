@@ -459,6 +459,31 @@ test("claiming the current position refreshes assignment and the next save versi
   assert.equal(h.requests("saveImageAnnotations")[0].args[3], 4);
 });
 
+for (const role of ["editor", "admin"]) {
+  test(`imported labels hide the empty inspector and preserve completion controls for ${role}`, async (t) => {
+    const h = await harness(t, { role, image: { label_status: "labeled", labeled_by: null } });
+    const { statusBadge, imageInspector, completionAction } = h.canvas().props;
+    assert.equal(statusBadge, null);
+    assert.equal(imageInspector, null);
+    assert.equal(content(completionAction), role === "admin" ? "✓ 완료됨" : "");
+    assert.equal(h.strip().props.statusLabel(h.strip().props.items.get(0)), "✓");
+  });
+}
+
+test("clicking 완료됨 reopens the saved image for the worker without changing its labels", async (t) => {
+  const h = await harness(t, { image: { label_status: "labeled", labeled_by: 3 } });
+  const { completionAction, boxes } = h.canvas().props;
+  assert.equal(content(completionAction), "✓ 완료됨");
+  assert.match(completionAction.props["aria-label"], /완료 취소/);
+  completionAction.props.onClick();
+  await h.drain();
+  assert.deepEqual(h.requests("uncompleteImage").map(({ args }) => args), [[101, 11]]);
+  assert.equal(content(h.canvas().props.completionAction), "✓ 완료");
+  assert.match(content(h.canvas().props.statusBadge), /나 · 작업 중/);
+  assert.equal(h.canvas().props.saveState, "saved");
+  assert.deepEqual(h.canvas().props.boxes, boxes);
+});
+
 test("completion sends no POST after failed flush and refreshes version after a successful flush", async (t) => {
   const h = await harness(t);
   h.handlers.saveImageAnnotations = async () => { throw new TypeError("Failed to fetch"); };
@@ -474,8 +499,13 @@ test("completion sends no POST after failed flush and refreshes version after a 
   await h.drain();
   assert.deepEqual(h.requests("completeImage").map(({ args }) => args), [[101, 11]]);
   assert.equal(h.rows.get(101).version, 5, "save increments 3→4; completion increments 4→5");
-  assert.match(content(h.canvas().props.statusBadge), /✓ 완료/);
-  assert.equal(content(h.canvas().props.completionAction), "완료 취소");
+  assert.equal(h.canvas().props.statusBadge, null);
+  const details = h.canvas().props.imageInspector;
+  assert.equal(details.props.className, "image-completion");
+  assert.match(content(details), /^✓ 완료작업자/);
+  assert.equal(elements(details, node => node.type === "time")[0].props.dateTime, "2026-10-14T03:00:00Z");
+  assert.match(details.props.title, /작업자 · 2026/);
+  assert.equal(content(h.canvas().props.completionAction), "✓ 완료됨");
   h.canvas().props.onChange(latestBoxes);
   await h.drain();
   assert.equal(h.requests("saveImageAnnotations").at(-1).args[3], 5);
@@ -1262,7 +1292,7 @@ test("after completion succeeds, a failed annotation refresh retries only the GE
   h.canvas().props.completionAction.props.onClick();
   await h.drain();
   assert.equal(h.requests("completeImage").length, 1);
-  assert.equal(content(h.canvas().props.completionAction), "완료 취소");
+  assert.equal(content(h.canvas().props.completionAction), "✓ 완료됨");
   assert.equal(h.canvas().props.completionAction.props.disabled, true);
   assert.equal(h.canvas().props.readOnly, true);
   h.canvas().props.onChange(editedBoxes);
@@ -1315,6 +1345,6 @@ test("expired neighbor snapshots refresh completion metadata in both editor and 
   t.mock.method(Date, "now", () => now + 60_000);
   await selectImage(h, 1);
   assert.equal(h.requests("getImageAnnotations").filter(({ args }) => args[0] === 102).length, 2);
-  assert.equal(content(h.canvas().props.completionAction), "완료 취소");
+  assert.equal(content(h.canvas().props.completionAction), "✓ 완료됨");
   assert.equal(h.strip().props.items.get(1).labeled_by, h.user.id);
 });

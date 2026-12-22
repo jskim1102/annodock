@@ -15,6 +15,7 @@ import {
   STORAGE_QUOTA_INVALIDATED_EVENT,
   type StorageQuota,
 } from "../api/client";
+import { getRuns } from "../api/training";
 import { appHref, canLeave, followAppLink } from "../navigation";
 import { useAuthSession } from "../store/auth";
 import { getActiveWorkspaceId, useWorkspace } from "../store/workspace";
@@ -27,6 +28,7 @@ import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 
 interface AppShellProps extends PropsWithChildren {
   active?: "projects" | "runs" | "members" | "market" | "labeling-market" | "admin" | "admin-market";
+  trainingActive?: boolean | null;
   workspacePlaceholder?: "loading" | "error";
   breadcrumb?: ReactNode;
   mainClassName?: string;
@@ -78,8 +80,54 @@ export function StorageMeter({ quota = null }: { quota?: StorageQuota | null }) 
   );
 }
 
+function TrainingStatus({ running }: { running?: boolean | null }) {
+  const { viewCache } = useWorkspace();
+  const [active, setActive] = useState(viewCache.trainingActive);
+  useEffect(() => {
+    const update = (value: boolean) => {
+      if (viewCache.runs && (viewCache.runs.running > 0) !== value) delete viewCache.runs;
+      viewCache.trainingActive = value;
+      setActive(value);
+    };
+    // The runs page owns the request. null means it hasn't received a count yet.
+    if (running !== undefined) {
+      if (running !== null) update(running);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number | undefined;
+    let pending = false;
+    const refresh = async () => {
+      window.clearTimeout(timer);
+      if (document.hidden || pending || signal.aborted) return;
+      pending = true;
+      try {
+        const { total } = await getRuns("running", 0, 1, signal);
+        if (!signal.aborted) update(total > 0);
+      } catch {
+        // A failed refresh doesn't mean the last active run stopped.
+      } finally {
+        pending = false;
+        if (!signal.aborted && !document.hidden) timer = window.setTimeout(refresh, 15_000);
+      }
+    };
+    document.addEventListener("visibilitychange", refresh, { signal });
+    void refresh();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [running, viewCache]);
+
+  return (running ?? active) ? (
+    <span className="tag sidebar-training-status"><span className="dot" />진행 중</span>
+  ) : null;
+}
+
 export function AppShell({
   active,
+  trainingActive,
   breadcrumb,
   mainClassName,
   workspacePlaceholder,
@@ -191,6 +239,7 @@ export function AppShell({
     >
       <Icon name="cpu" size={15} />
       AI 학습
+      {workspaceId !== null && session.accessToken && <TrainingStatus key={workspaceId} running={trainingActive} />}
     </a>
   );
 

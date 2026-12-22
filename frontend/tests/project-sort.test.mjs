@@ -60,7 +60,7 @@ test("remaining-label sorting puts the project with the most unlabelled work fir
 test("the project sort menu is controlled and orders the filtered rows", () => {
   assert.match(projectsPage, /\{ value: "remaining", label: "남은 라벨 많은 순" \}/);
   assert.match(projectsPage, /const \[sortOrder, setSortOrder\] = useState<ProjectSortOrder>\("recent"\)/);
-  assert.match(projectsPage, /return sortProjects\(filtered, sortOrder\)/);
+  assert.match(projectsPage, /sortProjects\(\s*projects\.filter\(\(project\) => matchesProjectStatus\(project, statusFilter\)\),\s*sortOrder,\s*\)/);
   assert.match(
     projectsPage,
     /<SelectMenu className="sort-select" value=\{sortOrder\} onChange=\{\(value\) => setSortOrder\(value as ProjectSortOrder\)\}/,

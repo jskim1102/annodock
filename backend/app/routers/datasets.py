@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -149,6 +149,26 @@ class ClassUpdated(ClassRow, ClassList):
 class DatasetRenamed(BaseModel):
     id: int
     name: str
+
+
+class DatasetLabelingConfirmation(BaseModel):
+    id: int
+    labeling_confirmed_at: datetime | None
+
+
+class DatasetBulkDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_ids: list[Annotated[int, Field(strict=True, gt=0, le=2**31 - 1)]] = Field(
+        min_length=1, max_length=10_000
+    )
+
+    @field_validator("dataset_ids")
+    @classmethod
+    def unique_dataset_ids(cls, value: list[int]) -> list[int]:
+        if len(set(value)) != len(value):
+            raise ValueError("dataset ids must be unique")
+        return value
 
 
 class DatasetMergeRequest(DatasetName):
@@ -481,6 +501,30 @@ async def discard_dataset_uploads(
     return Response(status_code=204)
 
 
+@router.post("/bulk-delete", status_code=204)
+async def bulk_delete_datasets(
+    body: DatasetBulkDeleteRequest,
+    request: Request,
+    session: Session,
+    current_workspace: AdminWorkspaceDep,
+) -> Response:
+    await set_local_lock_timeout(session)
+    targets = (await session.scalars(
+        select(Dataset)
+        .where(
+            Dataset.id.in_(body.dataset_ids),
+            Dataset.workspace_id == current_workspace.id,
+            Dataset.is_placeholder.is_(False),
+        )
+        .order_by(Dataset.id)
+        .with_for_update()
+    )).all()
+    if len(targets) != len(body.dataset_ids):
+        raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
+    await delete_locked_datasets(session, request.app.state.settings.storage_dir, targets)
+    return Response(status_code=204)
+
+
 @router.post("/merge", status_code=201, response_model=DatasetListRow)
 async def create_merged_dataset(
     body: DatasetMergeRequest,
@@ -624,6 +668,36 @@ async def get_dataset_classes(
 ) -> ClassList:
     await _dataset_or_404(session, dataset_id, current_workspace.id)
     return await _dataset_catalog(session, dataset_id)
+
+
+@router.post("/{dataset_id}/labeling-confirmation", response_model=DatasetLabelingConfirmation)
+async def confirm_labeling(
+    dataset_id: int,
+    session: Session,
+    current_workspace: AdminWorkspaceDep,
+) -> DatasetLabelingConfirmation:
+    """Record a manual confirmation independently of image-level progress."""
+    dataset = await _dataset_or_404(session, dataset_id, current_workspace.id, for_update=True)
+    if dataset.status != "ready":
+        raise HTTPException(status_code=409, detail={
+            "code": "labeling_not_finished",
+            "message": "준비된 데이터셋만 완료로 확정할 수 있습니다.",
+        })
+    dataset.labeling_confirmed_at = datetime.now(timezone.utc)
+    await session.commit()
+    return DatasetLabelingConfirmation(id=dataset.id, labeling_confirmed_at=dataset.labeling_confirmed_at)
+
+
+@router.delete("/{dataset_id}/labeling-confirmation", response_model=DatasetLabelingConfirmation)
+async def unconfirm_labeling(
+    dataset_id: int,
+    session: Session,
+    current_workspace: AdminWorkspaceDep,
+) -> DatasetLabelingConfirmation:
+    dataset = await _dataset_or_404(session, dataset_id, current_workspace.id, for_update=True)
+    dataset.labeling_confirmed_at = None
+    await session.commit()
+    return DatasetLabelingConfirmation(id=dataset.id, labeling_confirmed_at=None)
 
 
 @router.patch("/{dataset_id}", response_model=DatasetRenamed)

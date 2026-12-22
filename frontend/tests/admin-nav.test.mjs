@@ -188,6 +188,7 @@ async function harness(t, options = {}) {
       return { admin: await h.probe(session) };
     };
     export const getCachedStorageQuota = (_, ws) => h.quotas.get(ws) ?? null;
+    export const getRuns = async (...args) => h.getRuns?.(...args) ?? { total: 0 };
     export const getStorageQuota = async (_, ws) => {
       h.storageCalls.push(ws);
       const quota = { used_bytes: ws * 10, limit_bytes: 1024 };
@@ -223,7 +224,8 @@ async function harness(t, options = {}) {
       const workspaceId = h.workspace.getActiveWorkspaceId();
       h.seenPages.push([name, workspaceId]);
       const body = jsx("page", {name, workspaceId});
-      return h.shellPages ? jsx(h.AppShell, {active: name === "RunsPage" ? "runs" : "projects", children: body}) : body;
+      return h.shellPages ? jsx(h.AppShell, {active: name === "RunsPage" ? "runs" : "projects",
+        trainingActive: name === "RunsPage" ? null : undefined, children: body}, name) : body;
     };
     export const LoginPage = page("LoginPage"), OAuthCallbackPage = page("OAuthCallbackPage"),
       PasswordResetPage = page("PasswordResetPage"), SignupPage = page("SignupPage"), VerifyEmailPage = page("VerifyEmailPage"),
@@ -382,6 +384,63 @@ test("a mounted shell clears the previous workspace's quota on the first render 
   assert.equal(byClass({tree: h.firstPaint}, "storage-meter").props["aria-label"], "워크스페이스 용량 정보 없음");
   await h.settle();
   assert.equal(byClass(h, "storage-meter").props["aria-label"], "워크스페이스 용량 사용 중 20 / 1024");
+});
+
+test("the sidebar follows training activity and discards late results from another workspace", async t => {
+  const h = await harness(t, { shell: true, active: "members" });
+  const badge = () => byClass(h, "tag sidebar-training-status");
+  const late = deferred();
+  let refresh, signal, result = { total: 1 };
+  window.setTimeout = callback => { refresh = callback; return 1; };
+  h.state.getRuns = (group, offset, limit, request) => {
+    assert.deepEqual([group, offset, limit], ["running", 0, 1]);
+    signal = request;
+    return result;
+  };
+  await h.workspace.initializeWorkspaces(1);
+  h.render();
+  await h.settle();
+  assert.equal(badge().props.children[1], "진행 중");
+  result = { total: 0 };
+  await refresh();
+  h.render();
+  assert.equal(badge(), undefined);
+  result = late.promise;
+  const pending = refresh();
+  const previous = signal;
+  result = { total: 0 };
+  h.workspace.switchWorkspace(2);
+  h.render();
+  assert.ok(previous.aborted);
+  late.resolve({ total: 1 });
+  await pending;
+  await h.settle();
+  assert.equal(badge(), undefined);
+  assert.equal(h.updatesAfterUnmount, 0);
+});
+
+test("a sidebar switch keeps the last confirmed badge through loading and transient errors", async t => {
+  const h = await harness(t, { path: "/members", shellPages: true });
+  const badge = tree => byClass({ tree }, "tag sidebar-training-status");
+  h.state.getRuns = async () => ({ total: 1 });
+  await h.settle();
+  await h.settle();
+  assert.ok(badge(h.tree));
+  h.navigation.navigateWithinApp("/runs");
+  h.render();
+  assert.ok(badge(h.firstPaint));
+  h.state.getRuns = async () => { throw new TypeError("offline"); };
+  h.navigation.navigateWithinApp("/projects");
+  h.render();
+  assert.ok(badge(h.firstPaint));
+  await h.settle();
+  assert.ok(badge(h.tree));
+  h.state.getRuns = async () => ({ total: 0 });
+  h.navigation.navigateWithinApp("/members");
+  h.render();
+  assert.ok(badge(h.firstPaint));
+  await h.settle();
+  assert.equal(badge(h.tree), undefined);
 });
 
 test("known workspace navigation mounts only the new scope and an unknown link waits for membership", async t => {

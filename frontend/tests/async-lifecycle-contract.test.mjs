@@ -25,7 +25,7 @@ test("run polling cancels obsolete reads and backs off after transient failures"
   assert.match(effect, /await getRuns\(chip, page \* PAGE_SIZE, PAGE_SIZE, signal\);\s*if \(signal\.aborted\) return;/);
   assert.match(effect, /setLoadError\(reason[\s\S]*?scheduleRefresh\(\);\s*delay = Math\.min\(delay \* 2, 30000\)/);
   assert.match(effect, /controller\.abort\(\);[\s\S]*?window\.clearTimeout\(timer\)/);
-  assert.match(effect, /\[chip, page, revision\]/);
+  assert.match(effect, /\[chip, page, revision, viewCache\]/);
 });
 
 test("project polling retries after failure and preserves successful thumbnails", () => {

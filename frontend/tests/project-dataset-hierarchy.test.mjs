@@ -88,7 +88,7 @@ test("project cards use a folder mark and a heavier project name", () => {
 test("the page heading holds only the new-project action; selection actions live in the selection bar", () => {
   const head = projectsPage.slice(projectsPage.indexOf('<header className="page-head">'), projectsPage.indexOf("</header>"));
   assert.match(head, /새 프로젝트/);
-  assert.doesNotMatch(head, /AI 학습|오토 라벨링<|className="kicker"/);
+  assert.doesNotMatch(head, /AI 학습|오토 라벨링</);
   assert.match(projectsPage, /className="selection-bar"[\s\S]*선택 해제[\s\S]*오토 라벨링[\s\S]*AI 학습/);
   assert.doesNotMatch(projectsPage, /selectionSummary|전체 이미지/);
   assert.doesNotMatch(projectsPage, /project-selection-summary/);
@@ -149,8 +149,10 @@ test("project cards keep a relaxed row rhythm and approved expanded treatment", 
   const cardHeaderRule = appCss.match(/\.project-card-header\s*\{([^}]*)\}/)?.[1] ?? "";
   const datasetRowRule = appCss.match(/\.dataset-row\s*>\s*td\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(toolbarRule, /padding:\s*14px 26px;/);
-  assert.match(cardHeaderRule, /min-height:/);
+  assert.match(toolbarRule, /padding:\s*18px 26px;/);
+  assert.match(cardHeaderRule, /min-height:\s*115px;/);
+  assert.match(appCss, /\.project-card-identity\s*\{[^}]*gap:\s*9px;/);
+  assert.match(appCss, /\.project-progress\s*\{[^}]*gap:\s*11px;/);
   assert.match(datasetRowRule, /height:\s*78px;/);
   assert.doesNotMatch(appCss, /\.project-work-list::before/);
   assert.doesNotMatch(appCss, /\.dataset-timeline-marker/);

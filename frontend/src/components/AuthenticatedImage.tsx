@@ -133,7 +133,8 @@ export function AuthenticatedImage({
   resourcePath,
   ...props
 }: AuthenticatedImageProps) {
-  const { ref, ready } = useNearViewport<HTMLImageElement>(props.loading === "lazy");
+  const defer = props.loading === "lazy" && !(resourcePath && peekAuthenticatedResource(resourcePath));
+  const { ref, ready } = useNearViewport<HTMLImageElement>(defer);
   const resource = useAuthenticatedObjectUrl(ready ? resourcePath : null);
   return (
     <img

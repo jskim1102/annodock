@@ -59,6 +59,9 @@ const IMAGE_PAGE_SIZE = 64;
 const MAX_IMAGE_PAGES = 8;
 const MAX_ANNOTATION_SNAPSHOTS = 24;
 const ANNOTATION_FRESH_MS = 15_000;
+const completionTime = new Intl.DateTimeFormat("ko-KR", {
+  month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
 
 function imageState(response: Omit<AnnotationResponse, "width" | "height">) {
   const { version, label_status, assignee_id, labeled_by, labeled_at, is_modified } = response;
@@ -868,21 +871,26 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
   };
   const status = loadedImage?.label_status;
   const completedName = memberName(loadedImage?.labeled_by);
-  const completedDate = loadedImage?.labeled_at ? new Date(loadedImage.labeled_at).toLocaleDateString("ko-KR", { month: "numeric", day: "numeric" }) : "";
-  const statusText = status === "labeled" ? (loadedImage?.labeled_by == null ? "✓ 가져온 라벨" : `✓ 완료${completedName ? ` · ${completedName}` : ""}${completedDate ? ` · ${completedDate}` : ""}`)
-    : status === "in_progress" ? `${loadedImage?.assignee_id === user?.id ? "나" : memberName(loadedImage?.assignee_id) || "다른 작업자"} · 작업 중` : "미배정";
+  const completedAt = loadedImage?.labeled_at ? new Date(loadedImage.labeled_at) : null;
   const canComplete = !readOnly && (status === "unlabeled" || (status === "in_progress" && loadedImage?.assignee_id === user?.id));
   const canUncomplete = status === "labeled" && canEdit && (canManage || loadedImage?.labeled_by === user?.id);
   const assignee = memberName(loadedImage?.assignee_id) || "이름 없음";
-  const imageInspector = <div className="image-assignment">
+  const imageInspector = status === "labeled" ? (
+    loadedImage?.labeled_by != null || completedAt ? (
+      <div className="image-completion" title={[completedName, completedAt?.toLocaleString("ko-KR")].filter(Boolean).join(" · ")}>
+        <strong>✓ 완료</strong>
+        {completedName && <span>{completedName}</span>}
+        {completedAt && <time dateTime={loadedImage?.labeled_at ?? undefined}>{completionTime.format(completedAt)}</time>}
+      </div>
+    ) : null
+  ) : <div className="image-assignment">
     {status === "in_progress" ? <p title={assignee}>
       <span className="assignee-avatar" aria-hidden="true">{loadedImage?.assignee_id === user?.id
         ? getAccountPresentation(user).initials : Array.from(assignee)[0]}</span>
       <span className="sr-only">담당 </span>{assignee}
     </p> : null}
-    {loadedImage?.labeled_at ? <p>완료 {completedName} · {new Date(loadedImage.labeled_at).toLocaleString("ko-KR")}</p> : null}
-    {canManage && status !== "labeled" ? <button className="btn btn-ghost btn-sm" disabled={actionBlocked} onClick={() => setChangingAssignee(!changingAssignee)}>바꾸기 ⌄</button> : null}
-    {canManage && changingAssignee && status !== "labeled" ? <select className="select" aria-label="이미지 담당 변경" disabled={actionBlocked} value={loadedImage?.assignee_id ?? ""} onChange={(event) => void changeAssignee(event.target.value ? Number(event.target.value) : null)}>
+    {canManage ? <button className="btn btn-ghost btn-sm" disabled={actionBlocked} onClick={() => setChangingAssignee(!changingAssignee)}>바꾸기 ⌄</button> : null}
+    {canManage && changingAssignee ? <select className="select" aria-label="이미지 담당 변경" disabled={actionBlocked} value={loadedImage?.assignee_id ?? ""} onChange={(event) => void changeAssignee(event.target.value ? Number(event.target.value) : null)}>
       <option value="">회수</option>{members.filter((member) => ["owner", "admin", "editor"].includes(member.role)).map((member) => <option key={member.user_id} value={member.user_id}>{memberName(member.user_id)}</option>)}</select> : null}
   </div>;
 
@@ -909,9 +917,23 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
           readOnly={switching || readOnly || labelType === null || busy || reloadPending || !!annotation.conflict}
           catalogVersion={appliedCatalogVersionRef.current}
           canManageClasses={canManage && labelType !== null && !switching && !reloadPending}
-          statusBadge={<span className={`tag ${status === "labeled" ? "tag-ok" : status === "in_progress" ? (loadedImage.assignee_id === user?.id ? "tag-accent" : "tag-warn") : "tag-neutral"}`} title={loadedImage.labeled_at ? new Date(loadedImage.labeled_at).toLocaleString("ko-KR") : undefined}>{status === "in_progress" && <span className="dot" />}{statusText}</span>}
+          statusBadge={status === "labeled" ? null : status === "in_progress" ? (
+            <span className={`tag ${loadedImage.assignee_id === user?.id ? "tag-accent" : "tag-warn"}`}>
+              <span className="dot" />{loadedImage.assignee_id === user?.id ? "나" : memberName(loadedImage.assignee_id) || "다른 작업자"} · 작업 중
+            </span>
+          ) : <span className="tag tag-neutral">미배정</span>}
           imageInspector={imageInspector}
-          completionAction={canComplete ? <button className="btn btn-primary" disabled={actionBlocked} onClick={() => void complete(false)}><span aria-hidden="true">✓</span> 완료</button> : canUncomplete ? <button className="btn btn-secondary" disabled={actionBlocked} onClick={() => void complete(true)}>완료 취소</button> : null}
+          completionAction={canComplete || canUncomplete ? (
+            <button
+              className={canUncomplete ? "btn btn-tint" : "btn btn-primary"}
+              disabled={actionBlocked}
+              aria-label={canUncomplete ? "완료됨, 누르면 완료 취소" : undefined}
+              title={canUncomplete ? "클릭하면 완료를 취소하고 내 작업으로 가져옵니다" : undefined}
+              onClick={() => void complete(canUncomplete)}
+            >
+              <span aria-hidden="true">✓</span> {canUncomplete ? "완료됨" : "완료"}
+            </button>
+          ) : null}
           imageSrc={loadedImage.media.image.src}
           imageAlt={loadedImage.filename}
           decodedImage={loadedImage.media.image}

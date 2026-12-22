@@ -821,7 +821,6 @@ export function BboxCanvas({
           </svg>
         </button>
         {labelType !== null ? <button className="rail-button" type="button" disabled={readOnly} aria-label={creationLabel} title={creationLabel} aria-pressed={tool === "draw"} onClick={() => { setSelectedId(0); setTool("draw"); }}><Icon name={labelType === "polygon" ? "polygon" : "box"} size={17} /></button> : null}
-        {labelType !== null && <kbd>N</kbd>}
       </aside>
 
       <div className="viewer-toolbar">
@@ -1011,7 +1010,7 @@ export function BboxCanvas({
           {renameError ? <p className="class-rename-error" role="alert">{renameError}</p> : null}
         </section>
         {imageInspector && <section className="image-inspector">
-          <h2>이 이미지 {!inspection && statusBadge}</h2>
+          {inspection || statusBadge ? <h2>이 이미지 {!inspection && statusBadge}</h2> : null}
           {imageInspector}
         </section>}
         <section className="shortcut-section">
@@ -1020,7 +1019,7 @@ export function BboxCanvas({
             <div><dt>팬</dt><dd><kbd>Space</kbd></dd></div>
             <div><dt>줌</dt><dd><kbd>휠</kbd></dd></div>
             {labelType !== null ? <div><dt>{creationLabel}</dt><dd><kbd>N</kbd></dd></div> : null}
-            {labelType === "bbox" && tool === "draw" && !readOnly ? <>
+            {labelType === "bbox" ? <>
               <div><dt>박스 그리기</dt><dd>두 모서리 클릭 또는 드래그</dd></div>
               <div><dt>그리기 취소</dt><dd><kbd>Esc</kbd></dd></div>
             </> : null}

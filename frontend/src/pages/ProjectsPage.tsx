@@ -5,7 +5,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import {
   ApiError,
   createProject,
-  deleteDataset,
+  deleteDatasets,
   deleteProject,
   getActiveProjectJobs,
   getProjects,
@@ -14,6 +14,7 @@ import {
   invalidateStorageQuotaCache,
   mergeProjects,
   renameDataset,
+  setDatasetLabelingConfirmed,
   renameProject,
   type ProjectDeleteConfirmation,
   type ProjectDatasetRow,
@@ -34,10 +35,11 @@ import { appHref, followAppLink, navigateWithinApp } from "../navigation";
 import {
   getProjectSelectionRows,
   toggleDatasetSelection,
-  withoutDeletedDataset,
+  withoutDeletedDatasets,
 } from "../utils/datasetSelectionSummary";
 import {
   getProjectLabelState,
+  isDatasetLabelingDone,
   getProjectProgress,
   getProjectSummary,
   matchesProjectStatus,
@@ -55,13 +57,10 @@ function dateLabel(value: string) {
   return projectDate.format(new Date(value));
 }
 
-// 목록 구분 — 프로젝트 안 이미지의 라벨링 상태로 나눈다 (규칙 = utils/projectSummary).
-// 줄 오른쪽의 상태 글자도 같은 이름을 쓴다.
 const STATUS_LABELS: Record<ProjectStatus, string> = {
   total: "전체",
-  needsLabeling: "라벨링 필요",
-  working: "작업 중",
-  done: "라벨 완료",
+  incomplete: "진행 중",
+  done: "완료",
 };
 const STATUS_ORDER = Object.keys(STATUS_LABELS) as ProjectStatus[];
 
@@ -137,7 +136,7 @@ function buildProjectMergeClasses(
 }
 
 export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?: boolean }) {
-  const { active } = useWorkspace();
+  const { active, viewCache } = useWorkspace();
   const canManage = active?.role === "admin" || active?.role === "owner";
   const { jobs: autoLabels, error: autoLabelError, refresh: refreshAutoLabels } = useAutoLabels(canManage);
   const autoLabelsByDataset = useMemo(() => new Map(autoLabels?.map(job => [job.dataset_id, job])), [autoLabels]);
@@ -145,14 +144,12 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   const [progressDataset, setProgressDataset] = useState<{id: number; name: string} | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
-  const [search, setSearch] = useState("");
-  const [filterOn, setFilterOn] = useState(false);
   const [statusFilter, setStatusFilter] = useState<ProjectStatus>("total");
   const [sortOrder, setSortOrder] = useState<ProjectSortOrder>("recent");
   const [dialogOpen, setDialogOpen] = useState(initialDialogOpen);
   const [createdProject, setCreatedProject] = useState<string | null>(null);
-  const [projects, setProjects] = useState<ProjectRow[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [projects, setProjects] = useState<ProjectRow[]>(viewCache.projects ?? []);
+  const [loading, setLoading] = useState(!viewCache.projects);
   const [error, setError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [projectMergeTarget, setProjectMergeTarget] = useState<ProjectRow[] | null>(null);
@@ -163,18 +160,20 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   const [deleteConfirmation, setDeleteConfirmation] = useState<DeleteDialogState | null>(null);
   const [projectMutationError, setProjectMutationError] = useState<string | null>(null);
   const [mutatingProjectId, setMutatingProjectId] = useState<number | null>(null);
-  const [deleteDatasetTarget, setDeleteDatasetTarget] = useState<ProjectDatasetRow | null>(null);
+  const [deleteTargets, setDeleteTargets] = useState<ProjectDatasetRow[] | null>(null);
   const [renameDatasetTarget, setRenameDatasetTarget] = useState<ProjectDatasetRow | null>(null);
   const [renamingDatasetId, setRenamingDatasetId] = useState<number | null>(null);
   const [datasetMutationError, setDatasetMutationError] = useState<string | null>(null);
-  const [deletingDatasetId, setDeletingDatasetId] = useState<number | null>(null);
+  const [deletingDatasets, setDeletingDatasets] = useState(false);
   const listRequest = useRef<AbortController | null>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!loading && !loadError) viewCache.projects = projects;
+  }, [viewCache, projects, loading, loadError]);
+
   const resultsShown = useRef(false);
   useEffect(() => {
     if (resultsShown.current || !canManage || !projects.length) return;
-    resultsShown.current = true;
     const query = new URLSearchParams(window.location.search);
     const passId = Number(query.get("auto_label_pass"));
     const failId = Number(query.get("auto_label_fail"));
@@ -183,6 +182,7 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
       const pass = project.datasets.find(row => row.id === passId && row.name.endsWith("_pass"));
       const fail = project.datasets.find(row => row.id === failId && row.name.endsWith("_fail"));
       if (pass && fail) {
+        resultsShown.current = true;
         setExpanded(new Set([project.id]));
         setCreatedProject(`${pass.name} · ${fail.name}`);
         navigateWithinApp(appHref("/projects"), true);
@@ -291,17 +291,10 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     reloadProjects();
   };
 
-  const visibleProjects = useMemo(() => {
-    const needle = search.trim().toLowerCase();
-    const filtered = projects.filter((project) => {
-      const matchesName = needle.length === 0
-        || project.name.toLowerCase().includes(needle)
-        || project.datasets.some((dataset) => dataset.name.toLowerCase().includes(needle));
-      if (!matchesName || !matchesProjectStatus(project, statusFilter)) return false;
-      return !filterOn || project.datasets.some((dataset) => dataset.status === "ready");
-    });
-    return sortProjects(filtered, sortOrder);
-  }, [filterOn, projects, search, sortOrder, statusFilter]);
+  const visibleProjects = useMemo(() => sortProjects(
+    projects.filter((project) => matchesProjectStatus(project, statusFilter)),
+    sortOrder,
+  ), [projects, sortOrder, statusFilter]);
 
   const { datasetCount, totalImages, totalAnnotations, remainingImages, summary } = useMemo(() => ({
     datasetCount: projects.reduce((sum, project) => sum + project.datasets.length, 0),
@@ -324,8 +317,8 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     .map(project => project.label_type));
   const trainingIds = [...selected];
   // 선택 바에 적는 이름 — 접힌 프로젝트에서 고른 것도 여기에 보인다.
-  const selectedNames = projects.flatMap((project) => (
-    selectedByProject.get(project.id) ?? []).map((dataset) => dataset.name));
+  const selectedDatasets = [...selectedByProject.values()].flat();
+  const selectedNames = selectedDatasets.map(dataset => dataset.name);
   const selectedNamesLabel = selectedNames.slice(0, 3).join(" · ")
     + (selectedNames.length > 3 ? ` 외 ${selectedNames.length - 3}개` : "");
   const trainingDisabledReason = !trainingIds.length ? "새 작업에 쓸 데이터셋을 선택하세요"
@@ -351,9 +344,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
       return next;
     });
   };
-
-  const allVisibleExpanded = visibleProjects.length > 0
-    && visibleProjects.every((project) => expanded.has(project.id));
 
   // 통합은 프로젝트 메뉴에서 연다 — 연 프로젝트가 맨 앞, 나머지는 창에서 고를 후보다.
   const openProjectMergeDialog = (project: ProjectRow) => {
@@ -446,36 +436,37 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     }
   };
 
-  const requestDatasetDelete = async (dataset: ProjectDatasetRow) => {
-    if (deletingDatasetId !== null) return;
-    setDeletingDatasetId(dataset.id);
+  const openDatasetDelete = (targets: ProjectDatasetRow[]) => {
+    if (!canManage || !targets.length || deletingDatasets) return;
+    setDatasetMutationError(null);
+    setDeleteTargets(targets);
+  };
+
+  const requestDatasetDelete = async () => {
+    if (!canManage || !deleteTargets || deletingDatasets) return;
+    const ids = new Set(deleteTargets.map(dataset => dataset.id));
+    setDeletingDatasets(true);
     setDatasetMutationError(null);
     setError(null);
     try {
-      await deleteDataset(dataset.id);
+      await deleteDatasets([...ids]);
       invalidateStorageQuotaCache();
-
-      setSelected((current) => {
-        const next = new Set(current);
-        next.delete(dataset.id);
-        return next;
-      });
-      setDeleteDatasetTarget(null);
-
-      setProjects(current => withoutDeletedDataset(current, dataset.id));
+      setSelected(current => new Set([...current].filter(id => !ids.has(id))));
+      setDeleteTargets(null);
+      setProjects(current => withoutDeletedDatasets(current, ids));
       reloadProjects();
     } catch (reason: unknown) {
       setDatasetMutationError(
         reason instanceof Error ? reason.message : "데이터셋을 삭제하지 못했습니다.",
       );
     } finally {
-      setDeletingDatasetId(null);
+      setDeletingDatasets(false);
     }
   };
 
   const updateDatasetRow = useCallback((
     datasetId: number,
-    fields: Partial<Pick<ProjectDatasetRow, "name" | "progress">>,
+    fields: Partial<Pick<ProjectDatasetRow, "name" | "progress" | "labeling_confirmed_at">>,
   ) => {
     changeProjects((current) => current.map((project) => ({
       ...project,
@@ -490,6 +481,16 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
       }),
     })));
   }, [changeProjects]);
+
+  const requestLabelingConfirmation = async (dataset: ProjectDatasetRow, confirmed: boolean) => {
+    setError(null);
+    try {
+      const result = await setDatasetLabelingConfirmed(dataset.id, confirmed);
+      updateDatasetRow(result.id, { labeling_confirmed_at: result.labeling_confirmed_at });
+    } catch (reason: unknown) {
+      setError(reason instanceof Error ? reason.message : "데이터셋의 완료 상태를 변경하지 못했습니다.");
+    }
+  };
 
   const requestDatasetRename = async (dataset: ProjectDatasetRow, name: string) => {
     if (renamingDatasetId !== null) return;
@@ -512,19 +513,20 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     || projectMergeTarget !== null
     || renameTarget !== null
     || deleteConfirmation !== null
-    || deleteDatasetTarget !== null
+    || deleteTargets !== null
     || renameDatasetTarget !== null
     || classEditTarget !== null);
 
   return (
     <>
       <div aria-hidden={anyDialogOpen || undefined} className={`projects-page${anyDialogOpen ? " modal-background" : ""}`}>
-        <AppShell active="projects">
+        <AppShell active="projects" mainClassName="workspace-list">
           <header className="page-head">
             <div>
+              <p className="kicker" aria-hidden="true">Projects</p>
               <h1>프로젝트</h1>
               <p className="page-head-sub">
-                데이터셋 <b>{datasetCount.toLocaleString()}</b> · 이미지 <b>{totalImages.toLocaleString()}</b> · 라벨 <b>{totalAnnotations.toLocaleString()}</b>
+                데이터셋 <b>{loading ? "—" : datasetCount.toLocaleString()}</b> · 이미지 <b>{loading ? "—" : totalImages.toLocaleString()}</b> · 라벨 <b>{loading ? "—" : totalAnnotations.toLocaleString()}</b>
                 {remainingImages > 0 ? <> · 남은 라벨링 <b>{remainingImages.toLocaleString()}</b>장</> : null}
                 {autoLabels?.length ? <> · <a onClick={followAppLink} href={appHref("/auto-labeling")}>진행 중인 오토 라벨링 {autoLabels.length}개</a></> : null}
               </p>
@@ -571,9 +573,9 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
               <h2 className="sr-only" id="project-list-title">프로젝트 목록</h2>
               <div className="project-toolbar">
                 <div
-                  className="project-status-filter"
+                  className="list-filter"
                   role="radiogroup"
-                  aria-label="라벨링 상태로 보기"
+                  aria-label="프로젝트 완료 여부로 보기"
                   onKeyDown={(event) => {
                     const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1
                       : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
@@ -607,54 +609,13 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
                     <Icon name="info" size={16} />
                   </button>
                   <span id="project-status-help-tip" role="tooltip">
-                    프로젝트 안 이미지의 라벨링 상태로 나눕니다.
-                    <span><b>{STATUS_LABELS.needsLabeling}</b>아직 시작하지 않은 이미지가 있음</span>
-                    <span><b>{STATUS_LABELS.working}</b>남은 이미지를 모두 작업하는 중</span>
-                    <span><b>{STATUS_LABELS.done}</b>모든 이미지 완료</span>
-                    이미지가 없는 프로젝트는 전체에만 보입니다.
+                    <span><b>{STATUS_LABELS.incomplete}</b>데이터셋이 없거나 아직 완료하지 않은 데이터셋이 있습니다.</span>
+                    <span><b>{STATUS_LABELS.done}</b>모든 데이터셋에서 ‘완료’를 눌렀습니다.</span>
+                    이미지별 진행률은 참고용입니다.
                   </span>
                 </span>
                 <div className="project-toolbar-end">
-                  <label className="search-field">
-                    <Icon name="search" size={17} />
-                    <span className="sr-only">프로젝트 또는 데이터셋 이름 검색</span>
-                    <input
-                      ref={searchRef}
-                      value={search}
-                      placeholder="프로젝트 또는 데이터셋 검색"
-                      onChange={(event) => setSearch(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Escape" && search) setSearch("");
-                      }}
-                    />
-                    {search ? (
-                      <button
-                        className="search-clear"
-                        type="button"
-                        aria-label="검색어 지우기"
-                        onClick={() => {
-                          setSearch("");
-                          searchRef.current?.focus();
-                        }}
-                      ><Icon name="x" size={14} /></button>
-                    ) : null}
-                  </label>
-                  <button
-                    className="project-ready-switch"
-                    type="button"
-                    role="switch"
-                    aria-checked={filterOn}
-                    title="처리가 끝난 데이터셋이 있는 프로젝트만 봅니다"
-                    onClick={() => setFilterOn((current) => !current)}
-                  ><i aria-hidden="true" />준비된 것만</button>
                   <SelectMenu className="sort-select" value={sortOrder} onChange={(value) => setSortOrder(value as ProjectSortOrder)} ariaLabel="정렬" options={[{ value: "recent", label: "최근 생성순" }, { value: "name", label: "이름순" }, { value: "remaining", label: "남은 라벨 많은 순" }]} />
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    type="button"
-                    onClick={() => setExpanded(allVisibleExpanded
-                      ? new Set()
-                      : new Set(visibleProjects.map((project) => project.id)))}
-                  >{allVisibleExpanded ? "모두 접기" : "모두 펼치기"}</button>
                 </div>
               </div>
               <div className="project-card-list">
@@ -694,20 +655,17 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
                         setClassEditTarget(project);
                       }}
                       onDelete={() => void requestProjectDelete(project)}
-                      deletingDatasetId={deletingDatasetId}
-                      onDeleteDataset={(dataset) => {
-                        setDatasetMutationError(null);
-                        setDeleteDatasetTarget(dataset);
-                      }}
+                      onDeleteDataset={(dataset) => openDatasetDelete([dataset])}
                       onRenameDataset={(dataset) => {
                         setDatasetMutationError(null);
                         setRenameDatasetTarget(dataset);
                       }}
+                      onConfirmLabeling={(dataset, confirmed) => void requestLabelingConfirmation(dataset, confirmed)}
                     />
                   );
                 })}
                 {visibleProjects.length === 0 ? (
-                  <div className="project-search-empty">검색 결과가 없습니다.</div>
+                  <div className="project-search-empty">해당하는 프로젝트가 없습니다.</div>
                 ) : null}
               </div>
               <span className="sr-only" role="status">총 {visibleProjects.length}개 프로젝트</span>
@@ -746,6 +704,11 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
                     <Icon name="cpu" size={16} /> AI 학습
                   </a>
                 )}
+                <button className="btn btn-sm btn-danger" type="button"
+                  disabled={deletingDatasets || selectedDatasets.length !== selected.size}
+                  onClick={() => openDatasetDelete(selectedDatasets)}>
+                  <Icon name="trash" size={16} /> 삭제
+                </button>
               </div>
             </section>
           ) : null}
@@ -759,7 +722,7 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
         const project = await createProject(projectInput);
         changeProjects(current => [project, ...current.filter(row => row.id !== project.id)]);
         setExpanded(new Set([project.id]));
-        // 새 프로젝트는 데이터셋이 없어 '진행 중' · '완료' 에 들지 않는다 — 전체로 돌려 보이게 한다.
+        // 완료 필터에서도 새 프로젝트가 보이도록 전체로 돌아간다.
         setStatusFilter("total");
         setCreatedProject(project.name);
         setDialogOpen(false);
@@ -820,15 +783,15 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
           onRename={(name) => void requestDatasetRename(renameDatasetTarget, name)}
         />
       ) : null}
-      {canManage && deleteDatasetTarget ? (
+      {canManage && deleteTargets ? (
         <DeleteDatasetDialog
-          dataset={deleteDatasetTarget}
-          busy={deletingDatasetId === deleteDatasetTarget.id}
+          datasets={deleteTargets}
+          busy={deletingDatasets}
           error={datasetMutationError}
           onClose={() => {
-            if (deletingDatasetId === null) setDeleteDatasetTarget(null);
+            if (!deletingDatasets) setDeleteTargets(null);
           }}
-          onConfirm={() => void requestDatasetDelete(deleteDatasetTarget)}
+          onConfirm={() => void requestDatasetDelete()}
         />
       ) : null}
     </>
@@ -868,9 +831,9 @@ interface ProjectRowsProps {
   onRename: () => void;
   onEditClasses: () => void;
   onDelete: () => void;
-  deletingDatasetId: number | null;
   onDeleteDataset: (dataset: ProjectDatasetRow) => void;
   onRenameDataset: (dataset: ProjectDatasetRow) => void;
+  onConfirmLabeling: (dataset: ProjectDatasetRow, confirmed: boolean) => void;
 }
 
 // Both the class-count API and training accept up to 200 datasets.
@@ -897,9 +860,9 @@ function ProjectRows({
   onRename,
   onEditClasses,
   onDelete,
-  deletingDatasetId,
   onDeleteDataset,
   onRenameDataset,
+  onConfirmLabeling,
 }: ProjectRowsProps) {
   const [expandedMergedDatasets, setExpandedMergedDatasets] = useState<Set<number>>(new Set());
   // 데이터셋을 고르면 클래스 이름 옆에 그 데이터셋들의 장수를 붙인다 — 안 고르면 이름만 (2026-12-18 사용자)
@@ -980,7 +943,7 @@ function ProjectRows({
     .flatMap((dataset) => dataset.thumbnail_image_id != null ? [dataset.thumbnail_image_id] : [])
     .slice(0, 3);
   const progress = getProjectProgress(project);
-  const labelState = getProjectLabelState(progress);
+  const labelState = getProjectLabelState(project);
   // 접힌 줄에서는 줄 오른쪽(마우스 · 초점이 올 때), 펼치면 데이터셋 표 머리에 놓는다.
   const addDataset = canUpload ? (
     <a
@@ -1065,15 +1028,11 @@ function ProjectRows({
           </div>
         ) : null}
         <div className="project-progress">
-          {labelState ? (
-            <>
-              <span className="project-progress-line">
-                <span className={`project-state is-${labelState}`}>{STATUS_LABELS[labelState]}</span>
-                <span><b>{progress.labeled.toLocaleString()}</b> / {progress.total.toLocaleString()}</span>
-              </span>
-              <DatasetProgressBar progress={progress} />
-            </>
-          ) : null}
+          <span className="project-progress-line">
+            <span className={`project-state is-${labelState}`}>{STATUS_LABELS[labelState]}</span>
+            {progress.total > 0 && <span><b>{progress.labeled.toLocaleString()}</b> / {progress.total.toLocaleString()}</span>}
+          </span>
+          {progress.total > 0 && <DatasetProgressBar progress={progress} />}
         </div>
         {canManage ? <ProjectRowMenu
           projectId={project.id}
@@ -1208,20 +1167,22 @@ function ProjectRows({
                         </td>
                         <td><DatasetProgressCell dataset={dataset} onOpen={() => onProgress(dataset)} /></td>
                         <td className="dataset-menu-cell">
-                          {ready ? (
-                            <a
+                          {isDatasetLabelingDone(dataset) ? (
+                            <span className="dataset-confirmed"><Icon name="check" size={12} />완료됨</span>
+                          ) : canManage && ready ? (
+                            <button
                               className="btn btn-secondary btn-sm"
-                              onClick={followAppLink}
-                              href={appHref(`/datasets/${dataset.id}/viewer`)}
-                              aria-label={`${dataset.name} ${canUpload ? "라벨링" : "보기"}`}
-                            >{canUpload ? "라벨링" : "보기"}</a>
+                              type="button"
+                              aria-label={`${dataset.name} 완료`}
+                              onClick={() => onConfirmLabeling(dataset, true)}
+                            >완료</button>
                           ) : null}
                           {canManage ? <DatasetRowMenu
                             datasetId={dataset.id}
                             datasetName={dataset.name}
-                            busy={deletingDatasetId === dataset.id}
                             onRename={() => onRenameDataset(dataset)}
-                            onDelete={() => onDeleteDataset(dataset)}
+                            onUnconfirm={dataset.labeling_confirmed_at ? () => onConfirmLabeling(dataset, false) : undefined}
+                            onDelete={ready ? undefined : () => onDeleteDataset(dataset)}
                           /> : null}
                         </td>
                       </tr>
@@ -1294,20 +1255,11 @@ function ProjectRows({
                                       <DatasetProgressCell dataset={source} onOpen={() => onProgress(source)} />
                                     </td>
                                     <td className="dataset-menu-cell">
-                                      {source.status === "ready" ? (
-                                        <a
-                                          className="btn btn-secondary btn-sm"
-                                          onClick={followAppLink}
-                                          href={appHref(`/datasets/${source.id}/viewer`)}
-                                          aria-label={`${source.name} ${canUpload ? "라벨링" : "보기"}`}
-                                        >{canUpload ? "라벨링" : "보기"}</a>
-                                      ) : null}
                                       {canManage ? <DatasetRowMenu
                                         datasetId={source.id}
                                         datasetName={source.name}
-                                        busy={deletingDatasetId === source.id}
                                         onRename={() => onRenameDataset({ ...source, source_datasets: [] })}
-                                        onDelete={() => onDeleteDataset({ ...source, source_datasets: [] })}
+                                        onDelete={source.status === "ready" ? undefined : () => onDeleteDataset({ ...source, source_datasets: [] })}
                                       /> : null}
                                     </td>
                                   </tr>
@@ -1444,17 +1396,19 @@ function ProjectRowMenu({
 
 interface DatasetRowMenuProps {
   onRename: () => void;
+  /** 라벨링 완료로 확정된 데이터셋에만 온다. */
+  onUnconfirm?: () => void;
   datasetId: number;
   datasetName: string;
-  busy: boolean;
-  onDelete: () => void;
+  /** 체크박스를 쓸 수 없는 데이터셋만 메뉴에서 삭제한다. */
+  onDelete?: () => void;
 }
 
 function DatasetRowMenu({
   datasetId,
   datasetName,
-  busy,
   onRename,
+  onUnconfirm,
   onDelete,
 }: DatasetRowMenuProps) {
   const [open, setOpen] = useState(false);
@@ -1490,7 +1444,6 @@ function DatasetRowMenu({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={`dataset-row-menu-${datasetId}`}
-        disabled={busy}
         ref={triggerRef}
         onClick={() => setOpen((current) => !current)}
       >
@@ -1513,15 +1466,28 @@ function DatasetRowMenu({
               onRename();
             }}
           >이름 변경</button>
-          <button
-            className="project-row-menu-item is-danger"
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              setOpen(false);
-              onDelete();
-            }}
-          >삭제</button>
+          {onUnconfirm ? (
+            <button
+              className="project-row-menu-item"
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onUnconfirm();
+              }}
+            >완료 취소</button>
+          ) : null}
+          {onDelete ? (
+            <button
+              className="project-row-menu-item is-danger"
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onDelete();
+              }}
+            >삭제</button>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -2104,7 +2070,7 @@ function RenameDatasetDialog({
 }
 
 interface DeleteDatasetDialogProps {
-  dataset: ProjectDatasetRow;
+  datasets: ProjectDatasetRow[];
   busy: boolean;
   error: string | null;
   onClose: () => void;
@@ -2112,13 +2078,14 @@ interface DeleteDatasetDialogProps {
 }
 
 function DeleteDatasetDialog({
-  dataset,
+  datasets,
   busy,
   error,
   onClose,
   onConfirm,
 }: DeleteDatasetDialogProps) {
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const sourceCount = datasets.reduce((sum, dataset) => sum + dataset.source_datasets.length, 0);
 
   const onBackdrop = useDialog(cancelRef, busy, onClose);
 
@@ -2150,16 +2117,21 @@ function DeleteDatasetDialog({
             <p>선택한 데이터셋의 이미지와 라벨이 삭제됩니다.</p>
           </div>
         </div>
-        <p className="project-delete-copy">
-          <strong>{dataset.name}</strong> 데이터셋을 삭제하시겠습니까?
-        </p>
-        {dataset.is_merged && dataset.source_datasets.length > 0 ? (
+        <div className="project-delete-list" aria-label="삭제 대상 데이터셋">
+          <strong>삭제 대상 데이터셋 {datasets.length.toLocaleString()}개</strong>
+          <ul>
+            {datasets.map(dataset => (
+              <li key={dataset.id}>{dataset.name} (#{dataset.id}) · 이미지 {dataset.image_count.toLocaleString()}장</li>
+            ))}
+          </ul>
+        </div>
+        {sourceCount > 0 ? (
           <p className="project-delete-copy">
-            병합에 사용한 원본 데이터셋 {dataset.source_datasets.length}개는 유지됩니다.
+            병합에 사용한 원본 데이터셋 {sourceCount.toLocaleString()}개는 유지됩니다.
           </p>
         ) : null}
         <p className="project-delete-copy">
-          완료된 학습 기록과 산출물은 유지되지만, 이 데이터셋과의 연결은 해제됩니다.
+          완료된 학습 기록과 산출물은 유지되지만, 삭제한 데이터셋과의 연결은 해제됩니다.
         </p>
         {error ? <div className="error-text project-dialog-error" role="alert">{error}</div> : null}
         <div className="dialog-actions">

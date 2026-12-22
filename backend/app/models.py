@@ -207,6 +207,9 @@ class Dataset(Base):
     is_purchased: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    # When an admin confirmed the labelling as finished; NULL until someone does.
+    # Uploading labels marks images labelled by itself, so that alone is not "done".
+    labeling_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Rows created by the pre-project UI are retained during migration. Empty,
     # untouched rows become hidden placeholders so no user data is deleted or
     # misclassified as an uploaded dataset.

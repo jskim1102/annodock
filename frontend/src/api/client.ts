@@ -160,6 +160,8 @@ export interface DatasetProgressSummary {
 export interface ProjectDatasetSourceRow extends DatasetRow {
   /** 마켓에서 가져온 데이터셋 — 직접 올린 것과 구분해 보여 준다. */
   is_purchased: boolean;
+  /** 관리자가 라벨링 완료로 확정한 시각 — 없으면 이미지가 전부 완료여도 완료가 아니다. */
+  labeling_confirmed_at: string | null;
   progress: DatasetProgressSummary;
   labeled_image_count: number;
   storage_bytes: number;
@@ -667,8 +669,11 @@ export function deleteProject(projectId: number, confirm = false): Promise<void>
   return requestJson(`/api/projects/${projectId}${suffix}`, jsonInit("DELETE"));
 }
 
-export function deleteDataset(datasetId: number): Promise<void> {
-  return requestJson(`/api/datasets/${datasetId}`, jsonInit("DELETE"));
+export function deleteDatasets(datasetIds: number[]): Promise<void> {
+  if (datasetIds.length === 1) {
+    return requestJson(`/api/datasets/${datasetIds[0]}`, jsonInit("DELETE"));
+  }
+  return requestJson("/api/datasets/bulk-delete", jsonInit("POST", { dataset_ids: datasetIds }));
 }
 
 export function updateProjectClass(
@@ -797,6 +802,16 @@ export function saveImageAnnotations(
   return requestJson(
     `/api/images/${imageId}/annotations`,
     { ...jsonInit("PUT", { boxes, expected_version: expectedVersion, expected_catalog_version: expectedCatalogVersion }), workspaceId },
+  );
+}
+
+export function setDatasetLabelingConfirmed(
+  datasetId: number,
+  confirmed: boolean,
+): Promise<{ id: number; labeling_confirmed_at: string | null }> {
+  return requestJson(
+    `/api/datasets/${datasetId}/labeling-confirmation`,
+    { method: confirmed ? "POST" : "DELETE" },
   );
 }
 

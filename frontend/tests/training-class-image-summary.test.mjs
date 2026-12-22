@@ -47,7 +47,7 @@ test("class counts use a scrollable vertical list with colored dots and right-al
   assert.match(appCss, /\.training-class-stat-value\s*\{[^}]*margin-left:\s*auto/);
 });
 
-test("several datasets train together without creating a dataset the user can see", async (t) => {
+test("several datasets in one project train directly without creating a visible dataset", async (t) => {
   const view = await harness(t, "TrainPage", "owner", { datasetId: 91, extraDatasetIds: [15, 19] }, {
     getTrainingInputs: (first, extras) => trainingInputs("bbox",
       [first, ...extras].map(id => ({ id, name: `set-${id}`, image_count: id }))),
@@ -62,6 +62,10 @@ test("several datasets train together without creating a dataset the user can se
     assert.deepEqual(options.extraDatasetIds, [15, 19]);
   }
   assert.match(view.text(), /데이터셋 3개/);
+  assert.equal(view.button("클래스 맞추기"), undefined);
+  assert.equal(view.button("클래스 수정"), undefined);
+  assert.match(view.text(), /클래스별 이미지 수1개/);
+  assert.equal(view.button("학습 시작").props.disabled, false);
   assert.equal(calls("getDatasetImages").length, 0);
   assert.match(view.text(), /set-91 외 2개/);
   // 데이터셋마다 한 줄, 전체 수는 합
@@ -77,10 +81,15 @@ test("several datasets train together without creating a dataset the user can se
   assert.deepEqual(view.context.navigated, ["/runs/501"]);
 });
 
-test("one dataset trains exactly as before", async (t) => {
+test("one dataset shows the class count and starts without matching or editing", async (t) => {
   const view = await harness(t, "TrainPage", "owner", { datasetId: 91 });
   assert.deepEqual(view.context.calls.filter(([name]) => name === "getTrainingInputs").map(([, id]) => id), [91]);
   assert.match(view.text(), /데이터셋 1개/);
+  assert.equal(view.button("클래스 맞추기"), undefined);
+  assert.equal(view.button("클래스 수정"), undefined);
+  assert.match(view.text(), /클래스별 이미지 수1개/);
+  assert.equal(view.button("학습 시작").props.disabled, false);
+  assert.equal(view.context.calls.some(([name]) => name === "startTraining"), false);
   assert.deepEqual(view.context.calls.filter(([name]) => name === "getDatasetImages").map(call => call.slice(1, 4)), [[91, 0, 1]]);
   assert.doesNotMatch(view.text(), /외 \d+개/);
   const [, , body] = await submitTraining(view);
@@ -88,7 +97,9 @@ test("one dataset trains exactly as before", async (t) => {
   assert.equal("extra_dataset_ids" in body, false);
   assert.deepEqual(body.class_map, [{ name: "표지판", sources: [{ project_id: 31, class_id: 0 }] }]);
   assert.equal(body.seed, 0);
-  const request = view.context.calls.filter(([name]) => name === "getTrainingRecommendation").at(-1)[2];
+  const recommendations = view.context.calls.filter(([name]) => name === "getTrainingRecommendation");
+  assert.equal(recommendations.length, 1);
+  const request = recommendations[0][2];
   assert.deepEqual(request.classMap, body.class_map);
   assert.deepEqual(request.catalogVersions, body.catalog_versions);
   assert.deepEqual([request.goal, request.trainRatio, request.validRatio, request.testRatio, request.seed],
@@ -138,6 +149,8 @@ test("summary checkboxes select the same labels for recommendation and training 
   assert.equal(checkbox("person").checked, true);
   checkbox("person").onChange();
   assert.equal(checkbox("person").checked, false);
+  assert.equal(view.button("클래스 수정"), undefined);
+  assert.match(view.text(), /클래스별 이미지 수2개/);
   assert.equal(checkbox("forklift").checked, true);
   checkbox("forklift").onChange();
   await settleRecommendation(view);
@@ -153,7 +166,26 @@ test("summary checkboxes select the same labels for recommendation and training 
   assert.deepEqual(recommendations().at(-1)[2].classMap, body.class_map);
 });
 
-test("unchecking one project preserves the other source and the renamed output in class matching", async t => {
+test("identical names with different project class IDs train directly and map by name", async t => {
+  const inputs = trainingInputs("bbox", [{ id: 91, image_count: 10 }, { id: 92, image_count: 10 }]);
+  const sign = inputs.projects[0].classes[0];
+  inputs.projects[0].classes.push({ ...sign, class_id: 1, name: "사람" });
+  inputs.projects.push({ ...inputs.projects[0], id: 32, name: "B", classes: [
+    { ...sign, name: "사람" }, { ...sign, class_id: 1 },
+  ] });
+  const view = await harness(t, "TrainPage", "owner", { datasetId: 91, extraDatasetIds: [92] }, { getTrainingInputs: inputs });
+  assert.equal(view.button("클래스 수정"), undefined);
+  assert.equal(view.button("클래스 맞추기"), undefined);
+  assert.equal(view.button("학습 시작").props.disabled, false);
+  const [, , body] = await submitTraining(view);
+  assert.deepEqual(body.class_map, [
+    { name: "표지판", sources: [{ project_id: 31, class_id: 0 }, { project_id: 32, class_id: 1 }] },
+    { name: "사람", sources: [{ project_id: 31, class_id: 1 }, { project_id: 32, class_id: 0 }] },
+  ]);
+  assert.deepEqual(view.context.calls.find(([name]) => name === "getTrainingRecommendation")[2].classMap, body.class_map);
+});
+
+test("unchecking one project keeps the other source without showing class editing for identical classes", async t => {
   const inputs = trainingInputs("polygon", [{ id: 91, image_count: 10 }, { id: 92, image_count: 10 }]);
   inputs.projects.push({ ...inputs.projects[0], id: 32, name: "B" });
   const view = await harness(t, "TrainPage", "owner", { datasetId: 91, extraDatasetIds: [92] }, {
@@ -162,15 +194,13 @@ test("unchecking one project preserves the other source and the renamed output i
   });
   const control = name => view.find(node => node.props["aria-label"] === name).props;
   control("B · 표지판 학습에 포함").onChange();
-  view.button("클래스 수정").props.onClick();
-  await view.flush();
-  assert.match(view.text(), /B · 표지판 #0 \(제외\)/);
-  control("1번째 행 결과 클래스 이름").onChange({ target: { value: "sign" } });
-  view.find(node => node.type === "form" && !node.props.noValidate).props.onSubmit({ preventDefault() {} });
   await settleRecommendation(view);
+  assert.equal(view.button("클래스 수정"), undefined);
+  assert.equal(view.button("클래스 맞추기"), undefined);
+  assert.equal(view.button("학습 시작").props.disabled, false);
   assert.equal(control("B · 표지판 학습에 포함").checked, false);
   const [, , body] = await submitTraining(view);
-  assert.deepEqual(body.class_map, [{ name: "sign", sources: [{ project_id: 31, class_id: 0 }] }]);
+  assert.deepEqual(body.class_map, [{ name: "표지판", sources: [{ project_id: 31, class_id: 0 }] }]);
 });
 
 test("a stale class map prompts a reload and the next submission uses the refreshed versions", async t => {
@@ -208,11 +238,12 @@ test("class matching groups same names, moves a source, validates and submits on
     getTrainingInputs: inputs,
     getTrainingRecommendation: (_, { classMap, imgsz }) => {
       assert.equal(imgsz, 640);
+      const narrowed = classMap.length === 1;
       return {
-        epochs: classMap ? 120 : 200, batch: -1, imgsz: classMap ? 640 : 1280, cache: classMap ? "none" : "ram",
+        epochs: narrowed ? 120 : 200, batch: -1, imgsz: narrowed ? 640 : 1280, cache: narrowed ? "none" : "ram",
         optimizer: "auto", lr0: 0.01, warmup_epochs: 3, patience: 40, mosaic: 1, mixup: 0, scale: 0.5,
-        amp: true, compile: false, train_images: 14, small_object_ratio: 0.1, effective_max_imgsz: classMap ? 640 : 1280,
-        reasons: classMap ? ["선택한 클래스를 기준으로 계산했습니다."] : [],
+        amp: true, compile: false, train_images: 14, small_object_ratio: 0.1, effective_max_imgsz: narrowed ? 640 : 1280,
+        reasons: narrowed ? ["선택한 클래스를 기준으로 계산했습니다."] : [],
       };
     },
   });
@@ -224,8 +255,17 @@ test("class matching groups same names, moves a source, validates and submits on
     .props.onChange({ target: { value } });
   const confirm = () => view.button("클래스 적용");
   const submit = () => view.find(node => node.type === "form" && !node.props.noValidate).props.onSubmit(event);
-  view.find(node => node.type === "form").props.onSubmit(event);
-  await view.flush();
+  assert.ok(view.button("클래스 맞추기"));
+  assert.equal(view.button("클래스 수정"), undefined);
+  assert.equal(view.button("학습 시작"), undefined);
+  const source = () => view.find(node => node.props["aria-label"] === "AI_HUB · ball 학습에 포함");
+  source().props.onChange();
+  assert.equal(source().props.checked, false);
+  assert.equal(await submitTraining(view), undefined);
+  assert.match(view.text(), /AI_HUB · ball #1 \(제외\)/);
+  assert.equal(view.find(node => node.props["aria-label"] === "ball 학습").props.checked, false);
+  toggle("ball");
+  assert.equal(view.find(node => node.props["aria-label"] === "ball 학습").props.checked, true);
   assert.equal(requests().length, 0);
   assert.match(view.text(), /클래스 맞추기.*선택하지 않은 클래스의 라벨.*결과 클래스 4개/);
   assert.match(view.text(), /AI_HUB · 0 #0라벨 10개/);

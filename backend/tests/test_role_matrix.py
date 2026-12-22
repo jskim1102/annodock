@@ -364,7 +364,10 @@ def _admin_requests(graph):
         ("DELETE", f"/api/projects/{project}", {}),
         ("PATCH", f"/api/datasets/{dataset}", {"json": {"name": _name("renamed")}}),
         ("PATCH", f"/api/datasets/{dataset}/classes/0", {"json": {"name": "new-box"}}),
+        ("POST", f"/api/datasets/{dataset}/labeling-confirmation", {}),
+        ("DELETE", f"/api/datasets/{dataset}/labeling-confirmation", {}),
         ("DELETE", f"/api/datasets/{dataset}", {}),
+        ("POST", "/api/datasets/bulk-delete", {"json": {"dataset_ids": graph["dataset_ids"][:2]}}),
         ("POST", "/api/datasets/merge", {"json": {"name": _name("merge"),
             "dataset_ids": graph["dataset_ids"][:2]}}),
         ("POST", f"/api/datasets/{dataset}/merge-sources", {"json": {
@@ -404,6 +407,62 @@ async def test_row4_admin_and_owner_manage_projects_classes_and_dataset_names(cl
     assert deleted.status_code == 204, deleted.text
     deleted_dataset = await client.delete(f"/api/datasets/{graph['dataset_ids'][2]}", headers=headers)
     assert deleted_dataset.status_code == 204, deleted_dataset.text
+
+
+@pytest.mark.parametrize("role", ["admin", "owner"])
+async def test_bulk_delete_only_selected_datasets(client, app, auth_headers, graph, role):
+    first, second, survivor = graph["dataset_ids"]
+    response = await client.post("/api/datasets/bulk-delete", headers=_headers(auth_headers, graph, role),
+                                 json={"dataset_ids": [second, first]})
+    assert response.status_code == 204, response.text
+    root = app.state.settings.storage_dir / "datasets"
+    async with app.state.session_factory() as session:
+        for dataset_id in (first, second):
+            assert await session.get(Dataset, dataset_id) is None
+            assert not (root / str(dataset_id)).exists()
+        assert await session.get(Dataset, survivor) is not None
+        assert (root / str(survivor) / "image-0.jpg").is_file()
+        assert (await session.get(WorkspaceStorage, graph["workspace_id"])).bytes_used == 4 * 13
+        assert (await session.get(TrainingRun, graph["run_id"])).dataset_id is None
+
+
+@pytest.mark.parametrize("case, status", [
+    ("missing", 404), ("foreign", 404), ("placeholder", 404), ("active", 409),
+])
+async def test_bulk_delete_fails_atomically(client, app, auth_headers, graph, case, status):
+    blocked, valid, _ = graph["dataset_ids"]
+    if case == "missing":
+        blocked = 2**31 - 1
+    elif case == "foreign":
+        blocked = (await _seed_graph(app))["dataset_id"]
+    else:
+        async with app.state.session_factory() as session:
+            if case == "placeholder":
+                (await session.get(Dataset, blocked)).is_placeholder = True
+            else:
+                run = await session.get(TrainingRun, graph["run_id"])
+                run.state = "running"
+                run.finished_at = None
+            await session.commit()
+
+    response = await client.post("/api/datasets/bulk-delete", headers=_headers(auth_headers, graph, "admin"),
+                                 json={"dataset_ids": [valid, blocked]})
+    assert response.status_code == status, response.text
+    root = app.state.settings.storage_dir / "datasets"
+    async with app.state.session_factory() as session:
+        for dataset_id in [valid] if case == "missing" else [valid, blocked]:
+            assert await session.get(Dataset, dataset_id) is not None
+            assert (root / str(dataset_id) / "image-0.jpg").is_file()
+        assert (await session.get(WorkspaceStorage, graph["workspace_id"])).bytes_used == 156
+
+
+async def test_bulk_delete_requires_unique_positive_ids(client, auth_headers, graph):
+    headers = _headers(auth_headers, graph, "admin")
+    dataset = graph["dataset_id"]
+    for ids in ([], [dataset, dataset], [0], [-1], [True], [str(dataset)], [2**31]):
+        response = await client.post("/api/datasets/bulk-delete", headers=headers, json={"dataset_ids": ids})
+        assert response.status_code == 422, response.text
+    assert (await client.get(f"/api/datasets/{dataset}", headers=headers)).status_code == 200
 
 
 async def test_row4_editor_denied_admin_can_merge_projects(client, auth_headers, graph):
@@ -490,10 +549,10 @@ async def test_scope_misses_stay_404_before_insufficient_role(client, app, auth_
     else:
         other = await _seed_graph(app)
         headers = _headers(auth_headers, other, "viewer")
-    # Resource IDs in paths belong to the first workspace. Body-only creation
+    # Resource IDs in paths belong to the first workspace. Body-only
     # routes have no existing path resource to hide from an insufficient role.
     for method, path, kwargs in [*_upload_requests(graph), *_admin_requests(graph)]:
-        if path in {"/api/projects", "/api/datasets", "/api/datasets/merge"}:
+        if path in {"/api/projects", "/api/datasets", "/api/datasets/merge", "/api/datasets/bulk-delete"}:
             continue
         response = await client.request(method, path, headers=headers, **kwargs)
         assert response.status_code == 404, (method, path, response.text)

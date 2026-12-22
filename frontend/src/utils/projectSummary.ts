@@ -2,16 +2,24 @@ import type { DatasetProgressSummary } from "../api/client";
 
 export interface ProjectSummary {
   total: number;
-  needsLabeling: number;
-  working: number;
+  incomplete: number;
   done: number;
 }
 
 export type ProjectStatus = keyof ProjectSummary;
 export type ProjectLabelState = Exclude<ProjectStatus, "total">;
 
+interface SummaryDataset {
+  progress: DatasetProgressSummary;
+  labeling_confirmed_at?: string | null;
+}
+
 interface SummaryRow {
-  datasets: ReadonlyArray<{ progress: DatasetProgressSummary }>;
+  datasets: ReadonlyArray<SummaryDataset>;
+}
+
+export function isDatasetLabelingDone({ labeling_confirmed_at }: SummaryDataset): boolean {
+  return Boolean(labeling_confirmed_at);
 }
 
 // A project's labelling progress is the sum of the datasets its row lists.
@@ -26,22 +34,18 @@ export function getProjectProgress(row: SummaryRow): DatasetProgressSummary {
   return sum;
 }
 
-// One rule for the row's state word and the list filter. A project without images has no state.
-export function getProjectLabelState(progress: DatasetProgressSummary): ProjectLabelState | null {
-  if (progress.total === 0) return null;
-  if (progress.labeled >= progress.total) return "done";
-  return progress.unlabeled > 0 ? "needsLabeling" : "working";
+export function getProjectLabelState({ datasets }: SummaryRow): ProjectLabelState {
+  return datasets.length > 0 && datasets.every(isDatasetLabelingDone) ? "done" : "incomplete";
 }
 
 export function matchesProjectStatus(row: SummaryRow, status: ProjectStatus): boolean {
-  return status === "total" || getProjectLabelState(getProjectProgress(row)) === status;
+  return status === "total" || getProjectLabelState(row) === status;
 }
 
 export function getProjectSummary(rows: readonly SummaryRow[]): ProjectSummary {
-  const summary = { total: rows.length, needsLabeling: 0, working: 0, done: 0 };
+  const summary = { total: rows.length, incomplete: 0, done: 0 };
   for (const row of rows) {
-    const state = getProjectLabelState(getProjectProgress(row));
-    if (state) summary[state] += 1;
+    summary[getProjectLabelState(row)] += 1;
   }
   return summary;
 }

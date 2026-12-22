@@ -30,7 +30,7 @@ test("project entry appears with a dataset selection and goes away again when cl
   click(view, "산책로 A 선택");
   assert.equal(link(view, "오토 라벨링"), "/auto-labeling/new?dataset_ids=2,1");
   assert.equal(link(view, "AI 학습"), "/datasets/2/train?with=1");
-  assert.match(textOf(bar().props.children[1]), /선택 해제.*오토 라벨링.*AI 학습/);
+  assert.match(textOf(bar().props.children[1]), /선택 해제.*오토 라벨링.*AI 학습.*삭제\s*$/);
   click(view, "출입구 B 선택");
   click(view, "산책로 A 선택");
   assert.equal(bar(), undefined);

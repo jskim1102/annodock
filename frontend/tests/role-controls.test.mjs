@@ -20,8 +20,9 @@ for (const role of roles) {
     view.find((node) => node.props?.["aria-label"] === "합친 데이터 선택").props.onClick();
     assert.equal(Boolean(view.find((node) => node.props?.className === "selection-bar")), manage);
     assert.equal(Boolean(view.find((node) => node.type === "a" && textOf(node).trim() === "AI 학습")), manage);
-    // 줄의 단추 이름: 라벨을 고칠 수 있으면 '라벨링', 볼 수만 있으면 '보기'
-    assert.equal(Boolean(view.find((node) => node.props?.["aria-label"] === `합친 데이터 ${upload ? "라벨링" : "보기"}`)), true);
+    assert.equal(Boolean(view.button("삭제")), manage);
+    assert.equal(view.find(node => node.type === "a" && node.props.className === "dataset-name").props.href, "/datasets/91/viewer");
+    assert.equal(view.find(node => node.type === "a" && /^(라벨링|보기)$/.test(textOf(node).trim())), undefined);
     for (const label of ["병합", "분리"]) assert.equal(view.button(label), undefined);
     if (manage) {
       menu.props.onClick();
@@ -51,10 +52,10 @@ for (const role of roles) {
     const view = await harness(t, "TrainPage", role, { datasetId: 91 });
     const form = view.find((node) => node.type === "form");
     assert.equal(Boolean(form), manage);
-    assert.equal(Boolean(view.button("클래스 맞추기")), manage);
-    assert.equal(view.button("학습 시작"), undefined);
+    assert.equal(view.button("클래스 맞추기"), undefined);
+    assert.equal(Boolean(view.button("학습 시작")), manage);
     if (manage) {
-      assert.equal(Boolean(view.button("클래스 맞추기").props.disabled), false);
+      assert.equal(view.button("학습 시작").props.disabled, false);
       await submitTraining(view);
       const requests = view.context.calls.filter(([name]) => name === "startTraining");
       assert.equal(requests.length, 1);

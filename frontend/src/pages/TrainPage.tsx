@@ -171,14 +171,15 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
   const [dataset = null, ...extraDatasets] = inputs?.datasets ?? [];
   const labelType = inputs?.label_type ?? null;
   const [matching, setMatching] = useState(false);
-  const [classRows, setClassRows] = useState<TrainingClassRow[] | null>(null);
-  const rows: TrainingClassRow[] = useMemo(() => classRows ?? groupProjectClasses(inputs?.projects ?? []), [classRows, inputs]);
-  const classMap = useMemo<TrainingClass[] | null>(() => classRows?.map(row => ({
+  const [classMatch, setClassMatch] = useState<"auto" | "required" | "applied">("auto");
+  const needsMatching = classMatch === "required";
+  const [rows, setClassRows] = useState<TrainingClassRow[]>([]);
+  const classMap = useMemo<TrainingClass[]>(() => rows.map(row => ({
     name: row.name.trim(),
     sources: row.sources.filter(source => !source.excluded).map(({ project_id, class_id }) => ({ project_id, class_id })),
-  })).filter(row => row.sources.length) ?? null, [classRows]);
-  const classError = classMap && classSelectionError(classMap);
-  const outputs = useMemo(() => new Map<string, string>(classMap?.flatMap(row => row.sources.map(source =>
+  })).filter(row => row.sources.length), [rows]);
+  const classError = inputs && classSelectionError(classMap);
+  const outputs = useMemo(() => new Map<string, string>(classMap.flatMap(row => row.sources.map(source =>
     [`${source.project_id}:${source.class_id}`, row.name] as const))), [classMap]);
   const [goal, setGoal] = useState<TrainingGoal>("balanced");
   const extraKey = extraDatasetIds.join(",");
@@ -253,7 +254,8 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     setInputs(null);
     setThumbnailId(null);
     setMatching(false);
-    setClassRows(null);
+    setClassMatch("auto");
+    setClassRows([]);
     setModels([]);
     setWeights("");
     setRecommendation(null);
@@ -271,6 +273,12 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     }
     void getTrainingInputs(datasetId, extraDatasetIds, signal).then(async inputs => {
       if (signal.aborted) return;
+      const grouped = groupProjectClasses(inputs.projects);
+      // 프로젝트마다 클래스 번호가 달라도 모든 이름이 일치하면 바로 학습할 수 있다.
+      const differentClasses = inputs.projects.length > 1 && grouped.some(row =>
+        new Set(row.sources.map(source => source.project_id)).size !== inputs.projects.length);
+      setClassMatch(differentClasses ? "required" : "auto");
+      setClassRows(grouped);
       setInputs(inputs);
       if (inputs.datasets.length === 1 && inputs.datasets[0].image_count) {
         void getDatasetImages(datasetId, 0, 1, null, { signal, includeTotal: false }).then(({ items }) => {
@@ -473,7 +481,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canManage || starting.current || runId !== null || !inputs || dataset?.id !== datasetId || !models.length) return;
-    if (!classMap) {
+    if (needsMatching) {
       setMatching(true);
       return;
     }
@@ -720,7 +728,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
                   : recommendation.based_on_run_id != null ? `지난 학습 #${recommendation.based_on_run_id} 기준 추천 적용됨`
                     : "추천 적용됨"}</strong>
                 <span>
-                  {classMap ? `선택한 클래스 ${classMap.length}개` : "전체 클래스"}{" · "}
+                  선택한 클래스 {classMap.length}개{" · "}
                   {includeUnlabeledImagesInTest
                     ? `라벨 없는 이미지 ${recommendation.unlabeled_images.toLocaleString()}장 test 전용 · `
                     : excludeUnlabeledImages
@@ -853,7 +861,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
             </div>
             <div className="training-summary-heading">
               <h3>클래스별 이미지 수</h3>
-              {classMap
+              {classMatch === "applied"
                 ? <button className="btn btn-secondary btn-sm" type="button" disabled={submitting || runId !== null}
                     onClick={() => setMatching(true)}>클래스 수정</button>
                 : inputs && <span>{inputs.projects.reduce((sum, project) => sum + project.classes.length, 0)}개</span>}
@@ -864,7 +872,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
               ) : inputs.projects.some(project => project.classes.length) ? (
                 inputs.projects.map(project => project.classes.map(item => {
                   const key = `${project.id}:${item.class_id}`;
-                  const output = classMap ? outputs.get(key) : item.name;
+                  const output = outputs.get(key);
                   const checked = output !== undefined;
                   const prefix = inputs.projects.length > 1 ? `${project.name} · ` : "";
                   return (
@@ -885,8 +893,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
                 <span className="training-class-image-message">등록된 클래스가 없습니다.</span>
               )}
             </div>
-            {classError ? <p className="training-error" role="alert">{classError}</p>
-              : rows.length > 0 && <p className="hint">체크를 해제한 라벨은 이번 학습에서만 제외됩니다. 원본은 유지되고 해당 객체는 배경으로 학습됩니다.</p>}
+            {classError && <p className="training-error" role="alert">{classError}</p>}
             <div className="training-option-list training-data-options">
               <label
                 className={`training-data-option${excludeUnlabeledImages ? " is-selected" : ""}`}
@@ -948,13 +955,13 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
             <div className="training-actions">
               <a className="btn btn-secondary btn-lg" onClick={followAppLink} href={appHref("/projects")}>취소</a>
               <button className="btn btn-primary btn-lg" type="submit"
-                disabled={submitting || runId !== null || !!classError || (!!classMap && waitingForDefaults) || !dataset || models.length === 0}>
-                {classMap && <Icon name="play" size={17} />}
-                {!classMap ? "클래스 맞추기" : submitting ? "제출 중…" : runId !== null ? "학습 요청 완료"
+                disabled={submitting || runId !== null || !!classError || (!needsMatching && waitingForDefaults) || !dataset || models.length === 0}>
+                {inputs && !needsMatching && <Icon name="play" size={17} />}
+                {!inputs ? "불러오는 중…" : needsMatching ? "클래스 맞추기" : submitting ? "제출 중…" : runId !== null ? "학습 요청 완료"
                   : waitingForDefaults ? "추천 계산 중…" : "학습 시작"}
               </button>
             </div>
-            {!classMap ? <p className="hint">학습할 클래스를 선택하고 추천 설정을 확인하세요.</p> : null}
+            {needsMatching && <p className="hint">프로젝트마다 클래스 목록이 다릅니다. 함께 학습할 클래스를 확인하세요.</p>}
             {!matching && error ? <p className="training-error" role="alert">{error}
               {error.includes("학습 중") ? <> · <a onClick={followAppLink} href={appHref("/runs")}>현재 run 보기</a></> : null}</p> : null}
             {warnings.length > 0 && runId !== null ? <div className="banner-danger">{warnings.map((warning) => <div key={warning}>{warning}</div>)}<a onClick={followAppLink} href={appHref(`/runs/${runId}`)}>run 보기 →</a></div> : null}
@@ -972,6 +979,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
         <TrainingClassesDialog projects={inputs.projects} initialRows={rows}
           onClose={() => setMatching(false)} onApply={rows => {
             setClassRows(rows);
+            setClassMatch("applied");
             setMatching(false);
             setError(null);
           }} />

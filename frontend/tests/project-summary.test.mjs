@@ -19,33 +19,40 @@ async function loadProjectSummary() {
   return import(`data:text/javascript;base64,${Buffer.from(javascript).toString("base64")}`);
 }
 
-const progress = (unlabeled, in_progress, labeled) => ({
+const progress = (unlabeled, in_progress, labeled, confirmed = false) => ({
   progress: { total: unlabeled + in_progress + labeled, unlabeled, in_progress, labeled },
+  labeling_confirmed_at: confirmed ? "2026-12-23T00:00:00Z" : null,
 });
 
-// 2026-12-21: 구분은 업로드 상태가 아니라 프로젝트 안 이미지의 라벨링 상태다.
-test("project summary groups projects by the labelling state of their images", async () => {
-  const { getProjectSummary, getProjectLabelState, getProjectProgress, matchesProjectStatus } = await loadProjectSummary();
+test("only explicit confirmations determine status, independently of image progress", async () => {
+  const { getProjectSummary, getProjectLabelState, getProjectProgress, isDatasetLabelingDone, matchesProjectStatus } = await loadProjectSummary();
   const empty = { datasets: [] };
-  const noImages = { datasets: [progress(0, 0, 0)] };
-  const untouched = { datasets: [progress(10, 0, 0)] };
-  // 손대지 않은 이미지가 하나라도 있으면 라벨링 필요 — 데이터셋을 합쳐서 본다
-  const partly = { datasets: [progress(0, 0, 5), progress(1, 3, 6)] };
-  const working = { datasets: [progress(0, 4, 6)] };
-  const done = { datasets: [progress(0, 0, 7), progress(0, 0, 3)] };
+  const partial = { datasets: [progress(0, 0, 5, true), progress(1, 3, 6, true)] };
+  const incomplete = [
+    empty,
+    { datasets: [progress(0, 0, 0)] },
+    { datasets: [progress(10, 0, 0)] },
+    { datasets: [progress(0, 4, 6)] },
+    { datasets: [progress(0, 0, 7, true), progress(0, 0, 3)] },
+    { datasets: [progress(0, 0, 7, true), progress(0, 0, 0)] },
+  ];
+  const done = [
+    partial,
+    { datasets: [progress(10, 0, 0, true)] },
+    { datasets: [progress(0, 0, 0, true)] },
+    { datasets: [progress(0, 0, 7, true), progress(0, 0, 3, true)] },
+  ];
 
-  assert.deepEqual(getProjectProgress(partly), { total: 15, unlabeled: 1, in_progress: 3, labeled: 11 });
-  assert.deepEqual(
-    [empty, noImages, untouched, partly, working, done].map(row => getProjectLabelState(getProjectProgress(row))),
-    [null, null, "needsLabeling", "needsLabeling", "working", "done"],
-  );
-  assert.deepEqual(getProjectSummary([empty, noImages, untouched, partly, working, done]), {
-    total: 6,
-    needsLabeling: 2,
-    working: 1,
-    done: 1,
-  });
-  // 이미지가 없는 프로젝트는 전체에만 든다
-  assert.equal(matchesProjectStatus(empty, "total"), true);
-  for (const status of ["needsLabeling", "working", "done"]) assert.equal(matchesProjectStatus(empty, status), false);
+  assert.deepEqual(getProjectProgress(partial), { total: 15, unlabeled: 1, in_progress: 3, labeled: 11 });
+  assert.equal(isDatasetLabelingDone(progress(0, 0, 7)), false);
+  assert.equal(isDatasetLabelingDone(progress(1, 3, 6, true)), true);
+  for (const [state, rows] of Object.entries({ incomplete, done })) {
+    for (const row of rows) {
+      assert.equal(getProjectLabelState(row), state);
+      assert.equal(matchesProjectStatus(row, "total"), true);
+      assert.equal(matchesProjectStatus(row, "incomplete"), state === "incomplete");
+      assert.equal(matchesProjectStatus(row, "done"), state === "done");
+    }
+  }
+  assert.deepEqual(getProjectSummary([...incomplete, ...done]), { total: 10, incomplete: 6, done: 4 });
 });
