@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import io
+import os
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+import torch
 from PIL import Image as PillowImage
+from ultralytics.utils.torch_utils import select_device
 
 from app.models import Dataset, Image, Project, RunImage, TrainingRun
 from app.services import inference as inference_service
@@ -189,6 +192,15 @@ async def test_inference_images_uses_run_split_and_cursor_pagination(
     assert second.json()["total"] is None
     assert second.json()["next_cursor"] == rows["valid"][3][0]
 
+    url = f"/api/runs/{run_id}/inference-images"
+    jump = await client.get(url, params={"limit": 2, "offset": 2})
+    assert jump.json() == {**second.json(), "total": 5}
+    last = await client.get(url, params={"limit": 2, "offset": 4})
+    assert [item["id"] for item in last.json()["items"]] == [rows["valid"][4][0]]
+    assert last.json()["next_cursor"] is None
+    assert (await client.get(url, params={"offset": -1})).status_code == 422
+    assert (await client.get(url, params={"offset": 1, "cursor": cursor})).status_code == 422
+
     final = await client.get(
         f"/api/runs/{run_id}/inference-images?limit=2&cursor={second.json()['next_cursor']}"
     )
@@ -306,11 +318,13 @@ async def test_render_prediction_file_caches_cpu_model_and_returns_png(
         def __init__(self, path: str) -> None:
             loaded.append(path)
 
-        def predict(self, *, source, imgsz: int, device: str, verbose: bool):
-            predicted.append((source.size, imgsz, device, verbose))
+        def predict(self, *, source, imgsz: int, device: torch.device, verbose: bool):
+            selected = select_device(device, verbose=verbose)
+            predicted.append((source.size, imgsz, selected.type, verbose))
             return [FakeResult()]
 
     inference_service.clear_model_cache()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     monkeypatch.setattr(inference_service, "YOLO", FakeModel)
     try:
         first = inference_service.render_prediction_file(
@@ -326,6 +340,7 @@ async def test_render_prediction_file_caches_cpu_model_and_returns_png(
     finally:
         inference_service.clear_model_cache()
 
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
     assert loaded == [str(model_path.resolve())]
     assert predicted == [
         ((32, 24), 640, "cpu", False),

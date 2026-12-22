@@ -17,11 +17,13 @@ from sqlalchemy import func, select, update
 
 from app.inference.models_dir import PRESET_MODELS
 from app.models import (
-    Annotation, Dataset, DatasetClass, Image, Project, ProjectClass, RunImage, TrainingRun, Workspace, WorkspaceMember,
+    Annotation, Dataset, DatasetClass, Image, Project, ProjectClass, RunImage, RunMetric, TrainingRun, Workspace,
+    WorkspaceMember,
 )
 from app.services.proc_identity import ProcessIdentity, parse_proc_stat, read_process_identity
 from app.services.storage import contained_storage_path, storage_relative_path
 from app.services import training
+from app.training_params import ultralytics_training_args
 from app.worker import callbacks, train_worker
 from tests.factories import image_with_media
 
@@ -211,13 +213,15 @@ async def test_training_recommendation_uses_owned_dataset_statistics(
 
     assert response.status_code == 200
     body = response.json()
-    assert body["policy_version"] == "rtx3090-detect-v1"
+    assert body["policy_version"] == "rtx3090-detect-v2"
+    assert body["goal"] == "balanced"
+    assert body["cache"] in ("ram", "none")
     assert body["train_images"] == 7
     assert body["total_instances"] == 20
     assert body["instances_per_image"] == 2.0
     assert body["small_object_ratio"] == 0.0
     assert body["epochs"] == 250
-    assert body["batch"] == 32
+    assert body["batch"] == -1
     assert body["copy_paste"] == 0.0
     assert body["close_mosaic"] == 10
     assert body["total_images"] == 10
@@ -278,6 +282,9 @@ async def test_train_validation_rejects_invalid_payloads(
     dataset_id = await _dataset(client, app)
 
     invalid_bodies = [
+        _body(run_name="가" * 256),
+        _body(run_name="잘못된\x00이름"),
+        _body(run_name="여러\n줄"),
         _body(weights="untrusted.pt"),
         _body(epochs=0),
         _body(imgsz=0),
@@ -290,6 +297,26 @@ async def test_train_validation_rejects_invalid_payloads(
     for body in invalid_bodies:
         response = await client.post(f"/api/datasets/{dataset_id}/train", json=body)
         assert response.status_code == 422, body
+
+
+@pytest.mark.parametrize("name,expected", [("  지게차 / 1차  ", "지게차 / 1차"), ("   ", None)])
+async def test_run_name_is_display_metadata_only(client, app, monkeypatch, name, expected):
+    _host_ready(monkeypatch)
+    monkeypatch.setattr(training, "_weight_is_available", lambda _: True)
+    dataset_id = await _dataset(client, app)
+    response = await client.post(f"/api/datasets/{dataset_id}/train", json=_body(run_name=name))
+    assert response.status_code == 201, response.text
+    run_id = response.json()["run_id"]
+    async with app.state.session_factory() as session:
+        run = await session.get(TrainingRun, run_id)
+        assert run.dataset_name == (await session.get(Dataset, dataset_id)).name
+        assert run.out_dir == f"training-runs/{run_id}"
+        assert "_run_name" not in ultralytics_training_args(run.training_args)
+    summary = (await client.get(f"/api/runs?dataset_id={dataset_id}")).json()["items"][0]
+    detail = (await client.get(f"/api/runs/{run_id}")).json()
+    status = (await client.get(f"/api/runs/{run_id}/status")).json()
+    assert summary["run_name"] == detail["run_name"] == status["run_name"] == expected
+    assert "_run_name" not in detail["training_args"]
 
 
 async def test_train_validation_defaults_and_seed_are_persisted(
@@ -314,6 +341,7 @@ async def test_train_validation_defaults_and_seed_are_persisted(
         assert run.split_mode == "2way"
         assert run.ratios == {"train": 0.8, "valid": 0.2}
         assert isinstance(run.seed, int)
+        assert run.training_args.pop("_data_version")
         assert run.training_args == RTX_3090_TRAINING_ARGS
         assert run.state == "running"
         assert run.out_dir == f"training-runs/{run.id}"
@@ -403,6 +431,7 @@ async def test_train_custom_arguments_are_validated_and_persisted(
     async with app.state.session_factory() as session:
         run = await session.get(TrainingRun, response.json()["run_id"])
         assert run is not None
+        assert run.training_args.pop("_data_version")
         assert run.training_args == custom
 
 
@@ -1695,10 +1724,14 @@ async def test_training_several_datasets_stays_behind_the_scenes(
     for dataset_id in (first, other):
         assert (await client.delete(f"/api/datasets/{dataset_id}")).status_code == 409
 
-    kept_archive = out_dir / "artifacts" / "inference-images"
+    artifacts = out_dir / "artifacts"
+    kept_archive = artifacts / "inference-images"
+    (artifacts / "log").write_bytes(b"training log")
+    weights = out_dir / "workdir" / "train" / "weights"
+    weights.mkdir(parents=True)
+    for name in ("epoch0.pt", "epoch25.pt"):
+        (weights / name).write_bytes(b"checkpoint")
     if ending == "done":
-        weights = out_dir / "workdir" / "train" / "weights"
-        weights.mkdir(parents=True)
         for path in (weights / "best.pt", weights / "last.pt", weights.parent / "results.csv"):
             path.write_bytes(b"trained")
         trainer = SimpleNamespace(best=weights / "best.pt", last=weights / "last.pt", csv=weights.parent / "results.csv")
@@ -1716,6 +1749,9 @@ async def test_training_several_datasets_stays_behind_the_scenes(
 
     # 끝나면 학습용 데이터(workdir)는 남지 않는다.
     assert not (out_dir / "workdir").exists()
+    assert (artifacts / "log").read_bytes() == b"training log"
+    checkpoints = {path.name for path in artifacts.glob("epoch*.pt")}
+    assert checkpoints == (set() if ending == "done" else {"epoch0.pt", "epoch25.pt"})
     assert await visible() == before
     listing = f"/api/runs/{run_id}/inference-images"
     if ending != "done":
@@ -1727,7 +1763,7 @@ async def test_training_several_datasets_stays_behind_the_scenes(
     assert len(list(kept_archive.iterdir())) == 2 * len(valid) and archived_bytes > 0
     async with app.state.session_factory() as session:
         run = await session.get(TrainingRun, run_id)
-        assert run.state == "done" and run.artifact_bytes == archived_bytes + 3 * len(b"trained")
+        assert run.state == "done" and run.artifact_bytes == archived_bytes + 3 * len(b"trained") + len(b"training log")
         assert await get_bytes_used(session, 1) == run.artifact_bytes
 
     # 원본 데이터셋을 모두 지워도 테스트 이미지 결과 보기가 된다.
@@ -1809,3 +1845,147 @@ async def test_run_materialization_releases_dataset_and_publishes_only_a_valid_s
         labels = list((workdir / "labels").rglob("*.txt"))
         assert len(labels) == 10
         assert all(float(label.read_text().split()[1]) == 0.5 for label in labels)
+
+
+async def test_recommendation_uses_mapped_labels_per_dataset_and_goal(client, app):
+    main = await _dataset(client, app, count=30, class_ids=(0, 1))
+    other = await _dataset(client, app, count=2, class_ids=(0,))
+    async with app.state.session_factory() as session:
+        await session.execute(update(Image).where(Image.dataset_id.in_([main, other])).values(
+            width=1920, height=1080, training_group_key="sequence:camera",
+        ))
+        await session.execute(update(Annotation).where(
+            Annotation.image_id.in_(select(Image.id).where(Image.dataset_id == other))
+        ).values(w=0.015, h=0.3))
+        await session.commit()
+
+    url = f"/api/datasets/{main}"
+    params = {"extra_dataset_ids": [other], "weights": "yolo26s.pt"}
+    inputs = (await client.get(f"{url}/training-inputs", params=params)).json()
+    a, b = inputs["projects"]
+    sources = [{"project_id": a["id"], "class_id": i} for i in (0, 1)]
+    sources.append({"project_id": b["id"], "class_id": 0})
+    selection = {"class_map": [{"name": "all", "sources": sources}], "catalog_versions": inputs["catalog_versions"]}
+
+    async def recommend(goal="balanced", **changes):
+        return await client.post(f"{url}/training-recommendation", params={**params, "goal": goal},
+                                 json={**selection, **changes})
+
+    # Two narrow boxes in a small source still matter after all three inputs merge.
+    balanced = (await recommend()).json()
+    assert balanced["total_instances"] == 62
+    assert balanced["train_images"] == 22
+    assert balanced["imgsz"] == 1280
+    assert balanced["effective_lr0"] == 0.002
+    assert "묶음" in balanced["recommended_weights_reason"]
+    fast = (await recommend("fast")).json()
+    accurate = (await recommend("accuracy")).json()
+    assert fast["imgsz"] <= 768 and fast["epochs"] < balanced["epochs"] < accurate["epochs"]
+    assert fast["recommended_weights"] == "yolo26n.pt"
+    assert accurate["recommended_weights"] == "yolo26m.pt"
+    # Excluded classes leave their images in the dataset as background.
+    filtered = (await recommend(class_map=[{"name": "one", "sources": sources[:1]}])).json()
+    assert (filtered["imgsz"], filtered["total_instances"], filtered["total_images"]) == (640, 30, 32)
+    assert (await recommend("unknown")).status_code == 422
+    assert (await recommend(catalog_versions={})).status_code == 409
+    assert (await recommend(class_map=[{"name": "x", "sources": sources * 2}])).status_code == 400
+    assert (await recommend(class_map=[{"name": "x", "sources": [{"project_id": a["id"], "class_id": 99}]}])).status_code == 400
+
+
+async def _finished_run(client, app, dataset_id: int, *, weights="yolo26s.pt", imgsz=768, top=0.5):
+    # The real submission path records the class map, label revisions and split. Only GPU work is mocked.
+    response = await client.post(f"/api/datasets/{dataset_id}/train", json=_body(
+        weights=weights, imgsz=imgsz, epochs=100, seed=1, patience=40, mosaic=0.6,
+    ))
+    assert response.status_code == 201, response.text
+    run_id = response.json()["run_id"]
+    async with app.state.session_factory() as session:
+        run = await session.get(TrainingRun, run_id)
+        run.state = "done"
+        session.add_all(
+            RunMetric(run_id=run_id, epoch=epoch, map50=0.9, map5095=top - abs(epoch - 40) * 0.01)
+            for epoch in range(1, 81)
+        )
+        await session.commit()
+    return run_id
+
+
+async def test_recommendation_starts_from_comparable_history(client, app, monkeypatch):
+    _host_ready(monkeypatch)
+    dataset_id = await _dataset(client, app)
+    url = f"/api/datasets/{dataset_id}/training-recommendation"
+    params = {"weights": "yolo26s.pt", "seed": 1, "train_ratio": 0.8, "valid_ratio": 0.2}
+    first = (await client.get(url, params=params)).json()
+    assert first["based_on_run_id"] is None
+    assert (first["imgsz"], first["epochs"], first["patience"]) == (640, 250, 50)
+    assert first["object_px_p10"] == pytest.approx(138.6, abs=0.1)
+    assert (first["effective_optimizer"], first["effective_lr0"]) == ("AdamW", 0.001667)
+    assert first["recommended_weights"] == "yolo26s.pt"
+
+    weaker = await _finished_run(client, app, dataset_id, imgsz=640)
+    best = await _finished_run(client, app, dataset_id)
+    body = (await client.get(url, params=params)).json()
+    assert weaker < best and body["based_on_run_id"] == best
+    assert (body["imgsz"], body["batch"]) == (768, -1)
+    assert (body["epochs"], body["patience"], body["mosaic"]) == (50, 10, 0.6)
+    assert body["reasons"][0].startswith(f"지난 학습 #{best}(mAP50-95 0.500, imgsz 768)")
+    medium = await _finished_run(client, app, dataset_id, weights="yolo26m.pt", imgsz=640, top=0.7)
+    body = (await client.get(url, params=params)).json()
+    assert body["recommended_weights"] == "yolo26m.pt"
+    assert f"#{medium}" in body["recommended_weights_reason"]
+    assert body["based_on_run_id"] == best
+    chosen = (await client.get(url, params={**params, "weights": "yolo26m.pt"})).json()
+    assert (chosen["based_on_run_id"], chosen["imgsz"], chosen["batch"]) == (medium, 640, -1)
+    # Keep enough patience to survive the observed gap between records at epochs 15 and 40.
+    async with app.state.session_factory() as session:
+        await session.execute(update(RunMetric).where(
+            RunMetric.run_id == medium, RunMetric.epoch.between(16, 39),
+        ).values(map5095=0.2))
+        await session.commit()
+    plateau = (await client.get(url, params={**params, "weights": "yolo26m.pt"})).json()
+    assert plateau["patience"] == 26
+    # Matching seeds alone are insufficient if actual membership differs.
+    async with app.state.session_factory() as session:
+        await session.execute(update(RunImage).where(
+            RunImage.run_id == medium, RunImage.split == "train",
+        ).values(split="test"))
+        await session.commit()
+    assert (await client.get(url, params=params)).json()["based_on_run_id"] is None
+
+
+async def test_recommendation_ignores_incompatible_runs(client, app, monkeypatch):
+    _host_ready(monkeypatch)
+    dataset_id = await _dataset(client, app)
+    base = f"/api/datasets/{dataset_id}"
+    url = f"{base}/training-recommendation"
+    params = {"weights": "yolo26s.pt", "seed": 1, "train_ratio": 0.8, "valid_ratio": 0.2}
+    run_id = await _finished_run(client, app, dataset_id)
+    inputs = (await client.get(f"{base}/training-inputs")).json()
+    versions = inputs["catalog_versions"]
+    assert (await client.post(url, params=params, json={"catalog_versions": versions})).json()["based_on_run_id"] == run_id
+    for changes in ({"seed": 2}, {"weights": "yolo26n.pt"}, {"train_ratio": 0.7, "valid_ratio": 0.3},
+                    {"exclude_unlabeled_images": True}, {"multi_scale": 0.5}):
+        assert (await client.get(url, params={**params, **changes})).json()["based_on_run_id"] is None
+    assert (await client.get(url, params={"weights": "yolo26s.pt", "train_ratio": 0.8})).json()["based_on_run_id"] is None
+
+    # Same names, different label mapping.
+    swapped = [{"name": f"class-{i}", "sources": [{"project_id": inputs["project_id"], "class_id": 1 - i}]}
+               for i in (0, 1)]
+    result = await client.post(url, params=params, json={"catalog_versions": versions, "class_map": swapped})
+    assert result.json()["based_on_run_id"] is None
+    async with app.state.session_factory() as session:
+        await session.execute(update(Image).where(Image.dataset_id == dataset_id).values(version=Image.version + 1))
+        await session.commit()
+    assert (await client.get(url, params=params)).json()["based_on_run_id"] is None
+
+
+async def test_tiny_actual_train_split_uses_explicit_batch(client, app, monkeypatch):
+    _host_ready(monkeypatch)
+    dataset_id = await _dataset(client, app, count=4)
+    response = await client.post(f"/api/datasets/{dataset_id}/train", json=_body(
+        batch=-1, ratios={"train": 0.5, "valid": 0.5},
+    ))
+    assert response.status_code == 201
+    assert any("batch" in warning for warning in response.json()["warnings"])
+    async with app.state.session_factory() as session:
+        assert (await session.get(TrainingRun, response.json()["run_id"])).batch == 2

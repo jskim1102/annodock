@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -8,6 +9,7 @@ import pytest
 from sqlalchemy import event
 
 from app.models import Dataset, Project, RunImage, RunMetric, TrainingRun
+from app.routers import runs
 from app.training_params import LEGACY_TRAINING_ARGS, ultralytics_training_args
 
 
@@ -161,6 +163,7 @@ async def test_runs_api_list_aggregates_epoch_without_n_plus_one(
     assert by_id[run_ids[0]]["class_names"] is None
     assert set(by_id[run_ids[0]]) == {
         "id",
+        "run_name",
         "dataset_id",
         "dataset_name",
         "class_names",
@@ -235,6 +238,7 @@ async def test_runs_api_detail_and_metrics_preserve_contract_order(
     assert detail.status_code == 200
     assert detail.json() == {
         "id": run_id,
+        "run_name": None,
         "dataset_id": None,
         "dataset_name": detail.json()["dataset_name"],
         "class_names": None,
@@ -340,6 +344,57 @@ async def test_runs_api_log_missing_is_empty_200_and_tail_is_bounded(
     tail = await client.get(f"/api/runs/{run_id}/log?tail=2")
     assert tail.status_code == 200
     assert tail.text == "line3\nline4"
+
+
+async def test_terminal_snapshot_preserves_ansi_and_replaces_progress(client, app):
+    out_dir = app.state.settings.storage_dir / "training-runs" / uuid4().hex
+    run_id = await _persist_run(app, _run(out_dir))
+    path = out_dir / "artifacts" / "log"
+    path.parent.mkdir(parents=True)
+    path.write_bytes("old\n\x1b[34m학습\x1b[0m\r\n\r\x1b[K25%\r\x1b[K100%\n".encode())
+    response = await client.get(f"/api/runs/{run_id}/log?terminal=true&tail=2")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store, no-transform"
+    assert response.headers["x-accel-buffering"] == "no"
+    assert response.text == "\x1b[34m학습\x1b[0m\n\x1b[K100%\n"
+
+    path.write_bytes(b"x" * (runs.TERMINAL_SNAPSHOT_BYTES + 1))
+    bounded = await client.get(f"/api/runs/{run_id}/log?terminal=true")
+    assert len(bounded.content) == runs.TERMINAL_SNAPSHOT_BYTES
+
+
+async def test_terminal_stream_follows_only_new_bytes_then_closes(tmp_path, monkeypatch):
+    path = tmp_path / "artifacts" / "log"
+    path.parent.mkdir()
+    path.write_bytes(b"epoch 1\n\r\x1b[K50%")
+    monkeypatch.setattr(runs, "TERMINAL_STREAM_SECONDS", 0.3)
+    stream = runs._terminal_output(tmp_path, 1, True)
+    assert await anext(stream) == b"\x1b[K50%"
+    with path.open("ab") as log:
+        log.write(b"\r\x1b[K75%\r\x1b[K100%\n")
+    assert await anext(stream) == b"\r\x1b[K75%\r\x1b[K100%\n"
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(stream), timeout=2)
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+async def test_log_rejects_symlinks_and_deleted_artifacts(client, app, tmp_path, terminal):
+    out_dir = app.state.settings.storage_dir / "training-runs" / uuid4().hex
+    run_id = await _persist_run(app, _run(out_dir))
+    url = f"/api/runs/{run_id}/log?terminal={terminal}"
+    artifacts = out_dir / "artifacts"
+    artifacts.mkdir(parents=True)
+    (tmp_path / "log").write_bytes(b"private")
+    (artifacts / "log").symlink_to(tmp_path / "log")
+    assert (await client.get(url)).content == b""
+    artifacts.rename(out_dir / "saved")
+    artifacts.symlink_to(tmp_path, target_is_directory=True)
+    assert (await client.get(url)).content == b""
+    deleted_out = out_dir / "removed"
+    (deleted_out / "artifacts").mkdir(parents=True)
+    (deleted_out / "artifacts" / "log").write_bytes(b"deleted")
+    deleted_id = await _persist_run(app, _run(deleted_out, artifacts_deleted_at=datetime.now(timezone.utc)))
+    assert (await client.get(f"/api/runs/{deleted_id}/log?terminal={terminal}")).content == b""
 
 
 async def test_runs_api_artifact_allowlist_and_symlink_guards(

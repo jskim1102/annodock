@@ -47,6 +47,9 @@ test("valid training numeric values pass, including optional seed and -1 sentine
   const { validateTrainingFormNumericValues } = await loadTrainingFormValidation();
 
   assert.deepEqual(validateTrainingFormNumericValues(validValues), {});
+  for (const seed of ["-2147483648", "2147483647", "0"]) {
+    assert.deepEqual(validateTrainingFormNumericValues({ ...validValues, seed }), {});
+  }
   assert.deepEqual(validateTrainingFormNumericValues({
     ...validValues,
     batch: "-1",
@@ -86,6 +89,8 @@ test("integer-only and sentinel fields enforce the backend contract", async () =
     ["savePeriod", "-2"],
     ["savePeriod", "1.5"],
     ["seed", "1.5"],
+    ["seed", "-2147483649"],
+    ["seed", "2147483648"],
   ]) {
     const errors = validateTrainingFormNumericValues({ ...validValues, [field]: value });
     assert.ok(errors[field], `${field}=${value}`);

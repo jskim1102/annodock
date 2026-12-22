@@ -51,7 +51,6 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
     <Shell active="market" mainClassName="market-page">
       <header className="page-head">
         <div>
-          <p className="kicker" aria-hidden="true">Dataset market</p>
           <h1>데이터셋 마켓</h1>
           <p className="page-head-sub" aria-live="polite">{summary}</p>
         </div>

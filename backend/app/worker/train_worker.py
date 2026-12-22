@@ -23,7 +23,7 @@ from app.services.storage import (
     restore_staged_deletion,
 )
 from app.services.training import WEIGHTS_DIR
-from app.training_params import ultralytics_training_args
+from app.training_params import AUTOBATCH_FLOOR, ultralytics_training_args
 from app.worker.callbacks import make_epoch_callback
 from app.worker.failure import (
     FailureReport,
@@ -32,7 +32,6 @@ from app.worker.failure import (
 )
 
 
-AUTOBATCH_FLOOR = 4
 AUTOBATCH_FLOOR_DETAIL = (
     "AutoBatch가 선택한 batch {batch}는 최소값 4보다 작아 학습을 시작하지 않았습니다. "
     "더 작은 모델이나 imgsz를 선택하세요."
@@ -168,7 +167,8 @@ def complete_run(
     kept_archive = artifacts / INFERENCE_ARCHIVE
     if archive.is_dir() and not archive.is_symlink() and not kept_archive.exists():
         os.replace(archive, kept_archive)
-    artifact_bytes = collect_run_artifacts(out_dir, sources=sources)
+    # Leave periodic checkpoints in the workdir until the completion transaction commits.
+    artifact_bytes = collect_run_artifacts(out_dir, sources=sources, keep_checkpoints=False)
 
     staged = stage_run_workdir(
         storage_dir or get_settings().storage_dir,

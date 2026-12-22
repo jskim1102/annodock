@@ -11,7 +11,8 @@ const appCss = await readFile(
   "utf8",
 );
 
-// v3: the open project's class chips sit on its row, right before the dataset button.
+// 2026-12-21: 줄 오른쪽은 데이터셋 추가(접힌 줄, 마우스 · 초점이 올 때만) 또는 클래스 칩(펼친 줄) → 진행 → 메뉴 순서다.
+// 펼친 프로젝트의 데이터셋 추가는 표 머리 오른쪽에 있다.
 test("project actions and class chips stay in the card header; the body holds only datasets", () => {
   const headerStart = projectsPage.indexOf('<header className="project-card-header">');
   const headerEnd = projectsPage.indexOf("</header>", headerStart);
@@ -24,7 +25,9 @@ test("project actions and class chips stay in the card header; the body holds on
   assert.notEqual(headerEnd, -1);
   assert.notEqual(bodyStart, -1);
   assert.notEqual(tableStart, -1);
-  assert.match(headerMarkup, /project-class-chips[\s\S]*class-image-count[\s\S]*dataset-actions[\s\S]*데이터셋/);
+  assert.match(headerMarkup, /\{isExpanded \? null : <span className="dataset-actions">\{addDataset\}<\/span>\}[\s\S]*project-class-chips[\s\S]*class-image-count[\s\S]*project-progress[\s\S]*ProjectRowMenu/);
+  assert.match(projectsPage, /<th scope="col" className="dataset-menu-cell"><span className="sr-only">작업<\/span>\{addDataset\}<\/th>/);
+  assert.match(projectsPage, /className="project-empty-child">데이터셋이 없습니다\.\{addDataset\}</);
   assert.doesNotMatch(headerMarkup, /AI 학습/);
   assert.doesNotMatch(bodyMarkup, /class-image-count|dataset-actions/);
   assert.doesNotMatch(projectsPage, /project-class-summary-row/);
@@ -34,11 +37,16 @@ test("project actions and class chips stay in the card header; the body holds on
     /\.project-card-header\s*\{[^}]*(?:display:\s*flex|display:\s*grid);/,
   );
   assert.match(appCss, /\.project-card-header\s+\.dataset-actions\s*\{[^}]*margin-left:\s*auto;/);
+  // 숨겨 둔 단추는 줄에 마우스 · 키보드 초점이 오면 보이고, 빈 프로젝트와 터치 화면에서는 늘 보인다
+  assert.match(appCss, /\.project-card-header\s+\.dataset-actions\s*\{[^}]*opacity:\s*0;/);
+  assert.match(appCss, /\.project-card-header:hover \.dataset-actions,\s*\.project-card-header:focus-within \.dataset-actions,\s*\.project-card\.is-empty \.dataset-actions\s*\{\s*opacity:\s*1;/);
+  assert.match(appCss, /@media \(hover: none\)\s*\{\s*\.project-card-header \.dataset-actions\s*\{\s*opacity:\s*1;/);
+  assert.match(projectsPage, /const addDataset = canUpload \? \([\s\S]*?aria-label=\{`\$\{project\.name\}에 데이터셋 추가`\}[\s\S]*?데이터셋 추가<\/a>\s*\) : null;/);
 });
 
 test("the chip strip presents the class names without a section title or totals", () => {
   const summaryStart = projectsPage.indexOf('className="project-class-chips"');
-  const summaryEnd = projectsPage.indexOf('<span className="dataset-actions">', summaryStart);
+  const summaryEnd = projectsPage.indexOf('<div className="project-progress">', summaryStart);
   const summaryMarkup = projectsPage.slice(summaryStart, summaryEnd);
 
   assert.notEqual(summaryStart, -1);

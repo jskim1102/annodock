@@ -15,10 +15,18 @@ for (const role of roles) {
     view.find((node) => node.props?.["aria-label"] === "도로 프로젝트 펼치기").props.onClick();
     await view.flush();
     assert.equal(Boolean(view.find((node) => node.type === "a" && node.props.href === "/upload?project_id=31")), upload);
-    assert.equal(Boolean(view.button("AI 학습")), manage);
+    // 데이터셋은 누구나 고를 수 있지만(클래스별 장수 보기), 학습을 여는 선택 바는 관리자에게만 나온다
+    assert.equal(view.find((node) => node.props?.className === "selection-bar"), undefined);
+    view.find((node) => node.props?.["aria-label"] === "합친 데이터 선택").props.onClick();
+    assert.equal(Boolean(view.find((node) => node.props?.className === "selection-bar")), manage);
+    assert.equal(Boolean(view.find((node) => node.type === "a" && textOf(node).trim() === "AI 학습")), manage);
+    // 줄의 단추 이름: 라벨을 고칠 수 있으면 '라벨링', 볼 수만 있으면 '보기'
+    assert.equal(Boolean(view.find((node) => node.props?.["aria-label"] === `합친 데이터 ${upload ? "라벨링" : "보기"}`)), true);
     for (const label of ["병합", "분리"]) assert.equal(view.button(label), undefined);
     if (manage) {
       menu.props.onClick();
+      // 프로젝트가 하나뿐이면 통합 항목은 없다
+      assert.equal(view.button("다른 프로젝트와 통합"), undefined);
       for (const label of ["이름 변경", "클래스 수정", "삭제"]) {
         assert.equal(view.button(label)?.props.role, "menuitem");
       }
@@ -43,9 +51,10 @@ for (const role of roles) {
     const view = await harness(t, "TrainPage", role, { datasetId: 91 });
     const form = view.find((node) => node.type === "form");
     assert.equal(Boolean(form), manage);
-    assert.equal(Boolean(view.button("학습 시작")), manage);
+    assert.equal(Boolean(view.button("클래스 맞추기")), manage);
+    assert.equal(view.button("학습 시작"), undefined);
     if (manage) {
-      assert.equal(Boolean(view.button("학습 시작").props.disabled), false);
+      assert.equal(Boolean(view.button("클래스 맞추기").props.disabled), false);
       await submitTraining(view);
       const requests = view.context.calls.filter(([name]) => name === "startTraining");
       assert.equal(requests.length, 1);

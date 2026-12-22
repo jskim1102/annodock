@@ -1,39 +1,47 @@
-import type { ProjectRow } from "../api/client";
+import type { DatasetProgressSummary } from "../api/client";
 
 export interface ProjectSummary {
   total: number;
-  inProgress: number;
-  completed: number;
-  archived: number;
+  needsLabeling: number;
+  working: number;
+  done: number;
 }
 
 export type ProjectStatus = keyof ProjectSummary;
+export type ProjectLabelState = Exclude<ProjectStatus, "total">;
 
-type SummaryRow = Pick<ProjectRow, "archived" | "datasets">;
+interface SummaryRow {
+  datasets: ReadonlyArray<{ progress: DatasetProgressSummary }>;
+}
 
-// One rule per summary tile; the project list filters with the same rule.
+// A project's labelling progress is the sum of the datasets its row lists.
+export function getProjectProgress(row: SummaryRow): DatasetProgressSummary {
+  const sum = { total: 0, unlabeled: 0, in_progress: 0, labeled: 0 };
+  for (const { progress } of row.datasets) {
+    sum.total += progress.total;
+    sum.unlabeled += progress.unlabeled;
+    sum.in_progress += progress.in_progress;
+    sum.labeled += progress.labeled;
+  }
+  return sum;
+}
+
+// One rule for the row's state word and the list filter. A project without images has no state.
+export function getProjectLabelState(progress: DatasetProgressSummary): ProjectLabelState | null {
+  if (progress.total === 0) return null;
+  if (progress.labeled >= progress.total) return "done";
+  return progress.unlabeled > 0 ? "needsLabeling" : "working";
+}
+
 export function matchesProjectStatus(row: SummaryRow, status: ProjectStatus): boolean {
-  if (status === "archived") return row.archived;
-  if (status === "inProgress") {
-    return !row.archived && row.datasets.some((dataset) =>
-      dataset.active_job !== null
-      || dataset.status === "pending"
-      || dataset.status === "processing"
-    );
-  }
-  if (status === "completed") {
-    return !row.archived
-      && row.datasets.length > 0
-      && row.datasets.every((dataset) => dataset.status === "ready");
-  }
-  return true;
+  return status === "total" || getProjectLabelState(getProjectProgress(row)) === status;
 }
 
 export function getProjectSummary(rows: readonly SummaryRow[]): ProjectSummary {
-  return {
-    total: rows.length,
-    inProgress: rows.filter((row) => matchesProjectStatus(row, "inProgress")).length,
-    completed: rows.filter((row) => matchesProjectStatus(row, "completed")).length,
-    archived: rows.filter((row) => matchesProjectStatus(row, "archived")).length,
-  };
+  const summary = { total: rows.length, needsLabeling: 0, working: 0, done: 0 };
+  for (const row of rows) {
+    const state = getProjectLabelState(getProjectProgress(row));
+    if (state) summary[state] += 1;
+  }
+  return summary;
 }

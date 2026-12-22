@@ -59,8 +59,8 @@ for (const afterDatasetChange of [false, true]) {
 
 test("batch hint explains AutoBatch only when the current value is -1", async t => {
   const h = await harness(t, "TrainPage", "owner", { datasetId: 91 });
-  const autoHint = "-1 = 학습 시작 때 GPU 메모리를 재서 자동으로 정함";
-  const fixedHint = "모델·최대 해상도 기준 RTX 3090 권장값";
+  const autoHint = "AutoBatch · 학습 시작 시 GPU 메모리에 맞춰 결정";
+  const fixedHint = "-1을 입력하면 AutoBatch 사용";
   assert.ok(h.text().includes(fixedHint));
   assert.ok(!h.text().includes(autoHint));
   h.find(node => node.type === "input" && node.props.id === "batch").props.onChange({ target: { value: "-1" } });

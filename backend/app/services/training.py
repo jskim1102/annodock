@@ -15,7 +15,8 @@ from typing import Sequence
 
 import torch
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select, text, update
+from sqlalchemy import func, literal, select, text, update
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import contains_eager
@@ -24,7 +25,8 @@ from ultralytics.utils import is_online
 from app.config import Settings
 from app.db import set_local_lock_timeout
 from app.services.assignments import lock_actor_workspace
-from app.models import Dataset, DatasetClass, Project, TrainingRun
+from app.models import Dataset, DatasetClass, Image, Project, TrainingRun
+from app.training_params import AUTOBATCH_FLOOR
 from app.inference.models_dir import is_preset
 from app.services.cleanup import stage_run_workdir_async
 from app.services.rundir import build_run_directory
@@ -313,7 +315,23 @@ async def training_catalog(
     return catalog
 
 
-def _run_classes(
+def check_catalog_versions(datasets: Sequence, versions: dict[int, int] | None) -> None:
+    if versions != {row.id: row.class_catalog_version for row in datasets}:
+        raise TrainingRequestError(409, {
+            "code": "class_catalog_changed",
+            "message": "클래스 목록이 바뀌었습니다. 학습 설정을 다시 불러오세요.",
+        })
+
+
+def training_data_version():
+    # Annotation edits increment Image.version. Bind the revision to membership and the class catalog too.
+    revision = func.concat_ws(literal(":"), Image.dataset_id, Dataset.class_catalog_version,
+                              Image.id, Image.media_object_id, Image.version, Image.box_count,
+                              Image.has_label_source)
+    return func.md5(func.string_agg(revision, aggregate_order_by(literal(","), Image.id)))
+
+
+def run_classes(
     catalog: dict[int, dict[int, str]],
     project_names: dict[int, str],
     requested: list[TrainingClass] | None,
@@ -430,11 +448,7 @@ async def start_training(
     if len(datasets) != len(set(dataset_ids)):
         raise TrainingRequestError(404, DATASET_NOT_FOUND_DETAIL)
     if config.class_map is not None or config.catalog_versions is not None:
-        if config.catalog_versions != {row.id: row.class_catalog_version for row in datasets}:
-            raise TrainingRequestError(409, {
-                "code": "class_catalog_changed",
-                "message": "클래스 목록이 바뀌었습니다. 학습 설정을 다시 불러오세요.",
-            })
+        check_catalog_versions(datasets, config.catalog_versions)
     label_type = datasets[0].project.label_type
     if any(row.project.label_type != label_type for row in datasets):
         raise TrainingRequestError(400, MIXED_LABEL_DETAIL)
@@ -480,11 +494,15 @@ async def start_training(
         classes = next(iter(catalog.values()))
         if list(classes) != list(range(len(classes))):
             raise TrainingRequestError(400, GAPPED_CLASS_DETAIL)
-    class_map, remap = _run_classes(
+    class_map, remap = run_classes(
         catalog, {row.project_id: row.project.name for row in datasets}, config.class_map,
     )
     class_names = {index: row["name"] for index, row in enumerate(class_map)}
 
+    data_version = await session.scalar(
+        select(training_data_version()).select_from(Image).join(Dataset, Dataset.id == Image.dataset_id)
+        .where(Image.dataset_id.in_(dataset_ids))
+    )
     all_images = await read_dataset_images(
         session, dataset_ids,
         dataset_projects=dataset_projects,
@@ -524,6 +542,12 @@ async def start_training(
         raise TrainingRequestError(400, GROUPED_SPLIT_DETAIL) from error
     warnings = await asyncio.to_thread(_vram_warnings)
     warnings.extend(split_result.warnings)
+    batch = config.batch
+    train_count = len(split_result.assignments["train"])
+    if batch == -1 and train_count < AUTOBATCH_FLOOR:
+        # AutoBatch caps the result at train_count, below the worker's four-image floor.
+        batch = train_count
+        warnings.append(f"분할 후 train 이미지가 {train_count}장이라 batch를 {batch}로 설정했습니다.")
     inference_split = "test" if config.split_mode == "3way" else "valid"
     run_id, archive_ids = await _reserve_training_ids(
         session, [image.id for image in split_result.assignments.get(inference_split, ())],
@@ -566,11 +590,12 @@ async def start_training(
             weights=config.weights,
             epochs=config.epochs,
             imgsz=config.imgsz,
-            batch=config.batch,
+            batch=batch,
             split_mode=config.split_mode,
             ratios=dict(config.ratios),
             seed=seed,
-            training_args=dict(config.training_args),
+            # Internal metadata is filtered out by normalize_training_args before API display and YOLO.
+            training_args={**config.training_args, "_data_version": data_version},
             class_map=class_map,
             project_datasets=project_datasets,
             state="running",

@@ -68,6 +68,29 @@ test("RTX 3090 defaults cover the complete supported training recipe", async () 
   });
 });
 
+test("recommendation POST sends matching split inputs and class mapping without mutating a run", async () => {
+  const javascript = ts.transpileModule(trainingApi, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText.replace(/import .* from "\.\/client";/, "const requestJson = (url, init) => ({ url, init });");
+  const { getTrainingRecommendation } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString("base64")}`);
+  const options = {
+    goal: "balanced", weights: "yolo26s.pt", imgsz: 640, multiScale: 0, trainRatio: 0.7, validRatio: 0.2,
+    testRatio: 0.1, seed: 0, extraDatasetIds: [92, 93], excludeUnlabeledImages: true, includeUnlabeledImagesInTest: false,
+    classMap: [{ name: "차", sources: [{ project_id: 1, class_id: 0 }] }], catalogVersions: { 91: 1, 92: 1, 93: 2 },
+  };
+  const { url, init } = getTrainingRecommendation(91, options);
+  assert.equal(init.method, "POST");
+  assert.deepEqual(JSON.parse(init.body), { class_map: options.classMap, catalog_versions: options.catalogVersions });
+  const request = new URL(url, "https://example.test");
+  assert.equal(request.pathname, "/api/datasets/91/training-recommendation");
+  assert.deepEqual(request.searchParams.getAll("extra_dataset_ids"), ["92", "93"]);
+  assert.deepEqual(["goal", "seed", "train_ratio", "valid_ratio", "test_ratio"].map(key => request.searchParams.get(key)),
+    ["balanced", "0", "0.7", "0.2", "0.1"]);
+  const twoWay = getTrainingRecommendation(91, { ...options, trainRatio: 0.8, seed: undefined, testRatio: undefined, classMap: null });
+  assert.doesNotMatch(twoWay.url, /seed=|test_ratio=/);
+  assert.equal(JSON.parse(twoWay.init.body).class_map, null);
+});
+
 test("the API request type carries every persisted worker argument", () => {
   for (const field of [
     "device", "optimizer", "lr0", "lrf", "warmup_epochs", "cos_lr",
@@ -82,7 +105,8 @@ test("the API request type carries every persisted worker argument", () => {
 
 test("the training form submits every editable and fixed detection parameter to the API", () => {
   assert.match(trainPage, /RTX_3090_TRAINING_DEFAULTS/);
-  assert.match(trainPage, /RTX 3090 추천값 적용/);
+  assert.match(trainPage, /"추천값 적용됨" : "추천값 적용"/);
+  assert.doesNotMatch(trainPage, /RTX 3090 추천값/);
   for (const binding of [
     "device: 0", "optimizer", "lr0: Number\\(lr0\\)", "lrf: Number\\(lrf\\)",
     "warmup_epochs: Number\\(warmupEpochs\\)", "cos_lr: cosLr", "patience: Number\\(patience\\)",
@@ -126,14 +150,14 @@ test("three-way mode can reserve missing-label images for test only", () => {
   assert.match(trainingApi, /include_unlabeled_images_in_test: String\(options\.includeUnlabeledImagesInTest\)/);
 });
 
-test("unlabeled image policies render as paired checkbox options without redundant status copy", () => {
+test("unlabeled image controls sit below the class list and above the split preview", () => {
   assert.match(trainPage, /className=\{`training-data-option\$\{excludeUnlabeledImages \? " is-selected" : ""\}`\}/);
   assert.match(trainPage, /training-data-option-title/);
   assert.match(trainPage, />3-way 전용</);
   assert.doesNotMatch(trainPage, /라벨 없는 이미지 처리/);
   assert.doesNotMatch(trainPage, />선택됨</);
-  assert.match(appCss, /\.training-data-options\s*\{[^}]*display:\s*flex/);
-  assert.match(appCss, /\.training-data-options \.training-data-option\s*\{[^}]*flex:\s*1/);
+  const summary = trainPage.slice(trainPage.indexOf('className="card card-pad training-summary-card"'));
+  assert.match(summary, /training-class-image-list[\s\S]*id="exclude-unlabeled-images"[\s\S]*id="include-unlabeled-images-in-test"[\s\S]*분할 미리보기/);
   assert.match(appCss, /\.training-option-list input\s*\{[^}]*accent-color:\s*var\(--color-accent\)/);
   assert.match(appCss, /\.training-data-option\.is-disabled\s*\{[^}]*cursor:\s*not-allowed/);
   assert.match(trainPage, /라벨 소스와 bbox가 없는 이미지를 제외하고 나머지만 분할합니다\./);

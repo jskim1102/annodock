@@ -17,10 +17,12 @@ const click = (view, label) => view.find(node => node.props["aria-label"] === la
 const calls = (view, api) => view.context.calls.filter(([name]) => name === api);
 const submit = view => view.find(node => node.type === "form").props.onSubmit({ preventDefault() {} });
 
-test("project entry requires a dataset selection and disables again when cleared", async t => {
+// 2026-12-21: 오토 라벨링 · AI 학습은 선택 바에 있다 — 고른 데이터셋이 없으면 바가 없다.
+test("project entry appears with a dataset selection and goes away again when cleared", async t => {
   const view = await harness(t, "ProjectsPage", "owner", {}, { getProjects });
-  assert.match(textOf(view.find(node => node.props.className === "page-head-actions")), /오토 라벨링.*AI 학습/);
-  assert.equal(view.button("오토 라벨링").props.disabled, true);
+  const bar = () => view.find(node => node.props.className === "selection-bar");
+  assert.equal(bar(), undefined);
+  assert.equal(view.button("오토 라벨링"), undefined);
   assert.equal(link(view, "오토 라벨링"), undefined);
   click(view, "도로 프로젝트 펼치기");
   click(view, "출입구 B 선택");
@@ -28,9 +30,11 @@ test("project entry requires a dataset selection and disables again when cleared
   click(view, "산책로 A 선택");
   assert.equal(link(view, "오토 라벨링"), "/auto-labeling/new?dataset_ids=2,1");
   assert.equal(link(view, "AI 학습"), "/datasets/2/train?with=1");
+  assert.match(textOf(bar().props.children[1]), /선택 해제.*오토 라벨링.*AI 학습/);
   click(view, "출입구 B 선택");
   click(view, "산책로 A 선택");
-  assert.equal(view.button("오토 라벨링").props.disabled, true);
+  assert.equal(bar(), undefined);
+  assert.equal(link(view, "오토 라벨링"), undefined);
   assert.equal(calls(view, "startAutoLabels").length, 0);
 });
 
@@ -42,7 +46,9 @@ test("temporary rows for merged and source datasets link to review or queue and 
   });
   click(view, "도로 프로젝트 펼치기");
   click(view, "산책로 A 원본 데이터셋 펼치기");
-  assert.equal(view.button("오토 라벨링").props.disabled, true);
+  // 고른 것이 없으면 실행 단추 대신 화면 머리에 진행 중인 오토 라벨링 수가 링크로 보인다
+  assert.equal(view.button("오토 라벨링"), undefined);
+  assert.equal(link(view, "진행 중인 오토 라벨링 2개"), "/auto-labeling");
   const resume = name => view.find(node => node.type === "a" && textOf(node).startsWith(name + " (오토 라벨링)"));
   assert.equal(resume(first.name).props.href, "/auto-labeling/101");
   assert.equal(resume(second.name).props.href, "/auto-labeling");

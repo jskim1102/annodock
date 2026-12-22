@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, BinaryIO, Literal
 
 from fastapi import (
     APIRouter,
@@ -16,7 +18,7 @@ from fastapi import (
     Request,
     Response,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -58,6 +60,8 @@ RunState = Literal[
 ]
 ARTIFACT_NAMES = frozenset({"best.pt", "last.pt", "results.csv"})
 LOG_CHUNK_BYTES = 64 * 1024
+TERMINAL_SNAPSHOT_BYTES = 1024 * 1024
+TERMINAL_STREAM_SECONDS = 25
 ACTIVE_ARTIFACT_DELETE_DETAIL = (
     "진행 중인 학습의 산출물은 삭제할 수 없습니다. "
     "학습이 끝나거나 취소된 뒤 다시 시도하세요."
@@ -67,6 +71,7 @@ ACTIVE_RUN_DELETE_STATES = frozenset({"queued", "running", "canceling"})
 
 class RunSummary(BaseModel):
     id: int
+    run_name: str | None
     dataset_id: int | None
     dataset_name: str
     class_names: list[str] | None
@@ -149,6 +154,7 @@ def _latest_epoch():
 def _summary(run: TrainingRun, epoch: int) -> RunSummary:
     return RunSummary(
         id=run.id,
+        run_name=(run.training_args or {}).get("_run_name"),
         dataset_id=run.dataset_id,
         dataset_name=run.dataset_name,
         class_names=[row["name"] for row in run.class_map] if run.class_map is not None else None,
@@ -239,10 +245,20 @@ async def _owned_dataset_or_404(
         raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
 
 
-def _read_log_tail(path: Path, line_count: int) -> str:
+def _open_log(run_dir: Path) -> BinaryIO:
+    # Pin the directory and file without following links, including during cleanup.
+    directory = os.open(run_dir / "artifacts", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open("log", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+    finally:
+        os.close(directory)
+    return os.fdopen(fd, "rb", buffering=0)
+
+
+def _read_log_tail(run_dir: Path, line_count: int) -> str:
     """Read only enough bytes from the end to return the requested lines."""
     try:
-        with path.open("rb") as log_file:
+        with _open_log(run_dir) as log_file:
             log_file.seek(0, 2)
             position = log_file.tell()
             chunks: list[bytes] = []
@@ -258,6 +274,32 @@ def _read_log_tail(path: Path, line_count: int) -> str:
         return ""
     text = b"".join(reversed(chunks)).decode("utf-8", errors="replace")
     return "\n".join(text.splitlines()[-line_count:])
+
+
+def _terminal_snapshot(log: BinaryIO, line_count: int) -> bytes:
+    end = log.seek(0, os.SEEK_END)
+    start = max(0, end - TERMINAL_SNAPSHOT_BYTES)
+    log.seek(start)
+    raw = log.read(end - start).replace(b"\r\n", b"\n")
+    # Ultralytics redraws the current line with CR + erase-line between batches.
+    lines = raw.removesuffix(b"\n").rsplit(b"\n", line_count)[-line_count:]
+    visible = b"\n".join(line.rsplit(b"\r", 1)[-1] for line in lines)
+    return visible + b"\n" if raw.endswith(b"\n") else visible
+
+
+async def _terminal_output(run_dir: Path, tail: int, active: bool) -> AsyncIterator[bytes]:
+    deadline = asyncio.get_running_loop().time() + TERMINAL_STREAM_SECONDS
+    try:
+        with await asyncio.to_thread(_open_log, run_dir) as log:
+            yield await asyncio.to_thread(_terminal_snapshot, log, tail)
+            while active and asyncio.get_running_loop().time() < deadline:
+                chunk = await asyncio.to_thread(log.read, LOG_CHUNK_BYTES)
+                if chunk:
+                    yield chunk
+                else:
+                    await asyncio.sleep(0.2)
+    except OSError:
+        return
 
 
 def _artifact_file_or_404(
@@ -387,6 +429,7 @@ async def list_runs(
             TrainingRun.id, TrainingRun.dataset_id, TrainingRun.dataset_name,
             TrainingRun.weights, TrainingRun.state, TrainingRun.epochs, TrainingRun.started_at,
             TrainingRun.finished_at, TrainingRun.artifacts_deleted_at, TrainingRun.class_map,
+            TrainingRun.training_args,
         )
     ).where(workspace_predicate)
     active = TrainingRun.state.in_(ACTIVE_RUN_DELETE_STATES)
@@ -506,25 +549,26 @@ async def get_run_log(
     session: Session,
     current_workspace: CurrentWorkspaceDep,
     tail: Annotated[int, Query(ge=1, le=5_000)] = 200,
+    terminal: bool = False,
 ) -> Response:
     run = await _owned_run_or_404(session, run_id, current_workspace.id)
+    await session.close()
+    headers = {"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"} if terminal else None
     if run.artifacts_deleted_at is not None:
-        content = ""
-    else:
-        await session.close()
-        try:
-            run_dir = await asyncio.to_thread(
-                contained_storage_path, request.app.state.settings.storage_dir,
-                run.out_dir,
-            )
-        except StorageBoundaryError:
-            content = ""
-        else:
-            content = await asyncio.to_thread(
-                _read_log_tail,
-                run_dir / "artifacts" / "log",
-                tail,
-            )
+        return Response(content="", media_type="text/plain", headers=headers)
+    try:
+        run_dir = await asyncio.to_thread(
+            contained_storage_path, request.app.state.settings.storage_dir, run.out_dir,
+        )
+    except (StorageBoundaryError, OSError, RuntimeError):
+        return Response(content="", media_type="text/plain", headers=headers)
+    if terminal:
+        return StreamingResponse(
+            _terminal_output(run_dir, tail, run.state in ACTIVE_RUN_DELETE_STATES),
+            media_type="text/plain",
+            headers=headers,
+        )
+    content = await asyncio.to_thread(_read_log_tail, run_dir, tail)
     return Response(content=content, media_type="text/plain")
 
 
@@ -626,9 +670,12 @@ async def list_run_inference_images(
     request: Request,
     cursor: Annotated[int | None, Query(ge=1)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 48,
+    offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
 ) -> InferenceImagePage:
     run = await _owned_run_or_404(session, run_id, current_workspace.id)
     _ensure_run_can_infer(run)
+    if cursor is not None and offset:
+        raise HTTPException(status_code=422, detail="cursor와 offset은 함께 사용할 수 없습니다.")
     split = _inference_split(run)
 
     listed = [RunImage.run_id == run_id, RunImage.split == split]
@@ -641,6 +688,7 @@ async def list_run_inference_images(
             select(RunImage.id, RunImage.image_id, RunImage.filename)
             .where(*filters)
             .order_by(RunImage.id.asc())
+            .offset(offset)
             .limit(limit + 1)
         )
     ).all()

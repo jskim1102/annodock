@@ -6,7 +6,7 @@ import math
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,10 +15,11 @@ from app.db import get_session
 from app.deps import (
     AdminWorkspaceDep,
     CurrentUserDep,
-    CurrentWorkspaceDep,
 )
 from app.inference.models_dir import is_preset
-from app.models import Annotation, Dataset, Image, Project, ProjectClass
+from app.models import (
+    Annotation, Dataset, Image, Project, ProjectClass,
+)
 from app.services.cancel import (
     ProcessGroupTerminationError,
     TrainingRunNotCancelableError,
@@ -30,13 +31,17 @@ from app.services.training import (
     TrainingClass,
     TrainingConfig,
     TrainingRequestError,
+    check_catalog_versions,
+    run_classes,
     start_training,
     training_catalog,
 )
+from app.services.training_profile import dataset_profile, training_history
 from app.training_params import TRAINING_ARGUMENT_KEYS
 from app.training_recommendation import (
-    TrainingDatasetProfile,
+    TrainingGoal,
     recommend_training,
+    recommend_weights,
 )
 
 
@@ -48,13 +53,16 @@ Session = Annotated[AsyncSession, Depends(get_session)]
 class TrainRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    run_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, max_length=255, pattern=r"^[^\x00-\x1f\x7f]*$")
+    ] | None = None
     weights: str
     epochs: int = Field(ge=1)
     imgsz: int = Field(ge=1)
     batch: int
     split_mode: Literal["2way", "3way"] = "2way"
     ratios: dict[str, float] | None = None
-    seed: int | None = None
+    seed: int | None = Field(default=None, ge=-(2**31), le=2**31 - 1)
     exclude_unlabeled_images: bool = False
     include_unlabeled_images_in_test: bool = False
     extra_dataset_ids: list[int] = Field(default_factory=list, max_length=199)
@@ -168,7 +176,9 @@ class TrainRequest(BaseModel):
 
     def training_args(self) -> dict[str, object]:
         values = self.model_dump(include=set(TRAINING_ARGUMENT_KEYS))
-        return {key: values[key] for key in TRAINING_ARGUMENT_KEYS}
+        if self.run_name:
+            values["_run_name"] = self.run_name
+        return values
 
 
 class TrainResponse(BaseModel):
@@ -176,7 +186,16 @@ class TrainResponse(BaseModel):
     warnings: list[str]
 
 
+class RecommendationSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    class_map: list[TrainingClass] | None = Field(default=None, min_length=1)
+    catalog_versions: dict[int, int] = Field(max_length=200)
+
+
 class TrainingRecommendationResponse(BaseModel):
+    goal: TrainingGoal
+    cache: Literal["ram", "none"]
     policy_version: str
     total_images: int
     labeled_images: int
@@ -188,7 +207,7 @@ class TrainingRecommendationResponse(BaseModel):
     epochs: int
     imgsz: int
     batch: int
-    optimizer: Literal["auto"]
+    optimizer: str
     lr0: float
     warmup_epochs: float
     patience: int
@@ -201,6 +220,12 @@ class TrainingRecommendationResponse(BaseModel):
     compile: bool
     effective_max_imgsz: int
     reasons: list[str]
+    object_px_p10: float | None
+    based_on_run_id: int | None
+    effective_optimizer: str | None
+    effective_lr0: float | None
+    recommended_weights: str
+    recommended_weights_reason: str
 
 
 class CancelResponse(BaseModel):
@@ -308,18 +333,22 @@ async def training_inputs(
     )
 
 
-@router.get(
-    "/{dataset_id}/training-recommendation",
-    response_model=TrainingRecommendationResponse,
-)
+@router.get("/{dataset_id}/training-recommendation")
+@router.post("/{dataset_id}/training-recommendation")
 async def training_recommendation(
     dataset_id: int,
-    current_workspace: CurrentWorkspaceDep,
+    # Read-only, but it is also a POST and only the admin-only training screen calls it.
+    current_workspace: AdminWorkspaceDep,
     session: Session,
     weights: str = Query(),
     imgsz: int = Query(default=640, ge=1),
     multi_scale: float = Query(default=0.0, ge=0, le=1),
     train_ratio: float = Query(default=0.7, gt=0, le=1),
+    valid_ratio: float | None = Query(default=None, ge=0, le=1),
+    test_ratio: float | None = Query(default=None, ge=0, le=1),
+    seed: int | None = Query(default=None, ge=-(2**31), le=2**31 - 1),
+    goal: TrainingGoal = "balanced",
+    selection: RecommendationSelection | None = None,
     exclude_unlabeled_images: bool = Query(default=False),
     include_unlabeled_images_in_test: bool = Query(default=False),
     extra_dataset_ids: Annotated[list[int], Query(max_length=199)] = [],
@@ -329,58 +358,68 @@ async def training_recommendation(
     dataset_ids = {dataset_id, *extra_dataset_ids}
     datasets = await _training_datasets(session, current_workspace.id, dataset_id, extra_dataset_ids)
     dataset = datasets[0]
-    total_images = sum(row.image_count for row in datasets)
     if not is_preset(weights, dataset.label_type):
         raise HTTPException(status_code=422, detail="프로젝트 라벨 유형에 맞는 학습 모델을 선택하세요.")
 
-    # Count each image once, including empty label files and manual edits.
-    # Joining every box first would require a DISTINCT over all instances.
-    labeled = (
-        select(func.count()).select_from(Image)
-        .where(
-            Image.dataset_id.in_(dataset_ids),
-            Image.has_label_source.is_(True) | (Image.box_count > 0),
+    ratios = {"train": train_ratio, "valid": valid_ratio if valid_ratio is not None else 1 - train_ratio}
+    if test_ratio is not None:
+        ratios["test"] = test_ratio
+    if not math.isclose(sum(ratios.values()), 1.0, abs_tol=1e-9):
+        raise HTTPException(status_code=422, detail="학습·검증·테스트 비율의 합은 100%여야 합니다.")
+    try:
+        if selection:
+            check_catalog_versions(datasets, selection.catalog_versions)
+        catalog = await training_catalog(session, {row.id: row.project_id for row in datasets})
+        class_map, remap = run_classes(
+            catalog, {row.project_id: row.project_name for row in datasets},
+            selection.class_map if selection else None,
         )
-        .correlate(None).scalar_subquery()
+    except TrainingRequestError as error:
+        raise HTTPException(status_code=error.status_code, detail=error.detail) from error
+
+    profile, total_images, labeled_images, version = await dataset_profile(
+        session, dataset_ids, remap,
+        labeled_only=exclude_unlabeled_images or include_unlabeled_images_in_test,
     )
-    annotation_count, small_count, labeled_image_count = (
-        await session.execute(
-            select(
-                func.count(),
-                func.count().filter(Annotation.w * Annotation.h <= 0.01),
-                labeled,
-            )
-            .select_from(Annotation)
-            .join(Image, Image.id == Annotation.image_id)
-            .where(Image.dataset_id.in_(dataset_ids))
-        )
-    ).one()
-    count = int(annotation_count or 0)
-    labeled_images = int(labeled_image_count or 0)
-    eligible_images = (
-        labeled_images
-        if exclude_unlabeled_images or include_unlabeled_images_in_test
-        else total_images
+    history = await training_history(
+        session, workspace_id=current_workspace.id, dataset_ids=dataset_ids,
+        class_map=class_map, data_version=version, label_type=dataset.label_type,
+        image_count=total_images if include_unlabeled_images_in_test else profile.image_count,
+        ratios=ratios, seed=seed, multi_scale=multi_scale,
+        exclude_unlabeled_images=exclude_unlabeled_images,
+        include_unlabeled_images_in_test=include_unlabeled_images_in_test,
     )
-    profile = TrainingDatasetProfile(
-        image_count=eligible_images,
-        annotation_count=count,
-        small_object_ratio=(int(small_count or 0) / count if count else 0.0),
+    recommended_weights, weights_reason = recommend_weights(
+        profile=profile,
+        requested_imgsz=imgsz,
+        multi_scale=multi_scale,
+        train_ratio=train_ratio,
+        goal=goal,
+        segmentation=dataset.label_type == "polygon",
+        history=history,
     )
+    if not is_preset(recommended_weights, dataset.label_type):
+        recommended_weights, weights_reason = weights, ""
+    # The settings are for the model in the request: its own past runs, or the data.
     recommendation = recommend_training(
         profile=profile,
         weights=weights,
         requested_imgsz=imgsz,
         multi_scale=multi_scale,
         train_ratio=train_ratio,
+        goal=goal,
+        history=history,
     )
     return TrainingRecommendationResponse(
         **{
             **recommendation.__dict__,
+            "goal": goal,
             "total_images": total_images,
             "labeled_images": labeled_images,
             "unlabeled_images": total_images - labeled_images,
             "reasons": list(recommendation.reasons),
+            "recommended_weights": recommended_weights,
+            "recommended_weights_reason": weights_reason,
         }
     )
 

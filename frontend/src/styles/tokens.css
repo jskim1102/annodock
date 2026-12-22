@@ -1,5 +1,8 @@
 /* Approved Annodock design tokens from specs/final_design/styles.css. */
 :root {
+  /* 라이트 테마의 색 구성 선언 (다크는 아래 [data-theme="dark"]). only = 안드로이드 크롬의 자동 다크가 대신 칠하지 않게.
+     데스크톱 브라우저의 강제 다크는 이 선언을 무시한다 — 그래서 시스템이 다크면 앱이 다크 테마를 건다 (theme.tsx). */
+  color-scheme: only light;
   --font-heading: "SUIT Variable", SUIT, "Pretendard Variable", Pretendard, -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
   --font-body: var(--font-heading);
   --font-mono: var(--font-heading);

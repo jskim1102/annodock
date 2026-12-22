@@ -20,7 +20,7 @@ test("run deletion uses the explicitly confirmed endpoint", () => {
 
 test("run list only offers record deletion for terminal selections", () => {
   assert.match(runsPage, /const hasActiveSelection = selectedRuns\.some\(\(run\) => ACTIVE_STATES\.has\(run\.state\)\)/);
-  assert.match(runsPage, /disabled=\{selectedRuns\.length === 0 \|\| hasActiveSelection \|\| cleaning \|\| deleting\}/);
+  assert.match(runsPage, /disabled=\{selectedRuns\.length === 0 \|\| hasActiveSelection \|\| deleting\}/);
   assert.match(runsPage, /선택한 run 삭제/);
 });
 
@@ -40,7 +40,7 @@ test("bulk run deletion refreshes canonical state and preserves failed selection
 
   assert.match(handler, /await deleteRun\(run\.id\)/);
   assert.match(handler, /completedIds\.add\(run\.id\)/);
-  assert.match(handler, /finally \{\s*finishMutation\(completedIds, true\)/);
+  assert.match(handler, /finally \{\s*finishMutation\(completedIds\)/);
   assert.match(
     runsPage,
     /const finishMutation =[\s\S]*?if \(completedIds\.size > 0\) invalidateStorageQuotaCache\(\)/,

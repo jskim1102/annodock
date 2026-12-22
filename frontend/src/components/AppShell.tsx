@@ -69,7 +69,10 @@ export function StorageMeter({ quota = null }: { quota?: StorageQuota | null }) 
 
   return (
     <div className="storage-meter" role="img" aria-label={ariaLabel} title="워크스페이스 용량">
-      <span>{usageLabel ?? "—"}</span>
+      <span className="storage-meter-line">
+        <span>{usageLabel ?? "—"}</span>
+        {quota ? <span>{Math.round(usedPercent)}%</span> : null}
+      </span>
       <span className="bar"><i style={{ width: `${usedPercent}%` }} /></span>
     </div>
   );
@@ -182,40 +185,41 @@ export function AppShell({
   // 일반 사용자와 사이트 관리자 메뉴가 함께 쓰는 링크다.
   const runsLink = (
     <a
-      className="topbar-link"
+      className="sidebar-link"
       onClick={followAppLink} href={appHref("/runs")}
       aria-current={active === "runs" ? "page" : undefined}
     >
-      <Icon name="cpu" size={17} />
+      <Icon name="cpu" size={15} />
       AI 학습
     </a>
   );
 
+  // 왼쪽 사이드바(로고 · 워크스페이스 · 메뉴 · 용량)와 오른쪽 위 머리줄(테마 · 계정) — 2026-12-21 사용자 "사이드 바 다시 살려"
   return (
     <div className="app-shell">
-      <header className="topbar">
-        <a className="topbar-brand" onClick={followAppLink} href={appHref("/projects")} aria-label="Annodock 홈">
-          <Brand />
+      <aside className="sidebar">
+        <a className="sidebar-brand" onClick={followAppLink} href={appHref("/projects")} aria-label="Annodock 홈">
+          <Brand inverse />
         </a>
         <WorkspaceSwitcher placeholder={workspacePlaceholder} />
-        <nav className="topbar-nav" aria-label="워크스페이스" aria-busy={adminVisible === null || undefined}>
+        <nav className="sidebar-nav" aria-label="워크스페이스" aria-busy={adminVisible === null || undefined}>
           {adminVisible === false && (
             <>
               <a
-                className="topbar-link"
+                className="sidebar-link"
                 onClick={followAppLink} href={appHref("/projects")}
                 aria-current={active === "projects" ? "page" : undefined}
               >
-                <Icon name="folder" size={17} />
+                <Icon name="folder" size={15} />
                 프로젝트
               </a>
               {runsLink}
               <a
-                className="topbar-link"
+                className="sidebar-link"
                 onClick={followAppLink} href={appHref("/members")}
                 aria-current={active === "members" ? "page" : undefined}
               >
-                <Icon name="users" size={17} />
+                <Icon name="users" size={15} />
                 멤버
               </a>
             </>
@@ -223,74 +227,81 @@ export function AppShell({
           {adminVisible && (
             <>
               <a
-                className="topbar-link"
+                className="sidebar-link"
                 onClick={followAppLink} href={appHref("/admin")}
                 aria-current={active === "admin" ? "page" : undefined}
               >
-                <Icon name="users" size={17} />
+                <Icon name="users" size={15} />
                 계정 관리
               </a>
               <a
-                className="topbar-link"
+                className="sidebar-link"
                 onClick={followAppLink} href={appHref("/admin/market")}
                 aria-current={active === "admin-market" ? "page" : undefined}
               >
-                <Icon name="store" size={17} />
+                <Icon name="store" size={15} />
                 마켓 관리
               </a>
               {runsLink}
             </>
           )}
         </nav>
-        <div className="topbar-end">
+        <div className="sidebar-storage">
+          <strong>워크스페이스 용량</strong>
           <StorageMeter quota={storageQuota} />
-          <ThemeToggle />
-          <span className="topbar-sep" aria-hidden="true" />
-          <div className="account-menu" ref={accountMenuRef}>
-            <button
-              className="user-chip"
-              type="button"
-              aria-label={accountMenuLabel}
-              aria-haspopup="menu"
-              aria-expanded={accountMenuOpen}
-              aria-controls="account-menu-popover"
-              disabled={loggingOut || (!session.user && workspacePlaceholder !== "error")}
-              ref={accountTriggerRef}
-              onClick={() => setAccountMenuOpen((open) => !open)}
-            >
-              <span className="avatar">{initials}</span>
-              <span>{loggingOut ? "로그아웃 중…" : accountLabel}</span>
-              <span className={`account-menu-chevron${accountMenuOpen ? " is-open" : ""}`}>
-                <Icon name="chevron-down" size={15} />
-              </span>
-            </button>
-            {accountMenuOpen ? (
-              <div
-                className="account-menu-popover"
-                id="account-menu-popover"
-                role="menu"
-                aria-label={accountMenuLabel}
-              >
-                <button
-                  className="account-menu-item"
-                  type="button"
-                  role="menuitem"
-                  disabled={loggingOut}
-                  ref={logoutItemRef}
-                  onClick={() => void handleLogout()}
-                >
-                  {loggingOut ? "로그아웃 중…" : "로그아웃"}
-                </button>
-              </div>
-            ) : null}
-          </div>
         </div>
-      </header>
-      {/* 페이지 머리(.page-head)로 옮기지 않은 화면의 경로 줄 — 비면 CSS 가 숨긴다 */}
-      <div className="breadcrumbs">{breadcrumb}</div>
-      <main className={mainClassName ? `shell-main ${mainClassName}` : "shell-main"}>
-        {children}
-      </main>
+      </aside>
+
+      <div className="shell-content">
+        <header className="shell-header">
+          {/* 페이지 머리(.page-head)로 옮기지 않은 화면의 경로 줄 — 비면 CSS 가 숨긴다 */}
+          <div className="breadcrumbs">{breadcrumb}</div>
+          <div className="header-actions">
+            <ThemeToggle />
+            <div className="account-menu" ref={accountMenuRef}>
+              <button
+                className="user-chip"
+                type="button"
+                aria-label={accountMenuLabel}
+                aria-haspopup="menu"
+                aria-expanded={accountMenuOpen}
+                aria-controls="account-menu-popover"
+                disabled={loggingOut || (!session.user && workspacePlaceholder !== "error")}
+                ref={accountTriggerRef}
+                onClick={() => setAccountMenuOpen((open) => !open)}
+              >
+                <span className="avatar">{initials}</span>
+                <span>{loggingOut ? "로그아웃 중…" : accountLabel}</span>
+                <span className={`account-menu-chevron${accountMenuOpen ? " is-open" : ""}`}>
+                  <Icon name="chevron-down" size={15} />
+                </span>
+              </button>
+              {accountMenuOpen ? (
+                <div
+                  className="account-menu-popover"
+                  id="account-menu-popover"
+                  role="menu"
+                  aria-label={accountMenuLabel}
+                >
+                  <button
+                    className="account-menu-item"
+                    type="button"
+                    role="menuitem"
+                    disabled={loggingOut}
+                    ref={logoutItemRef}
+                    onClick={() => void handleLogout()}
+                  >
+                    {loggingOut ? "로그아웃 중…" : "로그아웃"}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </header>
+        <main className={mainClassName ? `shell-main ${mainClassName}` : "shell-main"}>
+          {children}
+        </main>
+      </div>
     </div>
   );
 }

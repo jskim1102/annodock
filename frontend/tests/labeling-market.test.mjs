@@ -166,9 +166,9 @@ test("the studio mixes published, draft and raw media without requesting private
 });
 
 for (const [kind, role] of [["personal", "owner"], ["team", "viewer"], ["team", "editor"], ["team", "admin"], ["team", "owner"]]) {
-  test(`${kind} ${role} has no market links in the app top bar`, async t => {
+  test(`${kind} ${role} has no market links in the app sidebar`, async t => {
     const h = await harness(t, { shell: true, kind, role });
-    const links = h.find(node => node.props?.className === "topbar-link");
+    const links = h.find(node => node.props?.className === "sidebar-link");
     assert.deepEqual(links.map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71"]);
     assert.deepEqual(links.map(textOf), ["프로젝트", "AI 학습", "멤버"]);
   });

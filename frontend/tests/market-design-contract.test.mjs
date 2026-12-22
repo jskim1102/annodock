@@ -1,0 +1,37 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+const read = path => readFile(new URL(path, import.meta.url), "utf8");
+const pages = await Promise.all(["MarketPage", "LabelingMarketPage", "MarketImportPage", "ProjectsPage"]
+  .map(name => read(`../src/pages/${name}.tsx`)));
+const appCss = await read("../src/styles/app.css");
+
+// 2026-12-21 사용자: 마켓도 프로젝트 화면과 같은 디자인으로 — 머리표 · 그라데이션 단추 없이, 굵기는 한 단계 낮게.
+test("project and market screens carry no kicker above the heading", () => {
+  for (const page of pages) {
+    assert.doesNotMatch(page, /className="kicker"/);
+    assert.match(page, /<header className="page-head">\s*<div>\s*<h1>/);
+  }
+});
+
+// 2026-12-21 사용자 "격자 다시 보이게": 배경 격자 · 빛은 어느 화면에서도 끄지 않는다 (base.css body::before · ::after).
+test("no screen hides the page grid and glow; these screens use a flat primary button", async () => {
+  const baseCss = await read("../src/styles/base.css");
+  assert.match(baseCss, /body::after \{[^}]*var\(--color-grid\)[^}]*background-size: 48px 48px;/);
+  for (const css of [appCss, baseCss]) {
+    assert.doesNotMatch(css, /body[^{}]*::(?:before|after)[^{}]*\{[^}]*display:\s*none/);
+  }
+  const scope = String.raw`body:has\(\.projects-page, \.market-page, \.market-import-page\)`;
+  assert.match(appCss, new RegExp(`${scope} \\.btn-primary:not\\(:disabled\\) \\{\\s*background: var\\(--color-accent\\);\\s*box-shadow: none;`));
+});
+
+test("market headings and values use the same weight steps as the project list", () => {
+  for (const [selector, weight] of [
+    [String.raw`\.market-item h3`, 700], [String.raw`\.studio-item h3`, 700], [String.raw`\.market-import-item-body h2`, 700],
+    [String.raw`\.market-item-meta b`, 650], [String.raw`\.market-filter \.chip`, 600],
+    [String.raw`\.topbar-link\[aria-current="page"\]`, 700],
+  ]) {
+    assert.match(appCss, new RegExp(`${selector} \\{[^}]*font-weight: ${weight};`), selector);
+  }
+});

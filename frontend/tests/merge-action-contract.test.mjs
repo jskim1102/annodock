@@ -23,29 +23,48 @@ test("the API client no longer creates or extends merged datasets", () => {
   assert.doesNotMatch(client, /\/api\/datasets\/merge|\/merge-sources/);
 });
 
-test("one training action beside new project includes checked datasets even in collapsed cards", async t => {
+// 2026-12-21: 실행 단추는 머리가 아니라 선택 바에 있다 — 고른 것이 있을 때만 나오고, 접힌 프로젝트의 선택도 센다.
+test("one training action in the selection bar includes checked datasets even in collapsed cards", async t => {
   const items = ["bbox", "bbox", "polygon"].map((label_type, i) => ({
     ...project, id: 31 + i, label_type, name: `프로젝트${i}`,
     datasets: [{ ...dataset, id: 91 + i, name: `데이터${i}`, project_id: 31 + i }],
   }));
   const view = await harness(t, "ProjectsPage", "owner", {}, { getProjects: { items } });
-  const heading = () => view.find(node => node.props.className === "page-head");
+  const bar = () => view.find(node => node.props.className === "selection-bar");
   const action = () => view.find(node => node.type === "a" && textOf(node).trim() === "AI 학습");
   const click = label => view.find(node => node.props["aria-label"] === label).props.onClick();
-  assert.match(textOf(heading()), /AI 학습.*새 프로젝트/);
-  assert.equal(view.button("AI 학습").props.disabled, true);
-  assert.match(textOf(heading()), /데이터셋을 선택/);
+  const badge = id => {
+    const card = view.find(node => node.type === "article" && node.props["aria-labelledby"] === `project-title-${id}`);
+    const stack = [card];
+    while (stack.length) {
+      const node = stack.pop();
+      if (Array.isArray(node)) stack.push(...node);
+      else if (node?.props?.className === "project-selected-count") return textOf(node);
+      else if (node && typeof node === "object") stack.push(node.props?.children);
+    }
+  };
+  assert.doesNotMatch(textOf(view.find(node => node.props.className === "page-head")), /AI 학습/);
+  assert.equal(bar(), undefined);
+  assert.equal(view.button("AI 학습"), undefined);
   for (const i of [0, 1, 2]) click(`프로젝트${i} 펼치기`);
   assert.doesNotMatch(textOf(view.find(node => node.props.className === "project-card-list")), /AI 학습/);
   click("데이터1 선택");
   assert.equal(action().props.href, "/datasets/92/train");
+  assert.match(textOf(bar()), /^1개 데이터셋 선택데이터1/);
   click("프로젝트1 접기");
+  // 접힌 프로젝트의 선택이 줄의 배지와 선택 바에 계속 보인다
+  assert.equal(badge(32), "선택 1");
+  assert.equal(badge(31), undefined);
   click("데이터0 선택");
   assert.equal(action().props.href, "/datasets/92/train?with=91");
+  assert.match(textOf(bar()), /^2개 데이터셋 선택데이터0 · 데이터1/);
   click("데이터2 선택");
   assert.equal(action(), undefined);
   assert.equal(view.button("AI 학습").props.disabled, true);
-  assert.match(textOf(heading()), /박스와 다각형/);
+  assert.match(textOf(bar()), /박스와 다각형/);
+  view.button("선택 해제").props.onClick();
+  assert.equal(bar(), undefined);
+  assert.equal(badge(32), undefined);
 });
 
 test("training applies the 200 dataset limit across projects", async t => {
@@ -70,9 +89,11 @@ test("multi-selection training asks for no name and builds no visible dataset", 
 });
 
 test("the project row offers no standalone merge or class extraction action", () => {
-  const actionsStart = projectsPage.indexOf('<span className="dataset-actions">');
-  const actions = projectsPage.slice(actionsStart, projectsPage.indexOf("</span>", actionsStart));
+  // 줄의 실행 단추는 데이터셋 추가 하나뿐이다
+  const actionsStart = projectsPage.indexOf("const addDataset = canUpload");
+  const actions = projectsPage.slice(actionsStart, projectsPage.indexOf(") : null;", actionsStart));
   assert.ok(actionsStart >= 0);
+  assert.match(projectsPage, /<span className="dataset-actions">\{addDataset\}<\/span>/);
   assert.match(actions, /\/upload\?project_id=/);
   assert.doesNotMatch(actions, /AI 학습|병합|분리/);
 });

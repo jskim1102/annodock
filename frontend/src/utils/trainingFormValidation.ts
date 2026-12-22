@@ -39,6 +39,8 @@ interface NumericRule {
   allowNegativeOne?: boolean;
 }
 
+export const SEED_RANGE = { min: -2_147_483_648, max: 2_147_483_647 };
+
 const RULES: Record<TrainingNumericField, NumericRule> = {
   trainRatio: { label: "train 비율", min: 0, max: 100 },
   validRatio: { label: "valid 비율", min: 0, max: 100 },
@@ -61,7 +63,7 @@ const RULES: Record<TrainingNumericField, NumericRule> = {
   workers: { label: "workers", integer: true, min: 0, max: 128 },
   savePeriod: { label: "save period", integer: true, min: 1, allowNegativeOne: true },
   multiScale: { label: "multi scale", min: 0, max: 1 },
-  seed: { label: "seed", optional: true, integer: true },
+  seed: { label: "seed", optional: true, integer: true, ...SEED_RANGE },
 };
 
 function rangeMessage(rule: NumericRule): string {

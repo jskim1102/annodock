@@ -11,7 +11,6 @@ export type IconName =
   | "box"
   | "polygon"
   | "archive"
-  | "broom"
   | "check"
   | "check-circle"
   | "chevron-down"
@@ -71,7 +70,6 @@ const paths: Record<IconName, ReactNode> = {
   polygon: <><path d="m5 5 14 2 1 12-12 2-5-9Z" /><path d="M4 4h2v2H4zM18 6h2v2h-2zM19 18h2v2h-2zM7 20h2v2H7zM2 11h2v2H2z" /></>,
   archive: <><rect x="3" y="4" width="18" height="5" rx="1" /><path d="M5 9v11h14V9M10 13h4" /></>,
   box: <><rect x="4" y="4" width="16" height="16" rx="1" /><path d="M9 4v2M15 4v2M9 18v2M15 18v2M4 9h2M4 15h2M18 9h2M18 15h2" /></>,
-  broom: <><path d="m14 4 6 6" /><path d="m12.5 5.5-8 8 6 6 8-8" /><path d="m4.5 13.5-1 6 6-1" /></>,
   check: <path d="m5 12 4 4L19 6" />,
   "check-circle": <><circle cx="12" cy="12" r="9.5" /><path d="m7 12 3.5 3.5 6.5-7" /></>,
   "chevron-down": <path d="m7 10 5 5 5-5" />,

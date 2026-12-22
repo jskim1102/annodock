@@ -62,11 +62,14 @@ test("project card headers present real aggregates as metadata", () => {
   }
   assert.match(projectsPage, /project\.dataset_count\.toLocaleString\(\)/);
   assert.match(projectsPage, /project\.image_count\.toLocaleString\(\)/);
-  assert.match(projectsPage, /project\.class_count\.toLocaleString\(\)/);
   assert.match(projectsPage, /dateLabel\(project\.created_at\)/);
+  // 2026-12-21 사용자: 줄에는 클래스 수를 보이지 않고, 날짜 앞에 "생성" 을 붙이지 않는다 (날짜만으로 안다)
+  const meta = projectsPage.match(/<p className="project-card-meta">[\s\S]*?<\/p>/)[0];
+  assert.doesNotMatch(meta, /class_count|클래스/);
+  assert.doesNotMatch(meta, /생성/);
 });
 
-// v3: 46px folder tile; the project name is heavier than dataset names and meta (DESIGN.md).
+// The folder mark stands in when a project has no thumbnail yet; the project name is heavier than dataset names and meta (DESIGN.md).
 test("project cards use a folder mark and a heavier project name", () => {
   assert.match(projectsPage, /<Icon className="project-folder-icon" name="folder-solid" size=\{23\}/);
   assert.match(
@@ -75,15 +78,18 @@ test("project cards use a folder mark and a heavier project name", () => {
   );
   assert.match(
     appCss,
-    /\.project-card-title\s*\{[^}]*font-size:\s*18px;[^}]*font-weight:\s*760;/,
+    /\.project-card-title\s*\{[^}]*font-size:\s*18px;[^}]*font-weight:\s*700;/,
   );
+  // 2026-12-21 사용자 "글씨가 너무 두껍네": 굵기는 시안 값 — 프로젝트 이름 700 > 데이터셋 이름 650
+  assert.match(appCss, /\.dataset-name strong\s*\{[^}]*font-weight:\s*650;/);
 });
 
-test("the page heading keeps the training and new-project actions, with no selection summary", () => {
-  assert.match(
-    projectsPage,
-    /className="page-head"[\s\S]*AI 학습[\s\S]*새 프로젝트/,
-  );
+// 2026-12-21: 머리에는 새 프로젝트만 — 고른 데이터셋으로 하는 일(오토 라벨링 · AI 학습)은 아래 선택 바에 있다.
+test("the page heading holds only the new-project action; selection actions live in the selection bar", () => {
+  const head = projectsPage.slice(projectsPage.indexOf('<header className="page-head">'), projectsPage.indexOf("</header>"));
+  assert.match(head, /새 프로젝트/);
+  assert.doesNotMatch(head, /AI 학습|오토 라벨링<|className="kicker"/);
+  assert.match(projectsPage, /className="selection-bar"[\s\S]*선택 해제[\s\S]*오토 라벨링[\s\S]*AI 학습/);
   assert.doesNotMatch(projectsPage, /selectionSummary|전체 이미지/);
   assert.doesNotMatch(projectsPage, /project-selection-summary/);
   assert.doesNotMatch(projectsPage, /project-selection-metric/);
@@ -94,7 +100,7 @@ test("an expanded project always lists its class names; selected datasets add pe
   // v3: the expanded project's class names sit on the right of its row.
   const strip = projectsPage.slice(
     projectsPage.indexOf('className="project-class-chips"'),
-    projectsPage.indexOf('<span className="dataset-actions">'),
+    projectsPage.indexOf('<div className="project-progress">'),
   );
 
   assert.match(strip, /project\.classes\.map\(\(item\) => \(/);
@@ -143,30 +149,30 @@ test("project cards keep a relaxed row rhythm and approved expanded treatment", 
   const cardHeaderRule = appCss.match(/\.project-card-header\s*\{([^}]*)\}/)?.[1] ?? "";
   const datasetRowRule = appCss.match(/\.dataset-row\s*>\s*td\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(toolbarRule, /padding:\s*0 26px;/);
+  assert.match(toolbarRule, /padding:\s*14px 26px;/);
   assert.match(cardHeaderRule, /min-height:/);
   assert.match(datasetRowRule, /height:\s*78px;/);
   assert.doesNotMatch(appCss, /\.project-work-list::before/);
   assert.doesNotMatch(appCss, /\.dataset-timeline-marker/);
   assert.doesNotMatch(projectsPage, /dataset-timeline-marker/);
-  assert.match(appCss, /\.project-card\.is-expanded\s*>\s*\.project-card-header\s*\{[^}]*box-shadow:\s*inset 3px 0 0/);
+  assert.match(appCss, /\.project-card\.is-expanded\s*>\s*\.project-card-header\s*\{[^}]*background:\s*var\(--color-pale\);/);
 });
 
 test("project toolbar keeps the sort menu fixed-width beside intrinsic controls", () => {
   const scopedSortRule = appCss.match(/\.project-toolbar\s+\.sort-select\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(scopedSortRule, /width:\s*142px;/);
-  assert.match(scopedSortRule, /flex:\s*0 0 142px;/);
+  assert.match(scopedSortRule, /width:\s*164px;/);
+  assert.match(scopedSortRule, /flex:\s*0 0 164px;/);
   assert.match(scopedSortRule, /margin-left:\s*auto;/);
 });
 
-test("projects can be selected and consolidated with an explicit class plan", () => {
-  assert.match(projectsPage, /selectedProjectIds/);
-  assert.match(projectsPage, /aria-label=\{`\$\{project\.name\} 프로젝트 선택`\}/);
-  assert.match(
-    projectsPage,
-    /project-toolbar-end[\s\S]*project-merge-button[\s\S]*통합[\s\S]*className="sort-select"/,
-  );
+// 2026-12-21: 프로젝트 줄의 체크박스는 없다 — 통합은 프로젝트 메뉴에서 열고, 함께 통합할 프로젝트는 창 안에서 고른다.
+test("projects are consolidated from the row menu with an explicit class plan", () => {
+  assert.doesNotMatch(projectsPage, /selectedProjectIds|project-select-checkbox|project-merge-button/);
+  assert.match(projectsPage, />다른 프로젝트와 통합</);
+  const dialog = projectsPage.slice(projectsPage.indexOf("function MergeProjectsDialog"), projectsPage.indexOf("interface RenameProjectDialogProps"));
+  assert.match(dialog, /aria-label=\{`\$\{project\.name\} 프로젝트 선택`\}/);
+  assert.match(dialog, /disabled=\{busy \|\| project === origin\}/);
   assert.match(appCss, /\.project-toolbar-end\s*\{[^}]*margin-left:\s*auto;/);
   assert.match(client, /export interface ProjectMergeInput/);
   assert.match(client, /export function mergeProjects/);

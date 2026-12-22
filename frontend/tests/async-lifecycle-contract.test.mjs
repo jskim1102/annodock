@@ -56,7 +56,7 @@ test("project polling retries after failure and preserves successful thumbnails"
   assert.match(pollingEffect, /controller\.abort\(\);[\s\S]*?window\.clearTimeout\(timer\)/);
 });
 
-test("run cleanup and deletion keep canonical refresh but suppress state after unmount", () => {
+test("run deletion refreshes canonical state but suppresses updates after unmount", () => {
   assert.match(
     runsPage,
     /const mountedRef = useRef\(true\);[\s\S]*?useEffect\(\(\) => \{[\s\S]*?mountedRef\.current = true;[\s\S]*?mountedRef\.current = false;[\s\S]*?\}, \[\]\);/,
@@ -64,11 +64,9 @@ test("run cleanup and deletion keep canonical refresh but suppress state after u
 
   const finish = sourceBetween("  const finishMutation =", "  const toggleSelected =");
   assert.match(finish, /if \(!mountedRef\.current\) return;[\s\S]*setRuns\([\s\S]*setSelected\([\s\S]*setRevision\(/);
-  for (const method of ["cleanupSelected", "deleteSelectedRuns"]) {
-    const handler = sourceBetween("  const " + method + " = async () => {", "\n  };");
-    assert.match(handler, /listRequest\.current\?\.abort\(\);/);
-    assert.match(handler, /if \(!mountedRef\.current\) break;/);
-    assert.match(handler, /if \(mountedRef\.current\) \{[\s\S]*?setNotice\(/);
-    assert.match(handler, /finally \{\s*finishMutation\(completedIds, (true|false)\);\s*if \(mountedRef\.current\) set(Cleaning|Deleting)\(false\)/);
-  }
+  const handler = sourceBetween("  const deleteSelectedRuns = async () => {", "\n  };");
+  assert.match(handler, /listRequest\.current\?\.abort\(\);/);
+  assert.match(handler, /if \(!mountedRef\.current\) break;/);
+  assert.match(handler, /if \(mountedRef\.current\) \{[\s\S]*?setNotice\(/);
+  assert.match(handler, /finally \{\s*finishMutation\(completedIds\);\s*if \(mountedRef\.current\) setDeleting\(false\)/);
 });

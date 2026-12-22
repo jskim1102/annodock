@@ -112,6 +112,7 @@ async def test_run_surfaces_and_artifacts_are_hidden_from_other_owner(
         f"/api/runs/{run_id}",
         f"/api/runs/{run_id}/metrics",
         f"/api/runs/{run_id}/log",
+        f"/api/runs/{run_id}/log?terminal=true",
         f"/api/runs/{run_id}/inference-images",
         f"/api/runs/{run_id}/artifacts/best.pt",
     )

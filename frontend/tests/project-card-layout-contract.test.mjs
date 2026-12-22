@@ -30,14 +30,16 @@ test("projects render as expandable cards with metadata and header actions", () 
   assert.match(headerMarkup, /project\.dataset_count\.toLocaleString\(\)/);
   assert.match(headerMarkup, /이미지/);
   assert.match(headerMarkup, /project\.image_count\.toLocaleString\(\)/);
+  // 이미지 수 다음은 날짜 — 클래스 수 · 라벨 유형(박스 · 객체 탐지)은 줄에 보이지 않고, 날짜 앞에 "생성" 을 붙이지 않는다 (2026-12-21 사용자)
   assert.match(
     headerMarkup,
-    /클래스 \{project\.class_count\.toLocaleString\(\)\}<\/span>\s*<span aria-hidden="true">·<\/span>\s*<span>\{project\.label_type/,
+    /project\.image_count\.toLocaleString\(\)\}<\/span>\s*<span aria-hidden="true">·<\/span>\s*<span><time/,
   );
-  assert.match(headerMarkup, /생성/);
+  const meta = headerMarkup.match(/<p className="project-card-meta">[\s\S]*?<\/p>/)[0];
+  assert.doesNotMatch(meta, /class_count|생성|label_type|객체 탐지|세그멘테이션/);
   assert.match(headerMarkup, /dateLabel\(project\.created_at\)/);
   assert.doesNotMatch(headerMarkup, /AI 학습|\/train/);
-  assert.match(headerMarkup, /dataset-actions[\s\S]*데이터셋/);
+  assert.match(headerMarkup, /dataset-actions">\{addDataset\}/);
 });
 
 test("the expansion toggle and card body have a labelled ARIA relationship", () => {
@@ -58,19 +60,19 @@ test("expanded project cards contain chips and a nested dataset table", () => {
   assert.match(projectsPage, /<table className="project-dataset-table">/);
   assert.match(projectsPage, /<thead>[\s\S]*?<tbody>/);
   assert.match(projectsPage, /aria-label=\{`\$\{project\.name\} 데이터셋 전체 선택`\}/);
-  for (const label of ["데이터셋", "용량", "진행률"]) {
+  for (const label of ["데이터셋", "용량", "라벨링 진행"]) {
     assert.match(projectsPage, new RegExp(`>${label}<`));
   }
   assert.doesNotMatch(projectsPage, />검수 상태</);
   assert.match(projectsPage, /formatBytes\(dataset\.storage_bytes\)/);
   assert.match(projectsPage, /formatBytes\(source\.storage_bytes\)/);
-  assert.match(projectsPage, /<span className="sr-only">작업<\/span>/);
+  assert.match(projectsPage, /<span className="sr-only">작업<\/span>\{addDataset\}/);
   assert.match(projectsPage, /<tr className=\{`dataset-row/);
   assert.doesNotMatch(projectsPage, /<td colSpan=\{6\}>\s*<div className="dataset-row-content">/);
 });
 
-// v3: only the open project's row carries the 3px accent rule over a pale wash.
-test("expanded cards use the approved pale accent treatment without hard-coded colors", () => {
+// 2026-12-21: 펼친 줄은 옅은 면 하나로만 구분한다 — 옆 강조선 · 그라데이션 없이, 데이터셋 표도 카드 속 카드가 아니다.
+test("expanded cards are marked by one pale fill, with no side rule, gradient or nested card", () => {
   const listRule = appCss.match(/\.project-card-list\s*\{([^}]*)\}/)?.[1] ?? "";
   const groupRule = appCss.match(/\.project-card\s*\{([^}]*)\}/)?.[1] ?? "";
   const expandedHeaderRule = appCss.match(
@@ -79,8 +81,12 @@ test("expanded cards use the approved pale accent treatment without hard-coded c
 
   assert.match(listRule, /gap:/);
   assert.match(groupRule, /border:/);
-  assert.match(expandedHeaderRule, /box-shadow:\s*inset 3px 0 0 var\(--color-accent\);/);
-  assert.match(expandedHeaderRule, /background:[^;]*var\(--color-pale\)/);
+  assert.match(expandedHeaderRule, /background:\s*var\(--color-pale\);/);
+  assert.doesNotMatch(expandedHeaderRule, /box-shadow|gradient|min-height/);
   assert.doesNotMatch(expandedHeaderRule, /#[0-9a-f]{3,8}|rgba?\(/i);
-  assert.match(appCss, /\.project-dataset-table\s*\{[^}]*width:\s*100%;/);
+  assert.doesNotMatch(appCss, /\.dataset-row\.is-selected[^{]*\{[^}]*box-shadow/);
+  const tableRule = appCss.match(/\.project-dataset-table\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(tableRule, /width:\s*100%;/);
+  assert.doesNotMatch(tableRule, /border:|border-radius|background/);
+  assert.match(appCss, /\.project-card-body\s*\{[^}]*padding:\s*0;/);
 });

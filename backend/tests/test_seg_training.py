@@ -34,50 +34,40 @@ async def test_segmentation_recommendation_recognizes_all_official_sizes(size):
                                 requested_imgsz=640, multi_scale=0, train_ratio=0.8)
     assert result.imgsz == 640
     assert result.batch == -1
-    assert result.policy_version == "rtx3090-segment-v1"
+    assert result.policy_version == "rtx3090-segment-v2"
 
 
-@pytest.mark.parametrize("size", list("nsmlx"))
+@pytest.mark.parametrize(("size", "limit"), [("n", 960), ("s", 960), ("m", 960), ("l", 768), ("x", 640)])
 @pytest.mark.parametrize("small_ratio", [0.2999, 0.3])
 @pytest.mark.parametrize("requested_imgsz", [512, 640, 960])
-async def test_small_object_segmentation_resolution_respects_model_size(size, small_ratio, requested_imgsz):
+async def test_small_object_segmentation_resolution_respects_model_size(size, limit, small_ratio, requested_imgsz):
     result = recommend_training(
-        profile=TrainingDatasetProfile(277, 742, small_ratio),
+        profile=TrainingDatasetProfile(277, 742, small_ratio, object_size_p10=0.034),
         weights=f"yolo26{size}-seg.pt",
         requested_imgsz=requested_imgsz,
         multi_scale=0,
         train_ratio=0.8,
     )
-    should_raise = small_ratio >= 0.3 and requested_imgsz < 960 and size in "ns"
-    assert result.imgsz == (960 if should_raise else requested_imgsz)
+    assert result.imgsz == max(limit, requested_imgsz)
     assert result.effective_max_imgsz == result.imgsz
     assert result.batch == -1
-    assert result.policy_version == "rtx3090-segment-v1"
-    if small_ratio >= 0.3 and requested_imgsz < 960 and size in "mlx":
-        assert any(
-            "AutoBatch" in reason and "4" in reason and f"imgsz {requested_imgsz}" in reason
-            and "유지" in reason
-            for reason in result.reasons
-        )
+    assert result.policy_version == "rtx3090-segment-v2"
+    if size in "lx":
+        assert any("AutoBatch" in reason and "4장" in reason for reason in result.reasons)
 
 
-@pytest.mark.parametrize(("size", "batch"), [("n", 28), ("s", 14), ("m", 6), ("l", 3), ("x", 1)])
-async def test_small_object_detection_recommendations_keep_existing_resolution_and_batch(size, batch):
+@pytest.mark.parametrize(("size", "limit"), [("n", 960), ("s", 960), ("m", 960), ("l", 768), ("x", 640)])
+async def test_small_object_detection_uses_autobatch_and_model_limits(size, limit):
     result = recommend_training(
-        profile=TrainingDatasetProfile(277, 742, 0.3),
+        profile=TrainingDatasetProfile(277, 742, 0.3, object_size_p10=0.034),
         weights=f"yolo26{size}.pt",
         requested_imgsz=640,
         multi_scale=0,
         train_ratio=0.8,
     )
-    assert result.imgsz == result.effective_max_imgsz == 960
-    assert result.batch == batch
-    assert result.policy_version == "rtx3090-detect-v1"
-    assert result.reasons == (
-        "train 이미지 222장 기준 epochs와 patience를 조정했습니다.",
-        "면적 1% 이하 작은 객체가 30% 이상이라 imgsz를 960으로 높였습니다.",
-        f"RTX 3090 24GB와 최대 해상도 960 기준 batch {batch}를 권장합니다.",
-    )
+    assert result.imgsz == result.effective_max_imgsz == limit
+    assert result.batch == -1
+    assert result.policy_version == "rtx3090-detect-v2"
 
 
 async def test_run_directory_writes_polygon_vertices_and_remaps_class_ids(tmp_path):
@@ -189,7 +179,10 @@ async def test_real_segmentation_worker_completes_without_external_downloads(cli
     config = Path(ultralytics.__file__).parent / "cfg/models/26/yolo26-seg.yaml"
     local_config = tmp_path / "yolo26n-seg.yaml"
     local_config.write_text(config.read_text() + "\nscale: n\n")
-    model = await asyncio.to_thread(YOLO, str(local_config), task="segment")
+    # The rendering assertion depends on initial weights, before YOLO sets its training seed.
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(0)
+        model = await asyncio.to_thread(YOLO, str(local_config), task="segment")
     model.save(str(weights / "yolo26n-seg.pt"))
     monkeypatch.setattr(training, "WEIGHTS_DIR", weights)
     monkeypatch.setattr(train_worker, "WEIGHTS_DIR", weights)
@@ -209,8 +202,12 @@ async def test_real_segmentation_worker_completes_without_external_downloads(cli
         label = path.with_suffix(".txt"); label.write_text(POLYGON_LINE)
         items.extend([collected(path, f"images/{path.name}", "image"), collected(label, f"labels/{label.name}", "label")])
     await ingest_collected(app.state.settings, app.state.session_factory, job_id, items)
+    recipe = await client.get(f"/api/datasets/{data['id']}/training-recommendation", params={
+        "weights": "yolo26n-seg.pt", "goal": "fast", "imgsz": 128, "train_ratio": 0.8,
+    })
+    assert recipe.json()["batch"] == -1
     submitted = await client.post(f"/api/datasets/{data['id']}/train", json={
-        **training_body(), "weights": "yolo26n-seg.pt", "epochs": 2, "imgsz": 128, "batch": 2,
+        **training_body(), "weights": "yolo26n-seg.pt", "epochs": 2, "imgsz": 128, "batch": recipe.json()["batch"],
         "workers": 0, "cache": "none", "amp": False, "compile": False, "augment": False,
         "optimizer": "SGD", "seed": 17,
     })

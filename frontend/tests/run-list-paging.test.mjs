@@ -15,6 +15,8 @@ test("changing pages clears the previous page's selection", async t => {
       : { total: 51, other_total: 0, items: [row(offset + 1)] },
   });
   assert.match(view.text(), /최근 종료한 학습/);
+  assert.ok(view.find(node => node.props.href === "/runs/1"));
+  assert.equal(view.find(node => node.props["aria-label"] === "run 펼치기"), undefined);
   select(view, 1);
   assert.equal(view.button("선택한 run 삭제").props.disabled, false);
   view.button("전체 보기").props.onClick();

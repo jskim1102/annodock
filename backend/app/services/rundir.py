@@ -171,6 +171,7 @@ def collect_run_artifacts(
     out_dir: str | Path,
     *,
     sources: Mapping[str, Path] | None = None,
+    keep_checkpoints: bool = True,
 ) -> int:
     """Publish known trainer outputs and return their exact persisted bytes."""
 
@@ -197,7 +198,7 @@ def collect_run_artifacts(
             os.replace(source, target)
 
     weights_dir = train_dir / "weights"
-    if weights_dir.is_dir() and not weights_dir.is_symlink():
+    if keep_checkpoints and weights_dir.is_dir() and not weights_dir.is_symlink():
         for checkpoint in weights_dir.glob("epoch*.pt"):
             if checkpoint.is_symlink():
                 raise ValueError(

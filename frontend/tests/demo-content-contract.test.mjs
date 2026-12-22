@@ -25,10 +25,11 @@ test("the sidebar has no fixed demo counters", () => {
   assert.doesNotMatch(appShell, />34</);
 });
 
-test("the project dashboard uses lifecycle summaries without a hard-coded sample project", () => {
-  for (const label of ["전체", "진행 중", "완료", "보관함"]) {
-    assert.match(projectsPage, new RegExp(`label: "${label}"`));
+test("the project list filters by labelling state without a hard-coded sample project", () => {
+  for (const label of ["전체", "라벨링 필요", "작업 중", "라벨 완료"]) {
+    assert.match(projectsPage, new RegExp(`: "${label}",`));
   }
+  assert.doesNotMatch(projectsPage, /보관함|className="tiles"/);
   assert.match(projectsPage, /project-card-list/);
   assert.doesNotMatch(projectsPage, /<strong>Annodock<\/strong>/);
 });

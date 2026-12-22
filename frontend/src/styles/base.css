@@ -710,30 +710,6 @@ button.checkbox {
   border-top: 1px solid var(--color-line);
 }
 
-.console {
-  padding: var(--space-4);
-  overflow-x: auto;
-  color: #9aa3b2;
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  line-height: 1.7;
-  background: var(--color-stage);
-  border: 1px solid var(--color-divider);
-  border-radius: var(--radius-lg);
-}
-
-.console .ts {
-  margin-right: var(--space-4);
-  color: #6b7280;
-}
-
-.console .line-error {
-  padding: 0 var(--space-4);
-  margin: 0 calc(var(--space-4) * -1);
-  color: #f87171;
-  background: rgba(248, 113, 113, .14);
-}
-
 .empty {
   padding: var(--space-10) var(--space-6);
   text-align: center;
@@ -912,7 +888,7 @@ button.checkbox {
   box-shadow: inset 3px 0 0 var(--color-accent);
 }
 
-/* Summary tiles (v3 .tiles). A tile that filters is a button with aria-pressed. */
+/* Summary tiles (v3 .tiles). */
 .tiles {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -929,34 +905,6 @@ button.checkbox {
   color: var(--color-text);
   font: inherit;
   text-align: left;
-}
-
-button.tile {
-  width: 100%;
-  cursor: pointer;
-  transition: border-color var(--dur-fast) var(--ease);
-}
-
-button.tile:hover {
-  border-color: var(--color-focus);
-}
-
-.tile-art {
-  flex: none;
-  stroke: var(--color-neutral-700);
-}
-
-.tile-art .tile-art-fill {
-  fill: var(--color-accent-weak);
-}
-
-.tile-art .tile-art-accent {
-  stroke: var(--color-accent);
-}
-
-.tile-art .tile-art-dot {
-  fill: var(--color-accent);
-  stroke: var(--color-accent);
 }
 
 .tile-text {
@@ -976,24 +924,6 @@ button.tile:hover {
   font-weight: 800;
   letter-spacing: -.035em;
   line-height: 1.13;
-}
-
-.tile-chevron {
-  margin-left: auto;
-  color: var(--color-accent);
-}
-
-.tile[aria-pressed="true"],
-.tile.is-on {
-  background: linear-gradient(113deg, var(--color-card), var(--color-pale));
-  border: 1.5px solid var(--color-accent);
-}
-
-.tile[aria-pressed="true"] .tile-label,
-.tile[aria-pressed="true"] .tile-value,
-.tile.is-on .tile-label,
-.tile.is-on .tile-value {
-  color: var(--color-accent);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -6,6 +6,9 @@ from collections.abc import Mapping
 from typing import Any
 
 
+AUTOBATCH_FLOOR = 4
+
+
 RTX_3090_TRAINING_ARGS: dict[str, object] = {
     "exclude_unlabeled_images": False,
     "include_unlabeled_images_in_test": False,

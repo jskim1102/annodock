@@ -33,7 +33,6 @@ export function LabelingMarketPage({ Shell = AppShell, loadStudio = getLabelingS
     <Shell active="labeling-market" mainClassName="market-page">
       <header className="page-head">
         <div>
-          <p className="kicker" aria-hidden="true">Labeling studio</p>
           <h1>라벨링 스튜디오</h1>
           <p className="page-head-sub" aria-live="polite">{summary}</p>
         </div>

@@ -14,6 +14,7 @@ export const settle = () => new Promise((resolve) => setImmediate(resolve));
 export const dataset = {
   id: 91, project_id: 31, name: "합친 데이터", status: "ready", is_merged: true,
   image_count: 10, labeled_image_count: 8, annotation_count: 8, class_count: 1,
+  progress: { total: 10, unlabeled: 2, in_progress: 0, labeled: 8 },
   storage_bytes: 100, active_job: null, source_datasets: [],
   classes: [{ class_id: 0, name: "표지판", color: "#abcdef" }],
   created_at: "2026-10-01T00:00:00Z", split_counts: { train: 7, valid: 2, test: 1 },
@@ -35,11 +36,24 @@ export function trainingInputs(label_type = "bbox", datasets = [dataset]) {
   };
 }
 
+export async function settleRecommendation(view) {
+  await view.flush();
+  for (const timer of [...view.context.timers.values()]) {
+    if (timer.delay === 300) timer.fire();
+  }
+  await view.flush();
+}
+
 export async function submitTraining(view) {
   const event = { preventDefault() {}, currentTarget: { isConnected: true } };
-  view.find(node => node.type === "form" && node.props.noValidate).props.onSubmit(event);
-  await view.flush();
-  view.find(node => node.type === "form" && !node.props.noValidate)?.props.onSubmit(event);
+  const submit = () => view.find(node => node.type === "form" && node.props.noValidate).props.onSubmit(event);
+  if (view.button("클래스 맞추기")) {
+    await submit();
+    await view.flush();
+    view.find(node => node.type === "form" && !node.props.noValidate).props.onSubmit(event);
+    await settleRecommendation(view);
+  }
+  await submit();
   await view.flush();
   return view.context.calls.find(([name]) => name === "startTraining");
 }
@@ -196,8 +210,10 @@ export async function harness(t, page, role, props = {}, apiValues = {}, moduleO
     if (name === "getProjectClassImageCounts") return { items: [] };
     if (name === "getModels") return [{ name: "yolo26s.pt", type: "preset", size_mb: 20 }];
     if (name === "getTrainingRecommendation") return {
-      ...defaults, total_images: 10, labeled_images: 8, unlabeled_images: 2, train_images: 7,
+      ...defaults, goal: args[1].goal, total_images: 10, labeled_images: 8, unlabeled_images: 2, train_images: 7,
       small_object_ratio: 0, effective_max_imgsz: 640, reasons: [],
+      object_px_p10: null, based_on_run_id: null, effective_optimizer: "AdamW", effective_lr0: 0.002,
+      recommended_weights: "yolo26s.pt", recommended_weights_reason: "",
     };
     if (name === "startTraining") return { run_id: 501, warnings: [] };
     throw new Error(`unexpected API call ${name}`);

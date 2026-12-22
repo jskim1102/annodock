@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pillow_avif  # noqa: F401 - registers the Pillow AVIF plugin
 import pillow_heif
+import torch
 from PIL import Image as PillowImage
 from PIL import ImageOps
 from ultralytics import YOLO
@@ -80,7 +81,8 @@ def render_prediction_file(
             results = model.predict(
                 source=image,
                 imgsz=imgsz,
-                device="cpu",
+                # Passing "cpu" makes Ultralytics hide GPUs from subsequent training requests.
+                device=torch.device("cpu"),
                 verbose=False,
             )
             if len(results) != 1:

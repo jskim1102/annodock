@@ -103,13 +103,15 @@ test("merged source details avoid decorative timelines and dots", () => {
 });
 
 test("merged source checkboxes start at the parent thumbnail start line", () => {
+  // 기준 = 부모 표의 선택 칸 너비 (2026-12-21: 64px → 115px, 체크박스를 프로젝트 줄의 그림 왼쪽에 맞춤)
+  assert.match(appCss, /\.dataset-select-column\s*\{\s*width:\s*115px;/);
   assert.match(
     appCss,
-    /\.merged-source-select-column\s*\{[^}]*width:\s*calc\(64px \+ var\(--space-5\) \+ 28px \+ var\(--space-7\) \+ 17px \+ var\(--space-6\)\);/,
+    /\.merged-source-select-column\s*\{[^}]*width:\s*calc\(115px \+ var\(--space-5\) \+ 28px \+ var\(--space-7\) \+ 17px \+ var\(--space-6\)\);/,
   );
   assert.match(
     appCss,
-    /\.merged-source-table td\.merged-source-select-cell\s*\{[^}]*padding:\s*0 0 0 calc\(64px \+ var\(--space-5\) \+ 28px \+ var\(--space-7\)\);\s*text-align:\s*left !important;/,
+    /\.merged-source-table td\.merged-source-select-cell\s*\{[^}]*padding:\s*0 0 0 calc\(115px \+ var\(--space-5\) \+ 28px \+ var\(--space-7\)\);\s*text-align:\s*left !important;/,
   );
   assert.doesNotMatch(
     appCss,

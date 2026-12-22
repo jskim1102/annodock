@@ -108,7 +108,6 @@ export function MarketImportPage({ listingId }: { listingId: number }) {
     <AppShell active="projects" mainClassName="market-import-page">
       <header className="page-head">
         <div>
-          <p className="kicker" aria-hidden="true">Dataset import</p>
           <h1>내 프로젝트로 가져오기</h1>
         </div>
         <div className="page-head-actions">

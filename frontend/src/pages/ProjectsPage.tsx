@@ -1,5 +1,5 @@
 import { useWorkspace } from "../store/workspace";
-import { DatasetProgressCell, DatasetProgressPanel } from "../components/DatasetProgressPanel";
+import { DatasetProgressBar, DatasetProgressCell, DatasetProgressPanel } from "../components/DatasetProgressPanel";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
@@ -30,14 +30,19 @@ import { ClassColorPicker } from "../components/ClassColorPicker";
 import { EditProjectClassesDialog } from "../components/EditProjectClassesDialog";
 import { NewProjectDialog } from "../components/NewProjectDialog";
 import { SelectMenu } from "../components/SelectMenu";
-import { TileArt, type TileArtName } from "../components/TileArt";
 import { appHref, followAppLink, navigateWithinApp } from "../navigation";
 import {
   getProjectSelectionRows,
   toggleDatasetSelection,
   withoutDeletedDataset,
 } from "../utils/datasetSelectionSummary";
-import { getProjectSummary, matchesProjectStatus, type ProjectStatus } from "../utils/projectSummary";
+import {
+  getProjectLabelState,
+  getProjectProgress,
+  getProjectSummary,
+  matchesProjectStatus,
+  type ProjectStatus,
+} from "../utils/projectSummary";
 import { groupProjectClasses, type ProjectMergeDraftClass } from "../utils/groupProjectClasses";
 import { sortProjects, type ProjectSortOrder } from "../utils/projectSort";
 import { formatBytes } from "../utils/formatBytes";
@@ -50,13 +55,15 @@ function dateLabel(value: string) {
   return projectDate.format(new Date(value));
 }
 
-// v3 summary tiles; pressing one shows only the projects it counts.
-const STATUS_TILES: ReadonlyArray<{ status: ProjectStatus; art: TileArtName; label: string }> = [
-  { status: "total", art: "folder", label: "전체" },
-  { status: "inProgress", art: "clock", label: "진행 중" },
-  { status: "completed", art: "ok", label: "완료" },
-  { status: "archived", art: "archive", label: "보관함" },
-];
+// 목록 구분 — 프로젝트 안 이미지의 라벨링 상태로 나눈다 (규칙 = utils/projectSummary).
+// 줄 오른쪽의 상태 글자도 같은 이름을 쓴다.
+const STATUS_LABELS: Record<ProjectStatus, string> = {
+  total: "전체",
+  needsLabeling: "라벨링 필요",
+  working: "작업 중",
+  done: "라벨 완료",
+};
+const STATUS_ORDER = Object.keys(STATUS_LABELS) as ProjectStatus[];
 
 function deleteConfirmationFrom(error: unknown): ProjectDeleteConfirmation | null {
   if (!(error instanceof ApiError) || error.status !== 409) return null;
@@ -137,7 +144,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   const canUpload = canManage || active?.role === "editor";
   const [progressDataset, setProgressDataset] = useState<{id: number; name: string} | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
-  const [selectedProjectIds, setSelectedProjectIds] = useState<Set<number>>(new Set());
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const [search, setSearch] = useState("");
   const [filterOn, setFilterOn] = useState(false);
@@ -163,6 +169,7 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   const [datasetMutationError, setDatasetMutationError] = useState<string | null>(null);
   const [deletingDatasetId, setDeletingDatasetId] = useState<number | null>(null);
   const listRequest = useRef<AbortController | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const resultsShown = useRef(false);
   useEffect(() => {
@@ -247,7 +254,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
             dataset.source_datasets.forEach(track);
           }
         }
-        setSelectedProjectIds((current) => new Set([...current].filter((id) => liveProjectIds.has(id))));
         setExpanded((current) => new Set([...current].filter((id) => liveProjectIds.has(id))));
         setSelected((current) => new Set([...current].filter((datasetId) => liveDatasetIds.has(datasetId))));
         setLoadError(null);
@@ -297,10 +303,14 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     return sortProjects(filtered, sortOrder);
   }, [filterOn, projects, search, sortOrder, statusFilter]);
 
-  const { datasetCount, totalImages, totalAnnotations, summary } = useMemo(() => ({
+  const { datasetCount, totalImages, totalAnnotations, remainingImages, summary } = useMemo(() => ({
     datasetCount: projects.reduce((sum, project) => sum + project.datasets.length, 0),
     totalImages: projects.reduce((sum, project) => sum + project.image_count, 0),
     totalAnnotations: projects.reduce((sum, project) => sum + project.annotation_count, 0),
+    remainingImages: projects.reduce((sum, project) => {
+      const { total, labeled } = getProjectProgress(project);
+      return sum + total - labeled;
+    }, 0),
     summary: getProjectSummary(projects),
   }), [projects]);
 
@@ -313,6 +323,11 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
   const selectedTypes = new Set(projects.filter(project => selectedByProject.get(project.id)?.length)
     .map(project => project.label_type));
   const trainingIds = [...selected];
+  // 선택 바에 적는 이름 — 접힌 프로젝트에서 고른 것도 여기에 보인다.
+  const selectedNames = projects.flatMap((project) => (
+    selectedByProject.get(project.id) ?? []).map((dataset) => dataset.name));
+  const selectedNamesLabel = selectedNames.slice(0, 3).join(" · ")
+    + (selectedNames.length > 3 ? ` 외 ${selectedNames.length - 3}개` : "");
   const trainingDisabledReason = !trainingIds.length ? "새 작업에 쓸 데이터셋을 선택하세요"
     : trainingIds.length > MAX_SELECTED_DATASETS ? `데이터셋은 최대 ${MAX_SELECTED_DATASETS}개까지 함께 학습할 수 있습니다`
     : selectedTypes.size > 1 ? "박스와 다각형 데이터셋은 함께 학습할 수 없습니다"
@@ -327,15 +342,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     setSelected((current) => toggleDatasetSelection(current, id, mutuallyExclusiveIds));
   };
 
-  const updateSelectedProjects = (projectId: number) => {
-    setSelectedProjectIds((current) => {
-      const next = new Set(current);
-      if (next.has(projectId)) next.delete(projectId);
-      else if (next.size < 50) next.add(projectId);
-      return next;
-    });
-  };
-
   const toggleProject = (projectId: number) => {
     // 여러 프로젝트를 함께 펼쳐 서로 다른 프로젝트의 데이터셋을 동시에 고를 수 있다.
     setExpanded((current) => {
@@ -346,26 +352,26 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
     });
   };
 
-  const openProjectMergeDialog = () => {
-    const targets = projects.filter((project) => selectedProjectIds.has(project.id));
-    if (targets.length < 2) return;
+  const allVisibleExpanded = visibleProjects.length > 0
+    && visibleProjects.every((project) => expanded.has(project.id));
+
+  // 통합은 프로젝트 메뉴에서 연다 — 연 프로젝트가 맨 앞, 나머지는 창에서 고를 후보다.
+  const openProjectMergeDialog = (project: ProjectRow) => {
     setProjectMergeError(null);
-    setProjectMergeTarget(targets);
+    setProjectMergeTarget([project, ...projects.filter((candidate) => candidate.id !== project.id)]);
   };
 
   const submitProjectMerge = async (input: ProjectMergeInput) => {
-    const targets = projectMergeTarget;
-    if (!targets || projectMergeBusy) return;
+    if (!projectMergeTarget || projectMergeBusy) return;
     setProjectMergeBusy(true);
     setProjectMergeError(null);
     try {
       const merged = await mergeProjects(input);
-      const sourceIds = new Set(targets.map((project) => project.id));
+      const sourceIds = new Set(input.projects.map((project) => project.project_id));
       changeProjects((current) => [
         merged,
         ...current.filter((project) => project.id !== merged.id && !sourceIds.has(project.id)),
       ]);
-      setSelectedProjectIds(new Set());
       setSelected(new Set());
       setExpanded(new Set([merged.id]));
       setStatusFilter("total");
@@ -385,11 +391,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
       getProjectSelectionRows(project.datasets).map((dataset) => dataset.id),
     );
     changeProjects((current) => current.filter((candidate) => candidate.id !== project.id));
-    setSelectedProjectIds((current) => {
-      const next = new Set(current);
-      next.delete(project.id);
-      return next;
-    });
     setExpanded((current) => {
       const next = new Set(current);
       next.delete(project.id);
@@ -517,43 +518,19 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
 
   return (
     <>
-      <div aria-hidden={anyDialogOpen || undefined} className={anyDialogOpen ? "modal-background" : undefined}>
+      <div aria-hidden={anyDialogOpen || undefined} className={`projects-page${anyDialogOpen ? " modal-background" : ""}`}>
         <AppShell active="projects">
           <header className="page-head">
             <div>
-              <p className="kicker" aria-hidden="true">Projects</p>
               <h1>프로젝트</h1>
-              <p className="page-head-sub">데이터셋 <b>{datasetCount.toLocaleString()}</b> · 이미지 <b>{totalImages.toLocaleString()}</b> · 라벨 <b>{totalAnnotations.toLocaleString()}</b></p>
+              <p className="page-head-sub">
+                데이터셋 <b>{datasetCount.toLocaleString()}</b> · 이미지 <b>{totalImages.toLocaleString()}</b> · 라벨 <b>{totalAnnotations.toLocaleString()}</b>
+                {remainingImages > 0 ? <> · 남은 라벨링 <b>{remainingImages.toLocaleString()}</b>장</> : null}
+                {autoLabels?.length ? <> · <a onClick={followAppLink} href={appHref("/auto-labeling")}>진행 중인 오토 라벨링 {autoLabels.length}개</a></> : null}
+              </p>
             </div>
             {canManage ? <div className="page-head-actions">
-              <p id="training-selection" role="status" className={trainingIds.length && !trainingDisabledReason ? "is-ready" : undefined}>
-                {!trainingIds.length && autoLabels?.length
-                  ? `진행 중인 오토 라벨링 ${autoLabels.length}개`
-                  : trainingDisabledReason ?? `데이터셋 ${trainingIds.length}개 선택`}
-                {!trainingDisabledReason && autoLabelDisabledReason && <><br />{autoLabelDisabledReason}</>}
-              </p>
-              {autoLabelDisabledReason ? (
-                <button className="btn btn-secondary" type="button" disabled title={autoLabelDisabledReason} aria-describedby="training-selection">
-                  <Icon name="auto-label" size={18} /> 오토 라벨링
-                </button>
-              ) : (
-                <a className="btn btn-tint auto-label-entry" onClick={followAppLink}
-                  title="선택한 데이터셋으로 오토 라벨링 설정"
-                  href={appHref(`/auto-labeling/new?dataset_ids=${trainingIds.join(",")}`)}>
-                  <Icon name="auto-label" size={18} /> 오토 라벨링
-                </a>
-              )}
-              {trainingDisabledReason ? (
-                <button className="btn btn-secondary" type="button" disabled aria-describedby="training-selection">
-                  <Icon name="cpu" size={18} /> AI 학습
-                </button>
-              ) : (
-                <a className="btn btn-secondary" onClick={followAppLink} aria-describedby="training-selection"
-                  href={appHref(`/datasets/${trainingIds[0]}/train${trainingIds.length > 1 ? `?with=${trainingIds.slice(1).join(",")}` : ""}`)}>
-                  <Icon name="cpu" size={18} /> AI 학습
-                </a>
-              )}
-              <button className="btn btn-primary" type="button" onClick={() => setDialogOpen(true)}>
+              <button className="btn btn-secondary" type="button" onClick={() => setDialogOpen(true)}>
                 <Icon name="plus" size={18} /> 새 프로젝트
               </button>
             </div> : null}
@@ -569,20 +546,6 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
             목록을 새로고침하지 못했습니다. {loadError}
             <button className="btn btn-ghost btn-sm" type="button" onClick={retryProjectLoad}>다시 시도</button>
           </div> : null}
-
-          <section className="tiles" aria-label="프로젝트 요약">
-            {STATUS_TILES.map(({ status, art, label }) => (
-              <button className="card tile" type="button" key={status}
-                aria-pressed={statusFilter === status} onClick={() => setStatusFilter(status)}>
-                <TileArt name={art} />
-                <span className="tile-text">
-                  <span className="tile-label">{label}</span>
-                  <strong className="tile-value">{summary[status].toLocaleString()}</strong>
-                </span>
-                {statusFilter === status ? <Icon className="tile-chevron" name="chevron-right" size={20} /> : null}
-              </button>
-            ))}
-          </section>
 
           {loading ? (
             <section className="card project-loading-state" role="status">
@@ -607,17 +570,91 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
             <section className="card project-list-card" aria-labelledby="project-list-title">
               <h2 className="sr-only" id="project-list-title">프로젝트 목록</h2>
               <div className="project-toolbar">
-                <label className="search-field"><Icon name="search" size={17} /><span className="sr-only">프로젝트 또는 데이터셋 이름 검색</span><input value={search} placeholder="프로젝트 또는 데이터셋 검색" onChange={(event) => setSearch(event.target.value)} /></label>
-                <button className={`btn btn-secondary btn-sm${filterOn ? " is-active" : ""}`} type="button" aria-pressed={filterOn} onClick={() => setFilterOn((current) => !current)}><Icon name="filter" size={14} /> 필터</button>
-                <div className="project-toolbar-end">
-                  {canManage ? <button
-                    className="btn btn-secondary btn-sm project-merge-button"
+                <div
+                  className="project-status-filter"
+                  role="radiogroup"
+                  aria-label="라벨링 상태로 보기"
+                  onKeyDown={(event) => {
+                    const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1
+                      : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
+                    if (!step) return;
+                    event.preventDefault();
+                    const index = (STATUS_ORDER.indexOf(statusFilter) + step + STATUS_ORDER.length) % STATUS_ORDER.length;
+                    setStatusFilter(STATUS_ORDER[index]);
+                    (event.currentTarget.children[index] as HTMLElement).focus();
+                  }}
+                >
+                  {STATUS_ORDER.map((status) => (
+                    <button
+                      type="button"
+                      role="radio"
+                      key={status}
+                      aria-checked={statusFilter === status}
+                      tabIndex={statusFilter === status ? 0 : -1}
+                      onClick={() => setStatusFilter(status)}
+                    >{STATUS_LABELS[status]}<b>{summary[status].toLocaleString()}</b></button>
+                  ))}
+                </div>
+                <span className="project-status-help">
+                  <button
                     type="button"
-                    disabled={selectedProjectIds.size < 2}
-                    aria-label={`선택한 프로젝트 ${selectedProjectIds.size}개 통합`}
-                    onClick={openProjectMergeDialog}
-                  ><Icon name="layers" size={14} /> 통합</button> : null}
-                  <SelectMenu className="sort-select" value={sortOrder} onChange={(value) => setSortOrder(value as ProjectSortOrder)} ariaLabel="정렬" options={[{ value: "recent", label: "최근 생성순" }, { value: "name", label: "이름순" }]} />
+                    aria-label="구분 기준"
+                    aria-describedby="project-status-help-tip"
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") event.currentTarget.blur();
+                    }}
+                  >
+                    <Icon name="info" size={16} />
+                  </button>
+                  <span id="project-status-help-tip" role="tooltip">
+                    프로젝트 안 이미지의 라벨링 상태로 나눕니다.
+                    <span><b>{STATUS_LABELS.needsLabeling}</b>아직 시작하지 않은 이미지가 있음</span>
+                    <span><b>{STATUS_LABELS.working}</b>남은 이미지를 모두 작업하는 중</span>
+                    <span><b>{STATUS_LABELS.done}</b>모든 이미지 완료</span>
+                    이미지가 없는 프로젝트는 전체에만 보입니다.
+                  </span>
+                </span>
+                <div className="project-toolbar-end">
+                  <label className="search-field">
+                    <Icon name="search" size={17} />
+                    <span className="sr-only">프로젝트 또는 데이터셋 이름 검색</span>
+                    <input
+                      ref={searchRef}
+                      value={search}
+                      placeholder="프로젝트 또는 데이터셋 검색"
+                      onChange={(event) => setSearch(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape" && search) setSearch("");
+                      }}
+                    />
+                    {search ? (
+                      <button
+                        className="search-clear"
+                        type="button"
+                        aria-label="검색어 지우기"
+                        onClick={() => {
+                          setSearch("");
+                          searchRef.current?.focus();
+                        }}
+                      ><Icon name="x" size={14} /></button>
+                    ) : null}
+                  </label>
+                  <button
+                    className="project-ready-switch"
+                    type="button"
+                    role="switch"
+                    aria-checked={filterOn}
+                    title="처리가 끝난 데이터셋이 있는 프로젝트만 봅니다"
+                    onClick={() => setFilterOn((current) => !current)}
+                  ><i aria-hidden="true" />준비된 것만</button>
+                  <SelectMenu className="sort-select" value={sortOrder} onChange={(value) => setSortOrder(value as ProjectSortOrder)} ariaLabel="정렬" options={[{ value: "recent", label: "최근 생성순" }, { value: "name", label: "이름순" }, { value: "remaining", label: "남은 라벨 많은 순" }]} />
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    type="button"
+                    onClick={() => setExpanded(allVisibleExpanded
+                      ? new Set()
+                      : new Set(visibleProjects.map((project) => project.id)))}
+                  >{allVisibleExpanded ? "모두 접기" : "모두 펼치기"}</button>
                 </div>
               </div>
               <div className="project-card-list">
@@ -632,12 +669,11 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
                       key={project.id}
                       project={project}
                       expanded={isExpanded}
-                      projectSelected={selectedProjectIds.has(project.id)}
                       selected={selected}
                       selectedRows={selectedByProject.get(project.id) ?? []}
                       busy={mutatingProjectId === project.id}
                       onToggle={() => toggleProject(project.id)}
-                      onSelectProject={() => updateSelectedProjects(project.id)}
+                      onMerge={projects.length > 1 ? () => openProjectMergeDialog(project) : undefined}
                       onSelect={updateSelected}
                       onSelectAll={(datasetIds, shouldSelect) => {
                         setSelected((current) => {
@@ -677,6 +713,42 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
               <span className="sr-only" role="status">총 {visibleProjects.length}개 프로젝트</span>
             </section>
           )}
+          {/* 고른 데이터셋으로 할 수 있는 일 — 선택이 있을 때만, 화면 아래에 붙어 따라온다 */}
+          {canManage && trainingIds.length > 0 ? (
+            <section className="selection-bar" aria-label="선택한 데이터셋">
+              <p id="training-selection" role="status">
+                <strong>{trainingIds.length.toLocaleString()}개 데이터셋 선택</strong>
+                <span className="selection-bar-names">{selectedNamesLabel}</span>
+                {trainingDisabledReason || autoLabelDisabledReason ? (
+                  <span className="selection-bar-reason">{trainingDisabledReason ?? autoLabelDisabledReason}</span>
+                ) : null}
+              </p>
+              <div className="selection-bar-actions">
+                <button className="btn btn-sm" type="button" onClick={() => setSelected(new Set())}>선택 해제</button>
+                {autoLabelDisabledReason ? (
+                  <button className="btn btn-sm" type="button" disabled title={autoLabelDisabledReason} aria-describedby="training-selection">
+                    <Icon name="auto-label" size={16} /> 오토 라벨링
+                  </button>
+                ) : (
+                  <a className="btn btn-sm auto-label-entry" onClick={followAppLink}
+                    title="선택한 데이터셋으로 오토 라벨링 설정"
+                    href={appHref(`/auto-labeling/new?dataset_ids=${trainingIds.join(",")}`)}>
+                    <Icon name="auto-label" size={16} /> 오토 라벨링
+                  </a>
+                )}
+                {trainingDisabledReason ? (
+                  <button className="btn btn-sm" type="button" disabled title={trainingDisabledReason} aria-describedby="training-selection">
+                    <Icon name="cpu" size={16} /> AI 학습
+                  </button>
+                ) : (
+                  <a className="btn btn-sm is-primary" onClick={followAppLink} aria-describedby="training-selection"
+                    href={appHref(`/datasets/${trainingIds[0]}/train${trainingIds.length > 1 ? `?with=${trainingIds.slice(1).join(",")}` : ""}`)}>
+                    <Icon name="cpu" size={16} /> AI 학습
+                  </a>
+                )}
+              </div>
+            </section>
+          ) : null}
         </AppShell>
       </div>
 
@@ -767,8 +839,7 @@ function AutoLabelRow({ job }: { job?: AutoLabelJob }) {
   if (!job) return null;
   const ready = job.status === "ready";
   return <tr className="auto-label-row">
-    <td />
-    <td colSpan={4}>
+    <td colSpan={5}>
       <a onClick={followAppLink} href={appHref(ready ? `/auto-labeling/${job.id}` : "/auto-labeling")}>
         <Icon name="branch" size={16} />
         <strong>{job.dataset_name} (오토 라벨링)</strong>
@@ -786,12 +857,12 @@ interface ProjectRowsProps {
   onProgress: (dataset: {id: number; name: string}) => void;
   project: ProjectRow;
   expanded: boolean;
-  projectSelected: boolean;
   selected: Set<number>;
   selectedRows: ProjectDatasetRow[];
   busy: boolean;
   onToggle: () => void;
-  onSelectProject: () => void;
+  /** 통합할 다른 프로젝트가 있을 때만 온다. */
+  onMerge?: () => void;
   onSelect: (datasetId: number, mutuallyExclusiveIds?: readonly number[]) => void;
   onSelectAll: (datasetIds: number[], shouldSelect: boolean) => void;
   onRename: () => void;
@@ -816,12 +887,11 @@ function ProjectRows({
   autoLabels,
   project,
   expanded: isExpanded,
-  projectSelected,
   selected,
   selectedRows,
   busy,
   onToggle,
-  onSelectProject,
+  onMerge,
   onSelect,
   onSelectAll,
   onRename,
@@ -905,24 +975,29 @@ function ProjectRows({
   const selectedReadyCount = readyDatasetIds.filter((datasetId) => selected.has(datasetId)).length;
   const allReadySelected = readyDatasetIds.length > 0 && selectedReadyCount === readyDatasetIds.length;
   const someReadySelected = selectedReadyCount > 0 && !allReadySelected;
+  // 줄 앞 그림 = 이 프로젝트 데이터셋의 대표 이미지 (최대 3장). 없으면 폴더 표시.
+  const mosaicImageIds = project.datasets
+    .flatMap((dataset) => dataset.thumbnail_image_id != null ? [dataset.thumbnail_image_id] : [])
+    .slice(0, 3);
+  const progress = getProjectProgress(project);
+  const labelState = getProjectLabelState(progress);
+  // 접힌 줄에서는 줄 오른쪽(마우스 · 초점이 올 때), 펼치면 데이터셋 표 머리에 놓는다.
+  const addDataset = canUpload ? (
+    <a
+      className="btn btn-ghost btn-sm"
+      onClick={followAppLink}
+      href={appHref(`/upload?project_id=${project.id}`)}
+      aria-label={`${project.name}에 데이터셋 추가`}
+    ><Icon name="plus" size={16} />데이터셋 추가</a>
+  ) : null;
 
   return (
     <article
-      className={`project-card${isExpanded ? " is-expanded" : ""}${projectSelected ? " is-selected" : ""}`}
+      className={`project-card${isExpanded ? " is-expanded" : ""}${project.datasets.length === 0 ? " is-empty" : ""}`}
       aria-labelledby={`project-title-${project.id}`}
     >
       <header className="project-card-header">
         <div className="project-title-lockup">
-          <button
-            className={`checkbox project-select-checkbox${projectSelected ? " is-on" : ""}`}
-            type="button"
-            role="checkbox"
-            aria-checked={projectSelected}
-            aria-label={`${project.name} 프로젝트 선택`}
-            onClick={onSelectProject}
-          >
-            {projectSelected ? <Icon name="check" size={10} /> : null}
-          </button>
           <button
             className="project-expand"
             type="button"
@@ -933,24 +1008,35 @@ function ProjectRows({
           >
             <Icon name={isExpanded ? "chevron-down" : "chevron-right"} size={18} />
           </button>
-          <span className="project-folder-tile" aria-hidden="true">
-            <Icon className="project-folder-icon" name="folder-solid" size={23} />
-          </span>
+          {mosaicImageIds.length > 0 ? (
+            <span className="project-mosaic" aria-hidden="true">
+              {mosaicImageIds.map((imageId) => (
+                <AuthenticatedImage key={imageId} resourcePath={imageResourceUrl(imageId, "thumb")} loading="lazy" alt="" />
+              ))}
+            </span>
+          ) : (
+            <span className="project-folder-tile" aria-hidden="true">
+              <Icon className="project-folder-icon" name="folder-solid" size={23} />
+            </span>
+          )}
           <div className="project-card-identity">
-            <h3 className="project-card-title" id={`project-title-${project.id}`}>{project.name}</h3>
+            <div className="project-card-title-line">
+              <h3 className="project-card-title" id={`project-title-${project.id}`}>{project.name}</h3>
+              {/* 접혀 있어도 이 프로젝트에서 고른 데이터셋 수가 보인다 */}
+              {selectedRows.length > 0 ? (
+                <span className="project-selected-count">선택 {selectedRows.length.toLocaleString()}</span>
+              ) : null}
+            </div>
             <p className="project-card-meta">
               <span>데이터셋 {project.dataset_count.toLocaleString()}</span>
               <span aria-hidden="true">·</span>
               <span>이미지 {project.image_count.toLocaleString()}</span>
               <span aria-hidden="true">·</span>
-              <span>클래스 {project.class_count.toLocaleString()}</span>
-              <span aria-hidden="true">·</span>
-              <span>{project.label_type === "polygon" ? "다각형 · 세그멘테이션" : "박스 · 객체 탐지"}</span>
-              <span aria-hidden="true">·</span>
-              <span>생성 <time dateTime={project.created_at}>{dateLabel(project.created_at)}</time></span>
+              <span><time dateTime={project.created_at}>{dateLabel(project.created_at)}</time></span>
             </p>
           </div>
         </div>
+        {isExpanded ? null : <span className="dataset-actions">{addDataset}</span>}
         {/* 펼친 프로젝트의 클래스 이름 — 줄 오른쪽 (v3). 고른 데이터셋이 있으면 그 장수가 옆에 붙는다 */}
         {isExpanded ? (
           <div className="project-class-chips">
@@ -978,15 +1064,24 @@ function ProjectRows({
             ) : null}
           </div>
         ) : null}
-        <span className="dataset-actions">
-          {canUpload ? <a className="btn btn-secondary btn-sm" onClick={followAppLink} href={appHref(`/upload?project_id=${project.id}`)}><Icon name="plus" size={16} />데이터셋</a> : null}
-        </span>
+        <div className="project-progress">
+          {labelState ? (
+            <>
+              <span className="project-progress-line">
+                <span className={`project-state is-${labelState}`}>{STATUS_LABELS[labelState]}</span>
+                <span><b>{progress.labeled.toLocaleString()}</b> / {progress.total.toLocaleString()}</span>
+              </span>
+              <DatasetProgressBar progress={progress} />
+            </>
+          ) : null}
+        </div>
         {canManage ? <ProjectRowMenu
           projectId={project.id}
           projectName={project.name}
           busy={busy}
           onRename={onRename}
           onEditClasses={onEditClasses}
+          onMerge={onMerge}
           onDelete={onDelete}
         /> : null}
       </header>
@@ -997,7 +1092,7 @@ function ProjectRows({
           aria-labelledby={`project-title-${project.id}`}
         >
           {project.datasets.length === 0 ? (
-            <div className="project-empty-child">데이터셋이 없습니다. 위의 ‘데이터셋’ 버튼으로 첫 데이터셋을 추가하세요.</div>
+            <div className="project-empty-child">데이터셋이 없습니다.{addDataset}</div>
           ) : (
             <table className="project-dataset-table">
               <caption className="sr-only">{project.name} 데이터셋 목록</caption>
@@ -1025,8 +1120,8 @@ function ProjectRows({
                   </th>
                   <th scope="col">데이터셋</th>
                   <th scope="col">용량</th>
-                  <th scope="col">진행률</th>
-                  <th scope="col"><span className="sr-only">작업</span></th>
+                  <th scope="col">라벨링 진행</th>
+                  <th scope="col" className="dataset-menu-cell"><span className="sr-only">작업</span>{addDataset}</th>
                 </tr>
               </thead>
               <tbody>
@@ -1091,7 +1186,7 @@ function ProjectRows({
                               </button>
                             ) : hasMergeToggle ? <span className="merged-dataset-toggle-spacer" aria-hidden="true">−</span> : null}
                             {ready ? (
-                              <a className="dataset-thumb" onClick={followAppLink} href={appHref(`/datasets/${dataset.id}/viewer`)}>
+                              <a className="dataset-thumb" tabIndex={-1} aria-hidden="true" onClick={followAppLink} href={appHref(`/datasets/${dataset.id}/viewer`)}>
                                 {dataset.thumbnail_image_id != null ? (
                                   <AuthenticatedImage resourcePath={imageResourceUrl(dataset.thumbnail_image_id, "thumb")} loading="lazy" alt="" />
                                 ) : null}
@@ -1101,13 +1196,26 @@ function ProjectRows({
                           </div>
                         </td>
                         <td>
-                          <span className="dataset-storage-usage">
-                            <span><small>참조</small><strong className="mono">{formatBytes(dataset.storage_bytes)}</strong></span>
-                            <span><small>실제 점유</small><strong className="mono">{formatBytes(dataset.physical_storage_bytes)}</strong></span>
+                          <span
+                            className="dataset-storage-usage"
+                            title={`참조 ${formatBytes(dataset.storage_bytes)} · 실제 점유 ${formatBytes(dataset.physical_storage_bytes)}`}
+                          >
+                            <strong className="mono">{formatBytes(dataset.storage_bytes)}</strong>
+                            {dataset.physical_storage_bytes !== dataset.storage_bytes ? (
+                              <small>실제 점유 {formatBytes(dataset.physical_storage_bytes)}</small>
+                            ) : null}
                           </span>
                         </td>
                         <td><DatasetProgressCell dataset={dataset} onOpen={() => onProgress(dataset)} /></td>
                         <td className="dataset-menu-cell">
+                          {ready ? (
+                            <a
+                              className="btn btn-secondary btn-sm"
+                              onClick={followAppLink}
+                              href={appHref(`/datasets/${dataset.id}/viewer`)}
+                              aria-label={`${dataset.name} ${canUpload ? "라벨링" : "보기"}`}
+                            >{canUpload ? "라벨링" : "보기"}</a>
+                          ) : null}
                           {canManage ? <DatasetRowMenu
                             datasetId={dataset.id}
                             datasetName={dataset.name}
@@ -1172,15 +1280,28 @@ function ProjectRows({
                                       </a>
                                     </td>
                                     <td>
-                                      <span className="dataset-storage-usage">
-                                        <span><small>참조</small><strong className="mono">{formatBytes(source.storage_bytes)}</strong></span>
-                                        <span><small>실제 점유</small><strong className="mono">{formatBytes(source.physical_storage_bytes)}</strong></span>
+                                      <span
+                                        className="dataset-storage-usage"
+                                        title={`참조 ${formatBytes(source.storage_bytes)} · 실제 점유 ${formatBytes(source.physical_storage_bytes)}`}
+                                      >
+                                        <strong className="mono">{formatBytes(source.storage_bytes)}</strong>
+                                        {source.physical_storage_bytes !== source.storage_bytes ? (
+                                          <small>실제 점유 {formatBytes(source.physical_storage_bytes)}</small>
+                                        ) : null}
                                       </span>
                                     </td>
                                     <td>
                                       <DatasetProgressCell dataset={source} onOpen={() => onProgress(source)} />
                                     </td>
                                     <td className="dataset-menu-cell">
+                                      {source.status === "ready" ? (
+                                        <a
+                                          className="btn btn-secondary btn-sm"
+                                          onClick={followAppLink}
+                                          href={appHref(`/datasets/${source.id}/viewer`)}
+                                          aria-label={`${source.name} ${canUpload ? "라벨링" : "보기"}`}
+                                        >{canUpload ? "라벨링" : "보기"}</a>
+                                      ) : null}
                                       {canManage ? <DatasetRowMenu
                                         datasetId={source.id}
                                         datasetName={source.name}
@@ -1217,6 +1338,7 @@ interface ProjectRowMenuProps {
   busy: boolean;
   onRename: () => void;
   onEditClasses: () => void;
+  onMerge?: () => void;
   onDelete: () => void;
 }
 
@@ -1226,6 +1348,7 @@ function ProjectRowMenu({
   busy,
   onRename,
   onEditClasses,
+  onMerge,
   onDelete,
 }: ProjectRowMenuProps) {
   const [open, setOpen] = useState(false);
@@ -1265,7 +1388,7 @@ function ProjectRowMenu({
         ref={triggerRef}
         onClick={() => setOpen((current) => !current)}
       >
-        <Icon name="more" size={14} />
+        <Icon name="more" size={20} />
       </button>
       {open ? (
         <div
@@ -1293,6 +1416,17 @@ function ProjectRowMenu({
               onEditClasses();
             }}
           >클래스 수정</button>
+          {onMerge ? (
+            <button
+              className="project-row-menu-item"
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onMerge();
+              }}
+            >다른 프로젝트와 통합</button>
+          ) : null}
           <button
             className="project-row-menu-item is-danger"
             type="button"
@@ -1326,11 +1460,11 @@ function DatasetRowMenu({
   const [open, setOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const deleteItemRef = useRef<HTMLButtonElement>(null);
+  const firstItemRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!open) return;
-    deleteItemRef.current?.focus();
+    firstItemRef.current?.focus();
     const closeOnOutsidePointer = (event: PointerEvent) => {
       if (!menuRef.current?.contains(event.target as Node)) setOpen(false);
     };
@@ -1360,7 +1494,7 @@ function DatasetRowMenu({
         ref={triggerRef}
         onClick={() => setOpen((current) => !current)}
       >
-        <Icon name="more" size={14} />
+        <Icon name="more" size={20} />
       </button>
       {open ? (
         <div
@@ -1373,6 +1507,7 @@ function DatasetRowMenu({
             className="project-row-menu-item"
             type="button"
             role="menuitem"
+            ref={firstItemRef}
             onClick={() => {
               setOpen(false);
               onRename();
@@ -1382,7 +1517,6 @@ function DatasetRowMenu({
             className="project-row-menu-item is-danger"
             type="button"
             role="menuitem"
-            ref={deleteItemRef}
             onClick={() => {
               setOpen(false);
               onDelete();
@@ -1409,11 +1543,19 @@ function MergeProjectsDialog({
   onClose,
   onSubmit,
 }: MergeProjectsDialogProps) {
+  // 맨 앞이 메뉴를 연 프로젝트, 나머지는 여기서 고르는 후보다.
+  const [origin, ...candidates] = projects;
+  const [pickedIds, setPickedIds] = useState<ReadonlySet<number>>(new Set());
+  const targetsFor = (ids: ReadonlySet<number>) => [
+    origin,
+    ...candidates.filter((candidate) => ids.has(candidate.id)),
+  ];
+  const targets = targetsFor(pickedIds);
   const [name, setName] = useState(
-    `${projects[0]?.name ?? "새 프로젝트"} 통합`.slice(0, 255),
+    `${origin?.name ?? "새 프로젝트"} 통합`.slice(0, 255),
   );
   const [policy, setPolicy] = useState<ProjectClassMergePolicy>("same_name");
-  const [rows, setRows] = useState(() => buildProjectMergeClasses(projects, "same_name"));
+  const [rows, setRows] = useState(() => buildProjectMergeClasses([origin], "same_name"));
   const [colorClassKey, setColorClassKey] = useState<string | null>(null);
   const [draggedClassKey, setDraggedClassKey] = useState<string | null>(null);
   const [dragOverClassKey, setDragOverClassKey] = useState<string | null>(null);
@@ -1422,13 +1564,26 @@ function MergeProjectsDialog({
 
   const onBackdrop = useDialog(inputRef, busy, onClose);
 
-  const setMergePolicy = (nextPolicy: ProjectClassMergePolicy) => {
-    setPolicy(nextPolicy);
-    setRows(buildProjectMergeClasses(projects, nextPolicy));
+  // 고른 프로젝트나 방식이 바뀌면 결과 클래스를 처음부터 다시 만든다.
+  const rebuildRows = (ids: ReadonlySet<number>, nextPolicy: ProjectClassMergePolicy) => {
+    setRows(buildProjectMergeClasses(targetsFor(ids), nextPolicy));
     setColorClassKey(null);
     setDraggedClassKey(null);
     setDragOverClassKey(null);
     draggedClassKeyRef.current = null;
+  };
+
+  const setMergePolicy = (nextPolicy: ProjectClassMergePolicy) => {
+    setPolicy(nextPolicy);
+    rebuildRows(pickedIds, nextPolicy);
+  };
+
+  const togglePicked = (projectId: number) => {
+    const next = new Set(pickedIds);
+    if (next.has(projectId)) next.delete(projectId);
+    else next.add(projectId);
+    setPickedIds(next);
+    rebuildRows(next, policy);
   };
 
   const moveClassToIndex = (classKey: string, targetIndex: number) => {
@@ -1450,11 +1605,11 @@ function MergeProjectsDialog({
   const hasDuplicateClassName = (
     new Set(normalizedClassNames).size !== normalizedClassNames.length
   );
-  const hasActiveUpload = projects.some((project) => (
+  const hasActiveUpload = targets.some((project) => (
     project.datasets.some((dataset) => dataset.active_job !== null)
   ));
   const overlapCount = rows.filter((row) => row.sources.length > 1).length;
-  const validationMessage = projects.length > 50
+  const validationMessage = targets.length > 50
     ? "한 번에 최대 50개 프로젝트를 통합할 수 있습니다."
     : rows.length > 200
       ? "결과 클래스는 최대 200개까지 만들 수 있습니다. 통합 방식을 바꾸거나 프로젝트 수를 줄여주세요."
@@ -1468,7 +1623,7 @@ function MergeProjectsDialog({
   const canSubmit = (
     normalizedName.length > 0
     && validationMessage === null
-    && projects.length >= 2
+    && targets.length >= 2
   );
 
   return (
@@ -1493,7 +1648,7 @@ function MergeProjectsDialog({
         ><Icon name="x" size={16} /></button>
         <h2 className="dialog-title" id="project-merge-title">프로젝트 통합</h2>
         <p className="merge-dataset-copy" id="project-merge-description">
-          선택한 프로젝트의 데이터셋과 학습 기록을 하나의 프로젝트로 옮깁니다.
+          고른 프로젝트의 데이터셋과 학습 기록을 하나의 프로젝트로 옮깁니다.
           클래스 순서는 위에서부터 결과 클래스 인덱스 0, 1, 2…가 됩니다.
         </p>
 
@@ -1506,15 +1661,32 @@ function MergeProjectsDialog({
         </div>
 
         <ul className="project-merge-source-list" aria-label="통합할 프로젝트">
-          {projects.map((project) => (
-            <li key={project.id}>
-              <span>{project.name}</span>
-              <span className="mono">
-                데이터셋 {project.dataset_count.toLocaleString()} · 클래스 {project.class_count.toLocaleString()}
-              </span>
-            </li>
-          ))}
+          {projects.map((project) => {
+            const picked = project === origin || pickedIds.has(project.id);
+            return (
+              <li key={project.id}>
+                <button
+                  className={`checkbox${picked ? " is-on" : ""}`}
+                  type="button"
+                  role="checkbox"
+                  aria-checked={picked}
+                  aria-label={`${project.name} 프로젝트 선택`}
+                  disabled={busy || project === origin}
+                  onClick={() => togglePicked(project.id)}
+                >
+                  {picked ? <Icon name="check" size={10} /> : null}
+                </button>
+                <span>{project.name}</span>
+                <span className="mono">
+                  데이터셋 {project.dataset_count.toLocaleString()} · 클래스 {project.class_count.toLocaleString()}
+                </span>
+              </li>
+            );
+          })}
         </ul>
+        {targets.length < 2 ? (
+          <p className="project-merge-pick-hint">함께 통합할 프로젝트를 하나 이상 고르세요.</p>
+        ) : null}
 
         <form
           onSubmit={(event) => {
@@ -1522,7 +1694,7 @@ function MergeProjectsDialog({
             if (!canSubmit) return;
             onSubmit({
               name: normalizedName,
-              projects: projects.map((project) => ({
+              projects: targets.map((project) => ({
                 project_id: project.id,
                 expected_updated_at: project.updated_at,
               })),
@@ -1592,7 +1764,7 @@ function MergeProjectsDialog({
           </div>
           {rows.length === 0 ? (
             <div className="project-merge-empty-classes">
-              선택한 프로젝트에 클래스가 없습니다. 클래스 없는 프로젝트로 통합됩니다.
+              고른 프로젝트에 클래스가 없습니다. 클래스 없는 프로젝트로 통합됩니다.
             </div>
           ) : (
             <div className="class-editor-list project-merge-class-list">
@@ -1711,7 +1883,7 @@ function MergeProjectsDialog({
           <div className="dialog-actions">
             <button className="btn btn-secondary" type="button" disabled={busy} onClick={onClose}>취소</button>
             <button className="btn btn-primary" type="submit" disabled={busy || !canSubmit}>
-              {busy ? "통합 중…" : `${projects.length}개 프로젝트 통합`}
+              {busy ? "통합 중…" : `${targets.length}개 프로젝트 통합`}
             </button>
           </div>
         </form>

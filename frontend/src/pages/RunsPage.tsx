@@ -1,10 +1,9 @@
 import { useWorkspace } from "../store/workspace";
-import { Fragment, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { ApiError, invalidateStorageQuotaCache } from "../api/client";
 import {
   deleteRun,
-  deleteRunArtifacts,
   getRuns,
   type RunGroup,
   type RunState,
@@ -87,7 +86,7 @@ function DeleteRunsDialog({
           <strong>삭제 대상 run {runs.length}개</strong>
           <ul>
             {runs.map((run) => (
-              <li key={run.id}>run {run.id} · {run.dataset_name}</li>
+              <li key={run.id}>run {run.id} · {run.run_name && `${run.run_name} · `}{run.dataset_name}</li>
             ))}
           </ul>
         </div>
@@ -106,7 +105,6 @@ function DeleteRunsDialog({
 export function RunsPage() {
   const { active } = useWorkspace();
   const canManage = active?.role === "admin" || active?.role === "owner";
-  const [expandedId, setExpandedId] = useState<number | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [chip, setChip] = useState<RunGroup>("running");
   const [page, setPage] = useState(0);
@@ -119,9 +117,7 @@ export function RunsPage() {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [recent, setRecent] = useState<RunSummary[]>([]);
   const [recentError, setRecentError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [cleaning, setCleaning] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteTargets, setDeleteTargets] = useState<RunSummary[] | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -160,7 +156,6 @@ export function RunsPage() {
         if (page > lastPage) {
           setRuns([]);
           setSelected(new Set());
-          setExpandedId(null);
           setPage(lastPage);
           return;
         }
@@ -213,7 +208,6 @@ export function RunsPage() {
     listRequest.current?.abort();
     setChip(group);
     setPage(index);
-    setExpandedId(null);
     setSelected(new Set());
     setRuns([]);
     setRecent([]);
@@ -221,17 +215,14 @@ export function RunsPage() {
     setLoadError(null);
   };
 
-  const finishMutation = (completedIds: Set<number>, remove: boolean) => {
+  const finishMutation = (completedIds: Set<number>) => {
     mutating.current = false;
     if (completedIds.size > 0) invalidateStorageQuotaCache();
     if (!mountedRef.current) return;
-    const cleanedAt = new Date().toISOString();
-    const updateRows = (current: RunSummary[]) => remove
-      ? current.filter(run => !completedIds.has(run.id))
-      : current.map(run => completedIds.has(run.id) ? { ...run, artifacts_deleted_at: cleanedAt } : run);
+    const updateRows = (current: RunSummary[]) => current.filter(run => !completedIds.has(run.id));
     setRuns(updateRows);
     setRecent(updateRows);
-    if (remove) setCounts(current => ({ ...current, ended: Math.max(0, current.ended - completedIds.size) }));
+    setCounts(current => ({ ...current, ended: Math.max(0, current.ended - completedIds.size) }));
     setSelected(current => {
       const next = new Set(current);
       for (const id of completedIds) next.delete(id);
@@ -252,43 +243,6 @@ export function RunsPage() {
   const recentRuns = recent.filter(item => !runs.some(run => run.id === item.id));
   const selectedRuns = [...runs, ...recentRuns].filter((run) => selected.has(run.id));
   const hasActiveSelection = selectedRuns.some((run) => ACTIVE_STATES.has(run.state));
-  const cleanable = selectedRuns.filter((run) => !ACTIVE_STATES.has(run.state) && run.artifacts_deleted_at === null);
-
-  const cleanupSelected = async () => {
-    if (!canManage || mutating.current) return;
-    if (cleanable.length === 0 || cleaning || deleting) return;
-    const targets = [...cleanable];
-    const completedIds = new Set<number>();
-    let cleanedCount = 0;
-    mutating.current = true;
-    listRequest.current?.abort();
-    setCleaning(true);
-    setError(null);
-    setNotice(null);
-    try {
-      for (const run of targets) {
-        if (!mountedRef.current) break;
-        await deleteRunArtifacts(run.id);
-        completedIds.add(run.id);
-        cleanedCount += 1;
-      }
-      if (mountedRef.current) {
-        setNotice(`${cleanedCount}개 run의 산출물을 정리했습니다.`);
-      }
-    } catch (reason: unknown) {
-      const message = reason instanceof Error
-        ? reason.message
-        : "산출물을 정리하지 못했습니다.";
-      if (mountedRef.current) {
-        setError(cleanedCount > 0
-          ? `${cleanedCount}개 run의 산출물은 정리했지만 나머지는 처리하지 못했습니다. ${message}`
-          : message);
-      }
-    } finally {
-      finishMutation(completedIds, false);
-      if (mountedRef.current) setCleaning(false);
-    }
-  };
 
   const deleteSelectedRuns = async () => {
     if (!canManage || mutating.current) return;
@@ -300,7 +254,6 @@ export function RunsPage() {
     listRequest.current?.abort();
     setDeleting(true);
     setDeleteError(null);
-    setError(null);
     setNotice(null);
     try {
       for (const run of targets) {
@@ -322,7 +275,7 @@ export function RunsPage() {
           : message);
       }
     } finally {
-      finishMutation(completedIds, true);
+      finishMutation(completedIds);
       if (mountedRef.current) setDeleting(false);
       const remaining = targets.filter((run) => !completedIds.has(run.id));
       if (mountedRef.current) setDeleteTargets(remaining.length > 0 ? remaining : null);
@@ -331,15 +284,19 @@ export function RunsPage() {
 
   const runTable = (rows: RunSummary[], title: string) => (
     <table className="table runs-table" aria-label={title}>
-      <thead><tr><th><span className="sr-only">선택</span></th><th>Run</th><th>데이터셋 / 결과 클래스</th><th>Preset</th><th>진행</th><th>소요 시간</th><th><span className="sr-only">펼치기</span></th></tr></thead>
+      <thead><tr><th><span className="sr-only">선택</span></th><th>Run</th><th>데이터셋 / 결과 클래스</th><th>Preset</th><th>진행</th><th>소요 시간</th></tr></thead>
       <tbody>
         {rows.map((run) => {
-          const expanded = expandedId === run.id;
           const progress = run.epochs > 0 ? Math.min(100, Math.round(run.epoch / run.epochs * 100)) : 0;
-          return <Fragment key={run.id}>
-            <tr aria-selected={selected.has(run.id)} className={ACTIVE_STATES.has(run.state) ? "run-main-row" : undefined}>
-              <td>{canManage ? <button className={`checkbox${selected.has(run.id) ? " is-on" : ""}`} role="checkbox" aria-checked={selected.has(run.id)} type="button" disabled={cleaning || deleting} aria-label={`run ${run.id} 선택`} onClick={() => toggleSelected(run.id)}>{selected.has(run.id) ? <Icon name="check" size={10} /> : null}</button> : null}</td>
-              <td><a className="run-link" onClick={followAppLink} href={appHref(`/runs/${run.id}`)}><Icon name="cpu" size={18} />run {run.id}</a></td>
+          return (
+            <tr key={run.id} aria-selected={selected.has(run.id)} className={ACTIVE_STATES.has(run.state) ? "run-main-row" : undefined}>
+              <td>{canManage ? <button className={`checkbox${selected.has(run.id) ? " is-on" : ""}`} role="checkbox" aria-checked={selected.has(run.id)} type="button" disabled={deleting} aria-label={`run ${run.id} 선택`} onClick={() => toggleSelected(run.id)}>{selected.has(run.id) ? <Icon name="check" size={10} /> : null}</button> : null}</td>
+              <td>
+                <a className="run-link" onClick={followAppLink} href={appHref(`/runs/${run.id}`)} title={run.run_name ?? undefined}>
+                  <Icon name="cpu" size={18} /><span>{run.run_name ?? `run ${run.id}`}</span>
+                </a>
+                {run.run_name && <div className="hint">run {run.id}</div>}
+              </td>
               <td><strong title={run.dataset_name}>{run.dataset_name}</strong>
                 {run.class_names?.length ? (
                   <div className="hint run-class-names" title={run.class_names.join(", ")}>
@@ -347,14 +304,12 @@ export function RunsPage() {
                   </div>
                 ) : null}
               </td><td className="code-text">{run.weights.replace(".pt", "")}</td>
-              <td>{ACTIVE_STATES.has(run.state) ? <span className="run-progress"><span>{run.epoch} / {run.epochs}</span><b>{progress}%</b><span className="bar"><i style={{ width: `${progress}%` }} /></span></span> : <span className="run-state-tags"><RunStateTag state={run.state} />{run.artifacts_deleted_at !== null ? <span className="tag tag-neutral">산출물 정리됨</span> : null}</span>}</td>
+              <td>{ACTIVE_STATES.has(run.state) ? <span className="run-progress"><span>{run.epoch} / {run.epochs}</span><b>{progress}%</b><span className="bar"><i style={{ width: `${progress}%` }} /></span></span> : <RunStateTag state={run.state} />}</td>
               <td>{duration(run)}</td>
-              <td><button className="run-expand" type="button" aria-label={expanded ? "run 접기" : "run 펼치기"} aria-expanded={expanded} onClick={() => setExpandedId(expanded ? null : run.id)}><Icon name={expanded ? "chevron-down" : "chevron-right"} size={17} /></button></td>
             </tr>
-            {expanded ? <tr className="subrow"><td /><td colSpan={6}><span className="run-dataset-indent">{run.dataset_name} <span>— dataset {run.dataset_id ?? "삭제됨"} · {run.weights} · {run.state}</span></span></td></tr> : null}
-          </Fragment>;
+          );
         })}
-        {loading && !rows.length ? <tr><td colSpan={7} role="status">학습 기록을 불러오는 중…</td></tr> : !loadError && rows.length === 0 ? <tr><td colSpan={7}>표시할 run이 없습니다.</td></tr> : null}
+        {loading && !rows.length ? <tr><td colSpan={6} role="status">학습 기록을 불러오는 중…</td></tr> : !loadError && rows.length === 0 ? <tr><td colSpan={6}>표시할 run이 없습니다.</td></tr> : null}
       </tbody>
     </table>
   );
@@ -364,11 +319,10 @@ export function RunsPage() {
       <header className="page-head">
         <div><p className="kicker" aria-hidden="true">Training runs</p><h1>AI 학습</h1></div>
         {canManage ? <div className="page-head-actions">
-          <button className="btn btn-danger" type="button" disabled={cleanable.length === 0 || cleaning || deleting} onClick={() => void cleanupSelected()}><Icon name="broom" size={17} />{cleaning ? "정리 중…" : "선택한 산출물 정리"}</button>
           <button
             className="btn btn-danger"
             type="button"
-            disabled={selectedRuns.length === 0 || hasActiveSelection || cleaning || deleting}
+            disabled={selectedRuns.length === 0 || hasActiveSelection || deleting}
             title={hasActiveSelection ? "대기 중이거나 실행 중인 run은 삭제할 수 없습니다." : undefined}
             onClick={() => {
               setDeleteError(null);
@@ -378,27 +332,26 @@ export function RunsPage() {
         </div> : null}
       </header>
       {loadError ? <div className="training-error" role="alert">{loadError}
-        <button className="btn btn-ghost btn-sm" type="button" disabled={cleaning || deleting}
+        <button className="btn btn-ghost btn-sm" type="button" disabled={deleting}
           onClick={() => setRevision(value => value + 1)}>다시 시도</button>
       </div> : null}
-      {error ? <p className="training-error" role="alert">{error}</p> : null}
       {notice ? <div className="run-notice" role="status">{notice}</div> : null}
 
       <section className="card runs-card">
         <div className="runs-toolbar">
           <div className="seg" role="group" aria-label="학습 상태">
-            <button className="seg-opt" type="button" aria-pressed={chip === "running"} disabled={cleaning || deleting} onClick={() => showPage("running", 0)}>실행중 <b>{counts.running}</b></button>
-            <button className="seg-opt" type="button" aria-pressed={chip === "ended"} disabled={cleaning || deleting} onClick={() => showPage("ended", 0)}>종료 <b>{counts.ended}</b></button>
+            <button className="seg-opt" type="button" aria-pressed={chip === "running"} disabled={deleting} onClick={() => showPage("running", 0)}>실행중 <b>{counts.running}</b></button>
+            <button className="seg-opt" type="button" aria-pressed={chip === "ended"} disabled={deleting} onClick={() => showPage("ended", 0)}>종료 <b>{counts.ended}</b></button>
           </div>
-          <button className="btn btn-secondary" type="button" disabled={cleaning || deleting || loading} onClick={() => setRevision(value => value + 1)}><Icon name="refresh" size={16} />새로고침</button>
+          <button className="btn btn-secondary" type="button" disabled={deleting || loading} onClick={() => setRevision(value => value + 1)}><Icon name="refresh" size={16} />새로고침</button>
         </div>
         {runTable(runs, chip === "running" ? "실행 중인 학습" : "종료한 학습")}
         {counts[chip] > PAGE_SIZE && <div className="table-footer"><span className="mono">총 {counts[chip].toLocaleString()}개</span>
           <div className="pagi">
-            <button className="btn btn-ghost btn-sm" type="button" disabled={page === 0 || cleaning || deleting}
+            <button className="btn btn-ghost btn-sm" type="button" disabled={page === 0 || deleting}
               onClick={() => showPage(chip, page - 1)}>이전</button>
             <span className="mono">{page + 1} / {Math.ceil(counts[chip] / PAGE_SIZE)}</span>
-            <button className="btn btn-ghost btn-sm" type="button" disabled={(page + 1) * PAGE_SIZE >= counts[chip] || cleaning || deleting}
+            <button className="btn btn-ghost btn-sm" type="button" disabled={(page + 1) * PAGE_SIZE >= counts[chip] || deleting}
               onClick={() => showPage(chip, page + 1)}>다음</button>
           </div>
         </div>}
@@ -406,7 +359,7 @@ export function RunsPage() {
       {chip === "running" && (recentRuns.length > 0 || recentError) && <>
         <div className="recent-runs-heading">
           <h2>최근 종료한 학습</h2>
-          <button className="btn btn-ghost" type="button" disabled={cleaning || deleting} onClick={() => showPage("ended", 0)}>전체 보기<Icon name="chevron-right" size={16} /></button>
+          <button className="btn btn-ghost" type="button" disabled={deleting} onClick={() => showPage("ended", 0)}>전체 보기<Icon name="chevron-right" size={16} /></button>
         </div>
         {recentError && <p className="training-error" role="alert">{recentError}</p>}
         {recentRuns.length > 0 && <section className="card runs-card">{runTable(recentRuns, "최근 종료한 학습")}</section>}

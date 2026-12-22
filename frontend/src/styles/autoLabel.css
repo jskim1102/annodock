@@ -1,10 +1,11 @@
 /* Resume line under a dataset with an auto-labeling job (v3: 40px, pale, accent). */
+/* 데이터셋 줄에 딸린 하위 줄 — 시작선 = 데이터셋 썸네일 왼쪽(115px 칸 + 12px), 위는 점선으로 잇는다 */
 .project-dataset-table .auto-label-row > td {
   height: 40px;
-  padding: 0 var(--space-5);
+  padding: 0 29px 0 127px;
   border-bottom: 1px solid var(--color-line);
-  background: var(--color-pale);
 }
+.project-dataset-table .dataset-row:has(+ .auto-label-row) > td { border-bottom-style: dashed; }
 .auto-label-row a {
   display: flex;
   align-items: center;
@@ -15,7 +16,7 @@
   font-size: var(--text-sm);
 }
 .auto-label-row a:hover { text-decoration: none; }
-.auto-label-row strong { overflow: hidden; font-weight: 730; text-overflow: ellipsis; white-space: nowrap; }
+.auto-label-row strong { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .auto-label-row span { color: var(--color-accent); margin-left: auto; white-space: nowrap; }
 .auto-label-row svg { flex: none; }
 

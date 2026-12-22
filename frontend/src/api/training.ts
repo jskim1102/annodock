@@ -51,7 +51,11 @@ export interface TrainingArguments {
   multi_scale: number;
 }
 
+export type TrainingGoal = "fast" | "balanced" | "accuracy";
+
 export interface TrainingRecommendation {
+  goal: TrainingGoal;
+  cache: "ram" | "none";
   policy_version: string;
   total_images: number;
   labeled_images: number;
@@ -63,7 +67,7 @@ export interface TrainingRecommendation {
   epochs: number;
   imgsz: number;
   batch: number;
-  optimizer: "auto";
+  optimizer: TrainingOptimizer;
   lr0: number;
   warmup_epochs: number;
   patience: number;
@@ -76,6 +80,16 @@ export interface TrainingRecommendation {
   compile: boolean;
   effective_max_imgsz: number;
   reasons: string[];
+  /** 추천 imgsz에서 데이터셋·결과 클래스별 객체 크기 하위 10% 지점 중 최솟값(px). 박스가 없으면 null. */
+  object_px_p10: number | null;
+  /** 이 추천이 시작점으로 삼은 지난 학습. 처음 학습이면 null. */
+  based_on_run_id: number | null;
+  /** 추천 설정 기준 추정치. 실제 배치와 분할 결과에 따라 달라질 수 있다. */
+  effective_optimizer: string | null;
+  effective_lr0: number | null;
+  /** 선택한 학습 목표와 비교 가능한 이력으로 고른 모델과 그 이유. */
+  recommended_weights: string;
+  recommended_weights_reason: string;
 }
 
 export interface TrainingClass {
@@ -84,6 +98,7 @@ export interface TrainingClass {
 }
 
 export interface StartTrainingBody extends TrainingArguments {
+  run_name?: string;
   weights: string;
   epochs: number;
   imgsz: number;
@@ -103,6 +118,7 @@ export interface StartTrainingResponse {
 
 export interface RunSummary {
   id: number;
+  run_name: string | null;
   dataset_id: number | null;
   dataset_name: string;
   class_names: string[] | null;
@@ -192,10 +208,16 @@ export const getModels = (labelType: "bbox" | "polygon" = "bbox", signal?: Abort
 export function getTrainingRecommendation(
   datasetId: number,
   options: {
+    goal: TrainingGoal;
     weights: string;
     imgsz: number;
     multiScale: number;
     trainRatio: number;
+    validRatio: number;
+    testRatio?: number;
+    seed?: number;
+    classMap: TrainingClass[] | null;
+    catalogVersions: TrainingInputs["catalog_versions"];
     excludeUnlabeledImages: boolean;
     includeUnlabeledImagesInTest: boolean;
     extraDatasetIds?: number[];
@@ -203,16 +225,21 @@ export function getTrainingRecommendation(
   signal?: AbortSignal,
 ) {
   const query = new URLSearchParams({
+    goal: options.goal,
     weights: options.weights,
     imgsz: String(options.imgsz),
     multi_scale: String(options.multiScale),
     train_ratio: String(options.trainRatio),
+    valid_ratio: String(options.validRatio),
     exclude_unlabeled_images: String(options.excludeUnlabeledImages),
     include_unlabeled_images_in_test: String(options.includeUnlabeledImagesInTest),
   });
+  if (options.testRatio !== undefined) query.set("test_ratio", String(options.testRatio));
+  if (options.seed !== undefined) query.set("seed", String(options.seed));
   for (const id of options.extraDatasetIds ?? []) query.append("extra_dataset_ids", String(id));
   return requestJson<TrainingRecommendation>(
-    `/api/datasets/${datasetId}/training-recommendation?${query}`, { signal },
+    `/api/datasets/${datasetId}/training-recommendation?${query}`,
+    { ...jsonPost({ class_map: options.classMap, catalog_versions: options.catalogVersions }), signal },
   );
 }
 
@@ -237,11 +264,20 @@ export const getRunStatus = (runId: number, signal: AbortSignal) =>
 export const getRunMetrics = (runId: number, signal?: AbortSignal, fromEpoch?: number) =>
   requestJson<RunMetric[]>(`/api/runs/${runId}/metrics${fromEpoch === undefined ? "" : `?from_epoch=${fromEpoch}`}`, { signal });
 
-export async function getRunLog(runId: number, signal?: AbortSignal): Promise<string> {
+export async function getRunLog(runId: number, signal: AbortSignal, onOutput: (text: string) => void): Promise<string> {
   const response = await responseOrThrow(
-    await apiFetch(`/api/runs/${runId}/log?tail=200`, { signal }),
+    await apiFetch(`/api/runs/${runId}/log?terminal=true`, { signal, cache: "no-store" }),
   );
-  return response.text();
+  if (!response.body) return "";
+  const reader = response.body.pipeThrough(new TextDecoderStream(), { signal }).getReader();
+  let output = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) return output;
+    // Each connection starts with a fresh tail. Bound even an unterminated progress line.
+    output = (output + value).slice(-256 * 1024);
+    onOutput(output);
+  }
 }
 
 export const cancelRun = (runId: number) =>
@@ -249,12 +285,6 @@ export const cancelRun = (runId: number) =>
     `/api/runs/${runId}/cancel`,
     jsonPost(),
   );
-
-export async function deleteRunArtifacts(runId: number): Promise<void> {
-  await responseOrThrow(await apiFetch(`/api/runs/${runId}/artifacts`, {
-    method: "DELETE",
-  }));
-}
 
 export async function deleteRun(runId: number): Promise<void> {
   await responseOrThrow(await apiFetch(`/api/runs/${runId}?confirm=true`, {
@@ -272,12 +302,11 @@ export function runInferenceThumbUrl(runId: number, runImageId: number) {
 
 export function getRunInferenceImages(
   runId: number,
-  cursor: number | null = null,
+  offset = 0,
   limit = 12,
   signal?: AbortSignal,
 ): Promise<InferenceImagePage> {
-  const query = new URLSearchParams({ limit: String(limit) });
-  if (cursor !== null) query.set("cursor", String(cursor));
+  const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   return requestJson(`/api/runs/${runId}/inference-images?${query}`, { signal });
 }
 

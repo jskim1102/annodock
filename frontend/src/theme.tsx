@@ -7,41 +7,66 @@ import {
   useState,
 } from "react";
 
-import { readStoredString, writeStoredString } from "./utils/storage";
+import { readStoredString, removeStoredValue, writeStoredString } from "./utils/storage";
+import { readThemeChoice, themeChoiceAfterToggle, type Theme } from "./utils/themeChoice";
 
-export type Theme = "light" | "dark";
+export type { Theme };
 
 interface ThemeContextValue {
   theme: Theme;
   toggleTheme: () => void;
 }
 
-const STORAGE_KEY = "theme";
+const LEGACY_KEY = "theme";
+const CHOICE_KEY = "theme-choice";
+const DARK_QUERY = "(prefers-color-scheme: dark)";
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
-function initialTheme(): Theme {
-  return readStoredString(STORAGE_KEY) === "dark" ? "dark" : "light";
+// 고른 테마가 없으면 시스템(브라우저)의 다크 · 라이트 설정을 따른다 (2026-12-21 사용자).
+function systemTheme(): Theme {
+  return window.matchMedia(DARK_QUERY).matches ? "dark" : "light";
 }
 
+function storedChoice(): Theme | null {
+  return readThemeChoice(readStoredString(CHOICE_KEY), readStoredString(LEGACY_KEY));
+}
+
+function applyTheme(theme: Theme) {
+  if (theme === "dark") {
+    document.documentElement.dataset.theme = "dark";
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+}
+
+// 화면을 그리기 전에 맞는 테마를 건다 — 라이트로 먼저 보였다가 바뀌지 않게.
+applyTheme(storedChoice() ?? systemTheme());
+
 export function ThemeProvider({ children }: PropsWithChildren) {
-  const [theme, setTheme] = useState<Theme>(initialTheme);
+  const [system, setSystem] = useState<Theme>(systemTheme);
+  const [choice, setChoice] = useState<Theme | null>(storedChoice);
+  const theme = choice ?? system;
 
   useEffect(() => {
-    if (theme === "dark") {
-      document.documentElement.dataset.theme = "dark";
-    } else {
-      delete document.documentElement.dataset.theme;
-    }
-    writeStoredString(STORAGE_KEY, theme);
-  }, [theme]);
+    const media = window.matchMedia(DARK_QUERY);
+    const follow = () => setSystem(media.matches ? "dark" : "light");
+    media.addEventListener("change", follow);
+    return () => media.removeEventListener("change", follow);
+  }, []);
+
+  useEffect(() => applyTheme(theme), [theme]);
 
   const value = useMemo<ThemeContextValue>(
     () => ({
       theme,
-      toggleTheme: () =>
-        setTheme((current) => (current === "light" ? "dark" : "light")),
+      toggleTheme: () => {
+        const next = themeChoiceAfterToggle(theme, system);
+        setChoice(next);
+        writeStoredString(CHOICE_KEY, next ?? "system");
+        removeStoredValue(LEGACY_KEY);
+      },
     }),
-    [theme],
+    [theme, system],
   );
 
   return (
