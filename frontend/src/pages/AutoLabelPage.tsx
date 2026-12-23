@@ -258,7 +258,7 @@ function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: numbe
     </div>
     <details className="al-info">
       <summary>검수 결과와 클래스는 어떻게 저장되나요?<Icon name="chevron-down" size={18} /></summary>
-      <p>검수를 완료하면 _pass에는 판정 당시 임계값 이상의 박스가 저장됩니다. _fail에는 라벨 없이 이미지만 담깁니다.</p>
+      <p>_pass에는 판정 당시 임계값 이상의 AI 박스가 저장됩니다. _fail에는 검수 중 수정한 라벨이 저장되고, 수정하지 않은 이미지는 라벨 없이 남습니다.</p>
       <p>프로젝트에 일치하는 클래스가 있으면 그대로 사용합니다. 새 클래스는 영어 이름으로 저장합니다.</p>
     </details>
   </form>;
@@ -350,7 +350,7 @@ function ReviewList({ workspace, canDiscard }: { workspace: number; canDiscard: 
 
   const discard = async (job: AutoLabelJob) => {
     if (busy !== null || progress || !window.confirm(
-      `${job.dataset_name} (오토 라벨링) 작업을 삭제할까요?\n저장된 판정과 추론 결과를 복구할 수 없습니다. 원본은 유지됩니다.`,
+      `${job.dataset_name} (오토 라벨링) 작업을 삭제할까요?\n수정한 박스와 판정, 추론 결과를 복구할 수 없습니다. 원본은 유지됩니다.`,
     )) return;
     setBusy(job.id);
     setActionError(null);

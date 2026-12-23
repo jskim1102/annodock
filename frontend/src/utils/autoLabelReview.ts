@@ -1,7 +1,75 @@
-import type { AutoLabelFrame, AutoLabelReviewData, AutoLabelUpdate, Decision, Detection } from "../api/autoLabel";
+import type { AutoLabelFrame, AutoLabelReviewData, AutoLabelUpdate, Decision, Detection, ReviewBox, ReviewClass } from "../api/autoLabel";
+import type { EditorClass } from "../components/BboxCanvas";
+import type { EditorBox } from "../hooks/useAnnotationEdit";
 
 export type ReviewFilter = "all" | "pending" | NonNullable<Decision>;
 export type Vote = NonNullable<AutoLabelUpdate["vote"]>;
+
+export function predictionBoxes(job: AutoLabelReviewData, detections: Detection[]): ReviewBox[] {
+  const classes = new Map(job.model_classes.map(c => [c.class_id, c.name]));
+  return detections.map(({ class_id = job.model_class_id, ...box }) => ({
+    ...box, name: classes.get(class_id) ?? `#${class_id}`,
+  }));
+}
+
+export function makeReviewCanvas(
+  source: ReviewBox[], catalog: ReviewClass[], threshold: number, width: number, height: number,
+) {
+  const classes: EditorClass[] = [];
+  const byName = new Map<string, EditorClass>();
+  for (const { class_id: id, name, color, model_name } of catalog) {
+    const row = { id, name: name === "0" && model_name === "person" ? model_name : name, color, count: 0 };
+    classes.push(row);
+    byName.set(name, row);
+    if (model_name) byName.set(model_name, row);
+  }
+  const boxes: EditorBox[] = [];
+  let missingClass: string | undefined;
+  for (const [index, box] of source.entries()) {
+    let row = byName.get(box.name);
+    if (!row) {
+      missingClass ??= box.name;
+      row = { id: -classes.length - 1, name: box.name, color: "#ff838b", count: 0 };
+      classes.push(row);
+      byName.set(box.name, row);
+    }
+    if (box.confidence !== undefined && box.confidence < threshold) continue;
+    row.count++;
+    boxes.push({
+      id: index + 1, classId: row.id, score: box.confidence?.toFixed(2),
+      x: (box.cx - box.w / 2) * width, y: (box.cy - box.h / 2) * height,
+      width: box.w * width, height: box.h * height,
+    });
+  }
+  return { source, boxes, classes, width, height, missingClass };
+}
+
+export function applyCanvasEdit(canvas: ReturnType<typeof makeReviewCanvas>, next: EditorBox[]): ReviewBox[] {
+  const result = canvas.source.slice();
+  // Only visible IDs belong to the editor. A new ID may coincide with a hidden prediction.
+  const remaining = new Map(canvas.boxes.map(box => [box.id, box]));
+  const names = new Map(canvas.classes.map(row => [row.id, row.name]));
+  for (const box of next) {
+    const old = remaining.get(box.id);
+    remaining.delete(box.id);
+    const source = canvas.source[box.id - 1];
+    const name = old?.classId === box.classId ? source.name : names.get(box.classId)!;
+    if (old && old.x === box.x && old.y === box.y && old.width === box.width && old.height === box.height) {
+      // The API checks unchanged predictions exactly, so never round-trip them through pixels.
+      if (old.classId !== box.classId) {
+        const { cx, cy, w, h } = source;
+        result[box.id - 1] = { name, cx, cy, w, h };
+      }
+      continue;
+    }
+    const left = clamp(box.x / canvas.width), top = clamp(box.y / canvas.height);
+    const right = clamp((box.x + box.width) / canvas.width), bottom = clamp((box.y + box.height) / canvas.height);
+    const edited = { name, cx: (left + right) / 2, cy: (top + bottom) / 2, w: right - left, h: bottom - top };
+    if (old) result[box.id - 1] = edited;
+    else result.push(edited);
+  }
+  return result.filter((_, index) => !remaining.has(index + 1));
+}
 
 export function matchesReviewFilter(frame: AutoLabelFrame, filter: ReviewFilter) {
   return filter === "all" || filter === (frame.decision ?? "pending");
@@ -36,15 +104,22 @@ export function applyReviewUpdate(
 ) {
   const { cursor, threshold, vote } = update;
   const next = { ...job, ...saved, cursor, threshold };
+  if (update.edit || vote) next.frames = job.frames.slice();
+  if (update.edit) {
+    // A previous decision was made against different boxes.
+    const { position } = update.edit;
+    undo = undo.filter(entry => entry.position !== position);
+    if (next.frames[position].decision !== null) next.reviewed--;
+    next.frames[position] = { ...next.frames[position], decision: null, threshold: null };
+  }
   if (vote) {
     const { position, decision, threshold: level } = vote;
-    const prior = job.frames[position];
+    const prior = next.frames[position];
     if (undoing) undo = undo.slice(0, -1);
     else if (prior.decision !== decision || prior.threshold !== level) {
       undo = [...undo, { position, decision: prior.decision, threshold: prior.threshold }];
     }
     next.reviewed += Number(decision !== null) - Number(prior.decision !== null);
-    next.frames = job.frames.slice();
     next.frames[position] = { ...prior, decision, threshold: level };
   }
   return { job: next, undo };

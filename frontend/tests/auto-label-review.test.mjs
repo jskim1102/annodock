@@ -9,6 +9,63 @@ const { outputText } = ts.transpileModule(source, {
 });
 const review = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`);
 const { adjacentFrame, applyReviewUpdate, nextPending, readDetections, readWorldDetections } = review;
+const { makeReviewCanvas, applyCanvasEdit } = review;
+
+const catalog = [
+  { class_id: 0, name: "지게차", color: "#ffaa00", model_name: "forklift" },
+  { class_id: 7, name: "0", color: "#ff3300", model_name: "person" },
+];
+const person = { name: "person", cx: .5, cy: .5, w: .25, h: .5, confidence: .843 };
+const hidden = { ...person, confidence: .34 };
+const manual = { name: "지게차", cx: .2, cy: .7, w: .1, h: .2 };
+
+test("review uses project class IDs, colors and visible counts for both model and project names", () => {
+  const source = [hidden, person, manual, { ...person, name: "forklift" }];
+  const canvas = makeReviewCanvas(source, catalog, .843, 800, 400);
+  assert.deepEqual(canvas.classes, [
+    { id: 0, name: "지게차", color: "#ffaa00", count: 2 },
+    { id: 7, name: "person", color: "#ff3300", count: 1 },
+  ]);
+  assert.deepEqual(canvas.boxes[0], { id: 2, classId: 7, x: 300, y: 100, width: 200, height: 200, score: "0.84" });
+  assert.equal(canvas.boxes[1].score, undefined);
+  assert.deepEqual(canvas.boxes.map(box => box.classId), [7, 0, 0]);
+  assert.equal(canvas.missingClass, undefined);
+});
+
+test("drawing after a hidden prediction appends and never replaces or reprojects prior boxes", () => {
+  const precise = { ...person, cx: .38281672391, cy: .450098, w: .02712345 };
+  const canvas = makeReviewCanvas([precise, hidden], catalog, .5, 800, 400);
+  const added = { id: 2, classId: 0, x: 400, y: 100, width: 400, height: 200 };
+  const saved = applyCanvasEdit(canvas, [{ ...canvas.boxes[0] }, added]);
+  assert.equal(saved[0], precise);
+  assert.equal(saved[1], hidden);
+  assert.deepEqual(saved[2], { name: "지게차", cx: .75, cy: .5, w: .5, h: .5 });
+  assert.deepEqual(makeReviewCanvas(saved, catalog, .1, 800, 400).boxes.map(box => box.id), [1, 2, 3]);
+});
+
+test("editing discards confidence only for changed geometry or class, deletion only affects visible rows", () => {
+  const canvas = makeReviewCanvas([person, hidden, person, manual, person], catalog, .5, 800, 400);
+  const [first, second, , last] = canvas.boxes;
+  const saved = applyCanvasEdit(canvas, [{ ...first, classId: 0 }, { ...second, x: 400, width: 400 }, last]);
+  assert.deepEqual(saved, [
+    { name: "지게차", cx: .5, cy: .5, w: .25, h: .5 },
+    hidden, { name: "person", cx: .75, cy: .5, w: .5, h: .5 }, person,
+  ]);
+  assert.deepEqual(applyCanvasEdit(canvas, []), [hidden]);
+  assert.equal(canvas.source.length, 5);
+});
+
+test("a removed review class keeps its old label until individually reassigned or deleted", () => {
+  const removed = { ...manual, name: "old" };
+  const canvas = makeReviewCanvas([removed, removed], catalog, .5, 800, 400);
+  assert.equal(canvas.missingClass, "old");
+  assert.ok(canvas.boxes[0].classId < 0);
+  assert.equal(canvas.classes.at(-1).name, "old");
+  assert.equal(canvas.classes.at(-1).count, 2);
+  const saved = applyCanvasEdit(canvas, [{ ...canvas.boxes[0], classId: 0 }]);
+  assert.deepEqual(saved, [manual]);
+  assert.equal(makeReviewCanvas(saved, catalog, .5, 800, 400).missingClass, undefined);
+});
 
 test("manual navigation honors the active filter while auto-advance wraps to skipped frames", () => {
   const frames = ["fail", null, "pass", null, "fail"].map(decision => ({ decision }));
@@ -49,6 +106,27 @@ test("a vote advances the saved cursor and undo restores both decision and thres
   assert.equal(undo.length, 0);
   assert.equal(job.reviewed, 0);
   assert.deepEqual(job.frames, initial.frames);
+});
+
+test("editing invalidates a previous PASS and undoing a corrected FAIL keeps the frame pending", () => {
+  const pass = { decision: "pass", threshold: .6 };
+  const initial = { cursor: 1, reviewed: 2, frames: [pass, pass] };
+  const other = { position: 0, decision: null, threshold: null };
+  const pending = { position: 1, decision: null, threshold: null };
+  const edit = { position: 1, boxes: [] };
+  const update = { cursor: 1, threshold: .5, edit };
+  const history = [other, { position: 1, ...pass }];
+  const cleared = applyReviewUpdate(initial, update, { version: 2 }, history, false);
+  assert.deepEqual(cleared.undo, [other]);
+  assert.equal(cleared.job.reviewed, 1);
+  const vote = { position: 1, decision: "fail", threshold: .5 };
+  const { job, undo } = applyReviewUpdate(initial, { ...update, vote }, { version: 2 }, history, false);
+  assert.equal(job.reviewed, 2);
+  assert.deepEqual(undo, [other, pending]);
+  const undone = applyReviewUpdate(job, { cursor: 1, threshold: .5, vote: undo.at(-1) }, { version: 3 }, undo, true);
+  assert.deepEqual(undone.job.frames, [pass, { decision: null, threshold: null }]);
+  assert.equal(undone.job.reviewed, 1);
+  assert.deepEqual(undone.undo, [other]);
 });
 
 test("WebGPU detections remove padding, clip edges and keep low scores for later threshold changes", () => {

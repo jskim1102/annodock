@@ -653,6 +653,19 @@ async function selectImage(h, index) {
   await h.drain();
 }
 
+test("the drawing class follows its name across image changes and a catalog reorder", async t => {
+  const h = await harness(t, { classes: originalCatalog, beforeMount: h => extendDataset(h, 3) });
+  h.canvas().props.onDrawingClassChange(1);
+  await selectImage(h, 1);
+  assert.equal(h.canvas().props.drawingClassId, 1);
+  h.catalog = structuredClone(swappedCatalog);
+  h.catalogVersion = 6;
+  await selectImage(h, 2);
+  assert.deepEqual(classNames(canvasCatalog(h)), swappedCatalog);
+  assert.equal(h.canvas().props.drawingClassId, 0);
+  assert.equal(h.requests("saveImageAnnotations").length, 0);
+});
+
 test("entry catalog version zero is applied and preserved in the first annotation save", async (t) => {
   const h = await harness(t, { classes: originalCatalog, catalogVersion: 0 });
   assert.deepEqual(canvasCatalog(h), originalCatalog);

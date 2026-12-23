@@ -40,6 +40,17 @@ test("a click anchors a box, hover previews it, and a second click over another 
   assert.equal(h.labeled("선택·팬").props["aria-pressed"], true);
 });
 
+test("slipping horizontally during the first click still anchors the box", async t => {
+  const h = await harness(t, { boxes: [] });
+  h.keydown("n", "KeyN");
+  h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 10, clientY: 20 });
+  h.pointer(h.stage(), "Up", { clientX: 16, clientY: 21 });
+  assert.deepEqual(h.calls.changes, []);
+  h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 50, clientY: 60 });
+  h.pointer(h.stage(), "Up");
+  assert.deepEqual(h.calls.changes, [[{ ...BOX, x: 10, y: 20, width: 40, height: 40 }]]);
+});
+
 test("a tiny or off-image second click keeps the anchor and the next valid click uses the visible class", async t => {
   const h = await harness(t, { boxes: [], imageWidth: 4000, imageHeight: 4000 });
   startCorner(h, 10, 20);

@@ -983,5 +983,6 @@ class AutoLabelFrame(Base):
     position: Mapped[int] = mapped_column(primary_key=True)
     image_id: Mapped[int] = mapped_column(ForeignKey("images.id", ondelete="CASCADE"), index=True)
     boxes: Mapped[list[dict] | None] = mapped_column(JSONB(none_as_null=True))
+    review_boxes: Mapped[list[dict] | None] = mapped_column(JSONB(none_as_null=True))
     decision: Mapped[str | None] = mapped_column(String(4))
     threshold: Mapped[float | None]

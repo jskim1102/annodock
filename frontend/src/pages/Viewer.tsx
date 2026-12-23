@@ -153,6 +153,7 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
   const [projectAttempt, setProjectAttempt] = useState(0);
   const [projectError, setProjectError] = useState<string | null>(null);
   const [classRows, setClassRows] = useState<ClassRow[]>([]);
+  const [drawingClassId, setDrawingClassId] = useState<number>();
   const classRowsRef = useRef(classRows);
   classRowsRef.current = classRows;
   const [projectName, setProjectName] = useState<string | null>(null);
@@ -207,6 +208,12 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
     if (!hasClassCatalog(snapshot) || snapshot.catalog_version <= appliedCatalogVersionRef.current) return;
     appliedCatalogVersionRef.current = snapshot.catalog_version;
     const next = snapshot.classes;
+    const previous = classRowsRef.current;
+    setDrawingClassId(id => {
+      if (id === undefined) return;
+      const name = previous.find(row => row.class_id === id)?.name;
+      return next.find(row => row.name === name)?.class_id;
+    });
     setColors((current) => Object.fromEntries(next.map((row, index) => [String(row.class_id),
       current[row.class_id] ?? CLASS_COLOR_PRESETS[index % CLASS_COLOR_PRESETS.length].value])));
     classRowsRef.current = next;
@@ -941,6 +948,8 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
           imageHeight={loadedImage.height}
           boxes={annotation.boxes}
           classes={classes}
+          drawingClassId={drawingClassId}
+          onDrawingClassChange={setDrawingClassId}
           saveState={annotation.saveState}
           undoDepth={annotation.undoDepth}
           onChange={annotation.applyChange}

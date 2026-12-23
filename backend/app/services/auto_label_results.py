@@ -50,20 +50,22 @@ def _check_review(source: Dataset | None, job: AutoLabelJob | None, version: int
         raise HTTPException(409, detail="결과 이름을 만들려면 원본 이름을 250자 이내로 줄여 주세요.")
 
 
-async def _catalog(
-    session: AsyncSession, project_id: int, job: AutoLabelJob,
-) -> tuple[dict[int, int], dict[int, str]]:
-    rows = list(await session.scalars(select(ProjectClass).where(
+async def _catalog_plan(
+    session: AsyncSession, project_id: int, job: AutoLabelJob, *, publishing: bool,
+) -> tuple[dict[int, int], list[ProjectClass], list[ProjectClass]]:
+    query = select(ProjectClass).where(
         ProjectClass.project_id == project_id,
-    ).order_by(ProjectClass.class_id).with_for_update()))
-    catalog = {row.class_id: row.name for row in rows if row.upload_dataset_id is None}
-    by_name = {row.name: row for row in rows}
+    ).order_by(ProjectClass.class_id)
+    rows = list(await session.scalars(query.with_for_update() if publishing else query))
+    existing = [row for row in rows if row.upload_dataset_id is None]
+    # Pending uploads reserve IDs, but only publication needs to check name conflicts.
+    by_name = {row.name: row for row in (rows if publishing else existing)}
     aliases = {}
-    for row in rows:
+    for row in by_name.values():
         key = english_name(row.name)
         aliases[key] = row if key not in aliases else None
     next_id = rows[-1].class_id + 1 if rows else 0
-    added = {}
+    added = []
     class_remap = {}
     for selected in job.selected_classes:
         model_id, name = selected["class_id"], selected["name"]
@@ -73,15 +75,34 @@ async def _catalog(
             match = by_name.get("0")
         if match is None:
             match = ProjectClass(project_id=project_id, class_id=next_id, name=name, color=class_color(next_id))
-            session.add(match)
             by_name[name] = match
-            added[next_id] = name
+            added.append(match)
             next_id += 1
         elif match.upload_dataset_id is not None:
             raise HTTPException(409, detail="클래스 업로드가 진행 중입니다. 완료 후 다시 시도해 주세요.")
         class_remap[model_id] = match.class_id
-    await add_classes_to_project_datasets(session, project_id, added, skip=[])
-    return class_remap, catalog | added
+    return class_remap, existing, added
+
+
+async def review_catalog(session: AsyncSession, project_id: int, job: AutoLabelJob) -> dict:
+    remap, existing, added = await _catalog_plan(session, project_id, job, publishing=False)
+    model_names = {remap[item["class_id"]]: item["name"] for item in job.selected_classes}
+    classes = []
+    for row in existing + added:
+        item = dict(class_id=row.class_id, name=row.name, color=row.color)
+        if row.class_id in model_names:
+            item["model_name"] = model_names[row.class_id]
+        classes.append(item)
+    return {"project_classes": [row.name for row in existing], "review_classes": classes}
+
+
+async def _catalog(
+    session: AsyncSession, project_id: int, job: AutoLabelJob,
+) -> tuple[dict[int, int], dict[int, str]]:
+    remap, existing, added = await _catalog_plan(session, project_id, job, publishing=True)
+    session.add_all(added)
+    await add_classes_to_project_datasets(session, project_id, {row.class_id: row.name for row in added}, skip=[])
+    return remap, {row.class_id: row.name for row in existing + added}
 
 
 def _frames(job_id: int, source_id: int, workspace_id: int):
@@ -126,16 +147,25 @@ async def _stage(
         raise HTTPException(409, detail=_CHANGED)
 
 
-def _accepted_boxes(row: Row, class_remap: dict[int, int]) -> list[Annotation]:
+def _accepted_boxes(
+    row: Row, class_remap: dict[int, int], review_ids: dict[str, int] | None = None,
+) -> list[Annotation]:
     annotations = []
     # Legacy single-class frames have no per-box class ID.
     default_id = next(iter(class_remap)) if len(class_remap) == 1 else None
-    for box in row.boxes:
-        if box["confidence"] < row.threshold:
+    boxes = row.boxes if review_ids is None else row.review_boxes
+    for box in boxes:
+        if "confidence" in box and box["confidence"] < row.threshold:
             continue
-        class_id = class_remap.get(box.get("class_id", default_id))
-        if class_id is None:
-            raise HTTPException(409, detail=_CHANGED)
+        if review_ids is None:
+            class_id = class_remap.get(box.get("class_id", default_id))
+            if class_id is None:
+                raise HTTPException(409, detail=_CHANGED)
+        else:
+            class_id = review_ids.get(box["name"])
+            if class_id is None:
+                raise HTTPException(409, detail=f'{row.position + 1}번째 이미지의 {box["name"]} 클래스가 변경됐습니다. '
+                                    '검수를 다시 열고 박스의 클래스를 선택해 주세요.')
         coords = (box["cx"], box["cy"], box["w"], box["h"])
         annotations.append(Annotation(
             class_id=class_id, cx=coords[0], cy=coords[1], w=coords[2], h=coords[3],
@@ -146,11 +176,14 @@ def _accepted_boxes(row: Row, class_remap: dict[int, int]) -> list[Annotation]:
 
 async def _copy_frames(
     session: AsyncSession, source: Dataset, job: AutoLabelJob, targets: dict[str, Dataset],
-    files: dict[str, _MergeFiles], user_id: int, class_remap: dict[int, int],
+    files: dict[str, _MergeFiles], user_id: int, class_remap: dict[int, int], catalog: dict[int, str],
 ) -> int:
     source_keys = {source.id: training_source_key(source.id, source.upload_group_id)}
+    review_ids = {name: class_id for class_id, name in catalog.items()}
+    review_ids.update({item["name"]: class_remap[item["class_id"]] for item in job.selected_classes})
     query = _frames(job.id, source.id, source.workspace_id).add_columns(
-        AutoLabelFrame.boxes, Image.rel_path, Image.stem, Image.split, Image.width, Image.height,
+        AutoLabelFrame.boxes, AutoLabelFrame.review_boxes,
+        Image.rel_path, Image.stem, Image.split, Image.width, Image.height,
         Image.training_source_key, Image.training_group_key,
         Image.has_label_source, Image.label_status, Image.is_modified,
     )
@@ -174,11 +207,14 @@ async def _copy_frames(
                 image.training_source_key = row.training_source_key or source_keys[source.id]
                 image.filename, image.rel_path = row.filename, row.rel_path
                 image.is_modified = False
-                image.has_label_source = decision == "pass"
+                edited = row.review_boxes is not None
+                if edited and decision == "pass":
+                    raise HTTPException(409, detail=_CHANGED)
+                image.has_label_source = decision == "pass" or edited
                 image.label_status = "labeled" if image.has_label_source else "unlabeled"
                 if image.has_label_source:
                     image.labeled_by, image.labeled_at = user_id, now
-                    image.annotations = _accepted_boxes(row, class_remap)
+                    image.annotations = _accepted_boxes(row, class_remap, review_ids if edited else None)
                     image.box_count = len(image.annotations)
                     target.annotation_count += image.box_count
             session.add_all(copied.images)
@@ -262,7 +298,7 @@ async def complete_auto_label(
                 session.add_all([DatasetClass(dataset_id=target.id, class_id=key, name=name)
                                  for key, name in catalog.items()])
 
-            required = await _copy_frames(session, source, job, targets, files, user_id, class_remap)
+            required = await _copy_frames(session, source, job, targets, files, user_id, class_remap, catalog)
             await charge_storage(session, workspace.id, required, settings=settings)
             project.updated_at = func.now()
             await session.delete(job)

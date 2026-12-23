@@ -18,11 +18,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_session
 from app.deps import EditorWorkspaceDep, CurrentUserDep, LockedOwnerWorkspaceDep
 from app.inference.models_dir import PRESET_MODELS
-from app.models import AutoLabelFrame, AutoLabelJob, Dataset, DatasetMergeSource, Image, Project
+from app.models import AutoLabelFrame, AutoLabelJob, Dataset, DatasetMergeSource, Image, Project, ProjectClass
 from app.services.assignments import image_order
 from app.services.auto_label_embeddings import embeddings
 from app.services.auto_label_names import resolve_classes
-from app.services.auto_label_results import complete_auto_label
+from app.services.auto_label_results import complete_auto_label, review_catalog
 
 Session = Annotated[AsyncSession, Depends(get_session)]
 Id = Annotated[int, Field(gt=0, le=2**31 - 1)]
@@ -64,13 +64,11 @@ class Start(Input):
         return data
 
 
-class Detection(Input):
-    class_id: int | None = Field(default=None, ge=0)
+class Box(Input):
     cx: float = Field(ge=0, le=1)
     cy: float = Field(ge=0, le=1)
     w: float = Field(gt=0, le=1)
     h: float = Field(gt=0, le=1)
-    confidence: Threshold
 
     @model_validator(mode="after")
     def inside_image(self):
@@ -78,6 +76,21 @@ class Detection(Input):
                for center, size in ((self.cx, self.w), (self.cy, self.h))):
             raise ValueError("box extends beyond image")
         return self
+
+
+class Detection(Box):
+    class_id: int | None = Field(default=None, ge=0)
+    confidence: Threshold
+
+
+class ReviewBox(Box):
+    name: str = Field(min_length=1, max_length=255)
+    confidence: Threshold | None = None
+
+
+class Edit(Input):
+    position: int = Field(ge=0)
+    boxes: list[ReviewBox] | None = Field(max_length=1000)
 
 
 class Prediction(Input):
@@ -110,6 +123,7 @@ class Review(Revision):
     cursor: int = Field(ge=0)
     threshold: Threshold
     vote: Vote | None = None
+    edit: Edit | None = None
 
 
 def _models() -> list[str]:
@@ -210,7 +224,16 @@ def _jobs(workspace_id: int):
     ).scalar_subquery()
     return select(AutoLabelJob, Dataset.name, Dataset.project_id, thumb).join(
         Dataset, Dataset.id == AutoLabelJob.dataset_id,
-    ).where(Dataset.workspace_id == workspace_id, Dataset.is_placeholder.is_(False))
+    ).join(Project, Project.id == Dataset.project_id).where(
+        Dataset.workspace_id == workspace_id, Dataset.is_placeholder.is_(False),
+        Project.workspace_id == workspace_id,
+    )
+
+
+async def _project_classes(session: AsyncSession, project_id: int) -> list[str]:
+    return list(await session.scalars(select(ProjectClass.name).where(
+        ProjectClass.project_id == project_id, ProjectClass.upload_dataset_id.is_(None),
+    ).order_by(ProjectClass.class_id)))
 
 
 def _summary(job, name, project_id, thumbnail):
@@ -248,7 +271,7 @@ async def detail(review_id: Id, session: Session, workspace: EditorWorkspaceDep)
         .order_by(AutoLabelFrame.position))).mappings().all()
     if len(frames) != row[0].total:
         raise HTTPException(409, "원본 이미지 구성이 변경됐습니다.")
-    return {**_summary(*row), "frames": frames}
+    return {**_summary(*row), "frames": frames, **await review_catalog(session, row.project_id, row[0])}
 
 
 @router.get("/{review_id}/embeddings")
@@ -295,23 +318,55 @@ async def boxes(review_id: Id, session: Session, workspace: EditorWorkspaceDep,
     job = (await _get(session, workspace.id, review_id))[0]
     if job.status != "ready":
         raise HTTPException(409, "추론이 끝나지 않았습니다.")
-    items = await session.scalars(select(AutoLabelFrame.boxes).where(
+    frames = (await session.execute(select(AutoLabelFrame.boxes, AutoLabelFrame.review_boxes).where(
         AutoLabelFrame.job_id == review_id, AutoLabelFrame.position >= start,
-    ).order_by(AutoLabelFrame.position).limit(32))
-    return {"items": items.all()}
+    ).order_by(AutoLabelFrame.position).limit(32))).all()
+    return {"items": [row.boxes for row in frames], "edits": [row.review_boxes for row in frames]}
+
+
+async def _review_boxes(session: AsyncSession, project_id: int, job: AutoLabelJob,
+                        frame: AutoLabelFrame, edit: Edit) -> list[dict] | None:
+    if edit.boxes is None:
+        return None
+    model_ids = {entry["name"]: entry["class_id"] for entry in job.selected_classes}
+    extra = {box.name for box in edit.boxes} - model_ids.keys()
+    if extra and not extra.issubset(await _project_classes(session, project_id)):
+        raise HTTPException(422, "탐지할 때 선택한 클래스나 프로젝트에 등록된 클래스를 사용해 주세요.")
+    # Each confidence must correspond to one unchanged prediction, including legacy single-class boxes.
+    originals = [{"class_id": job.model_class_id} | box for box in frame.boxes]
+    for box in edit.boxes:
+        if box.confidence is not None:
+            original = box.model_dump(exclude={"name"})
+            original["class_id"] = model_ids.get(box.name)
+            try:
+                originals.remove(original)
+            except ValueError:
+                raise HTTPException(422, "수정한 박스에는 신뢰도를 지정할 수 없습니다.") from None
+    return [box.model_dump(exclude_none=True) for box in edit.boxes]
 
 
 @router.patch("/{review_id}")
 async def save_review(review_id: Id, body: Review, session: Session, workspace: EditorWorkspaceDep):
-    job = (await _get(session, workspace.id, review_id, lock=True))[0]
+    job, _, project_id, _ = await _get(session, workspace.id, review_id, lock=True)
     if job.version != body.version or job.status != "ready":
         raise HTTPException(409, CHANGED)
-    if body.cursor >= job.total or (body.vote and body.vote.position >= job.total):
+    if (body.cursor >= job.total or (body.vote and body.vote.position >= job.total)
+            or (body.edit and body.edit.position != job.cursor)):
         raise HTTPException(422, "이미지 위치가 올바르지 않습니다.")
+    if edit := body.edit:
+        frame = await session.get(AutoLabelFrame, (job.id, edit.position))
+        if frame is None or frame.boxes is None:
+            raise HTTPException(409, CHANGED)
+        frame.review_boxes = await _review_boxes(session, project_id, job, frame, edit)
+        if frame.decision is not None:
+            frame.decision = frame.threshold = None
+            job.reviewed -= 1
     if vote := body.vote:
         frame = await session.get(AutoLabelFrame, (job.id, vote.position))
         if frame is None:
             raise HTTPException(409, CHANGED)
+        if vote.decision == "pass" and frame.review_boxes is not None:
+            raise HTTPException(422, "PASS로 판정하려면 AI 원본 박스를 복원해 주세요.")
         job.reviewed += int(vote.decision is not None) - int(frame.decision is not None)
         frame.decision, frame.threshold = vote.decision, vote.threshold
     job.cursor, job.threshold = body.cursor, body.threshold

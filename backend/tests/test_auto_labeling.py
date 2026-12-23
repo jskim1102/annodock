@@ -6,6 +6,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import select
 
+from app.class_colors import class_color
 from app.models import (
     Annotation, AutoLabelFrame, AutoLabelJob, Dataset, DatasetClass, DatasetMergeSource, Image, Project,
     ProjectClass, Workspace, WorkspaceMember,
@@ -20,6 +21,7 @@ pytestmark = pytest.mark.asyncio
 BASE = "/api/auto-labeling"
 MODEL = "yolo26x.onnx"
 BOX = dict(cx=0.4, cy=0.5, w=0.2, h=0.3, confidence=0.65)
+FORKLIFT = dict(name="forklift", cx=0.8, cy=0.2, w=0.1, h=0.2)
 
 
 @pytest_asyncio.fixture
@@ -106,6 +108,140 @@ async def _save(client, url, *args, **kwargs):
     response = await client.patch(url, json=_vote(*args, **kwargs))
     assert response.status_code == 200, response.text
     return response.json()["version"]
+
+
+async def test_fail_publishes_mixed_edits_background_and_untouched_frames(client, app, sources):
+    source, _ = sources
+    async with app.state.session_factory() as session:
+        session.add(ProjectClass(project_id=source.project_id, class_id=7, name="forklift", color="#00aa00"))
+        await session.commit()
+    url, = await _start(client, source)
+    review = await _review(client, url)
+    assert review["project_classes"] == ["0", "forklift"]
+    assert review["review_classes"] == [
+        dict(class_id=4, name="0", color="#00aa00", model_name="person"),
+        dict(class_id=7, name="forklift", color="#00aa00"),
+    ]
+    assert review["model_classes"] == [dict(class_id=0, name="person")]
+    batch = _batch(review)
+    assert (await client.post(url + "/detections", json=batch)).status_code == 204
+    originals = [item["boxes"] for item in batch["items"]]
+    edits = [dict(box, name="person") for box in originals[0]] + [FORKLIFT]
+    version = review["version"]
+    for index, boxes in enumerate([edits, []]):
+        payload = _vote(version, index, "fail", threshold=0.65, cursor=index + 1)
+        payload["edit"] = dict(position=index, boxes=boxes)
+        response = await client.patch(url, json=payload)
+        assert response.status_code == 200, response.text
+        version = response.json()["version"]
+    version = await _save(client, url, version, 2, "fail", threshold=0.1)
+    assert (await client.get(url + "/boxes?start=0")).json() == {
+        "items": originals, "edits": [edits, [], None],
+    }
+    done = await client.post(url + "/complete", json={"version": version})
+    assert done.status_code == 200, done.text
+    async with app.state.session_factory() as session:
+        failed = await session.get(Dataset, done.json()["fail_id"])
+        assert (failed.image_count, failed.annotation_count) == (3, 2)
+        images = list(await session.scalars(select(Image).where(Image.dataset_id == failed.id).order_by(Image.stem)))
+        assert [(im.label_status, im.box_count, im.has_label_source, im.labeled_by) for im in images] == [
+            ("labeled", 2, True, 1), ("labeled", 0, True, 1), ("unlabeled", 0, False, None),
+        ]
+        boxes = await session.scalars(select(Annotation).where(Annotation.image_id == images[0].id))
+        assert sorted((box.class_id, box.cx) for box in boxes) == [(4, 0.4), (7, 0.8)]
+        assert (await session.get(DatasetClass, (failed.id, 7))).name == "forklift"
+        assert await session.scalar(select(Image.id).where(Image.dataset_id == source.id, Image.has_label_source)) is None
+
+
+async def test_renamed_project_class_needs_reselection_before_publishing(client, app, sources):
+    source = sources[1]
+    async with app.state.session_factory() as session:
+        session.add(ProjectClass(project_id=source.project_id, class_id=7, name="forklift", color="#00aa00"))
+        await session.commit()
+    url, = await _start(client, source)
+    review = await _review(client, url)
+    assert (await client.post(url + "/detections", json=_batch(review))).status_code == 204
+    payload = _vote(review["version"], 0, "fail") | {"edit": dict(position=0, boxes=[FORKLIFT])}
+    saved = await client.patch(url, json=payload)
+    async with app.state.session_factory() as session:
+        forklift = await session.get(ProjectClass, (source.project_id, 7))
+        forklift.name = "지게차"
+        await session.commit()
+    response = await client.post(url + "/complete", json={"version": saved.json()["version"]})
+    assert response.status_code == 409 and "forklift" in response.json()["detail"]
+    assert (await client.get(url + "/boxes?start=0")).json()["edits"] == [[FORKLIFT]]
+    payload.update(version=saved.json()["version"], edit=dict(position=0, boxes=[dict(FORKLIFT, name="지게차")]))
+    saved = await client.patch(url, json=payload)
+    assert (await client.post(url + "/complete", json={"version": saved.json()["version"]})).status_code == 200
+
+
+async def test_edit_reopens_vote_and_undo_keeps_edits_until_reset(client, sources):
+    url, = await _start(client, sources[1])
+    review = await _review(client, url)
+    batch = _batch(review)
+    assert (await client.post(url + "/detections", json=batch)).status_code == 204
+    version = await _save(client, url, review["version"], 0, "pass")
+    edits = [dict(FORKLIFT, name="person")]
+    payload = dict(version=version, cursor=0, threshold=0.5, edit=dict(position=0, boxes=edits))
+    saved = await client.patch(url, json=payload)
+    assert saved.status_code == 200, saved.text
+    assert (await client.patch(url, json=payload)).status_code == 409
+    version = saved.json()["version"]
+    resumed = await _review(client, url)
+    assert resumed["reviewed"] == 0
+    assert resumed["frames"][0]["decision"] is None and resumed["frames"][0]["threshold"] is None
+    assert (await client.patch(url, json=_vote(version, 0, "pass"))).status_code == 422
+    assert (await client.post(url + "/complete", json={"version": version})).status_code == 409
+    version = await _save(client, url, version, 0, "fail")
+    version = await _save(client, url, version, 0, None)
+    assert (await client.get(url + "/boxes?start=0")).json()["edits"] == [edits]
+    reset = _vote(version, 0, "pass") | {"edit": dict(position=0, boxes=None)}
+    assert (await client.patch(url, json=reset)).status_code == 200
+    assert (await _review(client, url))["reviewed"] == 1
+    assert (await client.get(url + "/boxes?start=0")).json() == {
+        "items": [batch["items"][0]["boxes"]], "edits": [None],
+    }
+
+
+async def test_edits_require_current_frame_allowed_classes_and_original_confidence(client, app, sources):
+    source, other = sources
+    async with app.state.session_factory() as session:
+        session.add(ProjectClass(project_id=source.project_id, class_id=7, name="forklift",
+                                 color="#00aa00", upload_dataset_id=other.id))
+        await session.commit()
+    url, = await _start(client, source)
+    review = await _review(client, url)
+    assert review["project_classes"] == ["0"]
+    valid = dict(BOX, name="person")
+    payload = dict(version=review["version"], cursor=1, threshold=0.5, edit=dict(position=0, boxes=[valid]))
+    assert (await client.patch(url, json=payload)).status_code == 409
+    assert (await client.post(url + "/detections", json=_batch(review))).status_code == 204
+    assert (await client.patch(url, json=payload, headers={"X-Workspace-Id": "2"})).status_code == 404
+    assert (await client.patch(url, json=dict(payload, edit=dict(position=1, boxes=[])))).status_code == 422
+    for boxes in ([FORKLIFT], [dict(FORKLIFT, name="사람")], [dict(FORKLIFT, name="person", cx=0)],
+                  [dict(FORKLIFT, name="person", h=0)], [dict(FORKLIFT, name="person")] * 1001,
+                  [dict(valid, name="0")], [dict(valid, confidence=0.9)], [dict(valid, cy=0.6)], [valid, valid]):
+        response = await client.patch(url, json=dict(payload, edit=dict(position=0, boxes=boxes)))
+        assert response.status_code == 422, response.text
+    assert (await _review(client, url))["version"] == review["version"]
+    assert (await client.get(url + "/boxes?start=0")).json()["edits"] == [None] * 3
+
+
+async def test_missing_manual_class_blocks_publication_and_preserves_edits(client, app, sources):
+    _, source = sources
+    async with app.state.session_factory() as session:
+        session.add(ProjectClass(project_id=source.project_id, class_id=7, name="forklift", color="#00aa00"))
+        await session.commit()
+    url, = await _start(client, source)
+    review = await _review(client, url)
+    assert (await client.post(url + "/detections", json=_batch(review))).status_code == 204
+    payload = _vote(review["version"], 0, "fail") | {"edit": dict(position=0, boxes=[FORKLIFT])}
+    version = (await client.patch(url, json=payload)).json()["version"]
+    async with app.state.session_factory() as session:
+        (await session.get(ProjectClass, (source.project_id, 7))).name = "지게차"
+        await session.commit()
+    assert (await client.post(url + "/complete", json={"version": version})).status_code == 409
+    assert (await client.get(url + "/boxes?start=0")).json()["edits"] == [[FORKLIFT]]
 
 
 async def test_resume_batches_and_publish_independent_snapshots(client, app, sources):
@@ -268,6 +404,29 @@ async def test_only_trusted_presets_bounded_boxes_and_contiguous_batches(client,
     assert (await _review(client, url))["processed"] == 0
 
 
+async def test_review_previews_class_ids_and_colors_without_writing_or_exposing_pending_uploads(client, app, sources):
+    source, other = sources
+    async with app.state.session_factory() as session:
+        session.add_all([
+            ProjectClass(project_id=source.project_id, class_id=6, name="트럭", color="#abc123"),
+            ProjectClass(project_id=source.project_id, class_id=9, name="reserved", color="#111111",
+                         upload_dataset_id=other.id),
+        ])
+        await session.commit()
+    response = await client.post(BASE, json=dict(dataset_ids=[source.id], threshold=0.5, class_names=["car", "트럭"]))
+    url = f"{BASE}/{response.json()['ids'][0]}"
+    review = await _review(client, url)
+    assert review["project_classes"] == ["0", "트럭"]
+    assert review["review_classes"] == [
+        dict(class_id=4, name="0", color="#00aa00"),
+        dict(class_id=6, name="트럭", color="#abc123", model_name="truck"),
+        dict(class_id=10, name="car", color=class_color(10), model_name="car"),
+    ]
+    async with app.state.session_factory() as session:
+        assert await session.get(ProjectClass, (source.project_id, 10)) is None
+        assert await session.get(DatasetClass, (source.id, 10)) is None
+
+
 async def test_multi_class_job_keeps_model_ids_through_review_and_remaps_pass_boxes(client, app, sources):
     _, source = sources
     payload = dict(dataset_ids=[source.id], threshold=0.5)
@@ -279,6 +438,10 @@ async def test_multi_class_job_keeps_model_ids_through_review_and_remaps_pass_bo
     review = await _review(client, url)
     assert review["model"] == MODEL
     assert review["model_classes"] == [{"class_id": 2, "name": "car"}, {"class_id": 0, "name": "person"}]
+    assert review["review_classes"] == [
+        dict(class_id=4, name="0", color="#00aa00", model_name="person"),
+        dict(class_id=5, name="car", color=class_color(5), model_name="car"),
+    ]
     assert (await client.get(BASE)).json()["items"][0]["model_classes"] == review["model_classes"]
     batch = _batch(review)
     for invalid in (BOX, dict(BOX, class_id=1)):
@@ -294,6 +457,7 @@ async def test_multi_class_job_keeps_model_ids_through_review_and_remaps_pass_bo
     async with app.state.session_factory() as session:
         passed = done.json()["pass_id"]
         assert (await session.get(DatasetClass, (passed, 5))).name == "car"
+        assert (await session.get(ProjectClass, (source.project_id, 5))).color == review["review_classes"][1]["color"]
         ids = await session.scalars(select(Annotation.class_id).join(Image).where(Image.dataset_id == passed))
         assert sorted(ids) == [4, 5]
 

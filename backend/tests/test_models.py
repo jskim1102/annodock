@@ -61,7 +61,7 @@ EXPECTED_COLUMNS = {
         "id", "dataset_id", "created_by", "model", "model_class_id", "class_name", "model_classes", "threshold",
         "total", "processed", "reviewed", "cursor", "version", "status", "updated_at",
     },
-    AutoLabelFrame: {"job_id", "position", "image_id", "boxes", "decision", "threshold"},
+    AutoLabelFrame: {"job_id", "position", "image_id", "boxes", "review_boxes", "decision", "threshold"},
     Dataset: {
         "id",
         "workspace_id",

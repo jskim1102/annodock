@@ -1,20 +1,21 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   completeAutoLabel, getAutoLabel, getAutoLabelBoxes, saveAutoLabel,
-  type AutoLabelReviewData, type Decision, type Detection,
+  type AutoLabelReviewData, type Decision, type ReviewBox, type ReviewPage,
 } from "../api/autoLabel";
 import { ApiError, imageResourceUrl, invalidateStorageQuotaCache } from "../api/client";
 import { Brand } from "../components/AppShell";
 import { prefetchAuthenticatedResource, prepareAuthenticatedImage } from "../components/AuthenticatedImage";
 import { Icon } from "../components/Icon";
+import { BboxCanvas } from "../components/BboxCanvas";
 import { SelectMenu } from "../components/SelectMenu";
 import { appHref, followAppLink, navigateWithinApp } from "../navigation";
 import { useWorkspace } from "../store/workspace";
 import {
-  adjacentFrame, applyReviewUpdate, matchesReviewFilter, nextPending, type ReviewFilter, type Vote,
+  adjacentFrame, applyCanvasEdit, applyReviewUpdate, makeReviewCanvas, matchesReviewFilter, nextPending, predictionBoxes,
+  type ReviewFilter, type Vote,
 } from "../utils/autoLabelReview";
-import { CLASS_COLOR_PRESETS } from "../utils/classColors";
 import "../styles/autoLabelReview.css";
 
 const labels = { all: "전체 이미지", pending: "미검수", pass: "PASS", fail: "FAIL" };
@@ -73,7 +74,7 @@ function useReviewFrame(job: AutoLabelReviewData, previous: number, next: number
   const start = Math.floor(cursor / 32) * 32;
   const [attempt, setAttempt] = useState(0);
   const [image, setImage] = useState<{ id: number; src?: string; error?: string }>();
-  const [page, setPage] = useState<{ start: number; items?: Detection[][]; error?: string }>();
+  const [page, setPage] = useState<{ start: number; data?: ReviewPage; error?: string }>();
 
   useEffect(() => {
     const controller = new AbortController();
@@ -94,8 +95,8 @@ function useReviewFrame(job: AutoLabelReviewData, previous: number, next: number
 
   useEffect(() => {
     const controller = new AbortController();
-    void getAutoLabelBoxes(id, start, controller.signal).then(({ items }) => {
-      if (!controller.signal.aborted) setPage({ start, items });
+    void getAutoLabelBoxes(id, start, controller.signal).then(data => {
+      if (!controller.signal.aborted) setPage({ start, data });
     }).catch(reason => {
       if (!controller.signal.aborted) setPage({ start, error: message(reason) });
     });
@@ -115,62 +116,22 @@ function useReviewFrame(job: AutoLabelReviewData, previous: number, next: number
 
   const current = image?.id === imageId ? image : undefined;
   const batch = page?.start === start ? page : undefined;
-  const boxes = batch?.items?.[cursor - start];
-  const error = current?.error || batch?.error || (batch?.items && !boxes ? "탐지 결과가 없습니다." : "");
+  const boxes = batch?.data?.items[cursor - start];
+  const error = current?.error || batch?.error || (batch?.data && !boxes ? "탐지 결과가 없습니다." : "");
   return {
-    src: current?.src, boxes, error,
+    src: current?.src, boxes, error, edit: batch?.data?.edits?.[cursor - start] ?? null,
+    savedEdit(edit: ReviewBox[] | null) {
+      if (!batch?.data) return;
+      const edits = batch.data.edits.slice();
+      edits[cursor - start] = edit;
+      setPage({ start, data: { ...batch.data, edits } });
+    },
     retry() {
       setImage(undefined);
       setPage(undefined);
       setAttempt(value => value + 1);
     },
   };
-}
-
-function ReviewImage({ job, src, boxes, zoom }: {
-  job: AutoLabelReviewData; src: string; boxes: Detection[]; zoom: number;
-}) {
-  const frame = job.frames[job.cursor];
-  const classes = useMemo(() => new Map(job.model_classes.map(({ class_id, name }, index) =>
-    [class_id, { name, color: CLASS_COLOR_PRESETS[index % CLASS_COLOR_PRESETS.length].value }])), [job.model_classes]);
-  const viewport = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const area = viewport.current!;
-    area.scrollLeft = (area.scrollWidth - area.clientWidth) / 2;
-    area.scrollTop = (area.scrollHeight - area.clientHeight) / 2;
-  }, [zoom, src]);
-  const aspect = frame.width / frame.height;
-  return <div ref={viewport} className="alr-viewport" data-pan={zoom > 1}
-    onPointerDown={event => {
-      if (zoom > 1 && event.button === 0 && event.pointerType === "mouse") {
-        event.currentTarget.setPointerCapture(event.pointerId);
-      }
-    }}
-    onPointerMove={event => {
-      if (event.currentTarget.hasPointerCapture(event.pointerId) && event.pointerType === "mouse") {
-        event.currentTarget.scrollBy(-event.movementX, -event.movementY);
-      }
-    }}>
-    <div className="alr-frame" style={{
-      aspectRatio: aspect,
-      width: `calc(min(100cqw, ${100 * aspect}cqh) * ${zoom})`,
-    }}>
-      <img src={src} alt={frame.filename} draggable={false} />
-      {boxes.map(({ cx, cy, w, h, confidence, class_id = job.model_class_id }, i) => {
-        const x = cx - w / 2, y = cy - h / 2;
-        const label = classes.get(class_id);
-        return <div key={i} className="alr-box" style={{
-          borderColor: label?.color,
-          left: `${x * 100}%`, top: `${y * 100}%`, width: `${w * 100}%`, height: `${h * 100}%`,
-        }}>
-          <span style={{ backgroundColor: label?.color,
-            [y < .06 ? "top" : "bottom"]: y < .06 ? 0 : "100%", [cx > .85 ? "right" : "left"]: -2 }}>
-            {label?.name ?? `#${class_id}`} {confidence.toFixed(2)}
-          </span>
-        </div>;
-      })}
-    </div>
-  </div>;
 }
 
 type Change = {
@@ -189,17 +150,22 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
   const [threshold, setThreshold] = useState(initial.threshold);
   const [auto, setAuto] = useState(true);
   const [visible, setVisible] = useState(true);
-  const [zoom, setZoom] = useState(1);
+  const [drawingClassId, setDrawingClassId] = useState<number>();
+  const [editing, setEditing] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  // undefined = no outstanding change, null = revert to AI, [] = explicitly empty.
+  const [draft, setDraft] = useState<ReviewBox[] | null>();
+  const [history, setHistory] = useState<(ReviewBox[] | null)[]>([]);
   const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState<"autosave" | "action" | null>(null);
+  const busy = saving !== null;
   const writing = useRef(false);
   const leaving = useRef(false);
   const mounted = useRef(true);
   const [failure, setFailure] = useState<{ error: string; retry?: Change }>();
-  const [fullscreenError, setFullscreenError] = useState("");
   const workspace = useRef<HTMLElement>(null);
-  const dirty = threshold !== job.threshold;
-  const locked = busy || !!failure;
+  const dirty = draft !== undefined || threshold !== job.threshold;
+  const locked = busy || !!failure || dragging;
 
   const counts = useMemo(() => {
     const values = { all: frames.length, pending: 0, pass: 0, fail: 0 };
@@ -212,7 +178,18 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
   const next = adjacentFrame(frames, cursor, 1, filter);
   const pending = nextPending(frames, cursor);
   const image = useReviewFrame(job, previous, next, pending);
+  const predictions = useMemo(() => predictionBoxes(initial, image.boxes ?? []), [initial, image.boxes]);
+  const edit = draft === undefined ? image.edit : draft;
+  const boxes = edit ?? predictions;
+  const canvas = useMemo(() => makeReviewCanvas(boxes, initial.review_classes, threshold, current.width, current.height),
+    [boxes, initial.review_classes, threshold, current.width, current.height]);
+  const { missingClass } = canvas;
+  const readOnly = saving === "action" || !!failure || confirming;
+  const needsCorrection = !!missingClass && draft !== undefined;
+  const navigationLocked = locked || needsCorrection;
+  const decision = draft === undefined ? current.decision : null;
   const canVote = !locked && !!image.src && !!image.boxes;
+  const canUndoVote = !locked && draft === undefined && undo.length > 0;
   const name = job.dataset_name + " (오토 라벨링)";
   const classNames = job.model_classes.map(item => item.name).join(", ");
 
@@ -233,17 +210,27 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
     };
   }, [dirty]);
 
-  async function save(change: Change) {
-    if (writing.current) return;
+  async function save(change: Change, autosave = false) {
+    if (writing.current || needsCorrection) return;
     const { vote, filter: selected = filter, undoing = false } = change;
-    const update = { version: job.version, threshold, cursor: change.cursor, vote };
+    const update = { version: job.version, threshold, cursor: change.cursor, vote,
+      edit: draft === undefined ? undefined : { position: cursor, boxes: draft } };
     writing.current = true;
-    setBusy(true);
+    setSaving(autosave ? "autosave" : "action");
     setFailure(undefined);
     try {
       const saved = await saveAutoLabel(job.id, update);
       if (!mounted.current) return;
       const result = applyReviewUpdate(job, update, saved, undo, undoing);
+      if (update.edit) {
+        image.savedEdit(update.edit.boxes);
+        // A later edit can arrive before the previous autosave returns.
+        setDraft(latest => latest === draft ? undefined : latest);
+      }
+      if (change.cursor !== cursor) {
+        setHistory([]);
+        setEditing(false);
+      }
       setReview(result);
       setFilter(matchesReviewFilter(result.job.frames[change.cursor], selected) ? selected : "all");
     } catch (reason) {
@@ -253,7 +240,7 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
       return;
     } finally {
       writing.current = false;
-      if (mounted.current) setBusy(false);
+      if (mounted.current) setSaving(null);
     }
     if (change.exit) {
       leaving.current = true;
@@ -262,10 +249,10 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
   }
 
   useEffect(() => {
-    if (!dirty || locked) return;
-    const timer = window.setTimeout(() => void save({ cursor }), 300);
+    if (!dirty || navigationLocked) return;
+    const timer = window.setTimeout(() => void save({ cursor }, true), draft !== undefined ? 650 : 300);
     return () => window.clearTimeout(timer);
-  }, [dirty, threshold, cursor, locked]);
+  }, [dirty, threshold, cursor, navigationLocked, draft]);
 
   function exit() {
     if (dirty) void save({ cursor, exit: true });
@@ -273,31 +260,54 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
   }
 
   function move(position: number, selected = filter) {
-    if (locked || position < 0) return;
+    if (navigationLocked || position < 0) return;
     if (position === cursor) setFilter(selected);
     else void save({ cursor: position, filter: selected });
   }
   function vote(decision: NonNullable<Decision>) {
-    if (!canVote) return;
+    if (!canVote || missingClass || (decision === "pass" && edit !== null)) return;
     void save({ cursor: auto ? pending : cursor, vote: { position: cursor, decision, threshold } });
   }
   function undoVote() {
     const last = undo.at(-1);
-    if (!locked && last) void save({ cursor: last.position, vote: last, undoing: true });
+    if (canUndoVote && last) void save({ cursor: last.position, vote: last, undoing: true });
+  }
+
+  function changeBoxes(next: ReviewBox[] | null) {
+    setHistory(old => [...old.slice(-49), edit]);
+    setDraft(next);
+    setVisible(true);
+  }
+
+  function undoEdit() {
+    if (readOnly || dragging || !history.length) return;
+    const prior = history[history.length - 1];
+    setDraft(prior === image.edit && !writing.current ? undefined : prior);
+    setHistory(history.slice(0, -1));
+    setVisible(true);
   }
 
   useEffect(() => {
     function keydown(event: KeyboardEvent) {
-      if (confirming || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey ||
+      if (confirming || event.defaultPrevented || event.altKey ||
         event.repeat || event.isComposing || workspace.current?.querySelector("[role=listbox]")) return;
+      if (readOnly || dragging) return;
+      if (event.ctrlKey || event.metaKey) {
+        if (event.code === "KeyZ" && !event.shiftKey) {
+          event.preventDefault();
+          undoEdit();
+        }
+        return;
+      }
       if (event.target instanceof HTMLInputElement && event.key.startsWith("Arrow")) return;
-      switch (event.code === "KeyB" ? "b" : event.key.toLowerCase()) {
-        case "1": vote("pass"); break;
-        case "2": vote("fail"); break;
-        case "b": setVisible(value => !value); break;
-        case "arrowleft": move(previous); break;
-        case "arrowright": move(next); break;
-        case "backspace": undoVote(); break;
+      if (editing && ["Digit1", "Numpad1", "Digit2", "Numpad2", "Backspace"].includes(event.code)) return;
+      switch (event.code) {
+        case "KeyP": case "Digit1": case "Numpad1": vote("pass"); break;
+        case "KeyF": case "Digit2": case "Numpad2": vote("fail"); break;
+        case "KeyB": setVisible(!visible); break;
+        case "ArrowLeft": move(previous); break;
+        case "ArrowRight": move(next); break;
+        case "Backspace": undoVote(); break;
         default: return;
       }
       event.preventDefault();
@@ -309,7 +319,7 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
   async function complete() {
     if (writing.current || dirty || counts.pending) return;
     writing.current = true;
-    setBusy(true);
+    setSaving("action");
     setFailure(undefined);
     try {
       const { pass_id, fail_id } = await completeAutoLabel(job.id, job.version);
@@ -320,26 +330,17 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
     } catch (reason) {
       if (!mounted.current) return;
       setFailure({ error: message(reason) });
-      setBusy(false);
+      setSaving(null);
       writing.current = false;
       setConfirming(false);
     }
   }
 
-  async function toggleFullscreen() {
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await workspace.current?.requestFullscreen();
-    } catch {
-      setFullscreenError("이 환경에서는 전체 화면으로 전환할 수 없습니다.");
-    }
-  }
-
-  return <main ref={workspace} className="alr" data-theme="dark">
+  return <main ref={workspace} className="alr viewer-screen" data-theme="dark">
     <header className="alr-row alr-header">
       <Brand inverse /><span className="alr-divider" />
       <div className="alr-title">
-        <button className="alr-plain alr-name" onClick={exit} disabled={locked} aria-label="검수 목록" title={name}>
+        <button className="alr-plain alr-name" onClick={exit} disabled={navigationLocked} aria-label="검수 목록" title={name}>
           <span>오토 라벨링</span><Icon name="chevron-right" size={17} />
           <b>{name}</b>
         </button>
@@ -348,14 +349,30 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
         </span>}
       </div>
       <div className="alr-space" />
-      <div className="alr-row alr-saved" role="status">
-        <Icon name="cloud-check" size={19} />
-        {failure ? "저장 확인 필요" : busy || dirty ? "저장 중…" : "자동 저장 완료"}
+      <div className="alr-row alr-navigation">
+        <div className="alr-filter">
+          <SelectMenu ariaLabel="판정 필터" value={filter} disabled={navigationLocked}
+            options={(Object.keys(labels) as ReviewFilter[]).filter(key => counts[key]).map(value => ({ value, label: labels[value] }))}
+            onChange={value => {
+              const selected = value as ReviewFilter;
+              move(selected === "all" ? cursor : adjacentFrame(frames, -1, 1, selected), selected);
+            }} />
+        </div>
+        <button className="alr-plain" aria-label="이전 이미지" aria-keyshortcuts="ArrowLeft"
+          disabled={navigationLocked || previous < 0} onClick={() => move(previous)}><Icon name="chevron-left" size={18} /></button>
+        <span className="alr-current">{number(cursor + 1)} <span>/ {number(total)}</span></span>
+        <button className="alr-plain" aria-label="다음 이미지" aria-keyshortcuts="ArrowRight"
+          disabled={navigationLocked || next < 0} onClick={() => move(next)}><Icon name="chevron-right" size={18} /></button>
+        <span aria-live="polite" className={`alr-chip alr-${decision ?? "pending"}`}
+          title="판정 당시의 임계값을 변경하려면 다시 판정하세요.">
+          {labels[decision ?? "pending"]}{edit !== null && " · 수정됨"}
+          {decision && current.threshold !== null && current.threshold !== threshold && ` · ${current.threshold.toFixed(2)}`}
+        </span>
       </div>
       <span className="alr-divider" />
-      <button className="btn btn-secondary" onClick={exit} disabled={locked}>저장 후 나가기</button>
+      <button className="btn btn-secondary" onClick={exit} disabled={navigationLocked}>저장 후 나가기</button>
       <button className="btn btn-primary alr-finish" onClick={() => setConfirming(true)}
-        disabled={locked || dirty || counts.pending > 0}
+        disabled={locked || dirty || !!missingClass || counts.pending > 0}
         title={counts.pending ? `미검수 ${number(counts.pending)}장 남음` : "결과 확인"}><Icon name="check" size={16} />검수 완료</button>
     </header>
     {failure && <div className="alr-row alr-error" role="alert">
@@ -363,71 +380,44 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
       {failure.retry && <button onClick={() => void save(failure.retry!)}>다시 시도</button>}
       <button onClick={reload}>서버에서 다시 불러오기</button>
     </div>}
-    {fullscreenError && <div className="alr-row alr-error" role="alert">
-      {fullscreenError}<button onClick={() => setFullscreenError("")}>닫기</button>
+    {missingClass && <div className="alr-row alr-error" role="alert">
+      프로젝트에 ‘{missingClass}’ 클래스가 없습니다. 해당 박스를 선택해 클래스를 바꾸거나 삭제해 주세요.
     </div>}
-    <div className="alr-row alr-tools">
-      <div className="alr-filter">
-        <SelectMenu ariaLabel="판정 필터" value={filter} disabled={locked}
-          options={(Object.keys(labels) as ReviewFilter[]).filter(key => counts[key]).map(value => ({ value, label: labels[value] }))}
-          onChange={value => {
-            const selected = value as ReviewFilter;
-            move(selected === "all" ? cursor : adjacentFrame(frames, -1, 1, selected), selected);
-          }} />
-      </div>
-      <span className="alr-current">{number(cursor + 1)} <span>/ {number(total)}</span></span>
-      <span className="alr-divider" />
-      <span className="alr-file code-text" title={current.filename}>{current.filename}</span>
-      <span aria-live="polite" className={`alr-chip alr-${current.decision ?? "pending"}`}
-        title="판정 당시의 임계값을 변경하려면 다시 판정하세요.">
-        {labels[current.decision ?? "pending"]}
-        {current.threshold !== null && current.threshold !== threshold && ` · ${current.threshold.toFixed(2)}`}
-      </span>
-      <div className="alr-space" />
-      <label className="alr-row alr-level" title="이 임계값 이상인 박스를 표시합니다. 이전 판정의 임계값은 그대로 유지합니다.">
-        신뢰도 임계값
-        <input type="range" aria-label="신뢰도 임계값" min={.1} max={1} step={.01} value={threshold}
-          disabled={locked}
-          onChange={event => setThreshold(event.currentTarget.valueAsNumber)}
-          style={{ backgroundImage: `linear-gradient(to right, var(--pass) ${(threshold - .1) / .9 * 100}%, #414957 0)` }} />
-        <output className="code-text">{threshold.toFixed(2)}</output>
-      </label>
-      <span className="alr-divider" />
-      <button className="alr-plain alr-eye" onClick={() => setVisible(!visible)} aria-pressed={visible} aria-keyshortcuts="B">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
-          aria-hidden="true">
-          <path d="M2 12s3.1-7 10-7 10 7 10 7-3.1 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" />
-        </svg>
-        박스 표시 <kbd>B</kbd>
-      </button>
-      <span className="alr-divider" />
-      <div className="alr-row alr-zoom">
-        <button className="alr-plain" aria-label="축소" disabled={zoom <= .5} onClick={() => setZoom(zoom - .25)}>
-          <Icon name="minus" size={16} />
-        </button>
-        <button className="alr-plain" aria-label="화면에 맞춤" onClick={() => setZoom(1)}>
-          {zoom * 100}%
-        </button>
-        <button className="alr-plain" aria-label="확대" disabled={zoom >= 3} onClick={() => setZoom(zoom + .25)}>
-          <Icon name="plus" size={16} />
-        </button>
-        <span className="alr-divider" />
-        <button className="alr-plain" aria-label="전체 화면" onClick={() => void toggleFullscreen()}>
-          <Icon name="expand" size={18} />
-        </button>
-      </div>
-    </div>
-    <section className="alr-stage" aria-label="오토 라벨링 검수">
-      <button className="alr-prev" aria-label="이전 이미지" aria-keyshortcuts="ArrowLeft"
-        disabled={locked || previous < 0} onClick={() => move(previous)}><Icon name="chevron-left" size={26} /></button>
-      {image.error ? <div role="alert" className="alr-notice">{image.error}<button onClick={image.retry}>다시 시도</button></div>
-        : image.src && image.boxes
-          ? <ReviewImage job={job} src={image.src} zoom={zoom}
-              boxes={visible ? image.boxes.filter(box => box.confidence >= threshold) : []} />
-          : <div className="alr-notice" role="status">이미지와 탐지 결과를 불러오는 중…</div>}
-      <button className="alr-next" aria-label="다음 이미지" aria-keyshortcuts="ArrowRight"
-        disabled={locked || next < 0} onClick={() => move(next)}><Icon name="chevron-right" size={26} /></button>
-    </section>
+    {image.error ? <div role="alert" className="alr-notice">{image.error}<button onClick={image.retry}>다시 시도</button></div>
+      : image.src && image.boxes
+        ? <BboxCanvas key={current.image_id} imageSrc={image.src} imageAlt={current.filename}
+            imageWidth={current.width} imageHeight={current.height}
+            boxes={visible ? canvas.boxes : []} classes={canvas.classes} canManageClasses={false} readOnly={readOnly}
+            drawingClassId={drawingClassId} onDrawingClassChange={setDrawingClassId}
+            onChange={next => { if (visible) changeBoxes(applyCanvasEdit(canvas, next)); }}
+            saveState={failure?.retry ? "error" : failure || needsCorrection ? "rejected" : busy || dirty ? "saving" : "saved"}
+            onRetrySave={() => { if (failure?.retry) void save(failure.retry); }}
+            undoDepth={history.length} onUndo={undoEdit} onNavigate={step => move(step < 0 ? previous : next)}
+            completionAction={<button className="btn btn-secondary btn-sm" disabled={!canVote || edit === null}
+              onClick={() => changeBoxes(null)}><Icon name="refresh" size={16} />AI 박스 복원</button>}
+            review={{
+              nextBoxId: boxes.length + 1, hidden: !visible, onShow: () => setVisible(true),
+              onEditing: setEditing, onDragging: setDragging,
+              toolbar: <div className="alr-row alr-tools">
+                <label className="alr-row alr-level" title="임계값은 수정하지 않은 AI 박스에만 적용됩니다.">
+                  <span>신뢰도 임계값</span>
+                  <input type="range" aria-label="신뢰도 임계값" min={.1} max={1} step={.01} value={threshold}
+                    disabled={locked}
+                    onChange={event => { setThreshold(event.currentTarget.valueAsNumber); }}
+                    style={{ backgroundImage: `linear-gradient(to right, var(--pass) ${(threshold - .1) / .9 * 100}%, #414957 0)` }} />
+                  <output className="code-text">{threshold.toFixed(2)}</output>
+                </label>
+                <span className="alr-divider" />
+                <button aria-label="박스 표시" title="박스 표시 (B)" className="alr-plain alr-eye" onClick={() => setVisible(!visible)} aria-pressed={visible} aria-keyshortcuts="B">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
+                    aria-hidden="true">
+                    <path d="M2 12s3.1-7 10-7 10 7 10 7-3.1 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" />
+                  </svg>
+                  <span>박스 표시</span> <kbd>B</kbd>
+                </button>
+              </div>,
+            }} />
+        : <div className="alr-notice" role="status">이미지와 탐지 결과를 불러오는 중…</div>}
     <div className="alr-rail"><div style={{ width: `${percent}%` }} /></div>
     <footer className="alr-dock">
       <div>
@@ -440,16 +430,18 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
         </div>
       </div>
       <div className="alr-row alr-votes">
-        <button className="alr-accept" disabled={!canVote} onClick={() => vote("pass")} aria-keyshortcuts="1">
-          <Icon name="check" size={23} /> PASS <kbd>1</kbd>
+        <button className="alr-accept" disabled={!canVote || edit !== null} onClick={() => vote("pass")} aria-keyshortcuts={editing ? "P" : "1 P"}
+          title={edit !== null ? "AI 박스를 복원하면 PASS로 판정할 수 있습니다." : "AI 박스를 그대로 저장합니다."}>
+          <Icon name="check" size={23} /> PASS <kbd>{editing ? "P" : "1"}</kbd>
         </button>
-        <button className="alr-reject" disabled={!canVote} onClick={() => vote("fail")} aria-keyshortcuts="2">
-          <Icon name="x" size={22} /> FAIL <kbd>2</kbd>
+        <button className="alr-reject" disabled={!canVote || !!missingClass} onClick={() => vote("fail")} aria-keyshortcuts={editing ? "F" : "2 F"}
+          data-edited={edit !== null} title={edit !== null ? "수정한 라벨을 FAIL에 저장합니다." : "라벨 없이 FAIL에 저장합니다."}>
+          <Icon name={edit !== null ? "check" : "x"} size={22} /> FAIL <kbd>{editing ? "F" : "2"}</kbd>
         </button>
       </div>
       <div className="alr-row alr-more">
-        <button className="btn btn-secondary" disabled={locked || !undo.length} onClick={undoVote}
-          aria-keyshortcuts="Backspace" title="판정 취소 (Backspace)">
+        <button className="btn btn-secondary" disabled={!canUndoVote} onClick={undoVote}
+          aria-keyshortcuts={editing ? undefined : "Backspace"} title={editing ? "판정 취소" : "판정 취소 (Backspace)"}>
           <Icon name="undo" size={17} /> 판정 취소
         </button>
         <span className="alr-divider" />
@@ -498,7 +490,8 @@ function FinishDialog({ name, pass, fail, busy, close, submit }: {
       <div className="note alr-info">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
           strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 11v5m0-9v.3" /></svg>
-        <span>결과를 만들면 검수용 임시 데이터셋만 삭제됩니다.<br />원본 데이터셋과 다른 검수 작업은 그대로 유지됩니다.</span>
+        <span>FAIL에는 수정한 라벨을 저장합니다. 수정하지 않은 FAIL 이미지는 라벨 없이 남습니다.<br />
+          결과를 만들면 검수용 임시 데이터셋만 삭제되고 원본은 유지됩니다.</span>
       </div>
     </div>
     <div className="alr-row alr-actions">

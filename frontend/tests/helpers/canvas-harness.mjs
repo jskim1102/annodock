@@ -134,6 +134,7 @@ export async function harness(t, overrides = {}) {
     imageSrc: "fixture.jpg", imageWidth: 100, imageHeight: 100,
     boxes: [{ ...BOX }], classes: CLASSES.map((row) => ({ ...row })), catalogVersion: 5, saveState: "saved", undoDepth: 3,
     onChange(boxes) { calls.changes.push(structuredClone(boxes)); props.boxes = boxes; },
+    onDrawingClassChange(classId) { props.drawingClassId = classId; },
     onUndo() { calls.undos++; }, onRetrySave() { calls.retries++; },
     onRenameClass: async (...args) => { calls.renames.push(args); },
     onChangeClassColor: (...args) => { calls.colors.push(args); },

@@ -39,11 +39,19 @@ export interface Detection {
   confidence: number;
 }
 
-export type AutoLabelReviewData = AutoLabelJob & { frames: AutoLabelFrame[] };
+export type ReviewBox = Pick<Detection, "cx" | "cy" | "w" | "h"> & { name: string; confidence?: number };
+export type ReviewClass = { class_id: number; name: string; color: string; model_name?: string };
+export type AutoLabelReviewData = AutoLabelJob & {
+  frames: AutoLabelFrame[];
+  project_classes: string[];
+  review_classes: ReviewClass[];
+};
+export type ReviewPage = { items: Detection[][]; edits: (ReviewBox[] | null)[] };
 export interface AutoLabelUpdate {
   version: number;
   cursor: number;
   threshold: number;
+  edit?: { position: number; boxes: ReviewBox[] | null };
   vote?: { position: number; decision: Decision; threshold: number | null };
 }
 
@@ -67,7 +75,7 @@ export function getAutoLabel(id: number, signal?: AbortSignal) {
 
 // Batches of 32 frames, ordered from the zero-based start position.
 export function getAutoLabelBoxes(id: number, start: number, signal?: AbortSignal) {
-  return requestJson<{ items: Detection[][] }>(base + "/" + id + "/boxes?start=" + start, { signal });
+  return requestJson<ReviewPage>(base + "/" + id + "/boxes?start=" + start, { signal });
 }
 
 export function saveAutoLabel(id: number, update: AutoLabelUpdate) {
