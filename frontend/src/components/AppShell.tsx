@@ -196,24 +196,11 @@ export function AppShell({
     }
   };
 
-  // 일반 사용자와 사이트 관리자 메뉴가 함께 쓰는 링크다.
-  const runsLink = (
-    <a
-      className="sidebar-link"
-      onClick={followAppLink} href={appHref("/runs")}
-      aria-current={active === "runs" ? "page" : undefined}
-    >
-      <Icon name="cpu" size={15} />
-      AI 학습
-      {workspaceId !== null && session.accessToken && <TrainingStatus key={workspaceId} running={trainingActive} />}
-    </a>
-  );
-
   const sidebar = (
     <>
       <WorkspaceSwitcher placeholder={workspacePlaceholder} />
       <nav className="sidebar-nav" aria-label="워크스페이스" aria-busy={adminVisible === null || undefined}>
-        {adminVisible === false && (
+        {adminVisible !== null && (
           <>
             <a
               className="sidebar-link"
@@ -223,7 +210,15 @@ export function AppShell({
               <Icon name="folder" size={15} />
               프로젝트
             </a>
-            {runsLink}
+            <a
+              className="sidebar-link"
+              onClick={followAppLink} href={appHref("/runs")}
+              aria-current={active === "runs" ? "page" : undefined}
+            >
+              <Icon name="cpu" size={15} />
+              AI 학습
+              {workspaceId !== null && session.accessToken && <TrainingStatus key={workspaceId} running={trainingActive} />}
+            </a>
             <a
               className="sidebar-link"
               onClick={followAppLink} href={appHref("/members")}
@@ -241,7 +236,7 @@ export function AppShell({
               onClick={followAppLink} href={appHref("/admin")}
               aria-current={active === "admin" ? "page" : undefined}
             >
-              <Icon name="users" size={15} />
+              <Icon name="user" size={15} />
               계정 관리
             </a>
             <a
@@ -252,7 +247,6 @@ export function AppShell({
               <Icon name="store" size={15} />
               마켓 관리
             </a>
-            {runsLink}
           </>
         )}
       </nav>

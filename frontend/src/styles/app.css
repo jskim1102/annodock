@@ -5391,7 +5391,7 @@ body:has(.nas-browser), .app-shell:has(.nas-browser) { min-width: 0; }
   .app-shell:has(.nas-browser) .sidebar { width: 100%; flex-direction: row; flex-wrap: wrap; align-items: center; padding: var(--space-4) var(--space-6); }
   .app-shell:has(.nas-browser) .sidebar-brand { margin: 0; }
   .app-shell:has(.nas-browser) .ws-switcher-wrap { flex-basis: 210px; }
-  .app-shell:has(.nas-browser) .sidebar-nav { flex-direction: row; }
+  .app-shell:has(.nas-browser) .sidebar-nav { flex-direction: row; flex-wrap: wrap; }
   .admin-market:has(.nas-browser) { padding: var(--space-6); }
   .admin-market:has(.nas-browser) .admin-market-tabs { overflow-x: auto; white-space: nowrap; }
   .admin-market:has(.nas-browser) .admin-market-tab { flex: none; }

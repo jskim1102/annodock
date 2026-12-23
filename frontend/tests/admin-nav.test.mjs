@@ -556,9 +556,9 @@ for (const [active, path] of [["admin", "/admin"], ["admin-market", "/admin/mark
     const h = await harness(t, { shell: true, active, granted: true });
     await h.settle();
     const links = elements(h.tree, node => node.props?.className === "sidebar-link");
-    assert.deepEqual(links.map(node => node.props.href), ["/admin", "/admin/market", "/runs"]);
-    assert.deepEqual(links.map(node => node.props.children.filter(child => typeof child === "string").join("")), ["계정 관리", "마켓 관리", "AI 학습"]);
-    assert.deepEqual(links.map(node => elements(node, child => child.type === "icon")[0].props.name), ["users", "store", "cpu"]);
+    assert.deepEqual(links.map(node => node.props.href), ["/projects", "/runs", "/members", "/admin", "/admin/market"]);
+    assert.deepEqual(links.map(node => node.props.children.filter(child => typeof child === "string").join("")), ["프로젝트", "AI 학습", "팀 스페이스", "계정 관리", "마켓 관리"]);
+    assert.deepEqual(links.map(node => elements(node, child => child.type === "icon")[0].props.name), ["folder", "cpu", "users", "user", "store"]);
     assert.deepEqual(links.filter(node => node.props["aria-current"] === "page").map(node => node.props.href), active === "labeling-market" ? [] : [path]);
   });
 }
@@ -593,7 +593,7 @@ test("unauthenticated market management navigation preserves its login destinati
   assert.deepEqual(h.destinations, ["/login?next=%2Fadmin%2Fmarket"]);
 });
 
-test("the sidebar waits without links, then shows only admin links while the brand stays on projects", async (t) => {
+test("the sidebar waits without links, then adds the admin links while the brand stays on projects", async (t) => {
   const verdict = deferred();
   const h = await harness(t, { shell: true, probe: () => verdict.promise });
   assert.deepEqual(sidebarLinks(h), []);
@@ -601,7 +601,7 @@ test("the sidebar waits without links, then shows only admin links while the bra
   assert.equal(brandHref(h), "/projects");
   verdict.resolve(true);
   await h.settle();
-  assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market", "/runs"]);
+  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/admin", "/admin/market"]);
   assert.equal(brandHref(h), "/projects");
 });
 
@@ -706,7 +706,7 @@ test("switching accounts clears the admin sidebar while the new verdict is pendi
     probe: (session) => session.user.id === 1 ? true : next.promise,
   });
   await h.settle();
-  assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market", "/runs"]);
+  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/admin", "/admin/market"]);
   h.setSession(account(2));
   assert.deepEqual(sidebarLinks(h), []);
   assert.equal(brandHref(h), "/projects");
@@ -720,7 +720,7 @@ test("valid tokens can confirm admin navigation without profile metadata", async
     shell: true, session: { ...account(1), user: null }, granted: true,
   });
   await h.settle();
-  assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market", "/runs"]);
+  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/admin", "/admin/market"]);
   assert.equal(brandHref(h), "/projects");
 });
 
@@ -741,13 +741,13 @@ test("a rotating token keeps the same user’s menu until the new server verdict
     probe: (session) => session.accessToken === "refreshed-access" ? refreshed.promise : true,
   });
   await h.settle();
-  assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market", "/runs"]);
+  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/admin", "/admin/market"]);
   h.setSession({ ...account(1), accessToken: "refreshed-access" });
-  assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market", "/runs"]);
+  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/admin", "/admin/market"]);
   h.navigation.navigateWithinApp("/projects");
   await h.settle();
   assert.equal(pageName(h), "ProjectsPage");
-  assert.deepEqual(sidebarLinks(h), ["/admin", "/admin/market", "/runs"]);
+  assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members", "/admin", "/admin/market"]);
   refreshed.resolve(false);
   await h.settle();
   assert.deepEqual(sidebarLinks(h), ["/projects", "/runs", "/members"]);
@@ -965,7 +965,7 @@ for (const admin of [false, true]) {
     h.render();
     assert.equal(pageName(h), admin ? "AdminMarketPage" : "RunsPage");
     assert.equal(elements(h.firstPaint, node => node.props?.className === "sidebar-brand")[0].props.href, "/projects?ws=1");
-    assert.equal(sidebarLinks({tree: h.firstPaint}).length, 3);
+    assert.equal(sidebarLinks({tree: h.firstPaint}).length, admin ? 5 : 3);
     assert.ok(elements(h.firstPaint, node => node.props?.children === "10 / 1024").length);
     await h.settle();
     assert.deepEqual(h.historyCalls, [["push", path]]);
