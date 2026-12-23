@@ -438,6 +438,7 @@
 
 :root {
   --shell-gutter: 56px;
+  --site-footer-height: 144px;
 }
 
 .shell-main {
@@ -445,6 +446,77 @@
   flex: 1;
   margin: 0 auto;
   padding: 45px 0 55px;
+}
+
+/* 회사 정보 — annodock.com 바닥글(deploy/landing)과 같은 모양: 화면 폭 줄 · 로고 · 회사 정보 · 저작권 */
+.site-footer {
+  --footer-text: var(--color-muted);
+  --footer-name: var(--color-secondary);
+  flex: none;
+  min-height: var(--site-footer-height);
+  padding: 28px 0 32px;
+  border-top: 1px solid var(--color-line);
+  background: var(--color-base);
+  color: var(--footer-text);
+  font-family: "Annodock Footer", var(--font-body);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+[data-theme="dark"] .site-footer {
+  --footer-text: var(--color-faint);
+  --footer-name: var(--color-muted);
+}
+
+.site-footer-inner {
+  display: grid;
+  width: min(1352px, 100% - 2 * var(--shell-gutter));
+  justify-items: start;
+  gap: 6px;
+  margin: 0 auto;
+}
+
+.site-footer .brand {
+  gap: 7px;
+  margin-bottom: 4px;
+  color: var(--footer-name);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: inherit;
+}
+
+/* 로고 그림의 빈 가장자리(96 중 10)를 뺀 자리가 18px */
+.site-footer .brand-mark {
+  width: 22.74px;
+  height: 22.74px;
+  margin: -2.37px;
+}
+
+.site-footer .brand-word span {
+  color: var(--footer-text);
+  font-weight: 500;
+}
+
+.site-footer p {
+  margin: 0;
+}
+
+/* 21px = 구분선 자리 — 줄이 바뀌면 그 줄 맨 앞 구분선을 가린다 */
+.site-footer .site-footer-info {
+  display: flex;
+  flex-wrap: wrap;
+  margin-left: -21px;
+  clip-path: inset(0 0 0 21px);
+}
+
+.site-footer-info span::before {
+  display: inline-block;
+  width: 1px;
+  height: 10px;
+  margin: 0 10px;
+  background: var(--color-line);
+  content: "";
+  vertical-align: -1px;
 }
 
 /* 좁은 화면에서는 헤더와 본문의 좌우 여백을 함께 줄인다. */
@@ -502,6 +574,11 @@ body:has(.auth-screen, .auth-card-screen)::after {
   mask-image: radial-gradient(90% 88% at 40% 36%, black 44%, transparent 100%);
 }
 
+body:has(.auth-screen + .site-footer)::before,
+body:has(.auth-screen + .site-footer)::after {
+  height: calc(100% - var(--site-footer-height));
+}
+
 /* 로그인 · 가입 · 재설정 = 왼쪽 소개 + 오른쪽 카드, 이메일 인증 · 초대 · 그 밖 = 가운데 카드 하나 */
 .auth-screen,
 .auth-card-screen {
@@ -514,12 +591,29 @@ body:has(.auth-screen, .auth-card-screen)::after {
   isolation: isolate;
 }
 
+/* 지구본과 카드의 아래 선을 맞춘다. 넓은 창(약 1480px 부터)에서는 지구본 높이가 로그인 카드(636px)와 같아 위 선도 맞는다. */
 .auth-screen {
-  gap: clamp(40px, 7.25vw, 116px);
+  display: grid;
+  grid-template-columns: minmax(0, 739px) auto;
+  align-content: center;
+  align-items: end;
+  gap: clamp(40px, 47.5vw - 644px, 116px);
 }
 
 .auth-card-screen {
   padding-top: 72px;
+}
+
+/* 하단은 로그인 화면에만 있고 첫 화면 아래에 붙는다. 창이 높아 자리가 남으면 첫 화면 안에 들어온다 (1139px = 로그인 화면 995 + 하단 144). */
+.auth-screen + .site-footer .site-footer-inner {
+  width: auto;
+  margin: 0 clamp(32px, 4.75vw, 76px);
+}
+
+@media (min-height: 1139px) {
+  .auth-screen:has(+ .site-footer) {
+    min-height: calc(100vh - var(--site-footer-height));
+  }
 }
 
 .auth-top {
@@ -565,15 +659,19 @@ body:has(.auth-screen, .auth-card-screen)::after {
 }
 
 .auth-hero {
-  position: relative;
-  flex: 0 1 705px;
-  min-width: 0;
-  min-height: 746px;
+  margin-left: -10px;
   isolation: isolate;
 }
 
+/* 글자는 왼쪽 맞춤 그대로 두고, 묶음의 가운데만 지구본 가운데에 맞춘다 */
+.auth-hero-text {
+  width: fit-content;
+  margin: 0 auto;
+}
+
+/* 아래 간격 40px — 창이 낮으면 남는 높이만큼만 쓴다 (954px = 이 간격을 뺀 쪽 전체 높이, 낮은 창은 872px) */
 .auth-hero-title {
-  margin: 23px 0;
+  margin: 23px 0 clamp(30px, 100vh - 954px, 40px);
   color: var(--color-text);
   font-size: clamp(40px, 3.4vw, 54px);
   font-weight: 820;
@@ -585,27 +683,114 @@ body:has(.auth-screen, .auth-card-screen)::after {
   color: var(--color-accent);
 }
 
-.auth-hero-illu {
-  position: absolute;
+/* 상자 높이 = 지구본(지름 620) 높이 — 궤도 그림(730 × 680)의 위아래 빈 30 은 상자 밖으로 나간다 */
+.auth-hero-art {
+  position: relative;
   z-index: -1;
-  top: 181px;
-  left: 24px;
-  width: min(654px, calc(100% - 24px));
+  aspect-ratio: 730 / 620;
+}
+
+.auth-hero-illu,
+.auth-hero-flow {
+  position: absolute;
+  top: 3.55%;
+  left: 4.66%;
+  width: 89.6%;
   height: auto;
   aspect-ratio: 654 / 590;
   object-fit: cover;
+  pointer-events: none;
+}
+
+.auth-hero-illu {
   mask-image: radial-gradient(ellipse 50% 50%, #000 54%, transparent 100%);
 }
 
 .auth-hero .auth-orbit {
   position: absolute;
-  z-index: -2;
-  top: 129px;
-  left: -10px;
-  width: min(730px, calc(100% + 10px));
+  top: -4.84%;
+  left: 0;
+  width: 100%;
   height: auto;
   aspect-ratio: 730 / 680;
   opacity: .58;
+}
+
+.auth-comets,
+.auth-hero-flow {
+  display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .auth-hero-art {
+    --beam: #008679;
+    --cycle: 6.4s;
+  }
+
+  [data-theme="dark"] .auth-hero-art { --beam: #aafff4; }
+  .auth-hero-art .auth-orbit { opacity: .92; }
+  .auth-comets, .auth-hero-flow { display: block; }
+
+  .auth-hero-art .auth-orbit-dots,
+  .auth-comets use {
+    animation: auth-orbit-turn 30s linear infinite;
+  }
+
+  .auth-comets use { filter: drop-shadow(0 0 5px #19dfce); }
+  .auth-comets > g use { animation-duration: 19s; }
+
+  .hero-scan { animation: auth-scan var(--cycle) linear infinite; }
+
+  .hero-labels { --start: .4s; }
+  .hero-samples { --start: 1.65s; }
+  .auth-hero-flow :is(.hero-labels, .hero-samples) path {
+    stroke: currentColor;
+    fill: currentColor;
+    fill-opacity: .18;
+    filter: drop-shadow(0 0 6px currentColor);
+    animation: auth-label-light var(--cycle) ease-in-out calc(var(--start) + var(--step)) infinite both;
+  }
+
+  :is(.hero-labels, .hero-samples) path:nth-child(1) { --step: 0s; color: #14d8c2; }
+  :is(.hero-labels, .hero-samples) path:nth-child(2) { --step: .35s; color: #ffaf26; }
+  :is(.hero-labels, .hero-samples) path:nth-child(3) { --step: .7s; color: #ff5c4e; }
+  :is(.hero-labels, .hero-samples) path:nth-child(4) { --step: 1.05s; color: #418eff; }
+
+  .hero-model, .hero-output, .hero-charts {
+    filter: drop-shadow(0 0 7px #2adad5);
+  }
+
+  .hero-model { animation: auth-label-light var(--cycle) ease-in-out 3s infinite both; }
+  .hero-output { animation: auth-label-light var(--cycle) ease-in-out 3.7s infinite both; }
+
+  .hero-charts path {
+    stroke-dasharray: 1;
+    stroke-width: 4.5;
+    animation: auth-chart-trace var(--cycle) ease-in-out 4.1s infinite both;
+  }
+
+  .hero-charts path:last-child { animation-delay: 4.4s; }
+}
+
+@keyframes auth-orbit-turn {
+  to { transform: rotate(1turn); }
+}
+
+@keyframes auth-scan {
+  0% { transform: translateX(0); }
+  30%, 100% { transform: translateX(1010px); }
+}
+
+@keyframes auth-label-light {
+  0%, 36%, 100% { opacity: 0; }
+  7%, 15% { opacity: 1; }
+}
+
+@keyframes auth-chart-trace {
+  0% { stroke-dashoffset: 1; opacity: 0; }
+  4% { opacity: 1; }
+  16%, 22% { stroke-dashoffset: 0; opacity: 1; }
+  34%, 100% { stroke-dashoffset: 0; opacity: 0; }
 }
 
 .auth-panel,
@@ -617,7 +802,34 @@ body:has(.auth-screen, .auth-card-screen)::after {
 
 .auth-panel {
   width: 522px;
-  flex: none;
+}
+
+/* 낮은 창 — 제목과 여백을 줄여 한 화면에 담는다 */
+@media (max-height: 983px) {
+  .auth-screen {
+    padding-top: 76px;
+    padding-bottom: 31px;
+  }
+
+  .auth-screen .auth-top {
+    top: 20px;
+  }
+
+  .auth-hero-title {
+    margin: 10px 0 clamp(8px, 100vh - 872px, 40px);
+    font-size: 42px;
+  }
+}
+
+/* 노트북처럼 더 낮은 창 — 지구본을 줄여 왼쪽 전체(제목 + 지구본)를 카드 높이에 맞춘다. 로그인 버튼이 화면 안에 남는다. */
+@media (max-height: 839px) {
+  .auth-screen {
+    grid-template-columns: minmax(0, 560px) auto;
+  }
+
+  .auth-hero-title {
+    margin-bottom: 24px;
+  }
 }
 
 .auth-panel h1,

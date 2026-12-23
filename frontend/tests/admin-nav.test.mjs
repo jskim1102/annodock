@@ -542,14 +542,15 @@ test("denied administration routes and missing routes render identical loading a
   }
 });
 
-test("the app header opens the market without carrying the team workspace", async t => {
-  const h = await harness(t, { path: "/runs?ws=2", shellPages: true });
-  await h.settle();
-  const links = elements(byClass(h, "header-actions"), node => node.type === "a");
-  assert.deepEqual(links.map(link => link.props.href), ["/market"]);
-  assert.match(links[0].props.children[0], /마켓 열기/);
-  assert.equal(typeof links[0].props.onClick, "function");
-});
+for (const [active, granted, expected] of [["admin", true, ["/market"]], ["admin-market", true, ["/market"]], ["runs", true, []], ["admin", false, []]]) {
+  test(`the market link is only in the header of admin pages: ${active}, admin ${granted}`, async t => {
+    const h = await harness(t, { shell: true, active, granted });
+    await h.settle();
+    const links = elements(byClass(h, "header-actions"), node => node.type === "a");
+    assert.deepEqual(links.map(link => link.props.href), expected);
+    if (links.length) assert.match(links[0].props.children[0], /마켓 열기/);
+  });
+}
 
 for (const [active, path] of [["admin", "/admin"], ["admin-market", "/admin/market"], ["labeling-market", "/labeling-market"]]) {
   test(`admin menus keep their order, labels, icons and current location at ${path}`, async t => {

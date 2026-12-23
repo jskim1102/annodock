@@ -1,5 +1,7 @@
 """Workspace-scoped WebGPU inference checkpoints and manual review."""
 
+import asyncio
+import logging
 from functools import lru_cache
 from importlib.util import find_spec
 from pathlib import Path
@@ -7,6 +9,7 @@ from typing import Annotated, Literal
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, insert, literal, select
@@ -17,12 +20,18 @@ from app.deps import EditorWorkspaceDep, CurrentUserDep, LockedOwnerWorkspaceDep
 from app.inference.models_dir import PRESET_MODELS
 from app.models import AutoLabelFrame, AutoLabelJob, Dataset, DatasetMergeSource, Image, Project
 from app.services.assignments import image_order
+from app.services.auto_label_embeddings import embeddings
+from app.services.auto_label_names import resolve_classes
 from app.services.auto_label_results import complete_auto_label
 
 Session = Annotated[AsyncSession, Depends(get_session)]
 Id = Annotated[int, Field(gt=0, le=2**31 - 1)]
 Threshold = Annotated[float, Field(ge=0.1, le=1)]
 MODEL_DIR = Path(__file__).resolve().parents[2] / "webgpu_models"
+MODEL = "yolo26x.onnx"
+WORLD = "objects-v1.onnx"
+TEXT = "text-v1.pt"
+_encoder_lock = asyncio.Lock()
 CHANGED = "다른 화면에서 검수 내용이 변경됐습니다. 새로고침해 주세요."
 
 
@@ -41,12 +50,22 @@ class Input(BaseModel):
 
 class Start(Input):
     dataset_ids: list[Id] = Field(min_length=1, max_length=200)
-    model: str
-    model_class_id: int = Field(ge=0)
+    model: str = MODEL
+    class_names: list[Annotated[str, Field(max_length=64)]] | None = Field(default=None, min_length=1, max_length=100)
+    model_class_ids: list[Annotated[int, Field(ge=0)]] | None = Field(default=None, min_length=1, max_length=80)
     threshold: Threshold
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_single_class(cls, data):
+        if isinstance(data, dict) and "model_class_id" in data and "model_class_ids" not in data:
+            data = data.copy()
+            data["model_class_ids"] = [data.pop("model_class_id")]
+        return data
 
 
 class Detection(Input):
+    class_id: int | None = Field(default=None, ge=0)
     cx: float = Field(ge=0, le=1)
     cy: float = Field(ge=0, le=1)
     w: float = Field(gt=0, le=1)
@@ -95,7 +114,7 @@ class Review(Revision):
 
 def _models() -> list[str]:
     names = [Path(weight).with_suffix(".onnx").name for weight in PRESET_MODELS]
-    return [name for name in names if (MODEL_DIR / name).is_file()]
+    return [name for name in [*names, WORLD] if (MODEL_DIR / name).is_file()]
 
 
 @lru_cache
@@ -108,7 +127,7 @@ def _classes() -> list[str]:
 
 @router.get("/options")
 async def options():
-    return {"models": _models(), "classes": _classes()}
+    return {"models": [MODEL] if MODEL in _models() else [], "classes": _classes()}
 
 
 @router.get("/models/{name}")
@@ -122,8 +141,26 @@ async def model(name: str):
 
 @router.post("", status_code=201)
 async def start(body: Start, session: Session, workspace: EditorWorkspaceDep, user: CurrentUserDep):
-    if body.model not in _models() or body.model_class_id >= len(_classes()):
-        raise HTTPException(422, "사용할 수 없는 모델 또는 클래스입니다.")
+    if body.model != MODEL:
+        raise HTTPException(422, "사용할 수 없는 모델입니다.")
+    ids = body.model_class_ids
+    classes = _classes()
+    if body.class_names is not None and ids is None:
+        try:
+            selected = resolve_classes(body.class_names, classes)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    elif ids and body.class_names is None:
+        if len(set(ids)) != len(ids) or max(ids) >= len(classes):
+            raise HTTPException(422, "탐지할 클래스를 중복 없이 선택해 주세요.")
+        selected = [{"class_id": i, "name": classes[i]} for i in ids]
+    else:
+        raise HTTPException(422, "탐지할 객체 이름을 입력해 주세요.")
+    available = _models()
+    if any("prompt" not in item for item in selected) and MODEL not in available:
+        raise HTTPException(422, "사용할 수 없는 모델입니다.")
+    if any("prompt" in item for item in selected) and (WORLD not in available or not (MODEL_DIR / TEXT).is_file()):
+        raise HTTPException(503, "사용자 지정 객체 탐지를 준비 중입니다. 잠시 후 다시 시도해 주세요.")
     if len(set(body.dataset_ids)) != len(body.dataset_ids):
         raise HTTPException(422, "같은 데이터셋을 두 번 선택할 수 없습니다.")
     sources = (await session.scalars(select(Dataset).join(Project).where(
@@ -150,8 +187,8 @@ async def start(body: Start, session: Session, workspace: EditorWorkspaceDep, us
 
     jobs = {source.id: AutoLabelJob(
         dataset_id=source.id, created_by=user.id, total=source.image_count,
-        model=body.model, model_class_id=body.model_class_id,
-        class_name=_classes()[body.model_class_id], threshold=body.threshold,
+        model=MODEL, model_classes=selected, model_class_id=selected[0]["class_id"],
+        class_name=selected[0]["name"], threshold=body.threshold,
     ) for source in sources}
     session.add_all(jobs.values())
     await session.flush()
@@ -180,6 +217,7 @@ def _summary(job, name, project_id, thumbnail):
     return dict(id=job.id, dataset_id=job.dataset_id, dataset_name=name, project_id=project_id,
                 thumbnail_image_id=thumbnail, status=job.status, model=job.model,
                 model_class_id=job.model_class_id, class_name=job.class_name,
+                model_classes=job.selected_classes,
                 threshold=job.threshold, total=job.total, processed=job.processed, reviewed=job.reviewed,
                 cursor=job.cursor, version=job.version, updated_at=job.updated_at)
 
@@ -213,6 +251,20 @@ async def detail(review_id: Id, session: Session, workspace: EditorWorkspaceDep)
     return {**_summary(*row), "frames": frames}
 
 
+@router.get("/{review_id}/embeddings")
+async def class_embeddings(review_id: Id, session: Session, workspace: EditorWorkspaceDep):
+    job = (await _get(session, workspace.id, review_id))[0]
+    prompts = tuple(item["prompt"] for item in job.selected_classes if "prompt" in item)
+    if not prompts:
+        return {"items": []}
+    try:
+        async with _encoder_lock:
+            return {"items": await run_in_threadpool(embeddings, MODEL_DIR / TEXT, prompts)}
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        logging.getLogger(__name__).exception("Could not encode classes for review %s", review_id)
+        raise HTTPException(503, "객체 이름을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.") from exc
+
+
 @router.post("/{review_id}/detections", status_code=204)
 async def save_batch(review_id: Id, body: Batch, session: Session, workspace: EditorWorkspaceDep):
     job = (await _get(session, workspace.id, review_id, lock=True))[0]
@@ -224,8 +276,13 @@ async def save_batch(review_id: Id, body: Batch, session: Session, workspace: Ed
     ).order_by(AutoLabelFrame.position))).all()
     if [frame.image_id for frame in frames] != [item.image_id for item in body.items]:
         raise HTTPException(409, CHANGED)
+    allowed = {entry["class_id"] for entry in job.selected_classes}
+    if len(allowed) == 1:
+        allowed.add(None)  # Older clients omitted class IDs for single-class jobs.
+    if any(box.class_id not in allowed for item in body.items for box in item.boxes):
+        raise HTTPException(422, "선택한 클래스의 탐지 결과만 저장할 수 있습니다.")
     for frame, item in zip(frames, body.items):
-        frame.boxes = [box.model_dump() for box in item.boxes]
+        frame.boxes = [box.model_dump(exclude_none=True) for box in item.boxes]
     job.processed = end
     job.status = "ready" if end == job.total else "running"
     await session.commit()

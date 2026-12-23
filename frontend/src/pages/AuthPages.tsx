@@ -15,7 +15,7 @@ import {
   verifyEmail,
   type OAuthProvider,
 } from "../api/auth";
-import { Brand } from "../components/AppShell";
+import { Brand, SiteFooter } from "../components/AppShell";
 import { Icon, type IconName } from "../components/Icon";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { appHref, marketReturnUrl, navigate } from "../navigation";
@@ -167,80 +167,83 @@ export function LoginPage() {
 
   if (resumed) return <SignedInAgain />;
   return (
-    <AuthSplit kicker="Sign in" label="01 로그인">
-          <h1>{resumeUserId === undefined ? "계정에 로그인하세요" : "작업하던 계정으로 로그인하세요"}</h1>
+    <>
+      <AuthSplit kicker="Sign in" label="01 로그인">
+            <h1>{resumeUserId === undefined ? "계정에 로그인하세요" : "작업하던 계정으로 로그인하세요"}</h1>
 
-          <div className="oauth-stack">
-            {providers.map((provider) => (
-              <button
-                className="btn btn-secondary oauth-button"
-                type="button"
-                key={provider.id}
-                aria-disabled={!provider.supported}
-                disabled={!provider.supported}
-                title={provider.supported ? undefined : "아직 지원하지 않습니다"}
-                onClick={() => {
-                  if (provider.supported) {
-                    try {
-                      const next = new URLSearchParams(window.location.search).get("next");
-                      window.sessionStorage.setItem(OAUTH_RETURN_KEY, marketReturnUrl(next) ?? pathAfterLogin());
-                    } catch {
-                      if (resumeUserId !== undefined) {
-                        setError("작업 계정을 확인하려면 브라우저의 사이트 데이터 저장을 허용해 주세요.");
-                        return;
+            <div className="oauth-stack">
+              {providers.map((provider) => (
+                <button
+                  className="btn btn-secondary oauth-button"
+                  type="button"
+                  key={provider.id}
+                  aria-disabled={!provider.supported}
+                  disabled={!provider.supported}
+                  title={provider.supported ? undefined : "아직 지원하지 않습니다"}
+                  onClick={() => {
+                    if (provider.supported) {
+                      try {
+                        const next = new URLSearchParams(window.location.search).get("next");
+                        window.sessionStorage.setItem(OAUTH_RETURN_KEY, marketReturnUrl(next) ?? pathAfterLogin());
+                      } catch {
+                        if (resumeUserId !== undefined) {
+                          setError("작업 계정을 확인하려면 브라우저의 사이트 데이터 저장을 허용해 주세요.");
+                          return;
+                        }
                       }
+                      window.location.assign(oauthAuthorizeUrl(provider.id as OAuthProvider));
                     }
-                    window.location.assign(oauthAuthorizeUrl(provider.id as OAuthProvider));
-                  }
-                }}
-              >
-                <ProviderIcon provider={provider.id} />
-                {provider.label} 로 계속하기
-              </button>
-            ))}
-          </div>
-
-          <div className="or-divider"><span>or</span></div>
-
-          <form onSubmit={(event) => void submitLogin(event)}>
-            <div className="field">
-              <label htmlFor="login-id">아이디 또는 이메일</label>
-              <input
-                className="input"
-                id="login-id"
-                name="identifier"
-                placeholder="you@example.com"
-                autoComplete="username"
-                required
-                disabled={submitting}
-              />
+                  }}
+                >
+                  <ProviderIcon provider={provider.id} />
+                  {provider.label} 로그인
+                </button>
+              ))}
             </div>
-            <div className="field">
-              {/* v3: 비밀번호 찾기 링크는 비밀번호 이름표 오른쪽 */}
-              <div className="auth-label-row">
-                <label htmlFor="login-password">비밀번호</label>
-                <a href={appHref("/password-reset")}>비밀번호를 잊으셨나요?</a>
+
+            <div className="or-divider"><span>or</span></div>
+
+            <form onSubmit={(event) => void submitLogin(event)}>
+              <div className="field">
+                <label htmlFor="login-id">아이디 또는 이메일</label>
+                <input
+                  className="input"
+                  id="login-id"
+                  name="identifier"
+                  placeholder="you@example.com"
+                  autoComplete="username"
+                  required
+                  disabled={submitting}
+                />
               </div>
-              <PasswordInput
-                id="login-password"
-                name="password"
-                type="password"
-                autoComplete="current-password"
-                required
-                disabled={submitting}
-              />
-            </div>
-            <button className="btn btn-primary auth-submit" type="submit" disabled={submitting}>{submitting ? "로그인 중…" : <>로그인<Icon name="arrow-right" size={17} /></>}</button>
-          </form>
+              <div className="field">
+                {/* v3: 비밀번호 찾기 링크는 비밀번호 이름표 오른쪽 */}
+                <div className="auth-label-row">
+                  <label htmlFor="login-password">비밀번호</label>
+                  <a href={appHref("/password-reset")}>비밀번호를 잊으셨나요?</a>
+                </div>
+                <PasswordInput
+                  id="login-password"
+                  name="password"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  disabled={submitting}
+                />
+              </div>
+              <button className="btn btn-primary auth-submit" type="submit" disabled={submitting}>{submitting ? "로그인 중…" : <>로그인<Icon name="arrow-right" size={17} /></>}</button>
+            </form>
 
-          {error ? <div className="banner-danger auth-banner" role="alert">{error}</div> : null}
-          {unverified !== null ? <>
-            <div className="banner-info auth-banner" role="status">이메일 인증이 필요해요. 가입할 때 받은 메일의 링크로 인증하세요.</div>
-            <ResendVerification email={unverified.includes("@") ? unverified : undefined} />
-          </> : null}
+            {error ? <div className="banner-danger auth-banner" role="alert">{error}</div> : null}
+            {unverified !== null ? <>
+              <div className="banner-info auth-banner" role="status">이메일 인증이 필요해요. 가입할 때 받은 메일의 링크로 인증하세요.</div>
+              <ResendVerification email={unverified.includes("@") ? unverified : undefined} />
+            </> : null}
 
-          {resumeUserId === undefined && <p className="auth-links">계정이 없으신가요? <a href={appHref(authPathWithNext("/signup"))}>회원가입</a></p>}
-    </AuthSplit>
+            {resumeUserId === undefined && <p className="auth-links">계정이 없으신가요? <a href={appHref(authPathWithNext("/signup"))}>회원가입</a></p>}
+      </AuthSplit>
+      <SiteFooter />
+    </>
   );
 }
 
@@ -250,7 +253,7 @@ function AuthTop() {
 }
 
 // v3 궤도 그림 (render.cjs orbit) — 꾸밈이라 읽지 않는다.
-function AuthOrbit() {
+function AuthOrbit({ hero = false }: { hero?: boolean }) {
   return (
     <svg className="auth-orbit" viewBox="0 0 730 680" aria-hidden="true">
       <g transform="translate(365,340)" fill="none">
@@ -265,6 +268,72 @@ function AuthOrbit() {
           <circle cx="-150" cy="-271" r="3" />
           <circle cx="287" cy="117" r="4" />
         </g>
+        {hero && <g className="auth-comets">
+          <defs>
+            <linearGradient id="orbit-tail" x1="1" x2="0" y1="0" y2="0">
+              <stop stopColor="#528bff" stopOpacity="0" />
+              <stop offset=".65" stopColor="#24c9d8" stopOpacity=".65" />
+              <stop offset="1" stopColor="var(--beam)" />
+            </linearGradient>
+            <g id="orbit-comet">
+              <path d="M155 268.47A310 310 0 0 1 0 310" stroke="url(#orbit-tail)" strokeWidth="2.5" />
+              <circle cy="310" r="4.5" fill="var(--beam)" stroke="none" />
+            </g>
+          </defs>
+          <use href="#orbit-comet" />
+          {/* 반대 방향으로 도는 안쪽 점선 궤도 (284 / 310) */}
+          <g transform="rotate(165) scale(-.91613 .91613)"><use href="#orbit-comet" /></g>
+        </g>}
+      </g>
+    </svg>
+  );
+}
+
+// 두 테마의 그림 위에 같은 원본 좌표로 빛을 그린다. slice는 이미지의 object-fit: cover와 맞춘다.
+function AuthHeroFlow() {
+  return (
+    <svg className="auth-hero-flow" viewBox="0 0 1254 1254" preserveAspectRatio="xMidYMid slice"
+      aria-hidden="true" fill="none" strokeWidth="3" strokeLinejoin="round" strokeLinecap="round">
+      <defs>
+        <clipPath id="hero-photo"><polygon points="213,346 422,185 1018,264 858,437" /></clipPath>
+        <linearGradient id="hero-beam">
+          <stop stopColor="#11bccc" stopOpacity="0" />
+          <stop offset=".79" stopColor="#1debd2" stopOpacity=".25" />
+          <stop offset=".94" stopColor="#37ffec" stopOpacity=".6" />
+          <stop offset=".96" stopColor="var(--beam)" />
+          <stop offset=".98" stopColor="var(--beam)" />
+          <stop offset="1" stopColor="#00ffd1" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <g clipPath="url(#hero-photo)">
+        <g transform="skewX(-48)">
+          <rect className="hero-scan" x="355" y="180" width="210" height="264" fill="url(#hero-beam)" />
+        </g>
+      </g>
+      <g className="hero-labels">
+        <path d="M339 403l64 10v59l-64-10z M410 487l62 10v9l-62-10z M265 464l21 4v8l-21-4z" />
+        <path d="M544 488l65 9v29l-65-10z M531 460l31 4v13l-31-4z" />
+        <path d="M629 466l87 14v17l-87-14z M693 510l67 10v29l-67-11z M662 436l21 4v21l-21-4z" />
+        <path d="M806 472l81 13v30l-81-13z M810 529l61 9v10l-61-9z" />
+      </g>
+      <g className="hero-samples">
+        <path d="M257 653l4-30 205 34-2 30z M320 596l3-26 195 33-2 27z M375 546l2-21 197 30-1 22z" />
+        <path d="M478 689l2-28 102 17-1 29z M535 634l2-26 98 16-1 27z M590 582v-23l94 15v23z" />
+        <path d="M594 709l1-29 104 17-1 29z M647 655v-27l101 16-1 28z M701 600v-23l94 15v23z" />
+        <path d="M712 729l1-29 131 23v30z M767 675v-27l120 21v27z M810 617v-22l120 19v22z" />
+      </g>
+      <g className="hero-model" stroke="var(--beam)">
+        <path d="M405 764l91-31 82 35-94 45z M405 764l1 82 76 46 2-79M482 892l94-49 2-75M496 733l-12 80" />
+        <circle cx="484" cy="813" r="7" fill="var(--beam)" />
+      </g>
+      <g className="hero-output">
+        <path stroke="var(--beam)" d="M616 855l47 10M866 913l40 8M866 935l40 7" />
+        <path stroke="#579df8" d="M683 875l46 8v31l-46-9z" />
+        <path stroke="#ffb33c" d="M800 902l46 9v31l-46-9z" />
+      </g>
+      <g className="hero-charts">
+        <path stroke="var(--beam)" pathLength="1" d="M920 935l21-3 22-4 18-3 19-4 15-5 18-15" />
+        <path stroke="#579df8" pathLength="1" d="M918 1028l19-5 14-6 13-3 17-5 10 1 20-2 21-9" />
       </g>
     </svg>
   );
@@ -273,18 +342,26 @@ function AuthOrbit() {
 // 로그인 · 가입 · 재설정 (v3 mainAuth) — 왼쪽 소개 그림, 오른쪽 카드.
 function AuthSplit({ kicker, label, children }: { kicker: string; label?: string; children: ReactNode }) {
   const { theme } = useTheme();
+  const [artReady, setArtReady] = useState(false);
   return (
     <main className="auth-screen" data-screen-label={label}>
       <AuthTop />
       <section className="auth-hero" aria-label="Annodock 소개">
-        <p className="kicker" aria-hidden="true">{"Annodock\u00a0 / \u00a0Vision AI"}</p>
-        <p className="auth-hero-title">이미지 라벨링부터<br />모델 학습까지, <span>한 곳에서</span></p>
-        <AuthOrbit />
-        <img
-          className="auth-hero-illu"
-          src={theme === "dark" ? "/assets/login-hero-dark.png" : "/assets/login-hero-bright.png"}
-          alt="Annodock — 데이터 레이어 비주얼"
-        />
+        <div className="auth-hero-text">
+          <p className="kicker" aria-hidden="true">{"Annodock\u00a0 / \u00a0Vision AI"}</p>
+          <p className="auth-hero-title">이미지 라벨링부터<br />모델 학습까지, <span>Annodock</span></p>
+        </div>
+        <div className="auth-hero-art">
+          <AuthOrbit hero />
+          <img
+            className="auth-hero-illu"
+            src={theme === "dark" ? "/assets/login-hero-dark.png" : "/assets/login-hero-bright.png"}
+            onLoad={() => setArtReady(true)}
+            onError={() => setArtReady(false)}
+            alt="Annodock — 데이터 레이어 비주얼"
+          />
+          {artReady && <AuthHeroFlow />}
+        </div>
       </section>
       <section className="card auth-panel">
         <p className="kicker" aria-hidden="true">{kicker}</p>

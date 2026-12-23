@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
-import {
-  discardAutoLabel, getAutoLabelOptions, startAutoLabels, type AutoLabelJob,
-} from "../api/autoLabel";
+import { discardAutoLabel, startAutoLabels, type AutoLabelJob } from "../api/autoLabel";
 import { runAutoLabels, webgpuSupportError } from "../api/webgpu";
 import { getDatasetImages, getProjects, imageResourceUrl, type ProjectDatasetRow, type ProjectRow } from "../api/client";
 import { AppShell } from "../components/AppShell";
@@ -11,11 +9,11 @@ import { Icon } from "../components/Icon";
 import { autoLabelState, useAutoLabels } from "../hooks/useAutoLabels";
 import { appHref, followAppLink, navigateWithinApp } from "../navigation";
 import { useWorkspace } from "../store/workspace";
+import { CLASS_COLOR_PRESETS } from "../utils/classColors";
 import { getProjectSelectionRows } from "../utils/datasetSelectionSummary";
 import { useNearViewport } from "../utils/useNearViewport";
 
 const format = (n: number) => n.toLocaleString("ko-KR");
-const modelLabel = (name: string) => name.replace(/^yolo/i, "YOLO").replace(/\.onnx$/i, "");
 
 // A copied URL never grants permission to begin GPU work.
 let pendingRun: { workspace: number; ids: number[] } | null = null;
@@ -67,23 +65,21 @@ function Preview({ imageId, datasetId }: { imageId?: number | null; datasetId?: 
 }
 
 type Source = { dataset: ProjectDatasetRow; project: ProjectRow };
-type SetupData = Awaited<ReturnType<typeof getAutoLabelOptions>> & { sources: Source[] };
 
-async function loadSetup(input: string, signal: AbortSignal): Promise<SetupData> {
+async function loadSetup(input: string, signal: AbortSignal): Promise<Source[]> {
   const ids = input.split(",").map(Number);
   if (!/^[1-9]\d*(,[1-9]\d*)*$/.test(input) || ids.length > 200 ||
       !ids.every(Number.isSafeInteger) || new Set(ids).size !== ids.length) {
     throw new Error("프로젝트에서 데이터셋을 1개 이상 200개 이하로 선택하세요.");
   }
-  const [{ items }, options] = await Promise.all([getProjects(signal), getAutoLabelOptions(signal)]);
-  if (!options.models.length || !options.classes.length) throw new Error("사용 가능한 탐지 모델이나 클래스가 없습니다.");
+  const { items } = await getProjects(signal);
   const available = new Map<number, Source>();
   for (const project of items) {
     for (const dataset of getProjectSelectionRows(project.datasets)) {
       available.set(dataset.id, { dataset, project });
     }
   }
-  const sources = ids.map(id => {
+  return ids.map(id => {
     const source = available.get(id);
     if (!source || source.project.archived || source.project.label_type !== "bbox"
       || source.dataset.status !== "ready" || !source.dataset.image_count) {
@@ -94,16 +90,31 @@ async function loadSetup(input: string, signal: AbortSignal): Promise<SetupData>
     }
     return source;
   });
-  return { ...options, sources };
+}
+
+const separator = /[,，\r\n]/;
+
+function parseNames(tags: string[], draft: string) {
+  const names = new Map(tags.map(name => [name.toLowerCase(), name]));
+  for (const part of draft.split(separator)) {
+    const name = part.normalize().trim().replace(/\s+/g, " ");
+    const key = name.toLowerCase();
+    if (!name || names.has(key)) continue;
+    if ([...name].length > 64) return { error: "객체 이름은 하나당 64자까지 입력할 수 있습니다." };
+    names.set(key, name);
+    if (names.size > 100) return { error: "객체 이름은 한 번에 100개까지 입력할 수 있습니다." };
+  }
+  return { names: [...names.values()] };
 }
 
 function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: number }) {
-  const [data, setData] = useState<SetupData>();
+  const [sources, setSources] = useState<Source[]>();
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [model, setModel] = useState("");
-  const [classId, setClassId] = useState(0);
+  const [tags, setTags] = useState<string[]>([]);
+  const [draft, setDraft] = useState("");
+  const input = useRef<HTMLTextAreaElement>(null);
   const [threshold, setThreshold] = useState(.5);
   const mounted = useRef(false);
   const unsupported = webgpuSupportError();
@@ -114,27 +125,42 @@ function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: numbe
     setError(null);
     void loadSetup(datasetIds, controller.signal).then(result => {
       if (controller.signal.aborted) return;
-      setData(result);
-      setModel(result.models.find(name => name.toLowerCase() === "yolo26x.onnx") ?? result.models[0]);
+      setSources(result);
     }).catch(reason => {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "설정을 불러오지 못했습니다.");
     });
     return () => { mounted.current = false; controller.abort(); };
   }, [datasetIds, attempt]);
 
-  if (!data) return error ? <div className="al-alert" role="alert">{error}
+  if (!sources) return error ? <div className="al-alert" role="alert">{error}
     <button className="btn btn-secondary btn-sm" onClick={() => setAttempt(value => value + 1)}>다시 시도</button>
   </div> : <p className="al-status" role="status">설정을 불러오는 중…</p>;
 
-  const { sources, models, classes } = data;
+  const { names, error: nameError } = parseNames(tags, draft);
+  const hasDraft = /[^\s,，]/.test(draft);
+  const canStart = !busy && !unsupported && tags.length > 0 && !hasDraft;
+  const addNames = () => {
+    if (!hasDraft || !names) return;
+    setError(null);
+    setTags(names);
+    setDraft("");
+    input.current?.focus();
+  };
+  const remove = (name: string) => {
+    setError(null);
+    setTags(tags.filter(tag => tag !== name));
+    input.current?.focus();
+  };
   const total = sources.reduce((sum, { dataset }) => sum + dataset.image_count, 0);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy || unsupported) return;
+    if (!canStart) return;
     setBusy(true);
     setError(null);
     try {
-      const { ids } = await startAutoLabels({ dataset_ids: sources.map(({ dataset }) => dataset.id), model, model_class_id: classId, threshold });
+      const { ids } = await startAutoLabels({
+        dataset_ids: sources.map(({ dataset }) => dataset.id), class_names: tags, threshold,
+      });
       if (!mounted.current) return;
       pendingRun = { workspace, ids };
       if (!navigateWithinApp(appHref(`/auto-labeling?run=${ids.join(",")}`), true)) pendingRun = null;
@@ -171,30 +197,36 @@ function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: numbe
       <div className="sec"><span className="sec-num">02</span><h2>추론 설정</h2>
         <span className="tag tag-accent"><span className="dot" />WebGPU</span></div>
       <fieldset className="al-options" disabled={busy}>
-        {/* 보이는 칸은 v3 모양으로 그리고, 고르기는 그 위에 투명하게 겹친 기본 select 가 맡는다 */}
-        <div className="field">
-          <label htmlFor="al-model">모델</label>
-          <div className="al-select">
-            <Icon name="cpu" size={18} />
-            <span className="al-select-value">{modelLabel(model)}
-              {model.toLowerCase() === "yolo26x.onnx" ? <span className="tag">기본</span> : null}</span>
-            <select id="al-model" value={model} onChange={e => setModel(e.currentTarget.value)}>
-              {models.map(name => <option key={name} value={name}>
-                {modelLabel(name)}{name.toLowerCase() === "yolo26x.onnx" ? "   기본" : ""}
-              </option>)}
-            </select>
-            <Icon name="chevron-down" size={17} />
+        <div className="field al-classes">
+          <label htmlFor="al-class-names">탐지할 객체</label>
+          <div className="al-class-entry">
+            <textarea id="al-class-names" ref={input} className="input" rows={1} value={draft}
+              placeholder={tags.length ? "객체 추가" : "예) 사람, 트럭, 지게차"}
+              aria-describedby={nameError ? "al-class-hint al-class-error" : "al-class-hint"} aria-invalid={!!nameError}
+              onChange={event => { setError(null); setDraft(event.currentTarget.value); }}
+              onKeyDown={event => {
+                if (event.nativeEvent?.isComposing || event.keyCode === 229) return;
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  addNames();
+                } else if (event.key === "Backspace" && !draft && tags.length) {
+                  event.preventDefault();
+                  const last = tags[tags.length - 1];
+                  remove(last);
+                  setDraft(last);
+                }
+              }} />
+            <button type="button" className="btn btn-primary" disabled={!hasDraft || !!nameError}
+              onClick={addNames}>입력</button>
           </div>
-        </div>
-        <div className="field">
-          <label htmlFor="al-class">탐지할 클래스</label>
-          <div className="al-select">
-            <i style={{ background: `var(--color-class-${classId % 8})` }} />
-            <span className="al-select-value">{classes[classId]}</span>
-            <select id="al-class" value={classId} onChange={e => setClassId(Number(e.currentTarget.value))}>
-              {classes.map((name, i) => <option key={i} value={i}>{name}</option>)}
-            </select>
-            <Icon name="chevron-down" size={17} />
+          <div className="hint" id="al-class-hint">한국어나 영어로 입력하세요. 여러 객체는 쉼표로 구분하세요.</div>
+          {nameError && <div id="al-class-error" className="error-text" role="alert">{nameError}</div>}
+          <div className="al-picked" aria-live="polite">
+            {tags.map((name, index) => <button key={name} type="button" className="tag"
+              aria-label={`${name} 삭제`} onClick={() => remove(name)}>
+              <i className="dot" style={{ background: CLASS_COLOR_PRESETS[index % CLASS_COLOR_PRESETS.length].value }} />
+              {name}<Icon name="x" size={13} />
+            </button>)}
           </div>
         </div>
         <div className="field al-level">
@@ -220,15 +252,14 @@ function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: numbe
       <span className="al-send-text"><strong>이 브라우저에서 WebGPU로 추론합니다.</strong>
         <small>검수 목록을 벗어나면 추론이 일시 중지됩니다.</small></span>
       <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => navigateWithinApp(appHref("/projects"))}>취소</button>
-      <button type="submit" className="btn btn-primary btn-lg" disabled={busy || Boolean(unsupported)}>
+      <button type="submit" className="btn btn-primary btn-lg" disabled={!canStart}>
         <Icon name="auto-label" size={19} />{busy ? "시작하는 중…" : "오토 라벨링 시작"}
       </button>
     </div>
     <details className="al-info">
       <summary>검수 결과와 클래스는 어떻게 저장되나요?<Icon name="chevron-down" size={18} /></summary>
       <p>검수를 완료하면 _pass에는 판정 당시 임계값 이상의 박스가 저장됩니다. _fail에는 라벨 없이 이미지만 담깁니다.</p>
-      <p>프로젝트에 같은 이름의 클래스가 있으면 사용하고, 없으면 새로 만듭니다.
-        {classId === 0 && classes[0] === "person" && " person이 없고 이름이 0인 클래스가 있으면 그 클래스를 사용합니다."}</p>
+      <p>프로젝트에 일치하는 클래스가 있으면 그대로 사용합니다. 새 클래스는 영어 이름으로 저장합니다.</p>
     </details>
   </form>;
 }
@@ -358,6 +389,7 @@ function ReviewList({ workspace, canDiscard }: { workspace: number; canDiscard: 
       const percent = job.total ? (done / job.total) * 100 : 0;
       const href = appHref(`/auto-labeling/${job.id}`);
       const name = `${job.dataset_name} (오토 라벨링)`;
+      const classNames = job.model_classes.map(item => item.name);
       // v3: 검수 중 = 강조, 추론 중 = 정보, 그 밖 = 기본 tag
       const tone = running && !ready ? " tag-info" : ready && resume ? " tag-accent" : "";
       return <article className="card al-job" key={job.id} aria-busy={busy === job.id}>
@@ -365,7 +397,8 @@ function ReviewList({ workspace, canDiscard }: { workspace: number; canDiscard: 
         <div className="al-description">
           <div className="al-meta">
             <span className={`tag${tone}`}><span className="dot" />{running && !ready ? "추론 중" : autoLabelState(job)}</span>
-            <span>{modelLabel(job.model)} · {job.class_name} · 신뢰도 임계값 {job.threshold.toFixed(2)}</span>
+            <span title={classNames.join(", ")}>{classNames.slice(0, 2).join(", ")}
+              {classNames.length > 2 && ` 외 ${classNames.length - 2}개`} · 신뢰도 임계값 {job.threshold.toFixed(2)}</span>
           </div>
           <h2>{ready ? <a href={href} onClick={followAppLink}>{name}</a> : name}</h2>
           <div className="al-progress">{ready ? "검수" : "추론"}<strong>{format(done)} / {format(job.total)}장</strong>

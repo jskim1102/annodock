@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore, type ComponentProps } from "react";
 
-import { AccountMenu, type AppShell, ShellLayout } from "../components/AppShell";
+import { AccountMenu, type AppShell, ShellLayout, SiteFooter } from "../components/AppShell";
 import { Icon } from "../components/Icon";
 import { getMarketLabelingCatalog, getMarketStoreCatalog, getMarketUser, logoutMarketUser, subscribeMarketUser } from "../marketSession";
 import { appSiteUrl, followAppLink, getLocationSnapshot, navigateWithinApp, subscribeNavigation } from "../navigation";
@@ -56,6 +56,7 @@ function MarketShell({ active, breadcrumb, mainClassName, children }: ComponentP
       sidebar={sidebar}
       headerAction={openApp}
       account={account}
+      footer={<SiteFooter />}
       breadcrumb={breadcrumb}
       mainClassName={mainClassName}
     >

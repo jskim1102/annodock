@@ -100,7 +100,7 @@ test("market address: two public screens share the account header, other paths (
     export const getLocationSnapshot = () => s.href, subscribeNavigation = () => () => {}, followAppLink = () => {}, appSiteUrl = () => "https://app.example.com/";
     export const navigateWithinApp = (href, replace) => { s.moves.push([href, replace]); return true; };
     export const getMarketUser = () => s.user, subscribeMarketUser = () => () => {}, logoutMarketUser = () => s.logouts++, getMarketStoreCatalog = async () => null, getMarketLabelingCatalog = async () => null;
-    export const ShellLayout = "ShellLayout", AccountMenu = "AccountMenu", Icon = "Icon", ThemeProvider = "ThemeProvider";
+    export const ShellLayout = "ShellLayout", SiteFooter = "SiteFooter", AccountMenu = "AccountMenu", Icon = "Icon", ThemeProvider = "ThemeProvider";
     export const MarketPage = "MarketPage", LabelingMarketPage = "LabelingMarketPage";
   `);
   const screenAt = href => { state.href = href; state.moves.length = 0; return site.MarketSite().props.children; };
@@ -116,6 +116,7 @@ test("market address: two public screens share the account header, other paths (
     const active = page === "MarketPage" ? "market" : "labeling-market";
     const frame = screen.props.Shell({ active, mainClassName: "workspace-list market-page", children: "body" });
     assert.equal(frame.type, "ShellLayout");
+    assert.equal(frame.props.footer.type, "SiteFooter");
     assert.equal(frame.props.homeHref, "/market");
     assert.equal(frame.props.mainClassName, "workspace-list market-page");
     assert.equal(frame.props.children, "body");

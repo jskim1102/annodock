@@ -6,6 +6,28 @@
   font-display: swap;
 }
 
+/* 하단(.site-footer) 글자만 추린 IBM Plex Sans KR (OFL) — 하단 글을 바꾸면 새 글자를 넣어 다시 추린다. */
+@font-face {
+  font-family: "Annodock Footer";
+  src: url("/fonts/AnnodockFooter-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Annodock Footer";
+  src: url("/fonts/AnnodockFooter-Medium.woff2") format("woff2");
+  font-weight: 500;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Annodock Footer";
+  src: url("/fonts/AnnodockFooter-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -46,7 +68,7 @@ body::after {
   position: absolute;
   z-index: -2;
   inset: 0 0 auto;
-  height: 780px;
+  height: min(780px, 100%);
   content: "";
   pointer-events: none;
   background:

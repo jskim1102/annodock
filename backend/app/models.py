@@ -955,6 +955,7 @@ class AutoLabelJob(Base):
     model: Mapped[str] = mapped_column(String(64))
     model_class_id: Mapped[int]
     class_name: Mapped[str] = mapped_column(String(255))
+    model_classes: Mapped[list[dict] | None] = mapped_column(JSONB(none_as_null=True))
     threshold: Mapped[float]
     total: Mapped[int]
     processed: Mapped[int] = mapped_column(default=0)
@@ -965,6 +966,10 @@ class AutoLabelJob(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
     )
+
+    @property
+    def selected_classes(self) -> list[dict]:
+        return self.model_classes or [{"class_id": self.model_class_id, "name": self.class_name}]
 
 
 class AutoLabelFrame(Base):

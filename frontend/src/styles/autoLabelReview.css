@@ -65,8 +65,11 @@ body:has(.alr) { min-width: 0; }
 .alr .brand { font-size: 22px; }
 .alr .brand-mark { width: 35px; height: 35px; }
 .alr .brand .brand-word span { color: var(--pass); }
-.alr .alr-name { min-width: 0; gap: 14px; font-size: 15px; font-weight: 730; color: inherit; }
-.alr-name b, .alr-file { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.alr-title { display: grid; min-width: 0; }
+.alr .alr-name { justify-self: start; max-width: 100%; min-width: 0; gap: 14px; font-size: 15px; font-weight: 730; color: inherit; }
+.alr-title:has(.alr-classes) .alr-name { height: 26px; }
+.alr-classes { color: var(--color-secondary); white-space: nowrap; font-size: 12px; }
+.alr-name b, .alr-file, .alr-classes { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .alr-name svg, .alr-current span { color: var(--color-secondary); }
 .alr-saved { gap: 7px; white-space: nowrap; font-size: 13px; font-weight: 670; }
 .alr-saved svg, .alr-eye svg { color: var(--pass); }
@@ -182,7 +185,7 @@ body:has(.alr) { min-width: 0; }
   position: absolute;
   padding: 0 7px;
   height: 24px;
-  color: #09251d;
+  color: #000;
   background: #53ffbc;
   border-radius: 4px 4px 0 0;
   white-space: nowrap;
@@ -299,7 +302,7 @@ body:has(.alr) { min-width: 0; }
   .alr-header { height: 56px; }
   .alr .alr-name { font-size: 14px; }
   .alr-saved, .alr-eye kbd, .alr-tools .alr-space { display: none; }
-  .alr-header > button, .alr-tools .alr-plain { font-size: 13px; padding: 0 6px; height: 34px; }
+  .alr-header button, .alr-tools .alr-plain { font-size: 13px; padding: 0 6px; height: 34px; }
   .alr-tools { font-size: 13px; }
   .alr-level input { width: 82px; }
   .alr-stage { position: relative; grid-template-columns: 1fr; }

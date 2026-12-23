@@ -50,22 +50,67 @@ export function applyReviewUpdate(
   return { job: next, undo };
 }
 
+export const MAX_DETECTIONS = 300;
+export const WORLD_ANCHORS = 8400;
+const MIN_CONFIDENCE = 0.1;
+type Letterbox = { x: number; y: number; w: number; h: number };
 const clamp = (v: number) => Math.max(0, Math.min(1, v));
 
+function addBox(boxes: Detection[], { x, y, w, h }: Letterbox, classId: number, confidence: number,
+  x1: number, y1: number, x2: number, y2: number) {
+  const left = clamp((x1 - x) / w);
+  const top = clamp((y1 - y) / h);
+  const right = clamp((x2 - x) / w);
+  const bottom = clamp((y2 - y) / h);
+  if (right <= left || bottom <= top) return;
+  boxes.push({ class_id: classId, cx: (left + right) / 2, cy: (top + bottom) / 2,
+    w: right - left, h: bottom - top, confidence });
+}
+
 // YOLO26 end-to-end rows are xyxy, confidence, class. Remove letterboxing before saving.
-export function readDetections(rows: Float32Array, target: number,
-  { x, y, w, h }: { x: number; y: number; w: number; h: number }): Detection[] {
+export function readDetections(rows: Float32Array, classIds: ReadonlySet<number>, input: Letterbox): Detection[] {
   const boxes: Detection[] = [];
   for (let i = 0; i < rows.length; i += 6) {
     const confidence = rows[i + 4];
-    if (rows[i + 5] !== target || confidence < 0.1) continue;
-    const left = clamp((rows[i] - x) / w);
-    const top = clamp((rows[i + 1] - y) / h);
-    const right = clamp((rows[i + 2] - x) / w);
-    const bottom = clamp((rows[i + 3] - y) / h);
-    if (right <= left || bottom <= top) continue;
-    boxes.push({ cx: (left + right) / 2, cy: (top + bottom) / 2,
-      w: right - left, h: bottom - top, confidence });
+    const classId = rows[i + 5];
+    if (!classIds.has(classId) || confidence < MIN_CONFIDENCE) continue;
+    addBox(boxes, input, classId, confidence, rows[i], rows[i + 1], rows[i + 2], rows[i + 3]);
+  }
+  return boxes;
+}
+
+function duplicate(a: Detection, b: Detection) {
+  if (a.class_id !== b.class_id) return false;
+  const width = Math.min(a.cx + a.w / 2, b.cx + b.w / 2) - Math.max(a.cx - a.w / 2, b.cx - b.w / 2);
+  if (width <= 0) return false;
+  const height = Math.min(a.cy + a.h / 2, b.cy + b.h / 2) - Math.max(a.cy - a.h / 2, b.cy - b.h / 2);
+  const intersection = width * Math.max(0, height);
+  return intersection > 0.5 * (a.w * a.h + b.w * b.h - intersection);
+}
+
+// YOLO-World outputs channels of cx, cy, w, h, then a score per prompt. Ignore padded channels.
+export function readWorldDetections(rows: Float32Array, classIds: number[], input: Letterbox): Detection[] {
+  const candidates: Detection[] = [];
+  for (let i = 0; i < WORLD_ANCHORS; i++) {
+    let best = -1;
+    let confidence = 0;
+    for (let c = 0; c < classIds.length; c++) {
+      const score = rows[(4 + c) * WORLD_ANCHORS + i];
+      if (score > confidence) {
+        best = c;
+        confidence = score;
+      }
+    }
+    if (confidence < MIN_CONFIDENCE) continue;
+    const cx = rows[i], cy = rows[WORLD_ANCHORS + i];
+    const dx = rows[2 * WORLD_ANCHORS + i] / 2, dy = rows[3 * WORLD_ANCHORS + i] / 2;
+    addBox(candidates, input, classIds[best], confidence, cx - dx, cy - dy, cx + dx, cy + dy);
+  }
+  const boxes: Detection[] = [];
+  for (const candidate of candidates.sort((a, b) => b.confidence - a.confidence)) {
+    if (boxes.some(box => duplicate(box, candidate))) continue;
+    boxes.push(candidate);
+    if (boxes.length === MAX_DETECTIONS) break;
   }
   return boxes;
 }

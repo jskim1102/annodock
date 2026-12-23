@@ -91,32 +91,26 @@
 .al-target .tag { margin-left: auto; }
 .al-options { display: grid; min-width: 0; gap: 26px; padding: 0; margin: 0; border: 0; }
 .al-options .field { margin: 0; }
-.al-options .field > label,
-.al-level-head label { margin-bottom: 9px; font-size: var(--text-md); font-weight: 735; }
-/* 보이는 칸 = v3 46px 입력, 고르기 = 그 위에 투명하게 겹친 기본 select */
-.al-select {
-  position: relative;
-  display: flex;
-  height: var(--size-field);
-  align-items: center;
-  gap: 10px;
-  padding: 0 15px;
-  color: var(--color-text);
-  background: var(--color-bg);
-  border: 1px solid var(--color-btn-line);
-  border-radius: 10px;
+.al-classes { min-width: 0; }
+.al-class-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 10px; }
+.al-class-entry .input {
+  field-sizing: content;
+  height: auto;
+  min-height: var(--size-field);
+  max-height: 134px;
+  padding: 11px 14px;
   font-size: 15px;
+  line-height: 22px;
+  resize: none;
 }
-.al-select:has(select:focus-visible) { border-color: var(--color-accent); outline: 2px solid var(--color-focus); outline-offset: 1px; }
-.al-select > svg { flex: none; }
-.al-select > svg:first-child { color: var(--color-accent); }
-.al-select > svg:last-child { margin-left: auto; color: var(--color-muted); }
-.al-select > i { width: 9px; height: 9px; flex: none; border-radius: 50%; }
-.al-select-value { display: flex; min-width: 0; align-items: center; gap: 8px; overflow: hidden; font-weight: 730; white-space: nowrap; }
-.al-select select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
-.al-options:disabled .al-select select { cursor: not-allowed; }
+.al-class-entry .btn { height: var(--size-field); padding: 0 20px; }
+.al-classes .hint { color: var(--color-muted); }
+.al-picked:not(:empty) { display: flex; flex-wrap: wrap; gap: 6px; max-height: 132px; overflow-y: auto; margin-top: 10px; padding: 3px; }
+.al-picked .tag { height: auto; min-height: 26px; white-space: normal; overflow-wrap: anywhere; cursor: pointer; }
+.al-picked .tag svg { flex: none; }
+.al-picked .tag:hover { border-color: var(--color-accent); }
 .al-level-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-.al-level-head label { margin-bottom: 0; }
+.al-level-head label { margin-bottom: 0; font-size: var(--text-md); font-weight: 735; }
 .al-level-head output { color: var(--color-accent); font-size: 18px; }
 .al-level input {
   width: 100%;

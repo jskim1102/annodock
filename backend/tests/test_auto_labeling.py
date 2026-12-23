@@ -18,7 +18,7 @@ from tests.factories import image_with_media
 
 pytestmark = pytest.mark.asyncio
 BASE = "/api/auto-labeling"
-MODEL = "yolo26n.onnx"
+MODEL = "yolo26x.onnx"
 BOX = dict(cx=0.4, cy=0.5, w=0.2, h=0.3, confidence=0.65)
 
 
@@ -27,6 +27,7 @@ async def sources(client, app, tmp_path, monkeypatch):
     model_dir = tmp_path / "webgpu_models"
     model_dir.mkdir()
     (model_dir / MODEL).write_bytes(b"test browser model")
+    (model_dir / "yolo26n.onnx").write_bytes(b"old model")
     monkeypatch.setattr(auto_labeling, "MODEL_DIR", model_dir)
     root = app.state.settings.storage_dir
     async with app.state.session_factory() as session:
@@ -249,7 +250,7 @@ async def test_only_trusted_presets_bounded_boxes_and_contiguous_batches(client,
     assert weights.headers["vary"] == "Authorization, X-Workspace-Id"
     assert "private" in weights.headers["cache-control"]
     assert (await client.get(BASE + "/models/unknown.onnx")).status_code == 404
-    for invalid in ({"model": "../weights/yolo26n.pt"}, {"model": "yolo26x.onnx"},
+    for invalid in ({"model": "../weights/yolo26n.pt"}, {"model": "yolo26n.onnx"},
                     {"model_class_id": len(options["classes"])}, {"threshold": 1.1},
                     {"dataset_ids": [first.id, first.id]}):
         response = await client.post(BASE, json={**_request(first), **invalid})
@@ -265,6 +266,100 @@ async def test_only_trusted_presets_bounded_boxes_and_contiguous_batches(client,
     for conflict in (_batch(review, start=1), _batch(await _review(client, other))):
         assert (await client.post(url + "/detections", json=conflict)).status_code == 409
     assert (await _review(client, url))["processed"] == 0
+
+
+async def test_multi_class_job_keeps_model_ids_through_review_and_remaps_pass_boxes(client, app, sources):
+    _, source = sources
+    payload = dict(dataset_ids=[source.id], threshold=0.5)
+    for ids in ([], [0, 0], [0, -1], [0, 80], [False], ["0"]):
+        assert (await client.post(BASE, json=dict(payload, model_class_ids=ids))).status_code == 422
+    response = await client.post(BASE, json=dict(payload, model_class_ids=[2, 0]))
+    assert response.status_code == 201, response.text
+    url = f"{BASE}/{response.json()['ids'][0]}"
+    review = await _review(client, url)
+    assert review["model"] == MODEL
+    assert review["model_classes"] == [{"class_id": 2, "name": "car"}, {"class_id": 0, "name": "person"}]
+    assert (await client.get(BASE)).json()["items"][0]["model_classes"] == review["model_classes"]
+    batch = _batch(review)
+    for invalid in (BOX, dict(BOX, class_id=1)):
+        batch["items"][0]["boxes"] = [invalid]
+        assert (await client.post(url + "/detections", json=batch)).status_code == 422
+    boxes = [dict(BOX, class_id=0), dict(BOX, class_id=2), dict(BOX, class_id=2, confidence=0.25)]
+    batch["items"][0]["boxes"] = boxes
+    assert (await client.post(url + "/detections", json=batch)).status_code == 204
+    assert (await client.get(url + "/boxes?start=0")).json()["items"] == [boxes]
+    version = await _save(client, url, review["version"], 0, "pass")
+    done = await client.post(url + "/complete", json={"version": version})
+    assert done.status_code == 200, done.text
+    async with app.state.session_factory() as session:
+        passed = done.json()["pass_id"]
+        assert (await session.get(DatasetClass, (passed, 5))).name == "car"
+        ids = await session.scalars(select(Annotation.class_id).join(Image).where(Image.dataset_id == passed))
+        assert sorted(ids) == [4, 5]
+
+
+async def test_named_classes_route_only_custom_prompts_and_publish_both(client, app, sources, auth_headers):
+    _, source = sources
+    payload = dict(dataset_ids=[source.id], threshold=0.5, class_names=["사람", "지게차", "person", "hard hat"])
+    directory = auto_labeling.MODEL_DIR
+    world = directory / auto_labeling.WORLD
+    text = directory / auto_labeling.TEXT
+    assert (await client.post(BASE, json=payload)).status_code == 503
+    world.write_bytes(b"world")
+    assert (await client.post(BASE, json=payload)).status_code == 503
+    text.write_bytes(b"backend only")
+    assert (await client.get(f"{BASE}/models/{text.name}")).status_code == 404
+    assert (await client.get(f"{BASE}/models/{world.name}")).content == b"world"
+    assert (await client.get(f"{BASE}/models/{world.name}", headers=auth_headers(3))).status_code == 404
+    response = await client.post(BASE, json=payload)
+    assert response.status_code == 201, response.text
+    url = f"{BASE}/{response.json()['ids'][0]}"
+    review = await _review(client, url)
+    assert review["model_classes"] == [
+        {"class_id": 0, "name": "person"},
+        {"class_id": 80, "name": "forklift", "prompt": "forklift"},
+        {"class_id": 81, "name": "hard hat", "prompt": "hard hat"},
+    ]
+    with patch.object(auto_labeling, "embeddings", return_value=[[0.1], [0.2]]) as encode:
+        assert (await client.get(url + "/embeddings", headers=auth_headers(3))).status_code == 404
+        assert (await client.get(url + "/embeddings")).json()["items"] == [[0.1], [0.2]]
+        encode.assert_called_once_with(text, ("forklift", "hard hat"))
+    batch = _batch(review)
+    batch["items"][0]["boxes"] = [dict(BOX, class_id=i) for i in (0, 80, 81)]
+    assert (await client.post(url + "/detections", json=batch)).status_code == 204
+    version = await _save(client, url, review["version"], 0, "pass")
+    done = await client.post(url + "/complete", json={"version": version})
+    assert done.status_code == 200, done.text
+    async with app.state.session_factory() as session:
+        passed = done.json()["pass_id"]
+        assert (await session.get(DatasetClass, (passed, 5))).name == "forklift"
+        assert (await session.get(DatasetClass, (passed, 6))).name == "hard hat"
+        ids = await session.scalars(select(Annotation.class_id).join(Image).where(Image.dataset_id == passed))
+        assert sorted(ids) == [4, 5, 6]
+
+
+async def test_names_validate_before_creating_jobs_and_require_only_selected_models(client, sources, monkeypatch):
+    first, second = sources
+    payload = dict(dataset_ids=[first.id], threshold=0.5)
+    for invalid in ({}, {"class_names": []}, {"class_names": ["person"], "model_class_ids": [0]},
+                    {"class_names": ["person", "미등록 객체"]}, {"class_names": ["a"] * 101}):
+        assert (await client.post(BASE, json=payload | invalid)).status_code == 422
+    response = await client.post(BASE, json=dict(payload, class_names=["사람", "truck"]))
+    assert response.status_code == 201
+    url = f"{BASE}/{response.json()['ids'][0]}"
+    assert (await client.get(url + "/embeddings")).json() == {"items": []}
+    monkeypatch.setattr(auto_labeling, "_models", lambda: [auto_labeling.WORLD])
+    (auto_labeling.MODEL_DIR / auto_labeling.TEXT).write_bytes(b"encoder")
+    response = await client.post(BASE, json=dict(dataset_ids=[second.id], threshold=0.5, class_names=["지게차"]))
+    assert response.status_code == 201
+    review = await _review(client, f"{BASE}/{response.json()['ids'][0]}")
+    assert review["model_class_id"] == 80 and review["class_name"] == "forklift"
+
+
+async def test_missing_fixed_model_cannot_fall_back_to_another_preset(client, sources, monkeypatch):
+    monkeypatch.setattr(auto_labeling, "_models", lambda: ["yolo26n.onnx"])
+    assert (await client.get(BASE + "/options")).json()["models"] == []
+    assert (await client.post(BASE, json=_request(sources[0]))).status_code == 422
 
 
 async def test_completion_conflicts_leave_review_intact(client, app, sources):

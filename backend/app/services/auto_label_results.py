@@ -19,6 +19,7 @@ from app.models import (
     Annotation, AutoLabelFrame, AutoLabelJob, Dataset, DatasetClass, Image, MediaObject,
     Project, ProjectClass, UploadJob,
 )
+from app.services.auto_label_names import english_name
 from app.services.dataset_merge import (
     MERGE_BATCH_SIZE, DatasetMergeConflict, _MergeFiles, _stage_batch, copy_source_images,
 )
@@ -49,27 +50,38 @@ def _check_review(source: Dataset | None, job: AutoLabelJob | None, version: int
         raise HTTPException(409, detail="결과 이름을 만들려면 원본 이름을 250자 이내로 줄여 주세요.")
 
 
-async def _catalog(session: AsyncSession, project_id: int, job: AutoLabelJob) -> tuple[int, dict[int, str]]:
+async def _catalog(
+    session: AsyncSession, project_id: int, job: AutoLabelJob,
+) -> tuple[dict[int, int], dict[int, str]]:
     rows = list(await session.scalars(select(ProjectClass).where(
         ProjectClass.project_id == project_id,
     ).order_by(ProjectClass.class_id).with_for_update()))
     catalog = {row.class_id: row.name for row in rows if row.upload_dataset_id is None}
-    # Some imported YOLO datasets use a decimal class name, e.g. '0' for person.
     by_name = {row.name: row for row in rows}
-    match = by_name.get(job.class_name)
-    if match is None and job.class_name == "person" and job.model_class_id == 0:
-        match = by_name.get("0")
-    if match is not None:
-        if match.upload_dataset_id is not None:
+    aliases = {}
+    for row in rows:
+        key = english_name(row.name)
+        aliases[key] = row if key not in aliases else None
+    next_id = rows[-1].class_id + 1 if rows else 0
+    added = {}
+    class_remap = {}
+    for selected in job.selected_classes:
+        model_id, name = selected["class_id"], selected["name"]
+        match = by_name.get(name) or aliases.get(name)
+        # Some imported YOLO datasets use '0' for person.
+        if match is None and name == "person" and model_id == 0:
+            match = by_name.get("0")
+        if match is None:
+            match = ProjectClass(project_id=project_id, class_id=next_id, name=name, color=class_color(next_id))
+            session.add(match)
+            by_name[name] = match
+            added[next_id] = name
+            next_id += 1
+        elif match.upload_dataset_id is not None:
             raise HTTPException(409, detail="클래스 업로드가 진행 중입니다. 완료 후 다시 시도해 주세요.")
-        return match.class_id, catalog
-
-    class_id = rows[-1].class_id + 1 if rows else 0
-    session.add(ProjectClass(project_id=project_id, class_id=class_id,
-                             name=job.class_name, color=class_color(class_id)))
-    await add_classes_to_project_datasets(session, project_id, {class_id: job.class_name}, skip=[])
-    catalog[class_id] = job.class_name
-    return class_id, catalog
+        class_remap[model_id] = match.class_id
+    await add_classes_to_project_datasets(session, project_id, added, skip=[])
+    return class_remap, catalog | added
 
 
 def _frames(job_id: int, source_id: int, workspace_id: int):
@@ -114,11 +126,16 @@ async def _stage(
         raise HTTPException(409, detail=_CHANGED)
 
 
-def _accepted_boxes(row: Row, class_id: int) -> list[Annotation]:
+def _accepted_boxes(row: Row, class_remap: dict[int, int]) -> list[Annotation]:
     annotations = []
+    # Legacy single-class frames have no per-box class ID.
+    default_id = next(iter(class_remap)) if len(class_remap) == 1 else None
     for box in row.boxes:
         if box["confidence"] < row.threshold:
             continue
+        class_id = class_remap.get(box.get("class_id", default_id))
+        if class_id is None:
+            raise HTTPException(409, detail=_CHANGED)
         coords = (box["cx"], box["cy"], box["w"], box["h"])
         annotations.append(Annotation(
             class_id=class_id, cx=coords[0], cy=coords[1], w=coords[2], h=coords[3],
@@ -129,7 +146,7 @@ def _accepted_boxes(row: Row, class_id: int) -> list[Annotation]:
 
 async def _copy_frames(
     session: AsyncSession, source: Dataset, job: AutoLabelJob, targets: dict[str, Dataset],
-    files: dict[str, _MergeFiles], user_id: int, class_id: int,
+    files: dict[str, _MergeFiles], user_id: int, class_remap: dict[int, int],
 ) -> int:
     source_keys = {source.id: training_source_key(source.id, source.upload_group_id)}
     query = _frames(job.id, source.id, source.workspace_id).add_columns(
@@ -161,7 +178,7 @@ async def _copy_frames(
                 image.label_status = "labeled" if image.has_label_source else "unlabeled"
                 if image.has_label_source:
                     image.labeled_by, image.labeled_at = user_id, now
-                    image.annotations = _accepted_boxes(row, class_id)
+                    image.annotations = _accepted_boxes(row, class_remap)
                     image.box_count = len(image.annotations)
                     target.annotation_count += image.box_count
             session.add_all(copied.images)
@@ -227,7 +244,7 @@ async def complete_auto_label(
             ).limit(1)):
                 raise HTTPException(409, detail="업로드 완료 후 다시 시도해 주세요.")
 
-            class_id, catalog = await _catalog(session, project.id, job)
+            class_remap, catalog = await _catalog(session, project.id, job)
             targets = {group: Dataset(
                 project_id=project.id, workspace_id=workspace.id, created_by=user_id,
                 name=names[group], status="ready", storage_path="", class_count=len(catalog),
@@ -245,7 +262,7 @@ async def complete_auto_label(
                 session.add_all([DatasetClass(dataset_id=target.id, class_id=key, name=name)
                                  for key, name in catalog.items()])
 
-            required = await _copy_frames(session, source, job, targets, files, user_id, class_id)
+            required = await _copy_frames(session, source, job, targets, files, user_id, class_remap)
             await charge_storage(session, workspace.id, required, settings=settings)
             project.updated_at = func.now()
             await session.delete(job)

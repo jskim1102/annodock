@@ -5,10 +5,10 @@ import { dataset, harness, project, textOf } from "./helpers/page-harness.mjs";
 const first = { ...dataset, id: 1, name: "산책로 A", is_merged: false };
 const second = { ...first, id: 2, name: "출입구 B" };
 const getProjects = { items: [{ ...project, label_type: "bbox", datasets: [first, second] }] };
-const getAutoLabelOptions = { models: ["yolo26s.onnx", "yolo26x.onnx"], classes: ["person", "car"] };
 const job = {
   id: 101, dataset_id: 1, dataset_name: first.name, project_id: project.id, model: "yolo26x.onnx",
-  class_name: "person", threshold: .5, status: "ready", processed: 10, reviewed: 3, total: 10,
+  model_classes: [{ class_id: 0, name: "person" }, { class_id: 2, name: "car" }],
+  threshold: .5, status: "ready", processed: 10, reviewed: 3, total: 10,
   cursor: 7, updated_at: "2026-12-18T12:00:00Z", version: 6,
 };
 const queued = { ...job, id: 102, dataset_id: 2, dataset_name: second.name, status: "queued", reviewed: 0, processed: 0, cursor: 0 };
@@ -16,6 +16,19 @@ const link = (view, name) => view.find(node => node.type === "a" && textOf(node)
 const click = (view, label) => view.find(node => node.props["aria-label"] === label).props.onClick();
 const calls = (view, api) => view.context.calls.filter(([name]) => name === api);
 const submit = view => view.find(node => node.type === "form").props.onSubmit({ preventDefault() {} });
+const input = view => view.find(node => node.type === "textarea" && node.props.id === "al-class-names").props;
+const type = (view, value) => input(view).onChange({ currentTarget: { value }, nativeEvent: {} });
+function addNames(view) {
+  const button = view.button("입력").props;
+  assert.equal(button.type, "button");
+  assert.equal(button.disabled, false);
+  button.onClick();
+}
+function press(view, key, isComposing = false) {
+  let prevented = false;
+  input(view).onKeyDown({ key, nativeEvent: { isComposing }, preventDefault() { prevented = true; } });
+  return prevented;
+}
 
 // 2026-12-21: 오토 라벨링 · AI 학습은 선택 바에 있다 — 고른 데이터셋이 없으면 바가 없다.
 test("project entry appears with a dataset selection and goes away again when cleared", async t => {
@@ -77,24 +90,43 @@ test("missing role does not request or render job data", async t => {
   assert.equal(direct.context.calls.length, 0);
 });
 
-test("setup submits the selected options and launches only the new jobs once in selection order", async t => {
+test("setup requires confirmation of each draft and launches only the new jobs in selection order", async t => {
   const props = { datasetIds: "2,1" };
   const view = await harness(t, "AutoLabelPage", "editor", props, {
-    getProjects, getAutoLabelOptions, startAutoLabels: { ids: [102, 101] },
+    getProjects, startAutoLabels: { ids: [102, 101] },
     listAutoLabels: { items: [{ ...queued, id: 103 }, { ...queued, id: 101 }, queued] },
     runAutoLabels: () => {},
   });
   assert.match(view.text(), /2개 · 20장.*출입구 B \(오토 라벨링\).*산책로 A \(오토 라벨링\)/);
   assert.equal(calls(view, "startAutoLabels").length, 0);
-  const input = id => view.find(node => node.props.id === id).props;
-  assert.equal(input("al-model").value, "yolo26x.onnx");
-  assert.equal(input("al-class").value, 0);
-  for (const [id, value] of [["al-model", "yolo26s.onnx"], ["al-class", "1"], ["al-threshold", "0.75"]]) {
-    input(id).onChange({ currentTarget: { value } });
-  }
+  assert.equal(calls(view, "getAutoLabelOptions").length, 0);
+  assert.equal(view.find(node => ["checkbox", "search"].includes(node.props.type)), undefined);
+  assert.doesNotMatch(view.text(), /YOLO|전체 선택|80개|person/i);
+  assert.equal(input(view).placeholder, "예) 사람, 트럭, 지게차");
+  assert.equal(view.button("입력").props.disabled, true);
+  const pasted = " 사람, 트럭, 지게차, ,사람\n traffic  light, TRAFFIC LIGHT".normalize("NFD");
+  type(view, pasted);
+  assert.equal(input(view).value, pasted);
+  assert.equal(view.button("지게차"), undefined);
+  assert.equal(view.button("오토 라벨링 시작").props.disabled, true);
+  await submit(view);
+  assert.equal(calls(view, "startAutoLabels").length, 0);
+  addNames(view);
+  assert.equal(input(view).value, "");
+  assert.ok(view.button("지게차"));
+  assert.ok(view.button("traffic light"));
+  assert.equal(view.button("오토 라벨링 시작").props.disabled, false);
+  type(view, " bicycle ");
+  assert.equal(view.button("오토 라벨링 시작").props.disabled, true);
+  await submit(view);
+  assert.equal(calls(view, "startAutoLabels").length, 0);
+  addNames(view);
+  assert.ok(view.button("bicycle"));
+  assert.equal(calls(view, "startAutoLabels").length, 0);
+  view.find(node => node.props.id === "al-threshold").props.onChange({ currentTarget: { value: "0.75" } });
   await submit(view);
   assert.deepEqual(calls(view, "startAutoLabels")[0][1], {
-    dataset_ids: [2, 1], model: "yolo26s.onnx", model_class_id: 1, threshold: .75,
+    dataset_ids: [2, 1], class_names: ["사람", "트럭", "지게차", "traffic light", "bicycle"], threshold: .75,
   });
   assert.equal(view.context.navigated[0], "/auto-labeling?run=102,101");
   delete props.datasetIds;
@@ -105,9 +137,73 @@ test("setup submits the selected options and launches only the new jobs once in 
   assert.equal(view.context.navigated[1], "/auto-labeling");
 });
 
+test("tags support Korean composition, keyboard edits and removal without submitting", async t => {
+  const view = await harness(t, "AutoLabelPage", "owner", { datasetIds: "1" }, { getProjects });
+  assert.equal(view.button("오토 라벨링 시작").props.disabled, true);
+  type(view, "사람");
+  assert.equal(view.button("오토 라벨링 시작").props.disabled, true);
+  assert.equal(press(view, "Enter", true), false);
+  assert.equal(input(view).value, "사람");
+  assert.equal(press(view, "Enter"), true);
+  assert.equal(input(view).value, "");
+  assert.equal(view.button("오토 라벨링 시작").props.disabled, false);
+  type(view, "truk");
+  assert.equal(press(view, ","), false);
+  type(view, "truk,");
+  assert.equal(view.button("truk"), undefined);
+  addNames(view);
+  assert.ok(view.button("truk"));
+  assert.equal(press(view, "Backspace"), true);
+  assert.equal(input(view).value, "truk");
+  assert.equal(view.button("truk"), undefined);
+  type(view, "truck");
+  press(view, "Enter");
+  click(view, "사람 삭제");
+  click(view, "truck 삭제");
+  type(view, " , \n ");
+  assert.equal(view.button("입력").props.disabled, true);
+  assert.equal(view.button("오토 라벨링 시작").props.disabled, true);
+  await submit(view);
+  assert.equal(calls(view, "startAutoLabels").length, 0);
+});
+
+test("invalid input stays editable and does not submit a partial list", async t => {
+  const view = await harness(t, "AutoLabelPage", "owner", { datasetIds: "1" }, { getProjects });
+  const names = Array.from({ length: 101 }, (_, i) => "object " + i);
+  for (const value of [names.join(","), "person," + "가".repeat(65)]) {
+    type(view, value);
+    assert.equal(input(view).value, value);
+    assert.equal(input(view)["aria-invalid"], true);
+    assert.equal(view.button("입력").props.disabled, true);
+    press(view, "Enter");
+    assert.equal(input(view).value, value);
+    assert.equal(view.button("오토 라벨링 시작").props.disabled, true);
+    await submit(view);
+  }
+  assert.equal(calls(view, "startAutoLabels").length, 0);
+  type(view, names.slice(0, 100).join(","));
+  assert.equal(input(view)["aria-invalid"], false);
+  addNames(view);
+  assert.equal(view.button("오토 라벨링 시작").props.disabled, false);
+});
+
+test("a server validation error leaves the names available for correction", async t => {
+  const view = await harness(t, "AutoLabelPage", "owner", { datasetIds: "1" }, {
+    getProjects, startAutoLabels: () => { throw new Error("truk 이름을 확인해 주세요."); },
+  });
+  type(view, "person, truk");
+  addNames(view);
+  await submit(view);
+  assert.match(view.text(), /truk 이름을 확인/);
+  assert.ok(view.button("person"));
+  click(view, "truk 삭제");
+  assert.equal(view.find(node => node.props.role === "alert"), undefined);
+  assert.equal(view.context.navigated.length, 0);
+});
+
 test("invalid and inaccessible setup selections cannot start jobs", async t => {
   for (const datasetIds of ["", "1,1", "1,missing", "3", Array.from({ length: 201 }, (_, i) => i + 1).join(",")]) {
-    const view = await harness(t, "AutoLabelPage", "editor", { datasetIds }, { getProjects, getAutoLabelOptions });
+    const view = await harness(t, "AutoLabelPage", "editor", { datasetIds }, { getProjects });
     assert.ok(view.find(node => node.props.role === "alert"));
     assert.equal(view.button("오토 라벨링 시작"), undefined);
     assert.equal(calls(view, "startAutoLabels").length, 0);
@@ -116,8 +212,10 @@ test("invalid and inaccessible setup selections cannot start jobs", async t => {
 
 test("WebGPU support is required before creating a temporary job", async t => {
   const view = await harness(t, "AutoLabelPage", "editor", { datasetIds: "1" }, {
-    getProjects, getAutoLabelOptions, webgpuSupportError: "WebGPU 지원이 필요합니다.",
+    getProjects, webgpuSupportError: "WebGPU 지원이 필요합니다.",
   });
+  type(view, "person");
+  addNames(view);
   assert.match(view.text(), /WebGPU 지원이 필요/);
   assert.equal(view.button("오토 라벨링 시작").props.disabled, true);
   await submit(view);
@@ -127,6 +225,8 @@ test("WebGPU support is required before creating a temporary job", async t => {
 test("list resumes the saved position rather than inferring it from reviewed count, and confirms versioned discard", async t => {
   const view = await harness(t, "AutoLabelPage", "owner", {}, { listAutoLabels: { items: [job] }, discardAutoLabel: () => {} });
   assert.match(view.text(), /3 \/ 10장30%.*8번부터/);
+  assert.match(view.text(), /person, car · 신뢰도/);
+  assert.doesNotMatch(view.text(), /YOLO/i);
   assert.equal(link(view, "이어서 검수"), "/auto-labeling/101");
   assert.equal(link(view, "산책로 A (오토 라벨링)"), "/auto-labeling/101");
   window.confirm = () => false;

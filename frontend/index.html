@@ -4,6 +4,24 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="format-detection" content="telephone=no" />
+    <!-- 앱과 스타일시트를 받기 전에 themeChoice.ts와 같은 기준으로 첫 배경을 정한다. -->
+    <script>
+      (() => {
+        let dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+        try {
+          const read = key => localStorage.getItem("annodock:" + key) ?? localStorage.getItem("deeplabel:" + key);
+          const choice = read("theme-choice");
+          if (choice === "light" || choice === "dark") dark = choice === "dark";
+          else if (choice === null && read("theme") === "dark") dark = true;
+        } catch { /* 저장소를 쓸 수 없으면 시스템 테마를 유지한다. */ }
+        if (dark) document.documentElement.dataset.theme = "dark";
+      })();
+    </script>
+    <style>
+      :where(html) { background-color: #f1f4f2; color-scheme: only light; }
+      :where(html[data-theme="dark"]) { background-color: #04060b; color-scheme: dark; }
+    </style>
     <link rel="icon" type="image/svg+xml" href="/assets/annodock-mark-on-light.svg" />
     <link rel="icon" type="image/svg+xml" href="/assets/annodock-mark-on-dark.svg" media="(prefers-color-scheme: dark)" />
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/sunn-us/SUIT/fonts/variable/woff2/SUIT-Variable.css" />

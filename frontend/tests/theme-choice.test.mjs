@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 
 import ts from "typescript";
 
@@ -27,6 +28,24 @@ test("toggling to the system's theme clears the choice; toggling away from it ke
   assert.equal(themeChoiceAfterToggle("light", "dark"), null);
   assert.equal(themeChoiceAfterToggle("light", "light"), "dark");
   assert.equal(themeChoiceAfterToggle("dark", "light"), null);
+});
+
+test("the first paint matches the app theme before stylesheets and modules load", async () => {
+  const html = await read("../index.html");
+  const head = html.slice(0, html.indexOf('<link rel="stylesheet"'));
+  const script = head.match(/<script>([\s\S]*?)<\/script>/)[1];
+  for (const system of ["dark", "light"]) {
+    for (const [choice, legacy] of [[null, null], [null, "light"], [null, "dark"], ["system", "dark"], ["light", "dark"], ["dark", null]]) {
+      const dataset = {};
+      const values = { "annodock:theme-choice": choice, "deeplabel:theme": legacy };
+      runInNewContext(script, {
+        document: { documentElement: { dataset } },
+        window: { matchMedia: () => ({ matches: system === "dark" }) },
+        localStorage: { getItem: key => values[key] ?? null },
+      });
+      assert.equal(dataset.theme ?? "light", readThemeChoice(choice, legacy) ?? system);
+    }
+  }
 });
 
 test("the provider follows prefers-color-scheme live and each theme declares its own color scheme", async () => {

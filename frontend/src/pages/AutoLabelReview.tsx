@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import {
   completeAutoLabel, getAutoLabel, getAutoLabelBoxes, saveAutoLabel,
-  type AutoLabelFrame, type AutoLabelReviewData, type Decision, type Detection,
+  type AutoLabelReviewData, type Decision, type Detection,
 } from "../api/autoLabel";
 import { ApiError, imageResourceUrl, invalidateStorageQuotaCache } from "../api/client";
 import { Brand } from "../components/AppShell";
@@ -14,6 +14,7 @@ import { useWorkspace } from "../store/workspace";
 import {
   adjacentFrame, applyReviewUpdate, matchesReviewFilter, nextPending, type ReviewFilter, type Vote,
 } from "../utils/autoLabelReview";
+import { CLASS_COLOR_PRESETS } from "../utils/classColors";
 import "../styles/autoLabelReview.css";
 
 const labels = { all: "전체 이미지", pending: "미검수", pass: "PASS", fail: "FAIL" };
@@ -126,9 +127,12 @@ function useReviewFrame(job: AutoLabelReviewData, previous: number, next: number
   };
 }
 
-function ReviewImage({ frame, src, boxes, className, zoom }: {
-  frame: AutoLabelFrame; src: string; boxes: Detection[]; className: string; zoom: number;
+function ReviewImage({ job, src, boxes, zoom }: {
+  job: AutoLabelReviewData; src: string; boxes: Detection[]; zoom: number;
 }) {
+  const frame = job.frames[job.cursor];
+  const classes = useMemo(() => new Map(job.model_classes.map(({ class_id, name }, index) =>
+    [class_id, { name, color: CLASS_COLOR_PRESETS[index % CLASS_COLOR_PRESETS.length].value }])), [job.model_classes]);
   const viewport = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const area = viewport.current!;
@@ -152,13 +156,16 @@ function ReviewImage({ frame, src, boxes, className, zoom }: {
       width: `calc(min(100cqw, ${100 * aspect}cqh) * ${zoom})`,
     }}>
       <img src={src} alt={frame.filename} draggable={false} />
-      {boxes.map(({ cx, cy, w, h, confidence }, i) => {
+      {boxes.map(({ cx, cy, w, h, confidence, class_id = job.model_class_id }, i) => {
         const x = cx - w / 2, y = cy - h / 2;
+        const label = classes.get(class_id);
         return <div key={i} className="alr-box" style={{
+          borderColor: label?.color,
           left: `${x * 100}%`, top: `${y * 100}%`, width: `${w * 100}%`, height: `${h * 100}%`,
         }}>
-          <span style={{ [y < .06 ? "top" : "bottom"]: y < .06 ? 0 : "100%", [cx > .85 ? "right" : "left"]: -2 }}>
-            {className} {confidence.toFixed(2)}
+          <span style={{ backgroundColor: label?.color,
+            [y < .06 ? "top" : "bottom"]: y < .06 ? 0 : "100%", [cx > .85 ? "right" : "left"]: -2 }}>
+            {label?.name ?? `#${class_id}`} {confidence.toFixed(2)}
           </span>
         </div>;
       })}
@@ -207,6 +214,7 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
   const image = useReviewFrame(job, previous, next, pending);
   const canVote = !locked && !!image.src && !!image.boxes;
   const name = job.dataset_name + " (오토 라벨링)";
+  const classNames = job.model_classes.map(item => item.name).join(", ");
 
   useEffect(() => {
     mounted.current = true;
@@ -330,10 +338,15 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
   return <main ref={workspace} className="alr" data-theme="dark">
     <header className="alr-row alr-header">
       <Brand inverse /><span className="alr-divider" />
-      <button className="alr-plain alr-name" onClick={exit} disabled={locked} aria-label="검수 목록" title={name}>
-        <span>오토 라벨링</span><Icon name="chevron-right" size={17} />
-        <b>{name}</b>
-      </button>
+      <div className="alr-title">
+        <button className="alr-plain alr-name" onClick={exit} disabled={locked} aria-label="검수 목록" title={name}>
+          <span>오토 라벨링</span><Icon name="chevron-right" size={17} />
+          <b>{name}</b>
+        </button>
+        {job.model_classes.length > 1 && <span className="alr-classes" title={classNames}>
+          클래스 {job.model_classes.length}개 · {classNames}
+        </span>}
+      </div>
       <div className="alr-space" />
       <div className="alr-row alr-saved" role="status">
         <Icon name="cloud-check" size={19} />
@@ -409,7 +422,7 @@ function Review({ initial, reload }: { initial: AutoLabelReviewData; reload: () 
         disabled={locked || previous < 0} onClick={() => move(previous)}><Icon name="chevron-left" size={26} /></button>
       {image.error ? <div role="alert" className="alr-notice">{image.error}<button onClick={image.retry}>다시 시도</button></div>
         : image.src && image.boxes
-          ? <ReviewImage frame={current} src={image.src} className={job.class_name} zoom={zoom}
+          ? <ReviewImage job={job} src={image.src} zoom={zoom}
               boxes={visible ? image.boxes.filter(box => box.confidence >= threshold) : []} />
           : <div className="alr-notice" role="status">이미지와 탐지 결과를 불러오는 중…</div>}
       <button className="alr-next" aria-label="다음 이미지" aria-keyshortcuts="ArrowRight"

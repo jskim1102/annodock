@@ -59,6 +59,24 @@ export function Brand({ inverse = false }: { inverse?: boolean }) {
   );
 }
 
+/** 회사 정보 — annodock.com 바닥글(deploy/landing)과 같은 글 · 같은 모양이다. */
+export function SiteFooter() {
+  return (
+    <footer className="site-footer">
+      <div className="site-footer-inner">
+        <Brand />
+        <p className="site-footer-info">
+          <span><b>상호</b> 위브</span>
+          <span><b>대표</b> 김진수</span>
+          <span><b>사업자등록번호</b> 834-29-01757</span>
+          <span><b>주소</b> 충청남도 아산시 번영로 35번길 16</span>
+        </p>
+        <p>Copyright © 위브. All rights reserved.</p>
+      </div>
+    </footer>
+  );
+}
+
 export function StorageMeter({ quota, workspace }: { quota: StorageQuota | null; workspace: WorkspaceRow | null }) {
   const label = !workspace ? "저장공간" : workspace.kind === "team" ? "팀 사용량" : "개인 사용량";
   const usageLabel = !quota ? null : quota.limit_bytes == null
@@ -257,7 +275,7 @@ export function AppShell({
     <ShellLayout
       homeHref={appHref("/projects")}
       sidebar={sidebar}
-      headerAction={active !== "market" && active !== "labeling-market" && (
+      headerAction={adminVisible && (active === "admin" || active === "admin-market") && (
         <a className="btn btn-secondary btn-sm" onClick={followAppLink} href="/market">
           마켓 열기 <Icon name="arrow-up-right" size={16} />
         </a>
@@ -276,9 +294,10 @@ interface ShellLayoutProps extends Pick<AppShellProps, "breadcrumb" | "mainClass
   sidebar: ReactNode;
   headerAction?: ReactNode;
   account: ReactNode;
+  footer?: ReactNode;
 }
 
-export function ShellLayout({ homeHref, sidebar, headerAction, account, breadcrumb, mainClassName, children }: ShellLayoutProps) {
+export function ShellLayout({ homeHref, sidebar, headerAction, account, footer, breadcrumb, mainClassName, children }: ShellLayoutProps) {
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -301,6 +320,7 @@ export function ShellLayout({ homeHref, sidebar, headerAction, account, breadcru
         <main className={mainClassName ? `shell-main ${mainClassName}` : "shell-main"}>
           {children}
         </main>
+        {footer}
       </div>
     </div>
   );

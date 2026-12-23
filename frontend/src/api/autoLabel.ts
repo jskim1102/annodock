@@ -10,6 +10,7 @@ export interface AutoLabelJob {
   model: string;
   model_class_id: number;
   class_name: string;
+  model_classes: { class_id: number; name: string; prompt?: string }[];
   threshold: number;
   status: "queued" | "running" | "ready";
   total: number;
@@ -30,6 +31,7 @@ export interface AutoLabelFrame {
 }
 
 export interface Detection {
+  class_id?: number;
   cx: number;
   cy: number;
   w: number;
@@ -51,11 +53,7 @@ export function listAutoLabels(signal?: AbortSignal) {
   return requestJson<{ items: AutoLabelJob[] }>(base, { signal });
 }
 
-export function getAutoLabelOptions(signal?: AbortSignal) {
-  return requestJson<{ models: string[]; classes: string[] }>(base + "/options", { signal });
-}
-
-export function startAutoLabels(input: { dataset_ids: number[]; model: string; model_class_id: number; threshold: number }) {
+export function startAutoLabels(input: { dataset_ids: number[]; class_names: string[]; threshold: number }) {
   return requestJson<{ ids: number[] }>(base, jsonInit("POST", input));
 }
 

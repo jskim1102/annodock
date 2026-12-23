@@ -58,7 +58,7 @@ TRAINER_TABLES = {
 
 EXPECTED_COLUMNS = {
     AutoLabelJob: {
-        "id", "dataset_id", "created_by", "model", "model_class_id", "class_name", "threshold",
+        "id", "dataset_id", "created_by", "model", "model_class_id", "class_name", "model_classes", "threshold",
         "total", "processed", "reviewed", "cursor", "version", "status", "updated_at",
     },
     AutoLabelFrame: {"job_id", "position", "image_id", "boxes", "decision", "threshold"},
