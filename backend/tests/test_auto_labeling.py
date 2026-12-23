@@ -188,7 +188,7 @@ async def test_member_review_races_changed_votes_and_empty_group(client, app, so
     assert (await client.post(url + "/detections", json=batch)).status_code == 409
     saved = await _save(client, url, version, 0, "fail")
     assert (await client.patch(url, json=_vote(version, 0, "pass"))).status_code == 409
-    assert (await client.delete(f"{url}?version={version}")).status_code == 409
+    assert (await client.delete(f"{url}?version={version}", headers=auth_headers(1))).status_code == 409
     assert (await client.post(url + "/complete", json={"version": version})).status_code == 409
     saved = await _save(client, url, saved, 0, None)
     assert (await _review(client, url))["reviewed"] == 0
@@ -226,7 +226,11 @@ async def test_workspace_roles_and_discard_preserve_source(client, app, sources,
         ):
             response = await client.request(method, path, json=payload, headers=headers)
             assert response.status_code == 404, (method, path, response.text)
-    assert (await client.delete(f"{url}?version={review['version']}")).status_code == 204
+    denied = await client.delete(f"{url}?version={review['version']}")
+    assert denied.status_code == 403 and denied.json()["detail"]["required"] == "owner", denied.text
+    assert len((await client.get(BASE)).json()["items"]) == 1
+    owner = auth_headers(1)
+    assert (await client.delete(f"{url}?version={review['version']}", headers=owner)).status_code == 204
     assert (await client.get(BASE)).json()["items"] == []
     async with app.state.session_factory() as session:
         assert set(await session.scalars(select(Dataset.id).where(

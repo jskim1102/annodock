@@ -107,6 +107,22 @@ async def active_workspace_invites(
     )).all())
 
 
+async def rotate_workspace_invites(
+    session: AsyncSession, *, workspace_id: int, user_id: int, storage_dir: Path,
+) -> None:
+    """Retire every usable link and reissue the default one if it was on.
+
+    A removed member may still hold any of them. The caller holds the team lock.
+    """
+    invites = await active_workspace_invites(session, workspace_id)
+    for invite in invites:
+        invite.revoked_at = datetime.now(timezone.utc)
+    if any(invite.expires_at is None and invite.max_uses is None for invite in invites):
+        await create_workspace_invite(
+            session, workspace_id=workspace_id, user_id=user_id, storage_dir=storage_dir,
+        )
+
+
 async def revoke_workspace_invite(
     session: AsyncSession, *, workspace_id: int, invite_id: int,
 ) -> None:

@@ -13,7 +13,7 @@ from sqlalchemy import func, insert, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
-from app.deps import EditorWorkspaceDep, CurrentUserDep
+from app.deps import EditorWorkspaceDep, CurrentUserDep, LockedOwnerWorkspaceDep
 from app.inference.models_dir import PRESET_MODELS
 from app.models import AutoLabelFrame, AutoLabelJob, Dataset, DatasetMergeSource, Image, Project
 from app.services.assignments import image_order
@@ -266,7 +266,7 @@ async def save_review(review_id: Id, body: Review, session: Session, workspace: 
 
 
 @router.delete("/{review_id}", status_code=204)
-async def discard(review_id: Id, session: Session, workspace: EditorWorkspaceDep,
+async def discard(review_id: Id, session: Session, workspace: LockedOwnerWorkspaceDep,
                   version: int = Query(ge=0)):
     job = (await _get(session, workspace.id, review_id, lock=True))[0]
     if job.version != version:

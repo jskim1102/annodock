@@ -43,7 +43,7 @@ export function AutoLabelPage({ datasetIds }: { datasetIds?: string }) {
       </div>
     </header>
     {!canAutoLabel ? <p className="al-alert" role="alert">오토 라벨링 권한을 확인해 주세요.</p>
-      : setup ? <Setup datasetIds={datasetIds} workspace={active.id} /> : <ReviewList workspace={active.id} />}
+      : setup ? <Setup datasetIds={datasetIds} workspace={active.id} /> : <ReviewList workspace={active.id} canDiscard={active.role === "owner"} />}
   </AppShell>;
 }
 
@@ -309,7 +309,7 @@ function useInferenceQueue(workspace: number, jobs: AutoLabelJob[] | null, refre
   return { progress, failure, run, pause: () => worker.current?.abort() };
 }
 
-function ReviewList({ workspace }: { workspace: number }) {
+function ReviewList({ workspace, canDiscard }: { workspace: number; canDiscard: boolean }) {
   const { jobs, error, refresh } = useAutoLabels(true);
   const { progress, run, pause, failure } = useInferenceQueue(workspace, jobs, refresh);
   const [busy, setBusy] = useState<number | null>(null);
@@ -383,8 +383,8 @@ function ReviewList({ workspace }: { workspace: number }) {
           </button>}
           <small>{running && !ready ? "이 브라우저에서 추론 중" : resumeText(job)}</small>
         </div>
-        <button className="btn btn-ghost btn-sm icon-button al-trash" aria-label={`${name} 삭제`} title="임시 작업 삭제"
-          disabled={busy !== null || Boolean(progress)} onClick={() => void discard(job)}><Icon name="trash" size={18} /></button>
+        {canDiscard && <button className="btn btn-ghost btn-sm icon-button al-trash" aria-label={`${name} 삭제`} title="임시 작업 삭제"
+          disabled={busy !== null || Boolean(progress)} onClick={() => void discard(job)}><Icon name="trash" size={18} /></button>}
       </article>;
     })}</div> : null}
     {jobs?.length ? <p className="al-saved"><Icon name="cloud-check" size={19} />자동 저장</p> : null}

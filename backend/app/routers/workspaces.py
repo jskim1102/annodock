@@ -19,7 +19,7 @@ from app.deps import (
 from app.models import Workspace, WorkspaceMember, WorkspaceStorage
 from app.services import quota
 from app.services.admin import load_member_identities
-from app.services.invites import create_workspace_invite
+from app.services.invites import create_workspace_invite, rotate_workspace_invites
 from app.services.workspaces import (
     create_team_workspace,
     delete_team_workspace,
@@ -195,9 +195,13 @@ async def leave_workspace(
 
 @router.delete("/{workspace_id}/members/{user_id}", status_code=204)
 async def delete_member(
-    workspace_id: int, user_id: int,
-    current_workspace: PathOwnerWorkspaceDep, session: Session,
+    workspace_id: int, user_id: int, request: Request,
+    current_workspace: PathOwnerWorkspaceDep, current_user: CurrentUserDep, session: Session,
 ) -> Response:
     await remove_workspace_member(session, workspace_id=current_workspace.id, user_id=user_id)
+    await rotate_workspace_invites(
+        session, workspace_id=current_workspace.id, user_id=current_user.id,
+        storage_dir=request.app.state.settings.storage_dir,
+    )
     await session.commit()
     return Response(status_code=204)

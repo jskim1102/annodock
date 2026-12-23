@@ -118,6 +118,34 @@ async def test_handoff_revokes_previous_links_and_new_owner_can_enable_default(c
     assert current["accept_url"] != previous["accept_url"]
 
 
+@pytest.mark.parametrize("default_on", [True, False])
+async def test_removing_member_retires_every_link_they_may_hold(client, app, auth_headers, default_on):
+    team_id = await _team(app)
+    path = f"/api/workspaces/{team_id}"
+    owner = auth_headers(USERS["owner"])
+    links = [(await _mint(client, auth_headers, team_id))[1]]
+    if default_on:
+        assert (await client.put(f"{path}/invites/default", headers=owner)).status_code == 204
+        links.append((await client.get(f"{path}/invites", headers=owner)).json()[0]["accept_url"].removeprefix("/invites/"))
+    joined = await client.post(f"/api/invites/{links[-1]}/accept", headers=auth_headers(NEW_USER))
+    assert joined.status_code == 200, joined.text
+
+    # Someone leaving on their own keeps the team's links as they are.
+    assert (await client.delete(f"{path}/members/me", headers=auth_headers(USERS["viewer"]))).status_code == 204
+    assert len((await client.get(f"{path}/invites", headers=owner)).json()) == len(links)
+
+    assert (await client.delete(f"{path}/members/{NEW_USER}", headers=owner)).status_code == 204
+    for token in links:
+        rejected = await client.post(f"/api/invites/{token}/accept", headers=auth_headers(NEW_USER))
+        assert rejected.status_code == 404, rejected.text
+    current = (await client.get(f"{path}/invites", headers=owner)).json()
+    assert len(current) == int(default_on)
+    if default_on:
+        assert current[0]["expires_at"] is None and current[0]["max_uses"] is None and current[0]["uses"] == 0
+        accepted = await client.post(f"/api{current[0]['accept_url']}/accept", headers=auth_headers(NEW_USER + 1))
+        assert accepted.status_code == 200, accepted.text
+
+
 async def test_invite_urls_can_be_reopened_by_owner_without_exposing_stored_secrets(client, app, auth_headers):
     team_id = await _team(app)
     before = datetime.now(timezone.utc)
@@ -578,14 +606,17 @@ async def test_membership_loss_revokes_all_creator_links_in_only_that_workspace(
                 USERS["admin"], "admin", 3 if index == 2 else 1,
             )
             assert row.token_hash == hashlib.sha256(token.encode()).hexdigest()
-        assert (await session.get(WorkspaceInvite, owner_link["id"])).revoked_at is None
+        # Removal also retires the owner's links; leaving on one's own does not.
+        owner_revoked = (await session.get(WorkspaceInvite, owner_link["id"])).revoked_at is not None
+        assert owner_revoked == (action == "remove")
         assert (await session.get(WorkspaceInvite, other_link["id"])).revoked_at is None
         assert (await session.get(WorkspaceMember, (other_team_id, USERS["admin"]))).role == "admin"
 
-    for workspace_id, expected_id in ((team_id, owner_link["id"]), (other_team_id, other_link["id"])):
+    team_links = [] if action == "remove" else [owner_link["id"]]
+    for workspace_id, expected_ids in ((team_id, team_links), (other_team_id, [other_link["id"]])):
         listing = await client.get(f"/api/workspaces/{workspace_id}/invites", headers=auth_headers(USERS["owner"]))
         assert listing.status_code == 200, listing.text
-        assert [row["id"] for row in listing.json()] == [expected_id]
+        assert [row["id"] for row in listing.json()] == expected_ids
     for _invite, token in links[:3]:
         for user_id in (NEW_USER, USERS["viewer"], USERS["admin"]):
             for method, suffix in (("GET", ""), ("POST", "/accept")):
@@ -599,9 +630,11 @@ async def test_membership_loss_revokes_all_creator_links_in_only_that_workspace(
         assert await session.get(WorkspaceMember, (team_id, NEW_USER)) is None
         assert [(await session.get(WorkspaceInvite, row["id"])).uses for row, _token in links] == [1, 1, 3, 1]
 
-    # Owner links remain eligible in both teams.
     for token, workspace_id in ((owner_token, team_id), (other_token, other_team_id)):
         accepted = await client.post(f"/api/invites/{token}/accept", headers=auth_headers(NEW_USER))
+        if workspace_id == team_id and action == "remove":
+            assert accepted.status_code == 404, accepted.text
+            continue
         assert accepted.status_code == 200, accepted.text
         assert accepted.json() == {"workspace_id": workspace_id, "role": "editor", "already_member": False}
 

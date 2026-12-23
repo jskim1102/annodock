@@ -164,6 +164,9 @@ function TeamSpace({ team, teams, onSelect, focusSelection }: {
       if (action.kind === "remove") {
         await removeWorkspaceMember(workspaceId, action.member.user_id);
         saveMembers((viewCache.members ?? []).filter((row) => row.user_id !== action.member.user_id));
+        // 서버가 초대 링크를 새 주소로 바꾸므로 이전 주소를 지우고 다시 읽는다.
+        clearInvites();
+        setVersion(value => value + 1);
       } else if (action.kind === "revoke") {
         try { await revokeWorkspaceInvite(workspaceId, action.inviteId); }
         catch (reason: unknown) { if (!(reason instanceof ApiError && reason.status === 404)) throw reason; }
@@ -286,7 +289,7 @@ function TeamSpace({ team, teams, onSelect, focusSelection }: {
       remove: "멤버 내보내기", revoke: "초대 링크 끄기", leave: "팀 탈퇴", delete: "팀 삭제",
     }[confirmation.kind]}
       busy={busy} onClose={() => setConfirmation(null)}>
-      <p>{confirmation.kind === "remove" ? `${memberName(confirmation.member)} 님을 내보낼까요? 작업 중이던 이미지는 다시 미배정이 돼요.`
+      <p>{confirmation.kind === "remove" ? `${memberName(confirmation.member)} 님을 내보낼까요? 작업 중이던 이미지는 다시 미배정이 돼요.${invites?.length ? " 지금 초대 링크로는 더 이상 들어올 수 없어요." : ""}`
         : confirmation.kind === "revoke" ? "이 주소로는 더 이상 팀에 참여할 수 없어요. 초대 링크를 끌까요?"
           : confirmation.kind === "leave" ? "이 팀에서 탈퇴할까요? 다시 들어오려면 초대 링크가 필요해요." : `${team?.name ?? "팀"}을 삭제할까요? 이 작업은 되돌릴 수 없어요.`}</p>
       {error ? <p className="banner-danger" role="alert">{error}</p> : null}

@@ -454,6 +454,21 @@ test("removing a member requires confirmation and explains image unassignment", 
   assert.deepEqual(view.context.switched, []);
 });
 
+test("removing a member replaces the displayed invite address with the reissued one", async (t) => {
+  const view = await renderHarness(t);
+  const link = { ...view.context.invites[0], expires_at: null, accept_url: "/invites/first" };
+  view.context.invites = [link];
+  view.remount(); await settle();
+  openMemberRemoval(view);
+  assert.match(view.text(), /지금 초대 링크로는 더 이상 들어올 수 없어요/);
+  view.context.members = view.context.members.filter(member => member.user_id !== 4);
+  view.context.invites = [{ ...link, id: 22, accept_url: "/invites/second" }];
+  view.button("확인").props.onClick();
+  await settle(); view.render(); await settle();
+  assert.equal(view.find(node => node.type?.name === "InviteAddress").props.path, "/invites/second");
+  assert.doesNotMatch(view.text(), /viewer@example.test/);
+});
+
 test("nonowner leave and owner deletion reload then return to the personal workspace", async (t) => {
   for (const [role, label, path] of [["editor", "탈퇴", "/api/workspaces/71/members/me"], ["owner", "팀 삭제", "/api/workspaces/71"]]) {
     await t.test(label, async (t) => {

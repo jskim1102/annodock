@@ -138,6 +138,12 @@ test("list resumes the saved position rather than inferring it from reviewed cou
   assert.deepEqual(calls(view, "discardAutoLabel"), [["discardAutoLabel", job.id, job.version]]);
 });
 
+test("only the owner is offered discard while members can still resume a review", async t => {
+  const view = await harness(t, "AutoLabelPage", "editor", {}, { listAutoLabels: { items: [job] } });
+  assert.equal(link(view, "이어서 검수"), "/auto-labeling/101");
+  assert.equal(view.find(node => node.props["aria-label"]?.endsWith("삭제")), undefined);
+});
+
 test("untrusted run query does not launch inference, explicit resume supports pause and retry after failure", async t => {
   let runs = 0;
   const view = await harness(t, "AutoLabelPage", "owner", {}, {
