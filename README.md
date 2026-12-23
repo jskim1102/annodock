@@ -83,6 +83,8 @@
 
 배포에는 Alembic `0037_auto_label_review_boxes`와 `backend/webgpu_models/yolo26x.onnx`가 필요하다. 모델은 Git에 포함되지 않는다. `backend/scripts/export_webgpu.py` 상단의 변환 절차에서 `--model yolo26x.pt`를 지정한다. Compose는 모델 폴더를 읽기 전용으로 연결한다.
 
+라벨링 스튜디오로 불러오기에는 같은 폴더에 얼굴 모자이크 모델 `ego_blur_face_gen2.jit`이 필요하다. [EgoBlur](https://www.projectaria.com/tools/egoblur/)(Apache 2.0)에서 Gen2 Face 모델을 받아 압축을 푼다. 모델이 없으면 불러오기가 실패하고 그림은 저장되지 않는다.
+
 추가 객체 탐지에는 같은 폴더에 `objects-v1.onnx`와 서버 전용 `text-v1.pt`도 필요하다. `backend/`에서 신뢰할 수 있는 로컬 가중치를 아래처럼 변환한다. 첫 명령에는 Ultralytics와 ONNX가, 두 번째에는 ViT-B/32를 지원하는 CLIP 패키지(`import clip`)가 필요하다. 런타임에는 기존 PyTorch를 사용한다.
 
 ```bash

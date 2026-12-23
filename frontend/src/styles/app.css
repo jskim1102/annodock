@@ -5611,6 +5611,9 @@ body:has(.nas-browser), .app-shell:has(.nas-browser) { min-width: 0; }
 }
 .admin-market-progress { display: grid; gap: var(--space-2); justify-items: end; color: var(--color-muted); font-size: var(--text-xs); }
 .admin-market-progress .bar { width: 180px; }
+.admin-market-progress .bar.is-waiting > i { width: 30%; animation: admin-market-waiting 1.4s ease-in-out infinite; }
+@keyframes admin-market-waiting { from { transform: translateX(-100%); } to { transform: translateX(334%); } }
+@media (prefers-reduced-motion: reduce) { .admin-market-progress .bar.is-waiting > i { animation: none; } }
 .admin-market-state { display: grid; gap: var(--space-1); white-space: normal; font-size: var(--text-sm); line-height: var(--leading-sm); }
 .admin-market-state > span { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
 

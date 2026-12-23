@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
+import sys
 import tempfile
 from contextlib import asynccontextmanager
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 
 from fastapi import HTTPException
@@ -20,8 +22,8 @@ from app.models import (Dataset, DatasetClass, Image, LabelingImport, LabelingLi
 from app.services.adapter_coco import _normalized_box
 from app.services.adapter_labelme import adapt_labelme
 from app.services.adapter_voc import adapt_voc
-from app.services.annotations_ir import (IRBox, ImageReferenceIndex, SourceClass, _decoded_dimensions, load_decoded_dimensions,
-    normalize_pixel_points, normalize_source_classes, polygon_bounds, safe_image_reference)
+from app.services.annotations_ir import (IRBox, ImageReferenceIndex, SourceClass, _decoded_dimensions, image_checked,
+    load_decoded_dimensions, normalize_pixel_points, normalize_source_classes, polygon_bounds, safe_image_reference)
 from app.services.collect import CollectedFile, collect_directory
 from app.services.format_detect import detect_formats, find_voc_annotation_documents, load_json_document, load_xml_document
 from app.services.ingest import ingest_collected
@@ -30,6 +32,7 @@ from app.services.labels import load_classes_with_source, parse_yolo_label
 from app.services.quota import MARKET_STORAGE_LIMIT, set_quota_limit
 from app.services.storage import create_dataset_storage, finish_file_write, storage_relative_path
 from app.services.workspaces import create_team_workspace
+from app.worker.face_mosaic import MODEL as FACE_MODEL
 
 logger = logging.getLogger(__name__)
 KINDS = ("bbox", "polygon")
@@ -216,6 +219,8 @@ async def _coco_candidates(item, index, result, decoded_images, invalid_images):
         try:
             if path not in decoded_images:
                 decoded_images[path] = _decoded_dimensions(image)
+                if (checked := image_checked.get()) is not None:
+                    checked(path)
             dimensions[path] = decoded_images[path]
         except Exception as error:
             failures[path] = str(error)
@@ -418,13 +423,22 @@ async def classify_market_items(
     return result
 
 
+# Images read so far and in total while a job checks its folder. Imports run in the
+# process that answers their status, and a restarted check starts over.
+_checking: dict[int, tuple[set[str], int]] = {}
+
+
 def job_payload(job, upload=None, labeling=None):
+    if check := _checking.get(job.id):
+        progress = {"processed": len(check[0]), "total": check[1]}
+    else:
+        progress = {"processed": upload.image_processed, "total": upload.image_total} if upload else None
     return {"id": job.id, "source_folder": job.source_folder, "state": job.state, "phase": job.phase,
             "kind": "labeling" if labeling is not None else "dataset",
             "label_type": labeling.label_type if labeling is not None else None,
             "report": job.report, "error": job.error, "created_at": job.created_at.isoformat(),
             "updated_at": job.updated_at.isoformat(),
-            "progress": {"processed": upload.image_processed, "total": upload.image_total} if upload else None}
+            "progress": progress}
 
 
 async def _update_job(factory, job_id, **values):
@@ -480,7 +494,7 @@ async def _listing_dataset(factory, settings, job_id, kind, *, labeling=False):
         return listing.dataset_id
 
 
-def _normalized_items(rows, classes, temporary, *, with_labels=True):
+def _normalized_items(rows, classes, temporary, *, unlabeled=frozenset()):
     items = []
     origins = {}
     by_name = {name: key for key, name in classes.items()}
@@ -489,16 +503,15 @@ def _normalized_items(rows, classes, temporary, *, with_labels=True):
         image_path = stem + Path(path).suffix.lower()
         origins[image_path] = path
         items.append(CollectedFile(image_path, entry.source.abs_path, "image", entry.source.split))
-        if not with_labels:
+        if path in unlabeled:
             continue
         label_path = temporary / (stem + ".txt")
         # Preserve double precision; the existing ingestion parser validates it.
         label_path.write_text("".join(str(by_name[shape.name]) + " " + " ".join(map(str, shape.coordinates)) + "\n"
                                       for shape in entry.shapes), encoding="utf-8")
         items.append(CollectedFile(label_path.name, label_path, "label", entry.source.split))
-    if not with_labels:
+    if rows.keys() <= unlabeled:
         return items, origins
-    import json
     # YAML accepts JSON and preserves sparse existing class ids on later runs.
     metadata = temporary / "dataset.yaml"
     metadata.write_text(json.dumps({"names": classes}, ensure_ascii=False), encoding="utf-8")
@@ -516,6 +529,37 @@ async def _label_directory():
         await finish_file_write(asyncio.to_thread(directory.cleanup))
 
 
+async def _mosaic_faces(rows, temporary, done):
+    """Return the rows with faces covered; an image that could not be checked is left out."""
+    sources = {str(entry.source.abs_path): path for path, entry in rows.items()}
+    jobs = temporary / "faces.json"
+    targets = {source: temporary / ("face-" + hashlib.sha256(source.encode()).hexdigest() + Path(source).suffix.lower())
+               for source in sources}
+    await asyncio.to_thread(jobs.write_text, json.dumps([[source, str(target)] for source, target in targets.items()]),
+                            encoding="utf-8")
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "app.worker.face_mosaic", str(jobs), stdout=asyncio.subprocess.PIPE)
+    result = {}
+    try:
+        async for line in process.stdout:
+            row = json.loads(line)
+            path = sources[row["source"]]
+            done.add(path)
+            if "error" in row:
+                logger.warning("Faces could not be checked in %s: %s", path, row["error"])
+                continue
+            entry = rows[path]
+            result[path] = replace(entry, source=replace(
+                entry.source, abs_path=targets[row["source"]])) if row["faces"] else entry
+        if await process.wait():
+            raise RuntimeError(f"Face mosaic stopped with code {process.returncode}")
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    return result
+
+
 async def _import_locked(application, job_id):
     factory = application.state.session_factory
     settings = application.state.settings
@@ -531,13 +575,35 @@ async def _import_locked(application, job_id):
             interrupted = await session.get(UploadJob, interrupted_upload_id)
             if interrupted is not None and interrupted.state in {"queued", "running"}:
                 await fail_job(factory, interrupted_upload_id, "마켓 불러오기를 재개합니다. 저장된 이미지는 유지됩니다.")
+    if labeling is not None and not FACE_MODEL.is_file():
+        # Never store an image whose faces were not checked.
+        await _update_job(factory, job_id, state="failed", phase="failed",
+                          error="얼굴 모자이크 모델이 없어 불러오지 않았습니다. 관리자에게 문의해 주세요.")
+        return
     await _update_job(factory, job_id, state="running", phase="classifying", error=None)
     _, folder = await asyncio.to_thread(resolve_market_source, settings, name)
-    classified = await classify_market_source(folder, settings)
+    items = await asyncio.to_thread(collect_directory, folder, settings.allowed_image_exts)
+    checked: set[str] = set()
+    _checking[job_id] = checked, sum(item.kind == "image" for item in items)
+    token = image_checked.set(checked.add)
+    try:
+        classified = await asyncio.to_thread(lambda: asyncio.run(classify_market_items(items)))
+    finally:
+        image_checked.reset(token)
+        del _checking[job_id]
     report = {kind: {"images": 0, "annotations": 0, "empty": 0, "added": 0} for kind in KINDS}
     targets = classified.images
     if labeling is not None:
-        targets = {labeling.label_type: classified.unlabeled}
+        # Existing labels come along, so partly labeled images can be continued.
+        rows = classified.images[labeling.label_type]
+        for other in KINDS:
+            for path, entry in classified.images[other].items():
+                if path not in rows:
+                    if entry.shapes:
+                        classified.excluded[path] = "label_type_mismatch"
+                    else:
+                        classified.unlabeled[path] = entry
+        targets = {labeling.label_type: {**rows, **classified.unlabeled}}
         report["labeling"] = {"images": 0, "added": 0}
         for path in classified.unlabeled:
             classified.excluded.pop(path, None)
@@ -558,17 +624,27 @@ async def _import_locked(application, job_id):
             new_names = sorted({shape.name for entry in pending.values() for shape in entry.shapes} - known)
             for class_id, name in enumerate(new_names, start=max(classes, default=-1) + 1):
                 classes[class_id] = name
-            async with factory() as session:
-                upload = UploadJob(dataset_id=dataset_id, kind="market", state="queued", phase="queued")
-                session.add(upload)
-                await session.commit()
-                upload_id = upload.id
-            await _update_job(factory, job_id, phase=f"importing_{kind}", upload_job_id=upload_id)
-            # Only generated labels live here; original images are read directly
-            # by ingest, which copies them into managed storage.
+            # Generated labels and mosaicked images live here; other images are read
+            # directly by ingest, which copies them into managed storage.
             async with _label_directory() as temp:
+                imported = pending
+                if labeling is not None:
+                    await _update_job(factory, job_id, phase="masking")
+                    done: set[str] = set()
+                    _checking[job_id] = done, len(pending)
+                    try:
+                        imported = await _mosaic_faces(pending, temp, done)
+                    finally:
+                        del _checking[job_id]
+                async with factory() as session:
+                    upload = UploadJob(dataset_id=dataset_id, kind="market", state="queued", phase="queued")
+                    session.add(upload)
+                    await session.commit()
+                    upload_id = upload.id
+                await _update_job(factory, job_id, phase=f"importing_{kind}", upload_job_id=upload_id)
                 items, origins = await finish_file_write(asyncio.to_thread(
-                    _normalized_items, pending, classes, temp, with_labels=labeling is None,
+                    _normalized_items, imported, classes, temp,
+                    unlabeled=frozenset(classified.unlabeled) if labeling is not None else frozenset(),
                 ))
                 # Bound synchronous ORM/path preparation between checkpoints so
                 # a large market import also yields during the storage phase.

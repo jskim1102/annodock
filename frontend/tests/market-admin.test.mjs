@@ -258,6 +258,18 @@ test('NAS folders show a registration check for each actual market destination',
   assert.equal(mark('빈 폴더').title, '라벨링 스튜디오 등록됨');
 });
 
+test('a labeling import says what it left out', async t => {
+  const folder = (name, images, excluded = []) => ({...source, name, path:name,
+    last_labeling_import:{...source.last_import, id:9, kind:'labeling', label_type:'bbox', report:{...report, excluded, labeling:{images, added:images}}}});
+  const h = await market(t, {getAdminMarketSources: path => ({root:'annodock', sources: path ? [] : [folder('빈 결과', 0), folder('정상', 3), folder('종류 다름', 3, [{path:'a.jpg', reason:'label_type_mismatch'}])]})});
+  selectSource(h, '빈 결과');
+  assert.match(h.text(), /불러온 그림이 없습니다/);
+  selectSource(h, '정상');
+  assert.doesNotMatch(h.text(), /불러온 그림이 없습니다|불러오지 않았습니다/);
+  selectSource(h, '종류 다름');
+  assert.match(h.text(), /라벨이 다각형인 그림 1장은 불러오지 않았습니다/);
+});
+
 test('NAS selection opens one column at a time and imports only the chosen path', async t => {
   const people = '[5]_사람·행동', branch = '[2]_labeling', leaf = '[1]_휴대폰매장(실내)';
   const dataset = [people, branch, leaf].join('/');
@@ -311,7 +323,7 @@ test('each tab handles loading, failed fetch and an empty list independently',as
 test('dataset import starts directly, replaces buttons with progress, and persists after refresh',async t=>{
  const job={id:7,kind:'dataset',state:'running',phase:'classifying',report:null,progress:{processed:4,total:10}};
  const h=await market(t,{startAdminMarketImport:()=>job,getAdminMarketImport:()=>job});selectSource(h);h.button('데이터셋 마켓으로 불러오기').props.onClick({stopPropagation(){}});await h.flush();
- assert.match(h.text(),/그림과 라벨을 확인하는 중/);assert.match(h.text(),/4 \/ 10/);assert.equal(sheet(h),undefined);
+ assert.match(h.text(),/그림과 라벨 확인/);assert.match(h.text(),/4 \/ 10/);assert.equal(sheet(h),undefined);
  assert.equal(h.context.calls.filter(c=>c[0]==='startAdminMarketImport').length,1);
 });
 test('terminal job refreshes all three lists before polling stops',async t=>{
@@ -323,16 +335,15 @@ test('folder progress and the inspection link both remain available with a zero-
  const h=await market(t,{getAdminMarketSources:()=>({sources:[{...source,last_import:job}]}),getAdminMarketImport:()=>job});
  selectSource(h);assert.match(h.text(),/데이터셋 마켓으로 불러오는 중/);
  assert.ok(h.find(n=>n.type==='a' && textOf(n)==='데이터 확인'));
- const bar=h.find(n=>n.props?.className==='bar');assert.ok(bar);
- assert.equal(elements(bar).find(n=>n.type==='i').props.style.width,'0%');
+ assert.ok(h.find(n=>n.props?.className==='bar is-waiting'));
 });
-test('labeling dialog chooses polygon, explains historical unlabeled count and confirms once',async t=>{
+test('labeling dialog chooses polygon, says existing labels come along and confirms once',async t=>{
  const job={id:8,kind:'labeling',label_type:'polygon',state:'running',phase:'classifying'};
  const h=await market(t,{getAdminLabelingListings:()=>({listings:[]}),startAdminLabelingImport:(name,type)=>{assert.equal(type,'polygon');return job;},getAdminMarketImport:()=>job});
  selectSource(h);h.button('라벨링 스튜디오로 불러오기').props.onClick({stopPropagation(){}});h.render();
  assert.equal(textOf(h.find(n=>n.props?.id==='amk-dialog-title')),'라벨링 스튜디오로 불러오기');
- assert.match(h.text(),/마지막 확인 때 라벨 없는 그림은 65장/);
- h.button('다각형').props.onClick();h.render();h.button('불러오기').props.onClick();await h.flush();assert.match(h.text(),/라벨링 스튜디오로 불러오는 중/);assert.equal(h.find(n=>n.props?.role==='dialog'),undefined);
+ assert.match(h.text(),/이미 있는 라벨도 함께/);
+ h.button('다각형').props.onClick();h.render();h.button('불러오기').props.onClick();await h.flush();assert.match(h.text(),/라벨링 스튜디오로 불러오는 중/);assert.ok(h.find(n=>n.props?.className==='bar is-waiting'));assert.equal(h.find(n=>n.props?.role==='dialog'),undefined);
 });
 test('existing labeling kind is locked and reimport submits its original type',async t=>{
  const h=await market(t,{startAdminLabelingImport:(name,type)=>{assert.equal(type,'polygon');return {id:9,kind:'labeling',state:'queued',label_type:type};},getAdminMarketImport:()=>({id:9,kind:'labeling',state:'running'})});

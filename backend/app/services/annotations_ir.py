@@ -6,7 +6,8 @@ import asyncio
 import math
 from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from operator import attrgetter
 from pathlib import Path, PurePosixPath
@@ -264,6 +265,10 @@ def _decoded_dimensions(item: CollectedFile) -> tuple[int, int]:
         decoded.close()
 
 
+# Called with each image path once it was read; lets a long check report progress.
+image_checked: ContextVar[Callable[[str], None] | None] = ContextVar("image_checked", default=None)
+
+
 async def load_decoded_dimensions(
     images: list[CollectedFile],
 ) -> tuple[dict[str, tuple[int, int]], dict[str, str]]:
@@ -280,6 +285,8 @@ async def load_decoded_dimensions(
             )
         except Exception as error:
             failures[item.rel_path] = str(error)
+        if (checked := image_checked.get()) is not None:
+            checked(item.rel_path)
 
     for start in range(0, len(images), 64):
         await asyncio.gather(*(load(item) for item in images[start:start + 64]))

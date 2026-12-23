@@ -60,7 +60,6 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
           <span className="sr-only">데이터셋 검색</span>
           <input
             type="search"
-            placeholder="지게차, 화재, 토마토…"
             autoComplete="off"
             value={search}
             onChange={event => setSearch(event.currentTarget.value)}

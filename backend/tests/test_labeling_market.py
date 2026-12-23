@@ -2,18 +2,36 @@ from __future__ import annotations
 
 import asyncio
 import os
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 import httpx
 import pytest
+from PIL import Image as PillowImage
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
 
-from app.models import Annotation, Dataset, Image, Project, Workspace
+from app.models import Annotation, Dataset, Image, MarketImportJob, Project, Workspace
+from app.services import market_import
 from app.services.market_import import run_market_import
 from tests.test_market_import import market_admin, mixed_source, picture, label, start_import
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture(autouse=True)
+def no_faces(monkeypatch, tmp_path):
+    model = tmp_path / "face.jit"
+    model.touch()
+
+    async def unchanged(rows, temporary, done):
+        return rows
+
+    monkeypatch.setattr(market_import, "FACE_MODEL", model)
+    monkeypatch.setattr(market_import, "_mosaic_faces", unchanged)
+
+
 PUBLIC = "/api/labeling-market/listings"
 ADMIN = "/api/admin/labeling-market/listings"
 
@@ -38,7 +56,7 @@ def unlabeled_source(folder, count=8):
 
 
 @pytest.mark.parametrize("label_type", ["bbox", "polygon"])
-async def test_only_no_label_images_are_copied_unlabeled_and_repeat_is_idempotent(client, app, market_admin, label_type):
+async def test_images_are_copied_with_their_labels_and_repeat_is_idempotent(client, app, market_admin, label_type):
     folder = market_admin / "[1]_test-labeling"
     mixed_source(folder)
     unlabeled_source(folder)
@@ -46,14 +64,19 @@ async def test_only_no_label_images_are_copied_unlabeled_and_repeat_is_idempoten
     label(folder, "unlabeled/corrupt.jpg", "not an image")
     before = {p.relative_to(folder).as_posix(): (p.stat().st_size, p.stat().st_mtime_ns)
               for p in folder.rglob("*") if p.is_file()}
+    labeled = {"mixed/both.jpg", "lm/frame.jpg", f"{'box' if label_type == 'bbox' else 'poly'}/images/train/frame.jpg"}
+    # An empty label file has no shape that could conflict with the chosen type.
+    empty = "box/images/val/empty.jpg"
     result = await labeling_import(client, app, folder.name, label_type)
-    assert result["report"]["labeling"] == {"images": 9, "added": 9}
+    assert result["report"]["labeling"] == {"images": 13, "added": 13}
+    assert [row["path"] for row in result["report"]["excluded"] if row["reason"] == "label_type_mismatch"] == [
+        f"{'poly' if label_type == 'bbox' else 'box'}/images/train/frame.jpg"]
     response = await client.get(ADMIN)
     assert response.status_code == 200
     row = response.json()["listings"][0]
     assert row["title"] == "test-labeling · 라벨링"
     assert row["status"] == "draft" and row["label_type"] == label_type and row["seller_name"] == "AnnoDock"
-    assert row["image_count"] == 9 and row["preview_count"] == 6
+    assert row["image_count"] == 13 and row["preview_count"] == 6
     assert not {"price", "field", "class_names"}.intersection(row)
     async with app.state.session_factory() as session:
         dataset = await session.get(Dataset, row["dataset_id"])
@@ -62,16 +85,20 @@ async def test_only_no_label_images_are_copied_unlabeled_and_repeat_is_idempoten
         assert workspace.name == "AnnoDock" and workspace.kind == "team"
         assert project.label_type == label_type and project.name == "test-labeling · 라벨링"
         images = list(await session.scalars(select(Image).where(Image.dataset_id == dataset.id)))
-        assert {image.rel_path for image in images} == {"alone/no.jpg", *(f"unlabeled/{i}.jpg" for i in range(8))}
-        assert await session.scalar(select(func.count(Annotation.id)).join(Image).where(Image.dataset_id == dataset.id)) == 0
+        assert {image.rel_path for image in images} == {"alone/no.jpg", empty, *labeled, *(f"unlabeled/{i}.jpg" for i in range(8))}
+        annotations = list(await session.scalars(select(Annotation).join(Image).where(Image.dataset_id == dataset.id)))
+        assert len(annotations) == 3 and all((row.points is not None) == (label_type == "polygon") for row in annotations)
         for image in images:
-            assert image.label_status == "unlabeled" and not image.has_label_source and image.box_count == 0
+            if image.rel_path in labeled:
+                assert image.has_label_source and image.box_count == 1
+            elif image.rel_path != empty:
+                assert image.label_status == "unlabeled" and not image.has_label_source and image.box_count == 0
             saved = app.state.settings.storage_dir / image.file_path
             assert saved.is_file() and not saved.is_symlink()
             assert saved.read_bytes() == (folder / image.rel_path).read_bytes()
     assert (await labeling_import(client, app, folder.name, label_type))["report"]["labeling"]["added"] == 0
     picture(folder, "unlabeled/new.jpg")
-    assert (await labeling_import(client, app, folder.name, label_type))["report"]["labeling"] == {"images": 10, "added": 1}
+    assert (await labeling_import(client, app, folder.name, label_type))["report"]["labeling"] == {"images": 14, "added": 1}
     conflict = await client.post(f"/api/admin/market/sources/{folder.name}/labeling-import",
                                  json={"label_type": "polygon" if label_type == "bbox" else "bbox"})
     assert conflict.status_code == 409
@@ -258,3 +285,59 @@ async def test_admin_labeling_previews_include_drafts_but_keep_guest_boundary(cl
     await labeling_import(client, app, folder.name)
     row = (await client.get(ADMIN)).json()['listings'][0]
     await assert_admin_preview_boundary(client, app, auth_headers, row, labeling=True)
+
+
+async def test_folder_check_reports_images_read(client, app, market_admin, monkeypatch):
+    mixed_source(market_admin / "test-labeling-progress")
+    classify, seen = market_import.classify_market_items, []
+
+    async def checked(items):
+        result = await classify(items)
+        # The status endpoint reads this while the job is running.
+        job_id, = market_import._checking
+        now = datetime.now()
+        seen.append(market_import.job_payload(MarketImportJob(id=job_id, created_at=now, updated_at=now))["progress"])
+        return result
+
+    monkeypatch.setattr(market_import, "classify_market_items", checked)
+    result = await start_import(client, app, "test-labeling-progress")
+    # The image without a label and the two unusable labels are never decoded.
+    assert seen == [{"processed": 5, "total": 8}]
+    assert result["progress"] is None and not market_import._checking
+
+
+async def test_mosaicked_images_are_stored_and_unchecked_ones_are_left_out(client, app, market_admin, monkeypatch):
+    folder = market_admin / "test-labeling-faces"
+    unlabeled_source(folder, 3)
+    original = (folder / "unlabeled/0.jpg").read_bytes()
+    covered = []
+
+    async def mosaic(rows, temporary, done):
+        assert len(rows) == 3
+        target = temporary / "face-0.jpg"
+        PillowImage.new("RGB", (64, 48), "black").save(target)
+        covered.append(target.read_bytes())
+        entry = rows["unlabeled/0.jpg"]
+        return {"unlabeled/0.jpg": replace(entry, source=replace(entry.source, abs_path=target)),
+                "unlabeled/1.jpg": rows["unlabeled/1.jpg"]}
+
+    monkeypatch.setattr(market_import, "_mosaic_faces", mosaic)
+    result = await labeling_import(client, app, folder.name)
+    assert result["report"]["labeling"] == {"images": 2, "added": 2}
+    assert result["report"]["excluded"] == [{"path": "unlabeled/2.jpg", "reason": "broken_image"}]
+    async with app.state.session_factory() as session:
+        image = await session.scalar(select(Image).where(Image.rel_path == "unlabeled/0.jpg"))
+    assert (app.state.settings.storage_dir / image.file_path).read_bytes() == covered[0]
+    assert (folder / "unlabeled/0.jpg").read_bytes() == original
+
+
+async def test_labeling_import_needs_the_face_model(client, app, market_admin, monkeypatch, tmp_path):
+    folder = market_admin / "test-labeling-no-model"
+    unlabeled_source(folder, 1)
+    monkeypatch.setattr(market_import, "FACE_MODEL", tmp_path / "missing.jit")
+    response = await client.post(f"/api/admin/market/sources/{folder.name}/labeling-import", json={"label_type": "bbox"})
+    await run_market_import(app, response.json()["id"])
+    result = (await client.get(f"/api/admin/market/imports/{response.json()['id']}")).json()
+    assert result["state"] == "failed" and "모자이크" in result["error"]
+    async with app.state.session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Image)) == 0

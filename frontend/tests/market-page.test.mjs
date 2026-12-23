@@ -280,7 +280,7 @@ test("search, filter group and grid expose their accessible names", async t => {
   const h = await harness(t);
   assert.equal(textOf(h.find(node => node.props?.className === "sr-only")[0]), "데이터셋 검색");
   const input = h.find(node => node.type === "input")[0];
-  assert.equal(input.props.placeholder, "지게차, 화재, 토마토…");
+  assert.equal(input.props.placeholder, undefined);
   assert.equal(input.props.autoComplete, "off");
   assert.equal(h.find(node => node.props?.role === "group")[0].props["aria-label"], "분야");
   assert.equal(h.find(node => node.props?.className === "market-grid")[0].props["aria-label"], "데이터셋 목록");

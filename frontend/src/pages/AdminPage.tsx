@@ -926,21 +926,29 @@ function MarketPreview({ kind, id, n = 0, className, labels, lazy = false }: { k
   return url ? <img className={className} src={url} alt="" aria-hidden="true" /> : <div ref={ref} className={className} aria-hidden="true" />;
 }
 function MarketProgress({ job }: { job: MarketImportJob }) {
-  return <div className="admin-market-progress" role="status"><span>{job.kind === "labeling"
-    ? "라벨링 스튜디오로 불러오는 중" : job.phase === "classifying" ? "그림과 라벨을 확인하는 중" : "데이터셋 마켓으로 불러오는 중"}
+  const target = job.kind === "labeling" ? "라벨링 스튜디오로" : "데이터셋 마켓으로";
+  return <div className="admin-market-progress" role="status"><span>{target} 불러오는 중{job.phase === "classifying" ? " · 그림과 라벨 확인" : job.phase === "masking" ? " · 얼굴 모자이크" : ""}
     {job.progress ? <> <b className="mono">{marketNumber(job.progress.processed)} / {marketNumber(job.progress.total)}</b>장</> : null}</span>
-    {job.progress ? <span className="bar"><i style={{ width: `${job.progress.total > 0 ? Math.min(100, Math.max(0, job.progress.processed / job.progress.total * 100)) : 0}%` }} /></span> : null}</div>;
+    {/* Nothing counted yet: a moving bar shows that the work goes on. */}
+    {job.progress?.processed ? <span className="bar"><i style={{ width: `${Math.min(100, job.progress.processed / job.progress.total * 100)}%` }} /></span>
+      : <span className="bar is-waiting"><i /></span>}</div>;
 }
 function MarketSheetHead({ tag, title, sub, onClose }: { tag: ReactNode; title: string; sub: string; onClose: () => void }) {
   return <header className="admin-market-sheet-head">{tag}
     <button type="button" className="btn btn-ghost btn-sm icon-button" aria-label="닫기" onClick={onClose} style={{ gridRow: "1 / 3", gridColumn: 2 }}><Icon name="x" size={16} /></button>
     <h2 id="amk-sheet-title">{title}</h2><p>{sub}</p></header>;
 }
+function LabelingImportNotice({ job }: { job: MarketImportJob | null }) {
+  if (job?.state !== "done" || !job.report?.labeling) return null;
+  const mismatched = job.report.excluded.filter(item => item.reason === "label_type_mismatch").length;
+  const message = mismatched ? `라벨이 ${marketKind(job.label_type === "bbox" ? "polygon" : "bbox")}인 그림 ${marketNumber(mismatched)}장은 불러오지 않았습니다.`
+    : job.report.labeling.images === 0 ? "불러온 그림이 없습니다." : "";
+  return message ? <span className="error-text" role="status">{message}</span> : null;
+}
 function LabelingImportDialog({ source, fixed, onClose, onConfirm }: { source: MarketSource; fixed: "bbox" | "polygon" | null; onClose: () => void; onConfirm: (kind: "bbox" | "polygon") => void }) {
   const [kind, setKind] = useState<"bbox" | "polygon">("bbox");
   const confirm = useRef<HTMLButtonElement>(null);
   useEffect(() => { confirm.current?.focus(); }, []);
-  const noLabel = source.last_import?.report?.excluded.filter(item => item.reason === "no_label").length;
   return <div className="dialog-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
     <section className="dialog admin-market-dialog" role="dialog" aria-modal="true" aria-labelledby="amk-dialog-title"
       onKeyDown={event => {
@@ -950,8 +958,7 @@ function LabelingImportDialog({ source, fixed, onClose, onConfirm }: { source: M
         if (document.activeElement === target) { event.preventDefault(); (event.shiftKey ? buttons.at(-1) : buttons[0])?.focus(); }
       }}>
       <h2 className="dialog-title" id="amk-dialog-title">라벨링 스튜디오로 불러오기</h2>
-      <p><b className="admin-market-folder">{source.path}</b> 폴더에서 <b>라벨이 없는 그림만</b> 라벨링 스튜디오로 불러옵니다.
-        {noLabel === undefined ? "" : noLabel > 0 ? ` 마지막 확인 때 라벨 없는 그림은 ${marketNumber(noLabel)}장이었습니다.` : " 마지막 확인 때는 라벨 없는 그림이 없었습니다. 그 뒤로 폴더에 추가된 그림만 불러옵니다."}
+      <p><b className="admin-market-folder">{source.path}</b> 폴더의 그림을 라벨링 스튜디오로 불러옵니다. <b>이미 있는 라벨도 함께</b> 가져와 이어서 그릴 수 있습니다. 사람 얼굴은 자동으로 모자이크하며 NAS 원본은 바뀌지 않습니다.
         {" "}새 항목은 초안으로 만들어져, 공개하기 전에는 손님에게 보이지 않습니다.</p>
       <div className="field"><span className="field-label">라벨 종류</span>{fixed ? <><div className="admin-market-locked"><MarketLock />{marketKind(fixed)} · 이미 정해짐</div>
         <div className="hint">이 폴더의 라벨링 항목이 이미 있어 종류를 바꿀 수 없습니다. 새 그림만 더해집니다.</div></> : <>
@@ -1334,6 +1341,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
                  : buttons(selected)}
                 {[selected.last_import, selected.last_labeling_import].map(job => job?.state === "failed" &&
                   <span className="error-text" role="alert" key={job.id}>{job.error || "불러오기에 실패했습니다."}</span>)}
+                {!importActive(selected) && <LabelingImportNotice job={selected.last_labeling_import} />}
               </div></> : <span className="hint">불러올 폴더를 선택하세요.</span>}
           </div>
         </div> : loading[tab] && !lengths[tab] ? <><span className="sr-only" role="status">불러오는 중…</span><table className="table admin-market-table" aria-busy="true"><tbody>{[0, 1, 2, 3].map(i => <tr className="admin-market-skeleton" key={i}>{[0, 1, 2, 3, 4].map(j => <td key={j}><i /></td>)}</tr>)}</tbody></table></>
