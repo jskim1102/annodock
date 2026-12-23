@@ -17,7 +17,6 @@ import {
   type ClassResolutionPlan,
   type IssueKind,
   type Job,
-  type JobDataset,
   type UploadProject,
   type UploadCommitResult,
 } from "../api/client";
@@ -169,8 +168,8 @@ function resolutionLabel(plan: ClassResolutionPlan) {
 }
 
 export function UploadPage() {
-  const { active } = useWorkspace();
-  const canManage = active?.role === "admin" || active?.role === "owner";
+  const { active, viewCache } = useWorkspace();
+  const canManage = active?.role === "owner";
   const canUpload = canManage || active?.role === "editor";
   const requestedProjectId = useMemo(() => {
     const raw = new URLSearchParams(window.location.search).get("project_id");
@@ -211,7 +210,7 @@ export function UploadPage() {
   const finishingRef = useRef(false);
   const [finishing, setFinishing] = useState(false);
   const [uploadTargets, setUploadTargets] = useState<Record<string, number>>({});
-  const [uploadDatasetResults, setUploadDatasetResults] = useState<Record<string, JobDataset[]>>({});
+  const [uploadDatasetResults, setUploadDatasetResults] = useState<Record<string, Job>>({});
   const [completedBatchCounts, setCompletedBatchCounts] = useState<Record<string, number>>({});
   const [completedDatasets, setCompletedDatasets] = useState<CompletedDataset[]>([]);
   const [issues, setIssues] = useState<ScopedIssueRow[]>([]);
@@ -230,6 +229,11 @@ export function UploadPage() {
   const [collecting, setCollecting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
+  const [confirmLabeling, setConfirmLabeling] = useState<boolean | null>(null);
+  const askLabeling = done && canUpload && (
+    stats.annotations > 0 || Object.values(uploadDatasetResults).some(job => job.has_label_source)
+  );
+  const needsLabelingChoice = askLabeling && confirmLabeling === null;
   const [error, setError] = useState<string | null>(null);
   const [canResume, setCanResume] = useState(false);
   const [pendingClassResolution, setPendingClassResolution] = useState<ClassResolutionPlan | null>(null);
@@ -455,7 +459,7 @@ export function UploadPage() {
   const [classSettingsProject, setClassSettingsProject] = useState<UploadProject | null>(null);
   const [classSettingsLoading, setClassSettingsLoading] = useState(false);
   const openClassSettings = async () => {
-    if (project === null || classSettingsLoading) return;
+    if (!canManage || project === null || classSettingsLoading) return;
     setClassSettingsLoading(true);
     setError(null);
     try {
@@ -472,7 +476,7 @@ export function UploadPage() {
   const finishUpload = async () => {
     const signal = lifetime.current?.signal;
     if (!signal || signal.aborted) return;
-    if (!done || finishingRef.current || discardedRef.current || committedRef.current !== null) return;
+    if (!done || needsLabelingChoice || finishingRef.current || discardedRef.current || committedRef.current !== null) return;
     finishingRef.current = true;
     setFinishing(true);
     setError(null);
@@ -480,7 +484,9 @@ export function UploadPage() {
     try {
       // 묶음이 둘 이상이면 이름을 실어 보낸다 — 서버가 데이터셋 하나로 합친다.
       const name = uploadPlan.length > 1 ? datasetName.trim() : undefined;
-      const reserved = mergeJobRef.current ?? await commitUploadDatasets(Object.values(targetsRef.current), workspaceId, name);
+      const reserved = mergeJobRef.current ?? await commitUploadDatasets(
+        Object.values(targetsRef.current), workspaceId, name, askLabeling && confirmLabeling === true,
+      );
       if (signal.aborted) return;
       commitUncertainRef.current = false;
       if (reserved.job_id !== null) {
@@ -504,6 +510,7 @@ export function UploadPage() {
       clearResumeRecords();
       targetsRef.current = {};
       finishingRef.current = false;
+      delete viewCache.projects;
       navigateWithinApp(appHref("/projects"));
     } catch (reason) {
       commitUncertainRef.current = isResumableUploadError(reason);
@@ -553,6 +560,7 @@ export function UploadPage() {
     );
     setBusy(true);
     setDone(false);
+    setConfirmLabeling(null);
     setError(null);
     setCanResume(false);
     setClassResolutionError(null);
@@ -595,7 +603,7 @@ export function UploadPage() {
     try {
       for (const unit of uploadPlan) {
         signal.throwIfAborted();
-        let unitDatasetResults = datasetResultsByUnit[unit.key] ?? null;
+        let unitResult = datasetResultsByUnit[unit.key] ?? null;
         const unitFiles = unitTransfersRef.current[unit.key]?.files ?? Object.freeze(unit.batches.flat());
         const resumeDatasetName = uploadPlan.length > 1 ? null : unit.name;
         // A terminal job may have committed part of the dataset. Only an
@@ -677,7 +685,7 @@ export function UploadPage() {
         }
 
         let transferState: UnitTransferState | undefined = unitTransfersRef.current[unit.key];
-        if (unitDatasetResults === null) {
+        if (unitResult === null) {
           await withUploadBatchRestart(() => targetId, async () => {
             if (transferState === undefined) {
               let operation: PreparedUploadOperation;
@@ -802,7 +810,7 @@ export function UploadPage() {
           });
         }
 
-        if (unitDatasetResults === null) {
+        if (unitResult === null) {
           if (transferState === undefined) {
             throw new Error(`${unit.name}: 업로드 배치를 복구하지 못했습니다.`);
           }
@@ -893,8 +901,8 @@ export function UploadPage() {
               || terminal.datasets.some((detail) => detail.status !== "ready")) {
               throw new Error(`${unit.name} · 데이터셋 처리 결과를 확인하지 못했어요. 다시 시도해 주세요.`);
             }
-            unitDatasetResults = terminal.datasets;
-            datasetResultsByUnit[unit.key] = terminal.datasets;
+            unitResult = terminal;
+            datasetResultsByUnit[unit.key] = terminal;
             setUploadDatasetResults({ ...datasetResultsByUnit });
           }
           setProgress({
@@ -905,7 +913,7 @@ export function UploadPage() {
           setLiveProgress({ ...EMPTY_LIVE_PROGRESS, stage: "finishing" });
         }
 
-        const details = unitDatasetResults ?? [];
+        const details = unitResult?.datasets ?? [];
         if (!transferState || !details.length) throw new Error(`${unit.name} · 처리 결과가 없습니다.`);
         // A class decision or later unit failure can re-enter this loop.
         // Only fetch issue pages once for each successfully processed unit.
@@ -1138,7 +1146,7 @@ export function UploadPage() {
     return () => URL.revokeObjectURL(url);
   }, [previewFile]);
 
-  if (!canUpload) return <AppShell active="projects" breadcrumb="데이터셋 추가"><p className="banner-info">라벨러 이상만 업로드할 수 있어요</p></AppShell>;
+  if (!canUpload) return <AppShell active="projects" breadcrumb="데이터셋 추가"><p className="banner-info">업로드 권한을 확인해 주세요.</p></AppShell>;
 
   // 이름을 고칠 수 없는 전송 · 검사 단계에서는 입력 칸을 접는다
   const fieldsShown = !((transferring || uploadStep === 2) && nameLocked);
@@ -1324,6 +1332,21 @@ export function UploadPage() {
             {!transferring && !busy && receivedLabel ? <span className="hint">{receivedLabel}</span> : null}
             {!transferring && transferNotice ? <span role="status">{transferNotice}</span> : null}
             {!transferring && retryDelay > 0 ? <span role="status">연결이 복구되면 자동으로 이어 올립니다.</span> : null}
+            {askLabeling ? (
+              <div className="upload-labeling-choice">
+                <span id="upload-labeling-question">
+                  {uploadPlan.length === 1 && completedDatasets.length > 1
+                    ? `데이터셋 ${completedDatasets.length.toLocaleString()}개 모두 라벨링이 끝났나요?`
+                    : "라벨링이 끝났나요?"}
+                </span>
+                <div className="seg" role="group" aria-labelledby="upload-labeling-question">
+                  <button type="button" className="seg-opt" disabled={finishing || commitUnconfirmed}
+                    aria-pressed={confirmLabeling === false} onClick={() => setConfirmLabeling(false)}>진행 중</button>
+                  <button type="button" className="seg-opt" disabled={finishing || commitUnconfirmed}
+                    aria-pressed={confirmLabeling === true} onClick={() => setConfirmLabeling(true)}>완료</button>
+                </div>
+              </div>
+            ) : null}
             {/* 다 올린 뒤에는 "업로드 완료" 가 된다 — 누르면 프로젝트로 돌아간다 (2026-12-04 사용자) */}
             <div className="drop-actions">
               {transferring ? (
@@ -1349,12 +1372,12 @@ export function UploadPage() {
                   {!busy && !finishing && !commitUnconfirmed && !classSettingsLoading && !classSettingsProject ? (
                     <button type="button" className="btn btn-secondary drop-action-start" onClick={() => void cancelUpload()}>업로드 취소</button>
                   ) : null}
-                  {/* 클래스 수정은 관리자만 된다. 라벨이 함께 올라온 업로드는 클래스가 이미 정해져 있다. */}
+                  {/* 라벨이 함께 올라온 업로드는 클래스가 이미 정해져 있다. */}
                   {canManage && stats.annotations === 0 ? (
                     <button className="btn btn-secondary" type="button" disabled={finishing || commitUnconfirmed || classSettingsLoading} aria-busy={classSettingsLoading} onClick={() => void openClassSettings()}>클래스 설정</button>
                   ) : null}
                   {/* 클래스를 정하는 동안에는 공개하지 않는다 — 창 뒤의 버튼도 키보드로는 눌린다 */}
-                  <button className="btn btn-primary" type="button" disabled={finishing || classSettingsLoading || classSettingsProject !== null} aria-busy={finishing} onClick={() => void finishUpload()}>업로드 완료</button>
+                  <button className="btn btn-primary" type="button" disabled={needsLabelingChoice || finishing || classSettingsLoading || classSettingsProject !== null} aria-busy={finishing} onClick={() => void finishUpload()}>업로드 완료</button>
                 </>
               ) : !startsOnClick ? (
                 // 브라우저의 파일 창은 파일과 폴더를 한 번에 고르게 하지 못해서 둘로 나눈다 — 고르면 바로 올린다 (2026-12-04 사용자 · v3 두 단추)
@@ -1733,7 +1756,7 @@ export function UploadPage() {
         </div>
         </div>
       </AppShell>
-      {classSettingsProject ? (
+      {canManage && classSettingsProject ? (
         <EditProjectClassesDialog
           project={classSettingsProject}
           onClose={() => setClassSettingsProject(null)}

@@ -440,7 +440,7 @@ async def _check_workspace_quota(
     status = await quota_status(
         session,
         workspace_id,
-        limit_bytes=request.app.state.settings.quota_bytes_per_user,
+        settings=request.app.state.settings,
         required_bytes=required_bytes,
     )
     if not status.allowed:

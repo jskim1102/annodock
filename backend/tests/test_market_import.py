@@ -93,6 +93,8 @@ async def start_import(client, app, name):
 
 
 async def test_import_copies_and_repeats_without_duplicates(client, app, market_admin):
+    same_name = (await client.post("/api/workspaces", json={"name": "AnnoDock"})).json()["id"]
+    app.state.settings = app.state.settings.model_copy(update={"quota_bytes_per_user": 1})
     folder = market_admin / "[1]_test-market"
     mixed_source(folder)
     before = {p.relative_to(folder).as_posix(): (p.stat().st_size, p.stat().st_mtime_ns)
@@ -103,6 +105,10 @@ async def test_import_copies_and_repeats_without_duplicates(client, app, market_
     assert len(result["report"]["excluded"]) == 3
     async with app.state.session_factory() as session:
         datasets = (await session.scalars(select(Dataset).where(Dataset.name.like("test-market%")))).all()
+        assert all(d.workspace_id != same_name for d in datasets)
+        assert (await client.get("/api/storage")).json()["used_bytes"] == 0
+        catalog = await client.get("/api/storage", headers={"X-Workspace-Id": str(datasets[0].workspace_id)})
+        assert catalog.json()["limit_bytes"] is None and catalog.json()["used_bytes"] > 0
         assert {d.name for d in datasets} == {"test-market · 박스", "test-market · 다각형"}
         images = (await session.scalars(select(Image).where(Image.dataset_id.in_([d.id for d in datasets])))).all()
         for image in images:

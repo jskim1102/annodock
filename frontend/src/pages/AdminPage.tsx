@@ -10,6 +10,7 @@ import {
   type AdminOverview,
   type AdminUserRow,
   type AdminWorkspaceRow,
+  type AdminWorkspaceUsage,
   updateAdminUserQuota,
   updateAdminWorkspaceQuota,
   getAdminMarketSources,
@@ -74,6 +75,12 @@ type AdminState =
   | { phase: "denied" }
   | { phase: "error"; message: string }
   | { phase: "ready"; overview: AdminOverview; users: AdminUserRow[]; workspaces: AdminWorkspaceRow[] };
+
+type QuotaTarget =
+  | { kind: "personal"; user: AdminUserRow }
+  | { kind: "team"; workspace: AdminWorkspaceUsage };
+
+const teamBelowUsageMessage = "현재 팀 사용량보다 낮은 한도를 설정할 수 없습니다.";
 
 interface TeamOwnershipBlock {
   user: AdminUserRow;
@@ -162,7 +169,7 @@ export function AdminPage() {
   >(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [quotaTarget, setQuotaTarget] = useState<AdminUserRow | AdminWorkspaceRow | null>(null);
+  const [quotaTarget, setQuotaTarget] = useState<QuotaTarget | null>(null);
   const [view, setView] = useState<"users" | "workspaces">("users");
   const [expandedUsers, setExpandedUsers] = useState<Set<number>>(new Set());
   const [ownershipBlock, setOwnershipBlock] = useState<TeamOwnershipBlock | null>(null);
@@ -228,46 +235,42 @@ export function AdminPage() {
     });
   };
 
-  const saveUserQuota = async (limitBytes: number) => {
+  const saveQuota = async (limitBytes: number) => {
     if (quotaTarget === null || updatingQuota || deleting) return;
     setUpdatingQuota(true);
     setQuotaError(null);
     try {
-      const result = "kind" in quotaTarget
-        ? await updateAdminWorkspaceQuota(quotaTarget.id, limitBytes)
-        : await updateAdminUserQuota(quotaTarget.id, limitBytes);
+      const result = quotaTarget.kind === "team"
+        ? await updateAdminWorkspaceQuota(quotaTarget.workspace.id, limitBytes)
+        : await updateAdminUserQuota(quotaTarget.user.id, limitBytes);
       invalidateStorageQuotaCache();
       if (!mounted.current) return;
-      const workspaceId = "kind" in quotaTarget
-        ? quotaTarget.id
-        : quotaTarget.workspaces.find(row => row.kind === "personal")?.id;
-      const userId = "user_id" in result ? result.user_id : null;
-      const quota = { limit_bytes: result.limit_bytes, quota_override: true };
+      const workspaceId = quotaTarget.kind === "team"
+        ? quotaTarget.workspace.id
+        : quotaTarget.user.workspaces.find(row => row.kind === "personal")?.id;
+      const updateWorkspace = <T extends AdminWorkspaceUsage>(row: T) => row.id === workspaceId
+        ? { ...row, limit_bytes: result.limit_bytes, quota_override: true } : row;
       setState(current => {
         if (current.phase !== "ready") return current;
         return {
           ...current,
-          workspaces: current.workspaces.map(row => row.id === workspaceId ? { ...row, ...quota } : row),
-          users: current.users.map(user => {
-            const membership = user.workspaces.find(row => row.id === workspaceId);
-            if (!membership && user.id !== userId) return user;
-            return {
-              ...user,
-              limit_bytes: membership?.kind === "personal" || user.id === userId ? quota.limit_bytes : user.limit_bytes,
-              workspaces: user.workspaces.map(row => row.id === workspaceId ? { ...row, ...quota } : row),
-            };
-          }),
+          workspaces: current.workspaces.map(updateWorkspace),
+          users: current.users.map(user => ({
+            ...user,
+            limit_bytes: "user_id" in result && user.id === result.user_id ? result.limit_bytes : user.limit_bytes,
+            workspaces: user.workspaces.map(updateWorkspace),
+          })),
         };
       });
       setQuotaTarget(null);
       // Updating a user can create a personal workspace absent from the previous list.
-      if (workspaceId === undefined) refresh();
+      if (workspaceId == null) refresh();
     } catch (error) {
       if (!mounted.current) return;
-      setQuotaError(actionErrorMessage(
-        error,
-        "할당 용량을 변경하지 못했습니다.",
-      ));
+      const detail = error instanceof ApiError && error.status === 409 ? error.detail : null;
+      setQuotaError(detail && typeof detail === "object" && "code" in detail && detail.code === "team_limit_below_usage"
+        ? teamBelowUsageMessage
+        : actionErrorMessage(error, "할당 용량을 변경하지 못했습니다."));
     } finally {
       if (mounted.current) setUpdatingQuota(false);
     }
@@ -398,6 +401,22 @@ export function AdminPage() {
     && selectedUsers.length === users.length;
   const someUsersSelected = selectedUsers.length > 0 && !allUsersSelected;
   const operationBusy = deleting || updatingQuota || refreshing;
+  const workspaceQuota = (workspace: AdminWorkspaceUsage) => {
+    if (workspace.limit_bytes == null) return "—";
+    return (
+      <div className="admin-user-quota">
+        <span className="mono">{formatBytes(workspace.limit_bytes)}{workspace.quota_override ? " *" : ""}</span>
+        {workspace.kind === "team" ? (
+          <button className="btn btn-secondary btn-sm" type="button" disabled={operationBusy}
+            aria-label={`${workspace.name} 할당 용량 변경`}
+            onClick={() => {
+              setQuotaError(null);
+              setQuotaTarget({ kind: "team", workspace });
+            }}>변경</button>
+        ) : null}
+      </div>
+    );
+  };
   return (
     <AppShell active="admin">
       <header className="page-head">
@@ -477,8 +496,8 @@ export function AdminPage() {
               <th>사용자</th>
               <th>로그인 방식</th>
               <th>가입일</th>
-              <th>사용 용량</th>
-              <th>할당 용량</th>
+              <th>개인 사용량</th>
+              <th>개인 할당 용량</th>
             </tr>
           </thead>
           <tbody>
@@ -531,7 +550,7 @@ export function AdminPage() {
                       aria-label={`${displayName(user)} 할당 용량 변경`}
                       onClick={() => {
                         setQuotaError(null);
-                        setQuotaTarget(user);
+                        setQuotaTarget({ kind: "personal", user });
                       }}
                     >변경</button>
                   </div>
@@ -543,7 +562,7 @@ export function AdminPage() {
                 <td>{workspace.kind === "personal" ? "개인" : "팀"}</td>
                 <td>{WORKSPACE_ROLE_LABELS[workspace.role]}</td>
                 <td className="mono">{workspace.bytes_used == null ? "—" : formatBytes(workspace.bytes_used)}</td>
-                <td className="mono">{workspace.limit_bytes == null ? "—" : formatBytes(workspace.limit_bytes)}</td>
+                <td>{workspaceQuota(workspace)}</td>
               </tr>) : null}</Fragment>
             ))}
             {users.length === 0 ? (
@@ -551,18 +570,15 @@ export function AdminPage() {
             ) : null}
           </tbody>
         </table> : <table className="table admin-users-table">
-          <thead><tr><th>이름</th><th>종류</th><th>소유자</th><th>멤버</th><th>사용 용량</th><th>할당 용량</th><th>변경</th></tr></thead>
+          <thead><tr><th>이름</th><th>종류</th><th>소유자</th><th>멤버</th><th>사용량</th><th>할당 용량</th></tr></thead>
           <tbody>{workspaces.map((workspace) => <tr key={workspace.id}>
             <td>{workspace.name}</td>
             <td>{workspace.kind === "personal" ? "개인" : "팀"}</td>
             <td>{workspace.owner_user_id == null ? "—" : emails.get(workspace.owner_user_id) ?? "—"}</td>
             <td className="mono">{workspace.member_count?.toLocaleString() ?? "—"}</td>
             <td className="mono">{workspace.bytes_used == null ? "—" : formatBytes(workspace.bytes_used)}</td>
-            <td className="mono">{workspace.limit_bytes == null ? "—" : formatBytes(workspace.limit_bytes)}{workspace.quota_override ? " *" : ""}</td>
-            <td><button type="button" className="btn btn-secondary btn-sm" disabled={operationBusy}
-              aria-label={`${workspace.name} 할당 용량 변경`}
-              onClick={() => { setQuotaError(null); setQuotaTarget(workspace); }}>변경</button></td>
-          </tr>)}{workspaces.length === 0 ? <tr><td colSpan={7}>{query ? "검색 결과가 없습니다." : "등록된 워크스페이스가 없습니다."}</td></tr> : null}</tbody>
+            <td>{workspaceQuota(workspace)}</td>
+          </tr>)}{workspaces.length === 0 ? <tr><td colSpan={6}>{query ? "검색 결과가 없습니다." : "등록된 워크스페이스가 없습니다."}</td></tr> : null}</tbody>
         </table>}
       </section>
 
@@ -585,8 +601,7 @@ export function AdminPage() {
 
       {quotaTarget ? (
         <QuotaLimitDialog
-          key={`${"kind" in quotaTarget ? "workspace" : "user"}:${quotaTarget.id}`}
-          user={quotaTarget}
+          target={quotaTarget}
           busy={updatingQuota}
           error={quotaError}
           onClose={() => {
@@ -595,7 +610,7 @@ export function AdminPage() {
               setQuotaError(null);
             }
           }}
-          onConfirm={(limitBytes) => void saveUserQuota(limitBytes)}
+          onConfirm={(limitBytes) => void saveQuota(limitBytes)}
         />
       ) : null}
     </AppShell>
@@ -608,7 +623,7 @@ function TeamOwnerDeleteDialog({ target, onClose }: { target: TeamOwnershipBlock
   return <div className="dialog-backdrop" role="presentation" onMouseDown={onBackdrop}>
     <section className="dialog project-action-dialog" role="dialog" aria-modal="true" aria-labelledby="admin-owner-block-title">
       <h2 className="dialog-title" id="admin-owner-block-title">삭제할 수 없어요</h2>
-      <p>{displayName(target.user)} 님은 아래 팀의 소유자예요. 먼저 소유권을 다른 멤버에게 넘겨야 삭제할 수 있어요.</p>
+      <p>{displayName(target.user)} 님이 아래 팀의 소유자인 동안에는 계정을 삭제할 수 없어요.</p>
       <ul>{target.workspaces.map((workspace) => <li key={workspace.id}>{workspace.name}</li>)}</ul>
       <div className="dialog-actions"><button className="btn btn-primary" type="button" ref={confirmRef} onClick={onClose}>확인</button></div>
     </section>
@@ -616,7 +631,7 @@ function TeamOwnerDeleteDialog({ target, onClose }: { target: TeamOwnershipBlock
 }
 
 interface QuotaLimitDialogProps {
-  user: AdminUserRow | AdminWorkspaceRow;
+  target: QuotaTarget;
   busy: boolean;
   error: string | null;
   onClose: () => void;
@@ -624,16 +639,19 @@ interface QuotaLimitDialogProps {
 }
 
 function QuotaLimitDialog({
-  user,
+  target,
   busy,
   error,
   onClose,
   onConfirm,
 }: QuotaLimitDialogProps) {
-  const [value, setValue] = useState(() => user.limit_bytes == null ? "" : quotaGiBFromBytes(user.limit_bytes));
+  const isTeam = target.kind === "team";
+  const current = isTeam ? target.workspace : target.user;
+  const [value, setValue] = useState(() => current.limit_bytes == null ? "" : quotaGiBFromBytes(current.limit_bytes));
   const inputRef = useRef<HTMLInputElement>(null);
   const limitBytes = quotaBytesFromGiB(value);
-  const belowCurrentUsage = limitBytes !== null && user.bytes_used != null && limitBytes < user.bytes_used;
+  const belowCurrentUsage = limitBytes !== null && current.bytes_used != null && limitBytes < current.bytes_used;
+  const invalid = limitBytes === null || (isTeam && belowCurrentUsage);
 
   const onBackdrop = useDialog(inputRef, busy, onClose);
 
@@ -650,22 +668,22 @@ function QuotaLimitDialog({
         aria-labelledby="quota-limit-title"
         aria-describedby="quota-limit-description"
       >
-        <h2 className="dialog-title" id="quota-limit-title">할당 용량 변경</h2>
+        <h2 className="dialog-title" id="quota-limit-title">{isTeam ? "팀" : "개인"} 할당 용량 변경</h2>
         <p id="quota-limit-description">
-          <strong>{"kind" in user ? user.name : displayName(user)}</strong> {"kind" in user ? "워크스페이스" : "계정"}에 사용할 수 있는 최대 저장
-          용량을 설정합니다.
+          <strong>{isTeam ? target.workspace.name : displayName(target.user)}</strong>
+          {isTeam ? "의 저장 용량만 변경합니다." : "의 개인 저장 용량만 변경합니다."}
         </p>
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            if (limitBytes !== null && !busy) onConfirm(limitBytes);
+            if (!invalid && !busy) onConfirm(limitBytes);
           }}
         >
           <div className="field">
             <label htmlFor="admin-user-quota-limit">할당 용량 (GB)</label>
             <div className="quota-limit-input">
               <input
-                className={`input${limitBytes === null ? " is-error" : ""}`}
+                className={`input${invalid ? " is-error" : ""}`}
                 id="admin-user-quota-limit"
                 ref={inputRef}
                 type="number"
@@ -674,7 +692,7 @@ function QuotaLimitDialog({
                 required
                 value={value}
                 disabled={busy}
-                aria-invalid={limitBytes === null}
+                aria-invalid={invalid}
                 onChange={(event) => setValue(event.target.value)}
               />
               <span aria-hidden="true">GB</span>
@@ -686,20 +704,19 @@ function QuotaLimitDialog({
             ) : null}
           </div>
           <dl className="quota-limit-summary">
-            <div><dt>현재 사용량</dt><dd>{user.bytes_used == null ? "—" : formatBytes(user.bytes_used)}</dd></div>
-            <div><dt>현재 할당량</dt><dd>{user.limit_bytes == null ? "—" : formatBytes(user.limit_bytes)}</dd></div>
+            <div><dt>현재 사용량</dt><dd>{current.bytes_used == null ? "—" : formatBytes(current.bytes_used)}</dd></div>
+            <div><dt>현재 할당량</dt><dd>{current.limit_bytes == null ? "—" : formatBytes(current.limit_bytes)}</dd></div>
           </dl>
-          <p className="hint">
-            사용량보다 작게 설정해도 기존 데이터는 유지되며, 용량을 확보할
-            때까지 새 업로드와 학습이 제한됩니다.
-          </p>
+          {!isTeam ? <p className="hint">
+            사용량보다 작게 설정해도 기존 데이터는 유지되며, 용량을 확보할 때까지 개인 공간에서 새 업로드와 학습이 제한됩니다.
+          </p> : null}
           {belowCurrentUsage ? (
             <div className="quota-limit-warning" role="alert">
-              새 할당량이 현재 사용량보다 작습니다. 저장 후 이 계정은 즉시
-              용량 초과 상태가 됩니다.
+              {isTeam ? teamBelowUsageMessage
+                : "새 할당량이 현재 사용량보다 작습니다. 저장 후 개인 공간은 즉시 용량 초과 상태가 됩니다."}
             </div>
           ) : null}
-          {error ? (
+          {error && !invalid ? (
             <div className="error-text project-dialog-error" role="alert">
               {error}
             </div>
@@ -714,7 +731,7 @@ function QuotaLimitDialog({
             <button
               className="btn btn-primary"
               type="submit"
-              disabled={busy || limitBytes === null}
+              disabled={busy || invalid}
             >{busy ? "저장 중…" : "변경 저장"}</button>
           </div>
         </form>

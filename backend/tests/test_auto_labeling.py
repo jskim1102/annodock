@@ -174,8 +174,9 @@ async def test_resume_batches_and_publish_independent_snapshots(client, app, sou
     assert all((root / result.thumb_path).read_bytes() == b"thumb" for result in results)
 
 
-async def test_races_changed_votes_and_empty_group(client, app, sources):
+async def test_member_review_races_changed_votes_and_empty_group(client, app, sources, auth_headers):
     first, second = sources
+    client.headers.update(auth_headers(2))
     url, = await _start(client, second)
     assert (await client.post(BASE, json=_request(first, second))).status_code == 409
     assert len((await client.get(BASE)).json()["items"]) == 1
@@ -183,6 +184,7 @@ async def test_races_changed_votes_and_empty_group(client, app, sources):
     version = review["version"]
     batch = _batch(review)
     assert (await client.post(url + "/detections", json=batch)).status_code == 204
+    assert (await client.get(url + "/boxes?start=0")).json()["items"] == [batch["items"][0]["boxes"]]
     assert (await client.post(url + "/detections", json=batch)).status_code == 409
     saved = await _save(client, url, version, 0, "fail")
     assert (await client.patch(url, json=_vote(version, 0, "pass"))).status_code == 409
@@ -194,6 +196,7 @@ async def test_races_changed_votes_and_empty_group(client, app, sources):
     done = await client.post(url + "/complete", json={"version": saved})
     assert done.status_code == 200, done.text
     async with app.state.session_factory() as session:
+        assert (await session.get(Dataset, done.json()["pass_id"])).created_by == 2
         failed = await session.get(Dataset, done.json()["fail_id"])
         assert failed.status == "ready" and failed.image_count == 0
     assert (await client.post(BASE, json=_request(second))).status_code == 409
@@ -201,16 +204,18 @@ async def test_races_changed_votes_and_empty_group(client, app, sources):
 
 async def test_workspace_roles_and_discard_preserve_source(client, app, sources, auth_headers):
     first, second = sources
-    editor = auth_headers(2)
-    foreign = {**editor, "X-Workspace-Id": "2"}
+    client.headers.update(auth_headers(2))
+    outsider = auth_headers(3)
+    foreign = {"X-Workspace-Id": "2"}  # The member's personal workspace.
     for path in (BASE, BASE + "/options", BASE + "/models/" + MODEL):
-        assert (await client.get(path, headers=editor)).status_code == 403
-    assert (await client.post(BASE, json=_request(first), headers=editor)).status_code == 403
-    assert (await client.post(BASE, json=_request(first), headers=foreign)).status_code == 404
+        assert (await client.get(path)).status_code == 200
+        assert (await client.get(path, headers=outsider)).status_code == 404
+    for headers in (outsider, foreign):
+        assert (await client.post(BASE, json=_request(first), headers=headers)).status_code == 404
     url, = await _start(client, first)
     review = await _review(client, url)
     assert (await client.get(BASE, headers=foreign)).json()["items"] == []
-    for headers, status in ((editor, 403), (foreign, 404)):
+    for headers in (outsider, foreign):
         for method, path, payload in (
             ("GET", url, None),
             ("GET", url + "/boxes?start=0", None),
@@ -220,7 +225,7 @@ async def test_workspace_roles_and_discard_preserve_source(client, app, sources,
             ("DELETE", f"{url}?version={review['version']}", None),
         ):
             response = await client.request(method, path, json=payload, headers=headers)
-            assert response.status_code == status, (method, path, response.text)
+            assert response.status_code == 404, (method, path, response.text)
     assert (await client.delete(f"{url}?version={review['version']}")).status_code == 204
     assert (await client.get(BASE)).json()["items"] == []
     async with app.state.session_factory() as session:

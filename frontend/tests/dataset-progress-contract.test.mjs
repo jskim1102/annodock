@@ -5,12 +5,12 @@ import ts from "typescript";
 
 const moduleUrl = (source) => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
 const settle = () => new Promise((resolve) => setImmediate(resolve));
-const roles = { owner: "소유자", admin: "관리자", editor: "라벨러" };
+const roles = { owner: "소유자", editor: "팀원" };
 const members = [
   { user_id: 11, username: "민수", role: "owner" },
-  { user_id: 12, username: "지민", role: "admin" },
+  { user_id: 12, username: "지민", role: "editor" },
   { user_id: 13, username: "서연", role: "editor" },
-  { user_id: 14, username: "가람", role: "viewer" },
+  { user_id: 14, username: "가람", role: null },
 ].map((row) => ({ ...row, email: `${row.user_id}@example.test`, joined_at: "2026-10-01T00:00:00Z" }));
 const initialProgress = {
   total: 20, unlabeled: 7, in_progress: 8, labeled: 5, imported_labeled: 2,
@@ -108,7 +108,7 @@ async function harness(t, { canManage = true, progress = initialProgress } = {})
   `);
   const dependencies = {
     react: stub, "react/jsx-runtime": stub, "../api/client": stub, "../api/workspaces": stub,
-    "../store/workspace": stub, "./Icon": stub, "./InviteLinkDialog": stub,
+    "../store/workspace": stub, "./Icon": stub, "./WorkspaceDialog": stub,
   };
   const source = await readFile(new URL("../src/components/DatasetProgressPanel.tsx", import.meta.url), "utf8");
   const compiled = ts.transpileModule(source, { compilerOptions: {
@@ -142,31 +142,29 @@ async function harness(t, { canManage = true, progress = initialProgress } = {})
   };
 }
 
-for (const role of ["viewer", "editor"]) {
-  test(`${role} sees server progress and imported labels without assignment controls`, async (t) => {
-    const view = await harness(t, { canManage: false });
-    assert.ok(view.state.calls.some((call) => JSON.stringify(call) === JSON.stringify(["getDatasetProgress", 91, 71])));
-    assert.ok(view.state.calls.some((call) => JSON.stringify(call) === JSON.stringify(["getWorkspaceMembers", 71])));
-    assert.match(view.text(), /도로 표지판/);
-    const stats = elements(view.render()).find((node) => hasClass(node, "stat-row"));
-    assert.ok(stats);
-    for (const pattern of [/전체\s*20/, /완료\s*5/, /작업 중\s*8/, /남음\s*7/, /가져온 라벨\s*2\s*포함/]) {
-      assert.match(textOf(stats), pattern);
-    }
-    assert.ok(view.row("민수"));
-    assert.match(textOf(view.row("민수")), /민수.*5.*2/);
-    assert.match(textOf(view.row("지민")), /지민.*3.*1/);
-    const imported = view.row("가져온 라벨");
-    assert.ok(imported);
-    assert.match(textOf(imported), /가져온 라벨.*—.*2/);
-    assert.equal(elements(imported).filter((node) => node.type === "button").length, 0);
-    assert.equal(view.button("배정하기"), undefined);
-    assert.equal(view.button("회수"), undefined);
-    assert.equal(elements(view.render()).filter((node) => node.props?.type === "checkbox").length, 0);
-  });
-}
+test("a team member sees server progress and imported labels without assignment controls", async (t) => {
+  const view = await harness(t, { canManage: false });
+  assert.ok(view.state.calls.some((call) => JSON.stringify(call) === JSON.stringify(["getDatasetProgress", 91, 71])));
+  assert.ok(view.state.calls.some((call) => JSON.stringify(call) === JSON.stringify(["getWorkspaceMembers", 71])));
+  assert.match(view.text(), /도로 표지판/);
+  const stats = elements(view.render()).find((node) => hasClass(node, "stat-row"));
+  assert.ok(stats);
+  for (const pattern of [/전체\s*20/, /완료\s*5/, /작업 중\s*8/, /남음\s*7/, /가져온 라벨\s*2\s*포함/]) {
+    assert.match(textOf(stats), pattern);
+  }
+  assert.ok(view.row("민수"));
+  assert.match(textOf(view.row("민수")), /민수.*5.*2/);
+  assert.match(textOf(view.row("지민")), /지민.*3.*1/);
+  const imported = view.row("가져온 라벨");
+  assert.ok(imported);
+  assert.match(textOf(imported), /가져온 라벨.*—.*2/);
+  assert.equal(elements(imported).filter((node) => node.type === "button").length, 0);
+  assert.equal(view.button("배정하기"), undefined);
+  assert.equal(view.button("회수"), undefined);
+  assert.equal(elements(view.render()).filter((node) => node.props?.type === "checkbox").length, 0);
+});
 
-test("managers select only editor-or-higher members and preview the ceiling per person", async (t) => {
+test("owners select active members and preview the ceiling per person", async (t) => {
   const view = await harness(t);
   assert.match(view.text(), /남은\s*7장을 나눠 맡기기/);
   assert.equal(view.button("배정하기").props.disabled, true);
@@ -176,8 +174,7 @@ test("managers select only editor-or-higher members and preview the ceiling per 
     assert.equal(Boolean(view.checkbox(name).props.disabled), false);
     assert.equal(Boolean(view.checkbox(name).props.checked), false);
   }
-  const hiddenViewer = view.checkbox("가람");
-  assert.ok(!hiddenViewer || hiddenViewer.props.disabled, "historical viewers must not be selectable for assignments");
+  assert.equal(view.checkbox("가람"), undefined, "missing roles cannot be selected");
   assert.doesNotMatch(view.text(), /보기 전용|편집자/);
   view.checkbox("민수").props.onChange({ target: { checked: true } });
   view.checkbox("서연").props.onChange({ target: { checked: true } });

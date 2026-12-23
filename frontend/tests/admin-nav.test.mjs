@@ -124,7 +124,7 @@ async function harness(t, options = {}) {
     hooks,
     session: options.session ?? account(1),
     authCalls: [], workspaceCalls: [], seenPages: [], quotas: new Map(), meCalls: 0, storageCalls: [],
-    profile: options.profile, loadWorkspaces: options.loadWorkspaces,
+    profile: options.profile, loadWorkspaces: options.loadWorkspaces, loadQuota: options.loadQuota,
     flushCalls: 0,
     exchange: options.exchange ?? (() => undefined),
     probeCalls: [],
@@ -158,7 +158,10 @@ async function harness(t, options = {}) {
       return {items: [{id: 1, kind: "personal", role: "owner", name: "개인"}, {id: 2, kind: "team", role: "editor", name: "팀"}]};
     };
     export const readStoredString = () => null, writeStoredString = () => {};
-    export const clearAuthenticatedResourceCache = () => {}, invalidateStorageQuotaCache = () => h.quotas.clear();
+    export const clearAuthenticatedResourceCache = () => {}, invalidateStorageQuotaCache = () => {
+      h.quotas.clear();
+      window.dispatchEvent(new Event(STORAGE_QUOTA_INVALIDATED_EVENT));
+    };
     export const useTheme = () => ({ theme: "light" });
     export class AuthApiError extends Error {
       constructor(status, message) { super(message); this.status = status; }
@@ -191,7 +194,8 @@ async function harness(t, options = {}) {
     export const getRuns = async (...args) => h.getRuns?.(...args) ?? { total: 0 };
     export const getStorageQuota = async (_, ws) => {
       h.storageCalls.push(ws);
-      const quota = { used_bytes: ws * 10, limit_bytes: 1024 };
+      const quota = h.loadQuota ? await h.loadQuota(ws)
+        : { used_bytes: ws * 10, limit_bytes: ws * 1024 };
       h.quotas.set(ws, quota);
       return quota;
     };
@@ -340,7 +344,7 @@ test("account and workspace loading retain the sidebar and wait for a scope befo
   assert.deepEqual(bodyStatus(h), ["워크스페이스를 불러오는 중…"]);
   assert.equal(byClass(h, "ws-switcher").props.disabled, true);
   assert.equal(byClass(h, "user-chip").props.disabled, false);
-  assert.equal(byClass(h, "storage-meter").props["aria-label"], "워크스페이스 용량 정보 없음");
+  assert.equal(byClass(h, "storage-meter").props["aria-label"], "저장공간 정보 없음");
   assert.deepEqual(h.state.storageCalls, []);
   memberships.resolve({items: [{id: 5, kind: "personal", role: "owner", name: "개인"}]});
   await h.settle();
@@ -378,12 +382,52 @@ test("a mounted shell clears the previous workspace's quota on the first render 
   await h.workspace.initializeWorkspaces(1);
   h.render();
   await h.settle();
-  assert.equal(byClass(h, "storage-meter").props["aria-label"], "워크스페이스 용량 사용 중 10 / 1024");
+  assert.equal(byClass(h, "storage-meter").props["aria-label"], "개인 사용량 10 / 1024");
   h.workspace.switchWorkspace(2);
   h.render();
-  assert.equal(byClass({tree: h.firstPaint}, "storage-meter").props["aria-label"], "워크스페이스 용량 정보 없음");
+  assert.equal(byClass({tree: h.firstPaint}, "storage-meter").props["aria-label"], "팀 사용량 정보 없음");
   await h.settle();
-  assert.equal(byClass(h, "storage-meter").props["aria-label"], "워크스페이스 용량 사용 중 20 / 1024");
+  assert.equal(byClass(h, "storage-meter").props["aria-label"], "팀 사용량 20 / 2048");
+  assert.ok(byClass(h, "bar"));
+});
+
+test("team usage and the team limit stay visible across ownership changes", async t => {
+  let role = "owner";
+  const pending = deferred();
+  const h = await harness(t, {
+    shell: true,
+    loadWorkspaces: () => ({ items: [{ id: 2, kind: "team", role, name: "팀" }] }),
+    loadQuota: () => role === "owner" ? { used_bytes: 20, limit_bytes: 100 } : pending.promise,
+  });
+  const events = new EventTarget();
+  window.addEventListener = events.addEventListener.bind(events);
+  window.removeEventListener = events.removeEventListener.bind(events);
+  window.dispatchEvent = events.dispatchEvent.bind(events);
+  await h.workspace.initializeWorkspaces(1, "2");
+  h.render();
+  await h.settle();
+  assert.equal(byClass(h, "storage-meter").props["aria-label"], "팀 사용량 20 / 100");
+  assert.equal(byClass(h, "bar").props.children.props.style.width, "20%");
+  assert.equal(byClass(h, "sidebar-storage").props.children.length, 2, "one label and one meter");
+  role = "admin";
+  await h.workspace.reloadWorkspaces();
+  h.render();
+  assert.deepEqual(h.state.storageCalls, [2, 2]);
+  assert.equal(byClass({tree: h.firstPaint}, "storage-meter").props["aria-label"], "팀 사용량 정보 없음");
+  pending.resolve({ used_bytes: 22, limit_bytes: 100 });
+  await h.settle();
+  assert.equal(byClass(h, "storage-meter").props["aria-label"], "팀 사용량 22 / 100");
+  assert.equal(byClass(h, "bar").props.children.props.style.width, "22%");
+});
+
+test("a catalog without a quota shows local usage without a percentage or synthetic limit", async t => {
+  const h = await harness(t, { shell: true, loadQuota: () => ({ used_bytes: 97, limit_bytes: null }) });
+  await h.workspace.initializeWorkspaces(1, "2");
+  h.render();
+  await h.settle();
+  assert.equal(byClass(h, "storage-meter").props["aria-label"], "팀 사용량 97");
+  assert.doesNotMatch(JSON.stringify(byClass(h, "sidebar-storage")), /%|NaN/);
+  assert.equal(byClass(h, "bar"), undefined);
 });
 
 test("the sidebar follows training activity and discards late results from another workspace", async t => {
@@ -496,6 +540,15 @@ test("denied administration routes and missing routes render identical loading a
       else reference = frames;
     });
   }
+});
+
+test("the app header opens the market without carrying the team workspace", async t => {
+  const h = await harness(t, { path: "/runs?ws=2", shellPages: true });
+  await h.settle();
+  const links = elements(byClass(h, "header-actions"), node => node.type === "a");
+  assert.deepEqual(links.map(link => link.props.href), ["/market"]);
+  assert.match(links[0].props.children[0], /마켓 열기/);
+  assert.equal(typeof links[0].props.onClick, "function");
 });
 
 for (const [active, path] of [["admin", "/admin"], ["admin-market", "/admin/market"], ["labeling-market", "/labeling-market"]]) {

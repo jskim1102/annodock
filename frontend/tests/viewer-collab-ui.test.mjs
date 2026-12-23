@@ -459,13 +459,13 @@ test("claiming the current position refreshes assignment and the next save versi
   assert.equal(h.requests("saveImageAnnotations")[0].args[3], 4);
 });
 
-for (const role of ["editor", "admin"]) {
+for (const role of ["editor", "owner"]) {
   test(`imported labels hide the empty inspector and preserve completion controls for ${role}`, async (t) => {
     const h = await harness(t, { role, image: { label_status: "labeled", labeled_by: null } });
     const { statusBadge, imageInspector, completionAction } = h.canvas().props;
     assert.equal(statusBadge, null);
     assert.equal(imageInspector, null);
-    assert.equal(content(completionAction), role === "admin" ? "✓ 완료됨" : "");
+    assert.equal(content(completionAction), role === "owner" ? "✓ 완료됨" : "");
     assert.equal(h.strip().props.statusLabel(h.strip().props.items.get(0)), "✓");
   });
 }
@@ -512,7 +512,7 @@ test("completion sends no POST after failed flush and refreshes version after a 
 });
 
 for (const scenario of [
-  { name: "viewer role", role: "viewer", image: {}, message: null, claim: false },
+  { name: "missing role", role: null, image: {}, message: null, claim: false },
   { name: "another editor assignment", role: "editor", image: { label_status: "in_progress", assignee_id: 4 }, message: /동료 님이 작업 중인 이미지예요/, claim: true },
 ]) {
   test(`${scenario.name} makes canvas read-only and disables annotation mutations`, async (t) => {
@@ -530,8 +530,8 @@ for (const scenario of [
   });
 }
 
-test("an admin can edit another member's assignment", async (t) => {
-  const h = await harness(t, { role: "admin", image: { label_status: "in_progress", assignee_id: 4 } });
+test("an owner can edit another member's assignment", async (t) => {
+  const h = await harness(t, { role: "owner", image: { label_status: "in_progress", assignee_id: 4 } });
   assert.equal(h.canvas().props.readOnly, false);
   assert.equal(h.canvas().props.canManageClasses, true);
   h.canvas().props.onChange(editedBoxes);
@@ -729,7 +729,7 @@ test("a newly added class on image entry is usable and allows a later same-catal
 for (const action of ["claim", "complete", "assignment"]) {
   test(`${action} refresh applies a newer image catalog before the next edit`, async (t) => {
     const h = await harness(t, {
-      role: action === "assignment" ? "admin" : "editor", classes: originalCatalog,
+      role: action === "assignment" ? "owner" : "editor", classes: originalCatalog,
       image: { label_status: "in_progress", assignee_id: 3 },
     });
     const change = () => {
@@ -892,7 +892,7 @@ test("a 422 retry is not adopted and preserves the conflict, local boxes, and un
 });
 
 test("own rename flushes queued edits, sends its local catalog version, and resets from fresh server annotations", async (t) => {
-  const h = await harness(t, { role: "admin", classes: originalCatalog });
+  const h = await harness(t, { role: "owner", classes: originalCatalog });
   const first = deferred();
   h.handlers.saveImageAnnotations = (...args) => h.requests("saveImageAnnotations").length === 1
     ? first.promise : h.defaults.saveImageAnnotations(...args);
@@ -921,7 +921,7 @@ test("own rename flushes queued edits, sends its local catalog version, and rese
 });
 
 test("own rename rejects without a PATCH when flushing local edits fails with 503", async (t) => {
-  const h = await harness(t, { role: "admin", classes: originalCatalog });
+  const h = await harness(t, { role: "owner", classes: originalCatalog });
   h.handlers.saveImageAnnotations = async () => { throw new h.ApiError(503, "save unavailable", {}); };
   h.canvas().props.onChange(latestBoxes);
   await h.drain();
@@ -934,7 +934,7 @@ test("own rename rejects without a PATCH when flushing local edits fails with 50
 
 for (const status of [403, 422]) {
   test(`own rename cannot discard local edits after an annotation save is rejected with ${status}`, async (t) => {
-    const h = await harness(t, { role: "admin", classes: originalCatalog });
+    const h = await harness(t, { role: "owner", classes: originalCatalog });
     h.handlers.saveImageAnnotations = async () => { throw new h.ApiError(status, "save rejected", { code: "save_rejected" }); };
     h.canvas().props.onChange(latestBoxes);
     await h.drain();
@@ -952,7 +952,7 @@ for (const status of [403, 422]) {
 }
 
 test("a remote reorder rejects the rename with its captured catalog version and reloads authoritative IDs", async (t) => {
-  const h = await harness(t, { role: "admin", classes: originalCatalog });
+  const h = await harness(t, { role: "owner", classes: originalCatalog });
   h.handlers.renameDatasetClass = async () => {
     h.catalog = structuredClone(swappedCatalog); h.catalogVersion = 7;
     h.patchImage(101, { version: 9 }, [{ ...initialBox, id: 99, class_id: 1 }]);
@@ -983,7 +983,7 @@ test("a remote reorder rejects the rename with its captured catalog version and 
 });
 
 test("a successful rename uses the following GET snapshot rather than trusting the PATCH catalog version", async (t) => {
-  const h = await harness(t, { role: "admin", classes: originalCatalog });
+  const h = await harness(t, { role: "owner", classes: originalCatalog });
   h.handlers.renameDatasetClass = async (...args) => {
     const response = await h.defaults.renameDatasetClass(...args);
     h.catalog = [{ class_id: 0, name: "dog" }, { class_id: 1, name: "kitty" }];
@@ -1003,7 +1003,7 @@ test("a successful rename uses the following GET snapshot rather than trusting t
 });
 
 test("rename during another image action rejects instead of silently succeeding", async (t) => {
-  const h = await harness(t, { role: "admin", classes: originalCatalog });
+  const h = await harness(t, { role: "owner", classes: originalCatalog });
   const pending = deferred();
   h.handlers.claimDatasetImage = () => pending.promise;
   await h.press("다음 이미지 →");
@@ -1015,7 +1015,7 @@ test("rename during another image action rejects instead of silently succeeding"
 
 for (const waitingAt of ["PATCH", "reload"]) {
   test(`rename waiting at ${waitingAt} blocks keyboard undo and new edits while preserving the saved boxes`, async (t) => {
-    const h = await harness(t, { role: "admin", classes: originalCatalog });
+    const h = await harness(t, { role: "owner", classes: originalCatalog });
     h.canvas().props.onChange(latestBoxes);
     await h.drain();
     const saved = structuredClone(h.canvas().props.boxes);
@@ -1041,7 +1041,7 @@ for (const waitingAt of ["PATCH", "reload"]) {
 }
 
 test("successful PATCH followed by failed reload inherits its catalog and retries only GET while edits stay blocked", async (t) => {
-  const h = await harness(t, { role: "admin", classes: originalCatalog });
+  const h = await harness(t, { role: "owner", classes: originalCatalog });
   h.canvas().props.onChange(latestBoxes);
   await h.drain();
   const before = structuredClone(h.canvas().props.boxes);
@@ -1093,7 +1093,7 @@ test("successful PATCH followed by failed reload inherits its catalog and retrie
 
 for (const waitingAt of ["flush", "PATCH", "reload"]) {
   test(`switching datasets while rename waits at ${waitingAt} finishes quietly without touching the new image`, async (t) => {
-    const h = await harness(t, { role: "admin", classes: originalCatalog });
+    const h = await harness(t, { role: "owner", classes: originalCatalog });
     const pending = deferred();
     const oldSnapshot = h.annotation(101);
     if (waitingAt === "flush") {
@@ -1127,7 +1127,7 @@ for (const waitingAt of ["flush", "PATCH", "reload"]) {
 
 for (const cache of ["visited neighbor", "prefetched neighbor", "successful save"]) {
   test(`own rename refreshes older ${cache} annotations without restoring old names or losing edits`, async (t) => {
-    const h = await harness(t, { role: "admin", classes: originalCatalog });
+    const h = await harness(t, { role: "owner", classes: originalCatalog });
     if (cache === "visited neighbor") {
       await selectImage(h, 1); await selectImage(h, 0);
     } else if (cache === "prefetched neighbor") {
@@ -1225,7 +1225,7 @@ test("a failed fresh conflict GET retains the versioned original snapshot for sa
 for (const action of ["completeImage", "uncompleteImage", "assignImage", "claimDatasetImage"]) {
   test(`${action} cannot overtake a save or write after a terminal rejection`, async (t) => {
     const h = await harness(t, {
-      role: "admin",
+      role: "owner",
       image: action === "uncompleteImage" ? { label_status: "labeled", labeled_by: 3 } : {},
     });
     if (action === "assignImage") {

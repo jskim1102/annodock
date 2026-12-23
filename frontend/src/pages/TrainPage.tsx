@@ -166,7 +166,7 @@ function TrainingClassesDialog({ projects, initialRows, onClose, onApply }: {
 
 export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { datasetId: number; extraDatasetIds?: number[] }) {
   const { active } = useWorkspace();
-  const canManage = active?.role === "admin" || active?.role === "owner";
+  const canTrain = active?.role === "editor" || active?.role === "owner";
   const [inputs, setInputs] = useState<TrainingInputs | null>(null);
   const [dataset = null, ...extraDatasets] = inputs?.datasets ?? [];
   const labelType = inputs?.label_type ?? null;
@@ -266,7 +266,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     firstRecommendation.current = true;
     recommendedFor.current = "";
     manualWeights.current = false;
-    if (!canManage) return;
+    if (!canTrain) return;
     if (extraDatasetIds.length > 199) {
       setSetupError("데이터셋은 최대 200개까지 함께 학습할 수 있습니다.");
       return;
@@ -281,7 +281,9 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
       setClassRows(grouped);
       setInputs(inputs);
       if (inputs.datasets.length === 1 && inputs.datasets[0].image_count) {
-        void getDatasetImages(datasetId, 0, 1, null, { signal, includeTotal: false }).then(({ items }) => {
+        void getDatasetImages(datasetId, 0, 1, null, {
+          signal, includeTotal: false, workspaceId: inputs.datasets[0].workspace_id,
+        }).then(({ items }) => {
           if (!signal.aborted) setThumbnailId(items[0]?.id ?? null);
         }).catch(() => { /* 미리보기를 못 불러와도 학습 설정은 계속할 수 있다. */ });
       }
@@ -296,7 +298,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
       if (!signal.aborted) setSetupError(reason instanceof Error ? reason.message : "학습 설정을 불러오지 못했습니다.");
     });
     return () => controller.abort();
-  }, [canManage, datasetId, extraKey, loadAttempt]);
+  }, [canTrain, datasetId, extraKey, loadAttempt]);
 
   const canUseModel = (name: string | undefined) => Boolean(name) && models.some((model) => model.name === name);
 
@@ -342,7 +344,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     && ratioTotal === 100 && ratios.train > 0 && ratios.valid > 0 && ratios.test >= 0;
 
   useEffect(() => {
-    if (!canManage || !options || dataset?.id !== datasetId || !weights || !validRecommendation || runId !== null) {
+    if (!canTrain || !options || dataset?.id !== datasetId || !weights || !validRecommendation || runId !== null) {
       setRecommendationError(null);
       setRecommendationLoading(false);
       return;
@@ -389,7 +391,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
       controller.abort();
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [canManage, dataset, currentKey, validRecommendation, runId]);
+  }, [canTrain, dataset, currentKey, validRecommendation, runId]);
 
   const totalImages = (dataset?.image_count ?? 0)
     + extraDatasets.reduce((sum, extra) => sum + extra.image_count, 0);
@@ -480,7 +482,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     && (recommendedModel === null || recommendedModel === weights);
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!canManage || starting.current || runId !== null || !inputs || dataset?.id !== datasetId || !models.length) return;
+    if (!canTrain || starting.current || runId !== null || !inputs || dataset?.id !== datasetId || !models.length) return;
     if (needsMatching) {
       setMatching(true);
       return;
@@ -611,7 +613,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
     </header>
   );
 
-  if (!canManage) return <AppShell active="runs">{heading}<p className="banner-info">관리자 이상만 학습을 시작할 수 있어요</p></AppShell>;
+  if (!canTrain) return <AppShell active="runs">{heading}<p className="banner-info">학습 권한을 확인해 주세요.</p></AppShell>;
 
   if (setupError) return (
     <AppShell active="runs">
@@ -851,7 +853,7 @@ export function TrainPage({ datasetId, extraDatasetIds = NO_EXTRA_DATASETS }: { 
                 <div className="training-dataset-row" key={item.id}><span className="checkbox is-on"><Icon name="check" size={10} /></span><span>{item.name}</span><span className="mono">{item.image_count.toLocaleString()}</span></div>
               )) : (
                 <div className="training-dataset-row">
-                  {thumbnailId !== null && <AuthenticatedImage resourcePath={imageResourceUrl(thumbnailId, "thumb")} alt="" />}
+                  {thumbnailId !== null && <AuthenticatedImage resourcePath={imageResourceUrl(thumbnailId, "thumb")} workspaceId={dataset?.workspace_id} alt="" />}
                   <div>
                     <strong>{dataset?.name ?? `데이터셋 ${datasetId}`}</strong>
                     <span>{inputs?.projects[0]?.name} / {dataset?.image_count.toLocaleString() ?? "—"}장</span>

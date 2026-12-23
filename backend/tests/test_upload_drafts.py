@@ -16,7 +16,7 @@ from app.models import (
 from app.services import dataset_merge
 from app.services.collect import CollectedFile
 from app.services.ingest import ClassResolutionRequired, _finish_file_write, ingest_collected
-from app.services.quota import get_bytes_used, get_referenced_bytes
+from app.services.quota import get_bytes_used, get_referenced_bytes, set_quota_limit
 from app.services.upload_drafts import sweep_upload_drafts
 from tests.test_dataset_merge import training_body
 
@@ -108,7 +108,7 @@ async def test_hidden_from_members_and_actions_until_atomic_commit(client, app, 
     })
     assert edited.status_code == 200, edited.text
     for _ in range(2):
-        committed = await client.post(COMMIT, json=body, headers=editor)
+        committed = await client.post(COMMIT, json={**body, "confirm_labeling": True}, headers=editor)
         assert committed.status_code == 200 and committed.json()["datasets"][0]["status"] == "ready"
     assert (await client.post(COMMIT, json=body, headers=owner)).status_code == 200
     assert (await client.post(COMMIT, json=body)).status_code == 404  # different workspace
@@ -116,11 +116,46 @@ async def test_hidden_from_members_and_actions_until_atomic_commit(client, app, 
         assert (await client.get(url, headers=owner)).status_code == 200
     assert (await client.post(DISCARD, json=body, headers=editor)).status_code == 204
     visible = (await client.get(f"/api/projects/{pid}", headers=owner)).json()
+    assert visible["datasets"][0]["labeling_confirmed_at"] is not None
     assert visible["dataset_count"] == 1 and visible["classes"][0]["name"] == "bird"
     assert {row["name"] for row in visible["classes"]} == {"bird", "cat", "dog"}
     assert (await client.get(f"/api/datasets/{root}/classes", headers=editor)).json()["classes"] == [
         {"class_id": row["class_id"], "name": row["name"]} for row in visible["classes"]
     ]
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_labeling_choice_covers_all_new_parts_once(client, app, tmp_path, confirmed):
+    pid = (await project(client))["id"]
+    root = await draft(client, pid)
+    job_id = await process(app, tmp_path, root, count=2, partition_size=1)
+    assert (await client.get(f"/api/jobs/{job_id}")).json()["has_label_source"] is True
+    body = {"dataset_ids": [root], "confirm_labeling": confirmed}
+    assert (await client.post(COMMIT, json={**body, "confirm_labeling": "false"})).status_code == 422
+    assert (await client.post(COMMIT, json=body)).status_code == 200
+    assert (await client.post(COMMIT, json={**body, "confirm_labeling": not confirmed})).status_code == 200
+    parts = (await client.get(f"/api/projects/{pid}")).json()["datasets"]
+    assert len(parts) == 2
+    assert all(bool(part["labeling_confirmed_at"]) == confirmed for part in parts)
+
+
+async def test_matching_empty_label_file_can_be_confirmed(client, app, tmp_path):
+    pid = (await project(client))["id"]
+    root = await draft(client, pid)
+    async with app.state.session_factory() as session:
+        job = UploadJob(dataset_id=root, kind="folder")
+        session.add(job)
+        await session.commit()
+    image, label = tmp_path / "bg.jpg", tmp_path / "bg.txt"
+    PillowImage.new("RGB", (20, 20)).save(image)
+    label.write_text("")
+    await ingest_collected(app.state.settings, app.state.session_factory, job.id, [
+        CollectedFile(image.name, image, "image", None), CollectedFile(label.name, label, "label", None),
+    ])
+    result = (await client.get(f"/api/jobs/{job.id}")).json()
+    assert result["datasets"][0]["annotation_count"] == 0 and result["has_label_source"]
+    assert (await client.post(COMMIT, json={"dataset_ids": [root], "confirm_labeling": True})).status_code == 200
+    assert (await client.get(f"/api/projects/{pid}")).json()["datasets"][0]["labeling_confirmed_at"]
 
 
 @pytest.mark.parametrize("reap", [False, True])
@@ -142,12 +177,14 @@ async def test_reclaim_partition_files_classes_and_quota(client, app, tmp_path, 
         assert len(parts) == 2
         usage = await session.get(WorkspaceStorage, workspace)
         assert usage.bytes_used > 100
-        usage.quota_limit_bytes = usage.bytes_used
+        await set_quota_limit(session, workspace, usage.bytes_used)
         # Only one of the tentative project classes is used outside the group.
         session.add(DatasetClass(dataset_id=survivor, class_id=0, name="cat"))
         await session.commit()
     paths = [storage / part.storage_path for part in parts] + [storage / "uploads" / str(upload_id)]
     assert all(path.is_dir() for path in paths)
+    assert (await client.get("/api/storage", headers=owner)).json()["used_bytes"] == usage.bytes_used
+    assert (await client.get("/api/storage", headers=auth_headers(2))).json()["used_bytes"] == 0
     batch_url = f"/api/datasets/{survivor}/upload-batches/{uuid4()}"
     assert (await client.put(batch_url, headers=editor, json=MANIFEST)).status_code == 413
     if reap:
@@ -299,6 +336,8 @@ async def test_classes_set_after_an_image_only_upload_reach_the_dataset_on_commi
     assert saved.status_code == 200, saved.text
     # Saving classes must not publish the upload: 업로드 완료 still decides that.
     assert (await client.get(f"/api/datasets/{waiting}")).status_code == 404
+    assert (await client.get(f"/api/jobs/{job.id}")).json()["has_label_source"] is False
+    assert (await client.post(COMMIT, json={"dataset_ids": [waiting], "confirm_labeling": True})).status_code == 422
     committed = await client.post(COMMIT, json={"dataset_ids": [waiting]})
     assert committed.status_code == 200, committed.text
     assert committed.json()["datasets"][0]["class_count"] == 2
@@ -354,10 +393,12 @@ async def test_legacy_parts_survive_discard_and_expiry_and_commit_with_new_draft
     pending = await draft(client, pid)
     await process(app, tmp_path, pending)
     assert (await client.get(f"/api/datasets/{pending}")).status_code == 404
-    response = await client.post(COMMIT, json={"dataset_ids": [parts[1], pending]})
+    response = await client.post(COMMIT, json={"dataset_ids": [parts[1], pending], "confirm_labeling": True})
     assert response.status_code == 200, response.text
     assert response.json()["job_id"] is None
     assert [row["id"] for row in response.json()["datasets"]] == [*parts, pending]
+    visible = (await client.get(f"/api/projects/{pid}")).json()["datasets"]
+    assert [row["id"] for row in visible if row["labeling_confirmed_at"]] == [pending]
 
 
 async def test_merge_extend_and_train(client, app, tmp_path):
@@ -428,7 +469,7 @@ async def test_several_bundles_become_one_ordinary_dataset(client, app, tmp_path
     gone = [storage / row.storage_path for row in rows] + [storage / "uploads" / str(upload.json()["upload_id"])]
     assert used > 0 and all(path.is_dir() for path in gone)
     name = f"test-one-{uuid4().hex}"
-    body = {"dataset_ids": ids, "name": name}
+    body = {"dataset_ids": ids, "name": name, "confirm_labeling": True}
 
     assert (await client.post(COMMIT, json={"dataset_ids": ids[:1], "name": name}, headers=editor)).status_code == 422
     assert (await client.post(COMMIT, json=body, headers=owner)).status_code == 404  # not the uploader's drafts
@@ -475,6 +516,7 @@ async def test_several_bundles_become_one_ordinary_dataset(client, app, tmp_path
     summary = (await client.get(f"/api/projects/{pid}", headers=owner)).json()
     assert summary["dataset_count"] == 1
     (shown,) = summary["datasets"]
+    assert shown["labeling_confirmed_at"] is not None
     assert (shown["id"], shown["is_merged"], shown["merge_purpose"], shown["source_datasets"]) == (
         target["id"], False, None, [])
     assert {row["name"] for row in summary["classes"]} == {"cat", "dog"}
@@ -552,7 +594,9 @@ async def test_absorbed_merge_is_done_even_when_worker_stops_at_publication(clie
     sources = [await draft(client, pid) for _ in range(2)]
     for source_id in sources:
         await process(app, tmp_path, source_id)
-    response = await client.post(COMMIT, json={"dataset_ids": sources, "name": f"test-atomic-{uuid4().hex}"})
+    response = await client.post(COMMIT, json={
+        "dataset_ids": sources, "name": f"test-atomic-{uuid4().hex}", "confirm_labeling": True,
+    })
     assert response.status_code == 200, response.text
     job_id = response.json()["job_id"]
     target_id = response.json()["datasets"][0]["id"]
@@ -574,6 +618,7 @@ async def test_absorbed_merge_is_done_even_when_worker_stops_at_publication(clie
     with pytest.raises(asyncio.CancelledError):
         await dataset_merge.run_dataset_merge_job(app.state.settings, factory, job_id)
     await recover_dataset_deletions(root, factory, periodic=True)
+    assert (await client.get(f"/api/projects/{pid}")).json()["datasets"][0]["labeling_confirmed_at"]
 
     async with factory() as session:
         job = await session.get(UploadJob, job_id)

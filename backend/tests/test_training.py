@@ -312,11 +312,14 @@ async def test_run_name_is_display_metadata_only(client, app, monkeypatch, name,
         assert run.dataset_name == (await session.get(Dataset, dataset_id)).name
         assert run.out_dir == f"training-runs/{run_id}"
         assert "_run_name" not in ultralytics_training_args(run.training_args)
+        assert "_origin_workspace" not in ultralytics_training_args(run.training_args)
     summary = (await client.get(f"/api/runs?dataset_id={dataset_id}")).json()["items"][0]
     detail = (await client.get(f"/api/runs/{run_id}")).json()
     status = (await client.get(f"/api/runs/{run_id}/status")).json()
     assert summary["run_name"] == detail["run_name"] == status["run_name"] == expected
     assert "_run_name" not in detail["training_args"]
+    assert summary["origin_workspace"] == {"kind": "personal", "name": "개인"}
+    assert "_origin_workspace" not in detail["training_args"]
 
 
 async def test_train_validation_defaults_and_seed_are_persisted(
@@ -342,6 +345,7 @@ async def test_train_validation_defaults_and_seed_are_persisted(
         assert run.ratios == {"train": 0.8, "valid": 0.2}
         assert isinstance(run.seed, int)
         assert run.training_args.pop("_data_version")
+        assert run.training_args.pop("_origin_workspace") == {"kind": "personal", "name": "개인"}
         assert run.training_args == RTX_3090_TRAINING_ARGS
         assert run.state == "running"
         assert run.out_dir == f"training-runs/{run.id}"
@@ -432,6 +436,7 @@ async def test_train_custom_arguments_are_validated_and_persisted(
         run = await session.get(TrainingRun, response.json()["run_id"])
         assert run is not None
         assert run.training_args.pop("_data_version")
+        assert run.training_args.pop("_origin_workspace") == {"kind": "personal", "name": "개인"}
         assert run.training_args == custom
 
 
@@ -864,6 +869,7 @@ async def test_worker_spawn_uses_detached_argv_and_inherited_environment(
 async def test_team_training_keeps_actor_and_workspace_distinct_through_worker_launch(
     client: httpx.AsyncClient,
     app,
+    auth_headers,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     real_spawn = training.spawn_worker
@@ -903,6 +909,17 @@ async def test_team_training_keeps_actor_and_workspace_distinct_through_worker_l
         assert run.workspace_id == workspace_id
         assert run.created_by == actor_id
         assert run.workspace_id != run.created_by
+        (await session.get(Workspace, workspace_id)).name = "test-training-team-renamed"
+        await session.commit()
+    owner = {**headers, **auth_headers(2)}
+    listing = await client.get("/api/runs?group=running", headers=owner)
+    assert listing.json()["items"][0]["origin_workspace"] == {"kind": "team", "name": "test-training-team"}
+    assert listing.json()["items"][0]["created_by"] == actor_id
+    for suffix in ("", "/status"):
+        detail = await client.get(f"/api/runs/{run_id}{suffix}", headers=owner)
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["created_by"] == actor_id
+        assert (await client.get(f"/api/runs/{run_id}{suffix}")).status_code == 404
     assert launches == [[
         sys.executable, "-u", "-m", "app.worker.train_worker",
         "--run-id", str(run_id), "--workspace-id", str(workspace_id),
@@ -1410,7 +1427,7 @@ async def test_training_inputs_preserve_selection_order_and_project_scope(client
     body = response.json()
     assert body["label_type"] == "bbox"
     assert [row["id"] for row in body["datasets"]] == [other, first]
-    assert all(set(row) == {"id", "name", "image_count"} for row in body["datasets"])
+    assert all(set(row) == {"id", "workspace_id", "name", "image_count"} for row in body["datasets"])
     assert (await client.get(path, params={"extra_dataset_ids": [foreign]})).status_code == 404
     assert (await client.get(path, params={"extra_dataset_ids": [2**31 - 1]})).status_code == 404
     assert (await client.get(path, params={"extra_dataset_ids": list(range(1, 201))})).status_code == 422

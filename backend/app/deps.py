@@ -118,13 +118,18 @@ async def get_current_workspace(
     )).one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="워크스페이스를 찾을 수 없습니다.")
-    return CurrentWorkspace(row.id, row.kind, row.role)
+    return CurrentWorkspace(row.id, row.kind, workspace_role(row.role))
 
 
 CurrentWorkspaceDep = Annotated[CurrentWorkspace, Depends(get_current_workspace)]
 
 
-ROLE_ORDER = {"viewer": 0, "editor": 1, "admin": 2, "owner": 3}
+# Keep the existing editor wire value for members, including legacy team roles.
+ROLE_ORDER = {"editor": 0, "owner": 1}
+
+
+def workspace_role(role: str) -> str:
+    return "editor" if role in {"admin", "viewer"} else role
 
 
 def check_workspace_role(workspace: CurrentWorkspace, minimum_role: str) -> None:
@@ -184,10 +189,40 @@ def require_role(minimum_role: str):
     return dependency
 
 
-ViewerWorkspaceDep = Annotated[CurrentWorkspace, Depends(require_role("viewer"))]
 EditorWorkspaceDep = Annotated[CurrentWorkspace, Depends(require_role("editor"))]
-AdminWorkspaceDep = Annotated[CurrentWorkspace, Depends(require_role("admin"))]
 OwnerWorkspaceDep = Annotated[CurrentWorkspace, Depends(require_role("owner"))]
+
+
+async def lock_actor_workspace(
+    session: AsyncSession, workspace_id: int, actor_id: int, minimum_role: str,
+) -> str:
+    # Shared locks let image workers proceed concurrently, while member removal
+    # takes the workspace's exclusive lock before returning their assignments.
+    workspace = await session.scalar(select(Workspace).where(
+        Workspace.id == workspace_id,
+    ).with_for_update(read=True))
+    role = await session.scalar(select(WorkspaceMember.role).where(
+        WorkspaceMember.workspace_id == workspace_id,
+        WorkspaceMember.user_id == actor_id,
+    ))
+    if workspace is None or role is None:
+        raise HTTPException(status_code=404, detail="워크스페이스를 찾을 수 없습니다.")
+    role = workspace_role(role)
+    check_workspace_role(CurrentWorkspace(workspace.id, workspace.kind, role), minimum_role)
+    return role
+
+
+async def locked_owner_workspace(
+    workspace: OwnerWorkspaceDep, user: CurrentUserDep,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> CurrentWorkspace:
+    if workspace.kind == "team":
+        await lock_actor_workspace(session, workspace.id, user.id, "owner")
+    return workspace
+
+
+# Transfers acquire both workspace locks in ID order and recheck ownership there.
+LockedOwnerWorkspaceDep = Annotated[CurrentWorkspace, Depends(locked_owner_workspace)]
 
 
 def require_workspace_role(minimum_role: str):
@@ -213,7 +248,7 @@ def require_workspace_role(minimum_role: str):
         member = await session.get(WorkspaceMember, (workspace_id, current_user.id))
         if workspace is None or member is None:
             raise HTTPException(status_code=404, detail="Not Found")
-        result = CurrentWorkspace(workspace.id, workspace.kind, member.role)
+        result = CurrentWorkspace(workspace.id, workspace.kind, workspace_role(member.role))
         check_workspace_role(result, minimum_role)
         return result
 
@@ -221,6 +256,5 @@ def require_workspace_role(minimum_role: str):
     return dependency
 
 
-PathViewerWorkspaceDep = Annotated[CurrentWorkspace, Depends(require_workspace_role("viewer"))]
-PathAdminWorkspaceDep = Annotated[CurrentWorkspace, Depends(require_workspace_role("admin"))]
+PathMemberWorkspaceDep = Annotated[CurrentWorkspace, Depends(require_workspace_role("editor"))]
 PathOwnerWorkspaceDep = Annotated[CurrentWorkspace, Depends(require_workspace_role("owner"))]

@@ -53,12 +53,17 @@ async function harness(t, options = {}) {
     if (name === "getAdminUsers") return { users: structuredClone(context.users) };
     if (name === "getAdminWorkspaces") return { workspaces: structuredClone(context.workspaces) };
     if (name === "invalidateStorageQuotaCache") return;
-    if (name === "updateAdminWorkspaceQuota") {
+    if (name === "updateAdminUserQuota" || name === "updateAdminWorkspaceQuota") {
       const [id, limit] = args;
+      const personal = name === "updateAdminUserQuota";
+      if (personal) context.users.find(user => user.id === id).limit_bytes = limit;
       for (const row of [...context.workspaces, ...context.users.flatMap(user => user.workspaces)]) {
-        if (row.id === id) { row.limit_bytes = limit; row.quota_override = true; }
+        if (personal ? row.kind === "personal" && row.owner_user_id === id : row.id === id) {
+          row.limit_bytes = limit;
+          row.quota_override = true;
+        }
       }
-      return { workspace_id: id, limit_bytes: limit };
+      return personal ? { user_id: id, limit_bytes: limit } : { workspace_id: id, limit_bytes: limit };
     }
     throw new Error(`unexpected API call ${name}`);
   };
@@ -114,7 +119,7 @@ async function harness(t, options = {}) {
     export const {useState,useRef,useEffect,useMemo,useCallback,useId}=c.hooks;
     export const jsx=(type,props,key)=>({type,props,key}),jsxs=jsx,Fragment="fragment";
     export const useWorkspace=()=>({userId: 1});
-    export const WORKSPACE_ROLE_LABELS={owner:"소유자",admin:"관리자",editor:"라벨러",viewer:"보기 전용"};
+    export const WORKSPACE_ROLE_LABELS={owner:"소유자",admin:"팀원",editor:"팀원",viewer:"팀원"};
   `);
   const cache = new Map();
   async function compile(file) {
@@ -258,7 +263,7 @@ test("account search restricts select-all and clears hidden deletion targets", a
   assert.doesNotMatch(h.text(), /Alice 개인/);
 });
 
-test("user mode preserves personal usage and expands each membership with role and capacity", async t => {
+test("user usage excludes all teams and each membership lists its own usage", async t => {
   const h = await harness(t); await h.flush();
   assert.equal(h.find(node => node.type === "h1")?.props.children, "계정 관리");
   const seg = h.find(node => String(node.props?.className).split(" ").includes("seg"));
@@ -268,6 +273,8 @@ test("user mode preserves personal usage and expands each membership with role a
   assert.doesNotMatch(h.text(), /마켓 데이터/);
   assert.equal(h.context.calls.some(([name]) => name.startsWith("getAdminMarket")), false);
   const row = rowContaining(h, "alice@example.test");
+  assert.match(h.text(), /개인 사용량.*개인 할당 용량/);
+  assert.match(textOf(rowContaining(h, "bob@example.test")), /0 B.*2\.0 GB/);
   assert.match(textOf(row), /1\.0 GB/);
   assert.doesNotMatch(textOf(row), /4\.0 GB/, "membership totals must not replace personal usage");
   const toggle = elements(row).find(node => node.type === "button" && node.props["aria-expanded"] !== undefined);
@@ -277,7 +284,7 @@ test("user mode preserves personal usage and expands each membership with role a
   const subrows = elements(h.render()).filter(node => String(node.props?.className).split(" ").includes("subrow"));
   assert.ok(subrows.length > 0);
   assert.match(textOf(subrows), /Alice 개인.*개인.*소유자.*1\.0 GB.*2\.0 GB/);
-  assert.match(textOf(subrows), /검수 팀.*팀.*라벨러.*3\.0 GB.*5\.0 GB/);
+  assert.match(textOf(subrows), /검수 팀.*팀.*팀원.*3\.0 GB.*5\.0 GB/);
   const opened = elements(rowContaining(h, "alice@example.test")).find(node => node.type === "button" && node.props["aria-expanded"] === true);
   assert.ok(opened); opened.props.onClick(); h.render();
   assert.equal(h.find(node => String(node.props?.className).split(" ").includes("subrow")), undefined);
@@ -304,17 +311,29 @@ test("missing workspace owner and capacity values render em dashes", async t => 
   assert.doesNotMatch(textOf(row), /NaN|undefined|null|0 B/);
 });
 
-test("workspace quota dialog applies the override without another directory read", async t => {
-  const h = await harness(t); await h.flush(); await showWorkspaces(h);
-  h.button("변경", rowContaining(h, "검수 팀")).props.onClick(); h.render();
+test("a personal quota change leaves owned teams, memberships and the market untouched", async t => {
+  const personal = { ...workspaceRows[1], id: 90, name: "Bob 개인", owner_user_id: 2 };
+  const users = structuredClone(userRows);
+  users[1].bytes_used += GiB;
+  users[1].workspaces.push({ ...personal, role: "owner" });
+  const market = { ...personal, id: 91, kind: "team", name: "마켓 원본", limit_bytes: null };
+  const h = await harness(t, { users, workspaces: [...workspaceRows, personal, market] });
+  await h.flush();
+  h.button("변경", rowContaining(h, "bob@example.test")).props.onClick(); h.render();
   const dialog = h.find(node => node.props?.role === "dialog");
-  assert.match(textOf(dialog), /할당 용량 변경.*검수 팀/);
-  assert.match(textOf(dialog), /현재 사용량.*3\.0 GB/);
+  assert.match(textOf(dialog), /개인 할당 용량 변경.*bob.*개인 저장 용량/);
+  assert.match(textOf(dialog), /현재 사용량.*1\.0 GB/);
   submitQuota(h, "7.5"); await h.flush();
-  assert.deepEqual(h.context.calls.filter(([name]) => name === "updateAdminWorkspaceQuota"), [["updateAdminWorkspaceQuota", 82, 7.5 * GiB]]);
-  assert.equal(h.context.calls.some(([name]) => name === "updateAdminUserQuota"), false);
+  assert.deepEqual(h.context.calls.filter(([name]) => name === "updateAdminUserQuota"), [["updateAdminUserQuota", 2, 7.5 * GiB]]);
   assert.equal(h.find(node => node.props?.role === "dialog"), undefined);
-  assert.match(textOf(rowContaining(h, "검수 팀")), /7\.5 GB\s*\*/);
+  assert.match(textOf(rowContaining(h, "alice@example.test")), /2\.0 GB/);
+  assert.match(textOf(rowContaining(h, "bob@example.test")), /7\.5 GB/);
+  await showWorkspaces(h);
+  assert.doesNotMatch(h.text(), /소유자 계정 한도/);
+  assert.match(textOf(rowContaining(h, "검수 팀")), /5\.0 GB\s*\*/);
+  assert.match(textOf(rowContaining(h, "Bob 개인")), /7\.5 GB\s*\*/);
+  assert.doesNotMatch(textOf(rowContaining(h, "마켓 원본")), /7\.5 GB|변경/);
+  assert.match(textOf(rowContaining(h, "Alice 개인")), /2\.0 GB/);
   assert.ok(h.context.calls.some(([name]) => name === "invalidateStorageQuotaCache"));
   for (const api of ["getAdminUsers", "getAdminOverview", "getAdminWorkspaces"]) {
     assert.equal(h.context.calls.filter(([name]) => name === api).length, 1);
@@ -322,18 +341,70 @@ test("workspace quota dialog applies the override without another directory read
   h.button("사용자").props.onClick(); h.render();
   const toggle = h.find(node => node.props?.["aria-expanded"] === false);
   toggle.props.onClick(); h.render();
-  assert.match(textOf(rowContaining(h, "검수 팀")), /7\.5 GB/);
+  assert.match(textOf(rowContaining(h, "검수 팀")), /5\.0 GB/);
 });
 
-test("workspace quota failure keeps the draft and allows a retry", async t => {
-  let attempts = 0;
-  const h = await harness(t, { api: { updateAdminWorkspaceQuota: (id, limit, c) => {
-    if (++attempts === 1) throw new c.ApiError(503, "한도 변경을 처리하지 못했습니다.");
-    c.workspaces.find(row => row.id === id).limit_bytes = limit;
-    return { workspace_id: id, limit_bytes: limit };
+test("a team quota change targets only the chosen workspace across all memberships", async t => {
+  const secondTeam = { ...workspaceRows[0], id: 99, name: "분석 팀", quota_override: false };
+  const users = structuredClone(userRows);
+  users[1].workspaces.push({ ...secondTeam, role: "owner" });
+  const h = await harness(t, { users, workspaces: [...workspaceRows, secondTeam] });
+  await h.flush(); await showWorkspaces(h);
+  h.button("변경", rowContaining(h, "분석 팀")).props.onClick(); h.render();
+  const dialog = h.find(node => node.props?.role === "dialog");
+  assert.match(textOf(dialog), /팀 할당 용량 변경.*분석 팀.*현재 사용량.*3\.0 GB.*현재 할당량.*5\.0 GB/);
+  submitQuota(h, "2.9"); await h.flush();
+  assert.match(h.text(), /현재 팀 사용량보다 낮은 한도/);
+  assert.equal(h.button("변경 저장").props.disabled, true);
+  assert.equal(h.context.calls.some(([name]) => name.startsWith("updateAdmin")), false);
+  submitQuota(h, "3"); await h.flush();
+  assert.deepEqual(h.context.calls.filter(([name]) => name.startsWith("updateAdmin")), [
+    ["updateAdminWorkspaceQuota", 99, 3 * GiB],
+  ]);
+  assert.match(textOf(rowContaining(h, "분석 팀")), /3\.0 GB.*3\.0 GB\s*\*/);
+  assert.match(textOf(rowContaining(h, "검수 팀")), /3\.0 GB.*5\.0 GB/);
+  assert.ok(h.context.calls.some(([name]) => name === "invalidateStorageQuotaCache"));
+
+  h.button("사용자").props.onClick(); h.render();
+  for (const row of users) {
+    h.find(node => node.props?.["aria-label"] === `${row.email} 워크스페이스`).props.onClick(); h.render();
+  }
+  assert.match(textOf(rowContaining(h, "분석 팀")), /3\.0 GB.*3\.0 GB/);
+  h.button("변경", rowContaining(h, "검수 팀")).props.onClick(); h.render();
+  submitQuota(h, "8"); await h.flush();
+  const memberships = elements(h.render()).filter(node => node.type === "tr" && textOf(node).includes("검수 팀"));
+  assert.equal(memberships.length, 2);
+  for (const membership of memberships) assert.match(textOf(membership), /3\.0 GB.*8\.0 GB/);
+  assert.match(textOf(rowContaining(h, "분석 팀")), /3\.0 GB.*3\.0 GB/);
+  assert.match(textOf(rowContaining(h, "bob@example.test")), /0 B.*2\.0 GB/);
+  assert.match(textOf(rowContaining(h, "alice@example.test")), /1\.0 GB.*2\.0 GB/);
+  await showWorkspaces(h);
+  assert.match(textOf(rowContaining(h, "검수 팀")), /3\.0 GB.*8\.0 GB/);
+  assert.equal(h.context.calls.filter(([name]) => name === "getAdminWorkspaces").length, 1);
+});
+
+test("concurrent team usage growth shows the server rejection and keeps the draft", async t => {
+  const h = await harness(t, { api: { updateAdminWorkspaceQuota: (_id, _limit, c) => {
+    throw new c.ApiError(409, "Conflict", { code: "team_limit_below_usage" });
   } } });
   await h.flush(); await showWorkspaces(h);
   h.button("변경", rowContaining(h, "검수 팀")).props.onClick(); h.render();
+  submitQuota(h, "4"); await h.flush();
+  assert.match(h.text(), /현재 팀 사용량보다 낮은 한도/);
+  assert.equal(h.find(node => node.type === "input" && node.props.type === "number")?.props.value, "4");
+  assert.match(textOf(rowContaining(h, "검수 팀")), /5\.0 GB/);
+  assert.equal(h.context.calls.some(([name]) => name === "invalidateStorageQuotaCache"), false);
+});
+
+test("account quota failure keeps the draft and allows a retry", async t => {
+  let attempts = 0;
+  const h = await harness(t, { api: { updateAdminUserQuota: (id, limit, c) => {
+    if (++attempts === 1) throw new c.ApiError(503, "한도 변경을 처리하지 못했습니다.");
+    c.users.find(row => row.id === id).limit_bytes = limit;
+    return { user_id: id, limit_bytes: limit };
+  } } });
+  await h.flush();
+  h.button("변경", rowContaining(h, "alice@example.test")).props.onClick(); h.render();
   submitQuota(h, "8"); await h.flush();
   assert.match(h.text(), /한도 변경을 처리하지 못했습니다/);
   assert.equal(h.find(node => node.type === "input" && node.props.type === "number")?.props.value, "8");
@@ -363,7 +434,7 @@ test("leaving the account page stops subsequent confirmed deletions", async t =>
 });
 
 for (const confirmed of [false, true]) {
-  test(`team owner deletion refusal lists required transfers ${confirmed ? "after confirmation" : "during preflight"}`, async t => {
+  test(`team owner deletion refusal lists owned teams ${confirmed ? "after confirmation" : "during preflight"}`, async t => {
     const h = await harness(t, { api: { deleteAdminUser: (_id, confirmation, c) => {
       const context = c ?? confirmation;
       const isConfirmed = c ? confirmation : false;
@@ -375,7 +446,7 @@ for (const confirmed of [false, true]) {
     if (confirmed) { h.button("1명 삭제").props.onClick(); await h.flush(); }
     const dialog = h.find(node => node.props?.role === "dialog" && /삭제할 수 없어요/.test(textOf(node)));
     assert.ok(dialog, "team ownership refusal is an accessible dialog");
-    assert.match(textOf(dialog), /alice@example\.test.*아래 팀의 소유자예요.*소유권을 다른 멤버에게 넘겨야 삭제할 수 있어요/);
+    assert.match(textOf(dialog), /alice@example\.test.*아래 팀의 소유자인 동안에는 계정을 삭제할 수 없어요/);
     assert.match(textOf(dialog), /검수 팀/); assert.match(textOf(dialog), /분석 팀/);
     assert.equal(h.context.calls.filter(([name]) => name === "deleteAdminUser").length, confirmed ? 2 : 1);
     h.button("확인", dialog).props.onClick(); await h.flush();
@@ -402,8 +473,8 @@ test("admin workspace client uses global authenticated endpoints and preserves r
       code: "admin-user-team-owner", workspaces: ownedTeams,
     } }, { status: 409 });
     if (path === "/api/admin/users/2/quota") return Response.json({ user_id: 2, limit_bytes: 6 * GiB });
-    return Response.json(init.method === "PATCH"
-      ? { workspace_id: 82, limit_bytes: 7 * GiB } : { workspaces: workspaceRows });
+    if (path === "/api/admin/workspaces/82/quota") return Response.json({ workspace_id: 82, limit_bytes: 7 * GiB });
+    return Response.json({ workspaces: workspaceRows });
   };
   t.after(() => { globalThis.window = oldWindow; globalThis.fetch = oldFetch; });
   const bridge = moduleUrl(`
@@ -417,10 +488,7 @@ test("admin workspace client uses global authenticated endpoints and preserves r
   } }).outputText.replace(/from "[^"]+"/g, `from "${bridge}"`);
   const api = await import(`${moduleUrl(javascript)}#${Math.random()}`);
   assert.equal(typeof api.getAdminWorkspaces, "function");
-  assert.equal(typeof api.updateAdminWorkspaceQuota, "function");
   assert.deepEqual(await api.getAdminWorkspaces(), { workspaces: workspaceRows });
-  window.activeWorkspaceId = 555;
-  assert.deepEqual(await api.updateAdminWorkspaceQuota(82, 7 * GiB), { workspace_id: 82, limit_bytes: 7 * GiB });
   window.activeWorkspaceId = 444;
   await assert.rejects(api.deleteAdminUser(2), error => {
     assert.ok(error instanceof api.ApiError); assert.equal(error.status, 409);
@@ -428,12 +496,13 @@ test("admin workspace client uses global authenticated endpoints and preserves r
     assert.deepEqual(error.detail.workspaces, ownedTeams); return true;
   });
   assert.deepEqual(await api.updateAdminUserQuota(2, 6 * GiB), { user_id: 2, limit_bytes: 6 * GiB });
+  assert.deepEqual(await api.updateAdminWorkspaceQuota(82, 7 * GiB), { workspace_id: 82, limit_bytes: 7 * GiB });
   assert.deepEqual(calls.map(({ path, init }) => [path, init.method ?? "GET"]), [
-    ["/api/admin/workspaces", "GET"], ["/api/admin/workspaces/82/quota", "PATCH"], ["/api/admin/users/2", "DELETE"],
-    ["/api/admin/users/2/quota", "PATCH"],
+    ["/api/admin/workspaces", "GET"], ["/api/admin/users/2", "DELETE"],
+    ["/api/admin/users/2/quota", "PATCH"], ["/api/admin/workspaces/82/quota", "PATCH"],
   ]);
-  assert.deepEqual(JSON.parse(calls[1].init.body), { limit_bytes: 7 * GiB });
-  assert.deepEqual(JSON.parse(calls[3].init.body), { limit_bytes: 6 * GiB });
+  assert.deepEqual(JSON.parse(calls[2].init.body), { limit_bytes: 6 * GiB });
+  assert.deepEqual(JSON.parse(calls[3].init.body), { limit_bytes: 7 * GiB });
   // Global administration targets the URL's resource, independent of the
   // workspace currently open in the administrator's other views.
   for (const { init } of calls) {

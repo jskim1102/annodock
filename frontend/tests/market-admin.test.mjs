@@ -57,13 +57,6 @@ async function harness(t, options = {}) {
     if (name === "getAdminMarketSources") return {sources: []};
     if (name === "getAdminMarketListings") return {fields: [], listings: []};
     if (name === "getAdminLabelingListings") return {listings: []};
-    if (name === "updateAdminWorkspaceQuota") {
-      const [id, limit] = args;
-      for (const row of [...context.workspaces, ...context.users.flatMap(user => user.workspaces)]) {
-        if (row.id === id) { row.limit_bytes = limit; row.quota_override = true; }
-      }
-      return { workspace_id: id, limit_bytes: limit };
-    }
     throw new Error(`unexpected API call ${name}`);
   };
   const previousWindow = globalThis.window, previousDocument = globalThis.document;

@@ -10,7 +10,9 @@ import {
   type RunSummary,
 } from "../api/training";
 import { AppShell } from "../components/AppShell";
+import { RunCreatorTag, useRunCreators } from "../components/RunCreatorTag";
 import { useDialog } from "../hooks/useDialog";
+import { useRunNotice } from "../hooks/useRunNotice";
 import { Icon } from "../components/Icon";
 import { appHref, followAppLink } from "../navigation";
 
@@ -104,8 +106,9 @@ function DeleteRunsDialog({
 
 export function RunsPage() {
   const { active, viewCache } = useWorkspace();
+  const showCreator = active?.kind === "team";
   const cached = viewCache.runs;
-  const canManage = active?.role === "admin" || active?.role === "owner";
+  const canManage = active?.role === "owner";
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [chip, setChip] = useState<RunGroup>("running");
   const [page, setPage] = useState(0);
@@ -119,8 +122,10 @@ export function RunsPage() {
   const mutating = useRef(false);
   const [runs, setRuns] = useState<RunSummary[]>(cached?.items ?? []);
   const [recent, setRecent] = useState<RunSummary[]>(viewCache.recentRuns ?? []);
+  const creators = useRunCreators(runs.some(run => run.created_by != null)
+    || recent.some(run => run.created_by != null), revision);
   const [recentError, setRecentError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useRunNotice();
   const [deleting, setDeleting] = useState(false);
   const [deleteTargets, setDeleteTargets] = useState<RunSummary[] | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -279,7 +284,7 @@ export function RunsPage() {
         deletedCount += 1;
       }
       if (mountedRef.current) {
-        setNotice(`${deletedCount}개 run을 삭제했습니다.`);
+        setNotice(`학습 기록 ${deletedCount}개를 삭제했습니다.`);
       }
     } catch (reason: unknown) {
       const message = reason instanceof Error
@@ -287,7 +292,7 @@ export function RunsPage() {
         : "run을 삭제하지 못했습니다.";
       if (mountedRef.current) {
         setDeleteError(deletedCount > 0
-          ? `${deletedCount}개 run은 삭제했지만 나머지는 처리하지 못했습니다. ${message}`
+          ? `학습 기록 ${deletedCount}개를 삭제했지만 나머지는 처리하지 못했습니다. ${message}`
           : message);
       }
     } finally {
@@ -299,20 +304,37 @@ export function RunsPage() {
   };
 
   const runTable = (rows: RunSummary[], title: string) => (
-    <table className="table runs-table" aria-label={title}>
-      <thead><tr><th><span className="sr-only">선택</span></th><th>Run</th><th>데이터셋 / 결과 클래스</th><th>Preset</th><th>진행</th><th>소요 시간</th></tr></thead>
+    <table className={`table runs-table${showCreator ? " is-team" : ""}`} aria-label={title}>
+      <thead><tr>
+        <th><span className="sr-only">선택</span></th><th>Run</th>
+        {showCreator && <th>실행자</th>}
+        <th>데이터셋 / 결과 클래스</th><th>Preset</th><th>진행</th><th>소요 시간</th>
+      </tr></thead>
       <tbody>
         {rows.map((run) => {
           const progress = run.epochs > 0 ? Math.min(100, Math.round(run.epoch / run.epochs * 100)) : 0;
+          const workspace = run.origin_workspace ?? active;
+          const isTeam = workspace?.kind === "team";
+          const isCurrentTeam = isTeam && active?.kind === "team" && workspace.name === active.name;
+          const label = isTeam ? workspace.name : "개인";
           return (
             <tr key={run.id} aria-selected={selected.has(run.id)} className={ACTIVE_STATES.has(run.state) ? "run-main-row" : undefined}>
               <td>{canManage ? <button className={`checkbox${selected.has(run.id) ? " is-on" : ""}`} role="checkbox" aria-checked={selected.has(run.id)} type="button" disabled={deleting} aria-label={`run ${run.id} 선택`} onClick={() => toggleSelected(run.id)}>{selected.has(run.id) ? <Icon name="check" size={10} /> : null}</button> : null}</td>
               <td>
                 <a className="run-link" onClick={followAppLink} href={appHref(`/runs/${run.id}`)} title={run.run_name ?? undefined}>
-                  <Icon name="cpu" size={18} /><span>{run.run_name ?? `run ${run.id}`}</span>
+                  <span className="run-name"><Icon name="cpu" size={18} /><span>{run.run_name ?? `run ${run.id}`}</span></span>
+                  {workspace && !isCurrentTeam && (
+                    <span className={`tag run-workspace ${isTeam ? "tag-info" : "tag-neutral"}`}
+                      title={`${run.origin_workspace ? "학습 시작 공간" : "현재 소속 공간"} · ${label}`}>
+                      <span>{label}</span>
+                    </span>
+                  )}
+                  {run.run_name && <span className="hint">run {run.id}</span>}
                 </a>
-                {run.run_name && <div className="hint">run {run.id}</div>}
               </td>
+              {showCreator && <td>{isTeam
+                ? <RunCreatorTag id={run.created_by} names={creators} />
+                : "—"}</td>}
               <td><strong title={run.dataset_name}>{run.dataset_name}</strong>
                 {run.class_names?.length ? (
                   <div className="hint run-class-names" title={run.class_names.join(", ")}>
@@ -325,7 +347,7 @@ export function RunsPage() {
             </tr>
           );
         })}
-        {loading && !rows.length ? <tr><td colSpan={6} role="status">학습 기록을 불러오는 중…</td></tr> : !loadError && rows.length === 0 ? <tr><td colSpan={6}>표시할 run이 없습니다.</td></tr> : null}
+        {loading && !rows.length ? <tr><td colSpan={showCreator ? 7 : 6} role="status">학습 기록을 불러오는 중…</td></tr> : !loadError && rows.length === 0 ? <tr><td colSpan={showCreator ? 7 : 6}>표시할 run이 없습니다.</td></tr> : null}
       </tbody>
     </table>
   );
@@ -355,7 +377,7 @@ export function RunsPage() {
         <button className="btn btn-ghost btn-sm" type="button" disabled={deleting}
           onClick={() => setRevision(value => value + 1)}>다시 시도</button>
       </div> : null}
-      {notice ? <div className="run-notice" role="status">{notice}</div> : null}
+      {notice}
 
       <section className="card runs-card">
         <div className="runs-toolbar">

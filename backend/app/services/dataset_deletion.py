@@ -54,7 +54,6 @@ async def delete_locked_datasets(
                     RunImage.run_id == TrainingRun.id, Image.dataset_id.in_(target_ids),
                 ).exists(),
             ),
-            TrainingRun.workspace_id == workspace_id,
             TrainingRun.state.in_(("running", "canceling")),
         )
         .limit(1)

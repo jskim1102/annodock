@@ -13,6 +13,7 @@ from sqlalchemy import delete, event, func, select
 from app.models import (
     AdminUser,
     Dataset,
+    MarketImportJob,
     Project,
     UploadSession,
     Workspace,
@@ -20,9 +21,11 @@ from app.models import (
     WorkspaceStorage,
 )
 from app.services.admin import AuthDirectoryUser
+from app.services.quota import MARKET_STORAGE_LIMIT
 
 pytestmark = pytest.mark.asyncio
 DEFAULT_LIMIT = 10_000
+TEAM_LIMIT = 20_000
 USERS = (23_001, 23_002, 23_003)
 
 
@@ -68,7 +71,7 @@ async def workspace_factory(app, cleanup_test_datasets):
     """Only remove workspaces and grants created by this fixture."""
     workspace_ids = []
     app.state.settings = app.state.settings.model_copy(
-        update={"quota_bytes_per_user": DEFAULT_LIMIT},
+        update={"quota_bytes_per_user": DEFAULT_LIMIT, "quota_bytes_per_team": TEAM_LIMIT},
     )
     async with app.state.session_factory() as session:
         session.add(AdminUser(user_id=1))
@@ -107,6 +110,7 @@ async def workspace_factory(app, cleanup_test_datasets):
     yield create
 
     async with app.state.session_factory() as session:
+        await session.execute(delete(MarketImportJob).where(MarketImportJob.workspace_id.in_(workspace_ids)))
         await session.execute(delete(Dataset).where(Dataset.workspace_id.in_(workspace_ids)))
         await session.execute(delete(Project).where(Project.workspace_id.in_(workspace_ids)))
         await session.execute(delete(Workspace).where(Workspace.id.in_(workspace_ids)))
@@ -146,7 +150,7 @@ async def _storage_snapshot(app):
         )).all())
 
 
-async def test_users_include_memberships_without_multiplying_personal_usage(
+async def test_users_show_personal_usage_and_independent_workspace_limits(
     app, client, sample, directory,
 ):
     response = await client.get("/api/admin/users")
@@ -161,15 +165,15 @@ async def test_users_include_memberships_without_multiplying_personal_usage(
     assert set(memberships) == {sample["personal_one"], sample["team"], sample["unused"]}
     assert memberships[sample["team"]] == {
         "id": sample["team"], "kind": "team", "name": "test-admin-workspace-shared",
-        "role": "admin", "bytes_used": 3_000, "limit_bytes": 5_000,
+        "role": "editor", "bytes_used": 3_000, "limit_bytes": 5_000,
         "quota_override": True,
     }
     assert memberships[sample["personal_one"]]["role"] == "owner"
     assert memberships[sample["personal_one"]]["bytes_used"] == 500
     assert memberships[sample["unused"]]["bytes_used"] == 0
-    assert memberships[sample["unused"]]["limit_bytes"] == DEFAULT_LIMIT
+    assert memberships[sample["unused"]]["limit_bytes"] == TEAM_LIMIT
     assert memberships[sample["unused"]]["quota_override"] is False
-    for user_id, role in ((USERS[1], "owner"), (USERS[2], "viewer")):
+    for user_id, role in ((USERS[1], "owner"), (USERS[2], "editor")):
         team = next(row for row in by_user[user_id]["workspaces"] if row["id"] == sample["team"])
         assert team["role"] == role
         assert team["bytes_used"] == 3_000
@@ -198,7 +202,8 @@ async def test_workspaces_report_all_scopes_once_and_owner_from_membership(
     }
     for row in rows:
         if row["id"] in (sample["personal_three"], sample["unused"]):
-            assert (row["bytes_used"], row["limit_bytes"], row["quota_override"]) == (0, DEFAULT_LIMIT, False)
+            limit = TEAM_LIMIT if row["kind"] == "team" else DEFAULT_LIMIT
+            assert (row["bytes_used"], row["limit_bytes"], row["quota_override"]) == (0, limit, False)
             assert row["member_count"] == 1
     assert directory["calls"] == 1
 
@@ -209,7 +214,38 @@ async def test_overview_sums_team_and_directory_orphan_storage(client, sample):
     assert response.json() == {"user_count": 4, "storage_total_bytes": 12_000}
 
 
-@pytest.mark.parametrize("key", ["team", "personal_one", "unused", "orphan"])
+async def test_market_storage_is_separate_without_exempting_a_similarly_named_team(
+    app, client, sample, workspace_factory,
+):
+    catalog = await workspace_factory(name="AnnoDock", used=5_000, override=MARKET_STORAGE_LIMIT)
+    other = await workspace_factory(name="AnnoDock", used=250, override=MARKET_STORAGE_LIMIT)
+    async with app.state.session_factory() as session:
+        session.add_all([
+            MarketImportJob(workspace_id=catalog, created_by=USERS[0], state="done", source_folder=f"test-{i}")
+            for i in range(2)
+        ])
+        await session.commit()
+    users = (await client.get("/api/admin/users")).json()["users"]
+    owner = next(row for row in users if row["id"] == USERS[0])
+    assert (owner["bytes_used"], owner["limit_bytes"]) == (500, 9_000)
+    all_workspaces = (await client.get("/api/admin/workspaces")).json()["workspaces"]
+    for rows in (owner["workspaces"], all_workspaces):
+        by_id = {row["id"]: row for row in rows}
+        assert len(by_id) == len(rows)
+        assert by_id[catalog]["limit_bytes"] is None
+        assert by_id[catalog]["quota_override"] is False
+        assert by_id[catalog]["bytes_used"] == 5_000
+        assert by_id[other]["limit_bytes"] == MARKET_STORAGE_LIMIT
+    assert by_id[catalog]["member_count"] == 1
+    denied = await client.patch(f"/api/admin/workspaces/{catalog}/quota", json={"limit_bytes": 8_000})
+    assert denied.status_code == 409 and denied.json()["detail"]["code"] == "market_quota_fixed"
+    changed = await client.patch(f"/api/admin/workspaces/{other}/quota", json={"limit_bytes": 8_000})
+    assert changed.status_code == 200
+    async with app.state.session_factory() as session:
+        assert (await session.get(WorkspaceStorage, catalog)).quota_limit_bytes == MARKET_STORAGE_LIMIT
+
+
+@pytest.mark.parametrize("key", ["personal_one", "personal_three", "team", "unused", "orphan"])
 async def test_workspace_override_changes_only_requested_scope(
     app, client, sample, key,
 ):
@@ -225,16 +261,35 @@ async def test_workspace_override_changes_only_requested_scope(
     }
 
 
-async def test_legacy_user_override_remains_personal_only(app, client, sample):
+async def test_team_limit_cannot_be_lowered_below_local_usage(app, client, sample):
+    before = await _storage_snapshot(app)
+    response = await client.patch(f"/api/admin/workspaces/{sample['team']}/quota", json={"limit_bytes": 2_999})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "team_limit_below_usage"
+    assert "팀 사용량" in response.json()["detail"]["message"]
+    assert await _storage_snapshot(app) == before
+
+
+async def test_user_override_does_not_change_owned_teams(app, client, sample, workspace_factory):
+    second_team = await workspace_factory(creator=USERS[1], used=2_500)
     response = await client.patch(
-        f"/api/admin/users/{USERS[0]}/quota", json={"limit_bytes": 12_345},
+        f"/api/admin/users/{USERS[1]}/quota", json={"limit_bytes": 12_345},
     )
     assert response.status_code == 200, response.text
-    assert response.json() == {"user_id": USERS[0], "limit_bytes": 12_345}
+    assert response.json() == {"user_id": USERS[1], "limit_bytes": 12_345}
+    users = (await client.get("/api/admin/users")).json()["users"]
+    owner = next(row for row in users if row["id"] == USERS[1])
+    assert (owner["bytes_used"], owner["limit_bytes"]) == (1_500, 12_345)
+    assert {row["id"]: row["limit_bytes"] for row in owner["workspaces"]} == {
+        sample["personal_two"]: 12_345, sample["team"]: 5_000, second_team: TEAM_LIMIT,
+    }
+    viewer = next(row for row in users if row["id"] == USERS[2])
+    assert viewer["limit_bytes"] == DEFAULT_LIMIT
+    assert next(row for row in viewer["workspaces"] if row["id"] == sample["team"])["limit_bytes"] == 5_000
     async with app.state.session_factory() as session:
-        personal = await session.get(WorkspaceStorage, sample["personal_one"])
+        personal = await session.get(WorkspaceStorage, sample["personal_two"])
         team = await session.get(WorkspaceStorage, sample["team"])
-        assert (personal.bytes_used, personal.quota_limit_bytes) == (500, 12_345)
+        assert (personal.bytes_used, personal.quota_limit_bytes) == (1_500, 12_345)
         assert (team.bytes_used, team.quota_limit_bytes) == (3_000, 5_000)
 
 
@@ -364,7 +419,7 @@ async def test_reporting_query_count_is_constant_as_members_and_users_double(
     assert counts[0] == 2, counts
 
 
-async def test_workspace_override_controls_real_upload_preflight(
+async def test_team_upload_preflight_uses_team_limit_even_when_owner_is_over_quota(
     app, client, sample, auth_headers, monkeypatch,
 ):
     target = sample["team"]
@@ -387,6 +442,10 @@ async def test_workspace_override_controls_real_upload_preflight(
     path = f"/api/datasets/{dataset_id}/upload-batches/preflight"
     body = {"total_size": 200, "largest_file_size": 100, "file_count": 2,
             "expected_extracted_size": 250}
+    personal = await client.patch(
+        f"/api/admin/workspaces/{sample['personal_two']}/quota", json={"limit_bytes": 1_000},
+    )
+    assert personal.status_code == 200, personal.text
     before = await client.post(path, headers=headers, json=body)
     assert before.status_code == 204, before.text
 
@@ -396,8 +455,7 @@ async def test_workspace_override_controls_real_upload_preflight(
     assert changed.status_code == 200, changed.text
     rejected = await client.post(path, headers=headers, json=body)
     assert rejected.status_code == 413, rejected.text
-    assert "워크스페이스" in rejected.json()["detail"]
-    assert "잔여 용량 0 B" in rejected.json()["detail"]
+    assert "팀 저장 용량 한도" in rejected.json()["detail"]
     async with app.state.session_factory() as session:
         storage = await session.get(WorkspaceStorage, target)
         assert storage.bytes_used == 3_000

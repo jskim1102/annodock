@@ -19,7 +19,7 @@ from app.services.ingest import ClassResolutionRequired, ingest_collected
 from tests.conftest import TEST_DATABASE_URL, require_test_database
 from tests.factories import image_with_media
 from tests.test_annotation_version import (
-    ADMIN, BOX_ZERO, _current, _finish_tasks, _headers, _snapshot, _url,
+    BOX_ZERO, OWNER, _current, _finish_tasks, _headers, _snapshot, _url,
     annotation_case,  # noqa: F401 — shared real workspace/image fixture
 )
 from tests.test_class_resolution import _incoming_files, _map, _pause_for_resolution, _project_dataset_job
@@ -153,7 +153,7 @@ async def test_image_version_conflict_precedes_catalog_validation(client, app, a
 @pytest.mark.parametrize("operation", ["dataset_rename", "project_rename", "project_reorder"])
 async def test_class_mutations_bump_each_affected_catalog_and_report_the_snapshot(client, app, auth_headers, annotation_case, operation):
     case = annotation_case
-    headers = _headers(auth_headers, case, ADMIN)
+    headers = _headers(auth_headers, case, OWNER)
     # Different versions make a single project-wide version an invalid shortcut.
     async with app.state.session_factory() as session:
         await session.execute(sa.text("UPDATE dataset_classes SET name = name WHERE dataset_id = :id AND class_id = 0"), {"id": case["dataset_ids"][1]})
@@ -317,18 +317,18 @@ async def test_project_class_put_without_catalog_changes_keeps_labeler_save_vali
     client, app, auth_headers, annotation_case, change,
 ):
     case = annotation_case
-    admin_headers = _headers(auth_headers, case, ADMIN)
+    owner_headers = _headers(auth_headers, case, OWNER)
     labeler_headers = _headers(auth_headers, case)
     before = await _all_catalogs(client, case, auth_headers)
     image_before = await client.get(_url(case), headers=labeler_headers)
     assert image_before.status_code == 200, image_before.text
     other_before = await _snapshot(app, case["images"]["imported"])
-    project = await client.get(f"/api/projects/{case['project_id']}", headers=admin_headers)
+    project = await client.get(f"/api/projects/{case['project_id']}", headers=owner_headers)
     assert project.status_code == 200, project.text
     colors = ("#112233", "#445566") if change == "color-only" else ("#123456", "#654321")
     classes = [{"class_id": class_id, "name": name, "color": color}
                for class_id, (name, color) in enumerate(zip(("person", "vehicle"), colors, strict=True))]
-    updated = await client.put(f"/api/projects/{case['project_id']}/classes", headers=admin_headers, json={
+    updated = await client.put(f"/api/projects/{case['project_id']}/classes", headers=owner_headers, json={
         "expected_updated_at": project.json()["updated_at"], "classes": classes,
     })
     assert updated.status_code == 200, updated.text
@@ -501,7 +501,7 @@ async def test_concurrent_ingest_catalog_add_does_not_deadlock_on_sibling_datase
 @pytest.mark.parametrize("endpoint", ["annotations", "classes"])
 async def test_catalog_get_uses_one_sql_snapshot_while_name_changes(client, auth_headers, annotation_case, monkeypatch, endpoint):
     case = annotation_case
-    headers = _headers(auth_headers, case, ADMIN)
+    headers = _headers(auth_headers, case, OWNER)
     dataset_id = case["dataset_ids"][0]
     url = _url(case, "labeled") if endpoint == "annotations" else f"/api/datasets/{dataset_id}/classes"
     before_response = await client.get(url, headers=headers)
@@ -545,7 +545,7 @@ async def test_catalog_get_uses_one_sql_snapshot_while_name_changes(client, auth
 @pytest.mark.asyncio
 async def test_project_and_dataset_renames_serialize_without_deadlock(client, auth_headers, annotation_case, monkeypatch):
     case = annotation_case
-    headers = _headers(auth_headers, case, ADMIN)
+    headers = _headers(auth_headers, case, OWNER)
     before = await _all_catalogs(client, case, auth_headers)
     first_locked, second_attempted, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original_scalar, original_execute = AsyncSession.scalar, AsyncSession.execute

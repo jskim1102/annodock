@@ -48,9 +48,10 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
       : `${fieldLabel(field)} 데이터셋 ${datasets.length}개`;
 
   return (
-    <Shell active="market" mainClassName="market-page">
+    <Shell active="market" mainClassName="workspace-list market-page">
       <header className="page-head">
         <div>
+          <p className="kicker" aria-hidden="true">Dataset market</p>
           <h1>데이터셋 마켓</h1>
           <p className="page-head-sub" aria-live="polite">{summary}</p>
         </div>
@@ -66,9 +67,9 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
           />
         </label>
       </header>
-      <div className="market-filter" role="group" aria-label="분야">
+      <div className="list-filter market-filter" role="group" aria-label="분야">
         {["전체", ...fields].map(item => (
-          <button className="chip" type="button" key={item} aria-pressed={field === item} onClick={() => setField(item)}>
+          <button type="button" key={item} aria-pressed={field === item} onClick={() => setField(item)}>
             {fieldLabel(item)}
           </button>
         ))}

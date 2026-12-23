@@ -16,8 +16,10 @@ import {
   type RunState,
 } from "../api/training";
 import { AppShell } from "../components/AppShell";
+import { RunCreatorTag, useRunCreators } from "../components/RunCreatorTag";
 import { AuthenticatedImage } from "../components/AuthenticatedImage";
 import { Icon } from "../components/Icon";
+import { useRunNotice } from "../hooks/useRunNotice";
 import { appHref, followAppLink } from "../navigation";
 import { terminalRows } from "../utils/runTerminal";
 import { createInferenceQueue } from "../utils/inferenceQueue";
@@ -220,7 +222,7 @@ function ChartCard({ type, metrics, totalEpochs, segmentation = false }: { type:
 
 export function RunDetailPage({ runId }: { runId: number }) {
   const { active } = useWorkspace();
-  const canManage = active?.role === "admin" || active?.role === "owner";
+  const canManage = active?.role === "owner";
   const [run, setRun] = useState<RunStatus | null>(null);
   const [metrics, setMetrics] = useState<RunMetric[]>([]);
   const [log, setLog] = useState("");
@@ -228,10 +230,11 @@ export function RunDetailPage({ runId }: { runId: number }) {
   const [metricError, setMetricError] = useState<string | null>(null);
   const [logError, setLogError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useRunNotice();
   const [search, setSearch] = useState("");
   const [follow, setFollow] = useState(true);
   const [refreshVersion, setRefreshVersion] = useState(0);
+  const creators = useRunCreators(run?.created_by != null, refreshVersion);
   const [canceling, setCanceling] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const consoleRef = useRef<HTMLDivElement>(null);
@@ -576,6 +579,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
           <div className="run-title-row">
             <h1 title={run?.run_name ?? undefined}>{run?.run_name ?? `run ${runId}`}</h1>
             {statusTag(run?.state ?? null)}
+            {run?.created_by != null && <RunCreatorTag id={run.created_by} names={creators} />}
           </div>
         </div>
         <div className="page-head-actions">
@@ -591,7 +595,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
         disabled={canceling} onClick={() => setRefreshVersion(value => value + 1)}>다시 시도</button> : null}
       {actionError ? <div className="run-notice" role="alert">{actionError}</div> : null}
       {run?.error ? <div className="run-notice" role="alert">{run.error}</div> : null}
-      {notice ? <div className="run-notice" role="status">{notice}</div> : null}
+      {notice}
 
       <section className="card card-pad run-progress-card">
         <span className="icon-tile"><Icon name="cpu" size={27} /></span>

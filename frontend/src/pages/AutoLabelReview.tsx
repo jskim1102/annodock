@@ -23,9 +23,9 @@ const list = () => navigateWithinApp(appHref("/auto-labeling"), true);
 
 export function AutoLabelReview({ jobId }: { jobId: number }) {
   const { active, userId } = useWorkspace();
-  if (active?.role !== "owner" && active?.role !== "admin") {
+  if (active?.role !== "owner" && active?.role !== "editor") {
     return <main className="alr alr-notice" data-theme="dark">
-      관리자 이상만 오토 라벨링을 검수할 수 있어요.
+      오토 라벨링 검수 권한을 확인해 주세요.
       <a href={appHref("/projects")} onClick={followAppLink}>프로젝트로 돌아가기</a>
     </main>;
   }

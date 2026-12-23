@@ -1,9 +1,14 @@
 """Hashed invitation links and membership changes in one transaction."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
+import os
+from pathlib import Path
 import secrets
+from tempfile import NamedTemporaryFile
 
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,28 +21,70 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _invite_cipher(storage_dir: Path, *, create: bool = False) -> Fernet:
+    key = storage_dir / ".invite-key"
+    if create and not key.exists():
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        # Publish a complete 0600 key without overwriting another process's first key.
+        with NamedTemporaryFile(dir=storage_dir) as tmp:
+            tmp.write(Fernet.generate_key())
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            try:
+                os.link(tmp.name, key)
+            except FileExistsError:
+                pass
+    return Fernet(key.read_bytes())
+
+
+def invite_urls(storage_dir: Path, invites: list[WorkspaceInvite]) -> dict[int, str]:
+    if not any(invite.encrypted_token for invite in invites):
+        return {}
+    try:
+        cipher = _invite_cipher(storage_dir)
+    except FileNotFoundError:
+        return {}
+    urls = {}
+    for invite in invites:
+        if not invite.encrypted_token:
+            continue
+        try:
+            token = cipher.decrypt(invite.encrypted_token).decode()
+        except InvalidToken:
+            continue
+        if _token_hash(token) == invite.token_hash:
+            urls[invite.id] = f"/invites/{token}"
+    return urls
+
+
 def _available_to_new_member(invite: WorkspaceInvite) -> None:
-    if invite.expires_at <= datetime.now(timezone.utc):
+    if invite.expires_at is not None and invite.expires_at <= datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail={"code": "invite_expired"})
     if invite.max_uses is not None and invite.uses >= invite.max_uses:
         raise HTTPException(status_code=410, detail={"code": "invite_exhausted"})
 
 
 async def create_workspace_invite(
-    session: AsyncSession, *, workspace_id: int, user_id: int, role: str,
-    expires_in_days: int, max_uses: int | None,
+    session: AsyncSession, *, workspace_id: int, user_id: int, storage_dir: Path,
+    expires_in_days: int | None = None, max_uses: int | None = None,
 ) -> tuple[WorkspaceInvite, str]:
     await team_workspace(session, workspace_id)
+    cipher = await asyncio.to_thread(_invite_cipher, storage_dir, create=True)
     token = secrets.token_urlsafe(32)
     invite = WorkspaceInvite(
-        workspace_id=workspace_id, role=role, token_hash=_token_hash(token),
+        workspace_id=workspace_id, role="editor", token_hash=_token_hash(token),
+        encrypted_token=cipher.encrypt(token.encode()),
         created_by=user_id,
-        expires_at=datetime.now(timezone.utc) + timedelta(days=expires_in_days),
+        expires_at=datetime.now(timezone.utc) + timedelta(days=expires_in_days) if expires_in_days is not None else None,
         max_uses=max_uses, uses=0,
     )
     session.add(invite)
     await session.flush()
     return invite, token
+
+
+# Existing admin links issued by the owner grant ordinary team membership.
+_JOINABLE_INVITE_ROLES = ("editor", "admin")
 
 
 async def active_workspace_invites(
@@ -47,8 +94,13 @@ async def active_workspace_invites(
     return list((await session.scalars(
         select(WorkspaceInvite).where(
             WorkspaceInvite.workspace_id == workspace_id,
+            WorkspaceInvite.role.in_(_JOINABLE_INVITE_ROLES),
+            WorkspaceInvite.created_by.in_(select(WorkspaceMember.user_id).where(
+                WorkspaceMember.workspace_id == workspace_id,
+                WorkspaceMember.role == "owner",
+            )),
             WorkspaceInvite.revoked_at.is_(None),
-            WorkspaceInvite.expires_at > datetime.now(timezone.utc),
+            or_(WorkspaceInvite.expires_at.is_(None), WorkspaceInvite.expires_at > datetime.now(timezone.utc)),
             or_(WorkspaceInvite.max_uses.is_(None),
                 WorkspaceInvite.uses < WorkspaceInvite.max_uses),
         ).order_by(WorkspaceInvite.created_at.desc(), WorkspaceInvite.id.desc())
@@ -105,7 +157,7 @@ async def _invite_context(
     ))
     # Check eligibility before the already-member shortcut, so a removed
     # creator cannot recover their previous role through their own link.
-    if creator_role not in {"admin", "owner"} or invite.role == "viewer":
+    if creator_role != "owner" or invite.role not in _JOINABLE_INVITE_ROLES:
         raise HTTPException(status_code=410, detail={"code": "invite_revoked"})
     if invite.revoked_at is not None:
         raise HTTPException(status_code=404, detail="초대 링크를 찾을 수 없습니다.")
@@ -133,8 +185,8 @@ async def accept_workspace_invite(
         return workspace.id, member.role, True
     _available_to_new_member(invite)
     session.add(WorkspaceMember(
-        workspace_id=workspace.id, user_id=user_id, role=invite.role,
+        workspace_id=workspace.id, user_id=user_id, role="editor",
     ))
     invite.uses += 1
     await session.flush()
-    return workspace.id, invite.role, False
+    return workspace.id, "editor", False

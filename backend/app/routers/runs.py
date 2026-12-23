@@ -19,24 +19,26 @@ from fastapi import (
     Response,
 )
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from app.db import get_session
 from app.deps import (
-    AdminWorkspaceDep,
+    LockedOwnerWorkspaceDep,
+    CurrentUserDep,
     CurrentWorkspaceDep,
-    ViewerWorkspaceDep,
+    EditorWorkspaceDep,
 )
-from app.models import Dataset, Image, RunImage, RunMetric, TrainingRun
+from app.models import Dataset, Image, Project, RunImage, RunMetric, TrainingRun
 from app.routers.images import THUMB_CACHE_CONTROL
 from app.services.cleanup import (
     stage_run_artifacts_async,
     stage_training_run_deletion_async,
 )
 from app.services.inference import render_prediction_file
+from app.services.project_transfer import training_project_scope
 from app.services.quota import decrease_bytes_used, run_accounted_bytes
 from app.services.rundir import INFERENCE_ARCHIVE
 from app.services.storage import (
@@ -69,9 +71,16 @@ ACTIVE_ARTIFACT_DELETE_DETAIL = (
 ACTIVE_RUN_DELETE_STATES = frozenset({"queued", "running", "canceling"})
 
 
+class RunWorkspace(BaseModel):
+    kind: Literal["personal", "team"]
+    name: str
+
+
 class RunSummary(BaseModel):
     id: int
     run_name: str | None
+    origin_workspace: RunWorkspace | None = Field(default=None, exclude_if=lambda value: value is None)
+    created_by: int | None = Field(default=None, exclude_if=lambda value: value is None)
     dataset_id: int | None
     dataset_name: str
     class_names: list[str] | None
@@ -151,10 +160,15 @@ def _latest_epoch():
     return func.coalesce(last, 0).label("epoch")
 
 
-def _summary(run: TrainingRun, epoch: int) -> RunSummary:
+def _summary(run: TrainingRun, epoch: int, workspace_kind: str) -> RunSummary:
+    origin = (run.training_args or {}).get("_origin_workspace")
+    # A personal run may now be stored in a team after its project moved.
+    team_run = workspace_kind == "team" and (not origin or origin["kind"] == "team")
     return RunSummary(
         id=run.id,
         run_name=(run.training_args or {}).get("_run_name"),
+        origin_workspace=origin,
+        created_by=run.created_by if team_run else None,
         dataset_id=run.dataset_id,
         dataset_name=run.dataset_name,
         class_names=[row["name"] for row in run.class_map] if run.class_map is not None else None,
@@ -229,15 +243,17 @@ async def _owned_run_or_404(
     return run
 
 
-async def _owned_dataset_or_404(
+async def _training_dataset_or_404(
     session: AsyncSession,
     dataset_id: int,
     workspace_id: int,
+    user_id: int,
 ) -> None:
     exists = await session.scalar(
-        select(Dataset.id).where(
+        select(Dataset.id).join(Dataset.project).where(
             Dataset.id == dataset_id,
-            Dataset.workspace_id == workspace_id,
+            Dataset.workspace_id == Project.workspace_id,
+            training_project_scope(workspace_id, user_id),
             Dataset.is_placeholder.is_(False),
         )
     )
@@ -366,10 +382,12 @@ async def _inference_source(
     session: AsyncSession, run: TrainingRun, run_image_id: int, *, thumbnail: bool,
 ) -> str | None:
     split = _inference_split(run)
-    # An archived run remains usable after the dataset image is deleted.
+    # Linked team images can only be read from the run's archive, never from the live dataset.
     source = Image.thumb_path if thumbnail else func.coalesce(func.nullif(Image.display_path, ""), Image.file_path)
+    local_datasets = select(Dataset.id).where(Dataset.workspace_id == run.workspace_id)
     row = (await session.execute(
-        select(RunImage.id, source).select_from(RunImage).outerjoin(Image, Image.id == RunImage.image_id)
+        select(RunImage.id, source).select_from(RunImage)
+        .outerjoin(Image, (Image.id == RunImage.image_id) & Image.dataset_id.in_(local_datasets))
         .where(RunImage.id == run_image_id, RunImage.run_id == run.id, RunImage.split == split)
     )).one_or_none()
     if row is None:
@@ -418,6 +436,7 @@ def _ensure_run_can_infer(run: TrainingRun) -> None:
 async def list_runs(
     session: Session,
     current_workspace: CurrentWorkspaceDep,
+    current_user: CurrentUserDep,
     dataset_id: int | None = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
@@ -426,7 +445,7 @@ async def list_runs(
     workspace_predicate = TrainingRun.workspace_id == current_workspace.id
     page_query = select(TrainingRun, _latest_epoch()).options(
         load_only(
-            TrainingRun.id, TrainingRun.dataset_id, TrainingRun.dataset_name,
+            TrainingRun.id, TrainingRun.created_by, TrainingRun.dataset_id, TrainingRun.dataset_name,
             TrainingRun.weights, TrainingRun.state, TrainingRun.epochs, TrainingRun.started_at,
             TrainingRun.finished_at, TrainingRun.artifacts_deleted_at, TrainingRun.class_map,
             TrainingRun.training_args,
@@ -438,11 +457,7 @@ async def list_runs(
         page_query = page_query.where(active if group == "running" else ~active)
         count_query = count_query.add_columns(func.count().filter(active))
     if dataset_id is not None:
-        await _owned_dataset_or_404(
-            session,
-            dataset_id,
-            current_workspace.id,
-        )
+        await _training_dataset_or_404(session, dataset_id, current_workspace.id, current_user.id)
         predicate = TrainingRun.dataset_id == dataset_id
         page_query = page_query.where(predicate)
         count_query = count_query.where(predicate)
@@ -456,7 +471,7 @@ async def list_runs(
             .limit(limit)
         )
     ).all()
-    items = [_summary(run, int(epoch)) for run, epoch in rows]
+    items = [_summary(run, int(epoch), current_workspace.kind) for run, epoch in rows]
     if group is None:
         return RunPage(items=items, total=await session.scalar(count_query) or 0)
     total, running = (await session.execute(count_query)).one()
@@ -476,7 +491,7 @@ async def get_run(
         current_workspace.id,
     )
     return RunDetail(
-        **_summary(run, epoch).model_dump(),
+        **_summary(run, epoch, current_workspace.kind).model_dump(),
         imgsz=run.imgsz,
         batch=run.batch,
         split_mode=run.split_mode,
@@ -506,7 +521,7 @@ async def get_run_status(
         raise HTTPException(status_code=404, detail="학습 run을 찾을 수 없습니다.")
     run, epoch = row
     return RunStatus(
-        **_summary(run, int(epoch)).model_dump(),
+        **_summary(run, int(epoch), current_workspace.kind).model_dump(),
         class_map=run.class_map,
         split_mode=run.split_mode,
         error=run.error,
@@ -577,7 +592,7 @@ async def delete_run_artifacts(
     run_id: int,
     request: Request,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> Response:
     run = await _owned_run_or_404(
         session,
@@ -608,7 +623,7 @@ async def delete_run(
     run_id: int,
     request: Request,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
     confirm: Annotated[bool, Query()] = False,
 ) -> Response:
     run = await _owned_run_or_404(
@@ -747,7 +762,7 @@ async def infer_run_image(
     run_image_id: int,
     request: Request,
     session: Session,
-    current_workspace: ViewerWorkspaceDep,
+    current_workspace: EditorWorkspaceDep,
 ) -> Response:
     run = await _owned_run_or_404(session, run_id, current_workspace.id)
     _ensure_run_can_infer(run)

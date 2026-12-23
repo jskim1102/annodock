@@ -23,7 +23,7 @@ let pendingRun: { workspace: number; ids: number[] } | null = null;
 // deep-i v3 07 · 08: 위쪽 막대가 있는 일반 화면 (라이트 · 다크). 검수 화면(09 · 10)만 전용 다크다.
 export function AutoLabelPage({ datasetIds }: { datasetIds?: string }) {
   const { active } = useWorkspace();
-  const canManage = active?.role === "owner" || active?.role === "admin";
+  const canAutoLabel = active?.role === "owner" || active?.role === "editor";
   const setup = datasetIds !== undefined;
 
   return <AppShell active="projects" mainClassName={setup ? "auto-label-page is-setup" : "auto-label-page"}>
@@ -42,7 +42,7 @@ export function AutoLabelPage({ datasetIds }: { datasetIds?: string }) {
         </a>
       </div>
     </header>
-    {!canManage ? <p className="al-alert" role="alert">워크스페이스 소유자와 관리자만 오토 라벨링을 사용할 수 있습니다.</p>
+    {!canAutoLabel ? <p className="al-alert" role="alert">오토 라벨링 권한을 확인해 주세요.</p>
       : setup ? <Setup datasetIds={datasetIds} workspace={active.id} /> : <ReviewList workspace={active.id} />}
   </AppShell>;
 }

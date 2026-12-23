@@ -40,7 +40,7 @@ test("project entry appears with a dataset selection and goes away again when cl
 
 test("temporary rows for merged and source datasets link to review or queue and have no checkbox", async t => {
   const merged = { ...first, is_merged: true, source_datasets: [second] };
-  const view = await harness(t, "ProjectsPage", "admin", {}, {
+  const view = await harness(t, "ProjectsPage", "editor", {}, {
     getProjects: { items: [{ ...project, label_type: "bbox", datasets: [merged] }] },
     listAutoLabels: { items: [job, queued] },
   });
@@ -68,18 +68,18 @@ test("polygon projects retain training and block auto labeling", async t => {
   assert.equal(link(view, "AI 학습"), "/datasets/1/train");
 });
 
-test("non-managers do not request or render job data", async t => {
-  const view = await harness(t, "ProjectsPage", "editor");
+test("missing role does not request or render job data", async t => {
+  const view = await harness(t, "ProjectsPage", null);
   assert.equal(link(view, "오토 라벨링"), undefined);
   assert.equal(calls(view, "listAutoLabels").length, 0);
-  const direct = await harness(t, "AutoLabelPage", "viewer", { datasetIds: "1" });
-  assert.match(direct.text(), /관리자/);
+  const direct = await harness(t, "AutoLabelPage", null, { datasetIds: "1" });
+  assert.match(direct.text(), /권한/);
   assert.equal(direct.context.calls.length, 0);
 });
 
 test("setup submits the selected options and launches only the new jobs once in selection order", async t => {
   const props = { datasetIds: "2,1" };
-  const view = await harness(t, "AutoLabelPage", "owner", props, {
+  const view = await harness(t, "AutoLabelPage", "editor", props, {
     getProjects, getAutoLabelOptions, startAutoLabels: { ids: [102, 101] },
     listAutoLabels: { items: [{ ...queued, id: 103 }, { ...queued, id: 101 }, queued] },
     runAutoLabels: () => {},
@@ -107,7 +107,7 @@ test("setup submits the selected options and launches only the new jobs once in 
 
 test("invalid and inaccessible setup selections cannot start jobs", async t => {
   for (const datasetIds of ["", "1,1", "1,missing", "3", Array.from({ length: 201 }, (_, i) => i + 1).join(",")]) {
-    const view = await harness(t, "AutoLabelPage", "admin", { datasetIds }, { getProjects, getAutoLabelOptions });
+    const view = await harness(t, "AutoLabelPage", "editor", { datasetIds }, { getProjects, getAutoLabelOptions });
     assert.ok(view.find(node => node.props.role === "alert"));
     assert.equal(view.button("오토 라벨링 시작"), undefined);
     assert.equal(calls(view, "startAutoLabels").length, 0);
@@ -115,7 +115,7 @@ test("invalid and inaccessible setup selections cannot start jobs", async t => {
 });
 
 test("WebGPU support is required before creating a temporary job", async t => {
-  const view = await harness(t, "AutoLabelPage", "admin", { datasetIds: "1" }, {
+  const view = await harness(t, "AutoLabelPage", "editor", { datasetIds: "1" }, {
     getProjects, getAutoLabelOptions, webgpuSupportError: "WebGPU 지원이 필요합니다.",
   });
   assert.match(view.text(), /WebGPU 지원이 필요/);

@@ -138,6 +138,8 @@ export async function harness(t, page, role, props = {}, apiValues = {}, moduleO
     export const {useState,useRef,useEffect,useMemo,useCallback} = c.hooks;
     export const jsx = (type,props,key) => ({type,props,key}), jsxs = jsx, Fragment = 'fragment';
     export const useWorkspace = () => c.workspace;
+    export const dismissWorkspaceMessage = () => { c.workspace.message = null; };
+    export const switchWorkspace = id => { c.calls.push(["switchWorkspace", id]); };
     export const useAuthSession = () => ({ user: { id: 1, username: "example" } });
   `);
   const compileCache = new Map();
@@ -164,7 +166,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}, moduleO
         }).join("\n")}`);
       } else if (dependency === "./Viewer") {
         url = moduleUrl("export const toEditorBox = shape => shape;");
-      } else if (dependency === "../components/ClassConflictResolutionPanel") {
+      } else if (["../components/ClassConflictResolutionPanel", "../components/RunCreatorTag", "../hooks/useRunNotice"].includes(dependency)) {
         url = await compile(new URL(`${dependency}.tsx`, file));
       } else if (dependency.includes("/components/") || ["./SelectMenu", "./Icon", "./AuthenticatedImage"].includes(dependency)) {
         const names = bindings.replace(/[{}]/g, "").split(",").map((name) => name.trim()).filter(Boolean);

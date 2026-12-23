@@ -25,7 +25,7 @@ async function harness(t, { listingId = 7, listings = [listing(7)], projects = [
   const slots = [], effects = [];
   let index = 0;
   const context = {
-    saved: [], went: [], invalidated: 0,
+    saved: [], went: [], invalidated: 0, viewCache: { projects }, active: { id: 71, kind: "team", role: "editor" },
     useState(initial) {
       const slot = index++;
       if (!(slot in slots)) slots[slot] = initial;
@@ -49,6 +49,7 @@ async function harness(t, { listingId = 7, listings = [listing(7)], projects = [
     const h = globalThis[${JSON.stringify(key)}];
     export const { useState, useEffect, getMarketListings, getProjects, importMarketListing, CLASS_COLOR_PRESETS } = h;
     export const invalidateStorageQuotaCache = () => { h.invalidated++; };
+    export const useWorkspace = () => h;
     export const jsx = (type, props) => ({ type, props }), jsxs = jsx;
     export const AppShell = props => ({ type: "shell", props }), SelectMenu = props => ({ type: "select-menu", props });
     export const appHref = path => path, followAppLink = () => {}, navigateWithinApp = path => { h.went.push(path); };
@@ -75,6 +76,14 @@ async function harness(t, { listingId = 7, listings = [listing(7)], projects = [
   return { context, settle, find, button, submit, text: () => textOf(render()) };
 }
 
+test("importing needs an active workspace membership", async t => {
+  const h = await harness(t);
+  h.context.active = null;
+  assert.equal(h.button("가져오기").props.disabled, true);
+  h.submit();
+  assert.deepEqual(h.context.saved, []);
+});
+
 test("projects of the same label type are offered first; the listing goes into the chosen one", async t => {
   const h = await harness(t, { projects: [project(3, "공장 A"), project(4, "다각형만", "polygon"), project(5, "공장 B")] });
   assert.match(h.text(), /내 프로젝트로 가져오기/);
@@ -89,6 +98,7 @@ test("projects of the same label type are offered first; the listing goes into t
   await h.settle();
   assert.deepEqual(h.context.saved, [[7, { project_id: 5, dataset_name: "상품 7" }]]);
   assert.deepEqual(h.context.went, ["/projects"]);
+  assert.equal(h.context.viewCache.projects, undefined);
   assert.equal(h.context.invalidated, 1);
 });
 
@@ -159,7 +169,7 @@ test("with every class unchecked the pictures come without labels", async t => {
   assert.deepEqual(h.context.saved, [[7, { project_id: 3, dataset_name: "상품 7", classes: [] }]]);
 });
 
-test("without a project of that label type the listing goes into a new project named after it", async t => {
+test("a team member can import the listing into a new project named after it", async t => {
   const h = await harness(t, { listings: [listing(7, "polygon")], projects: [project(3, "박스만")] });
   assert.equal(h.button("기존 프로젝트").props.disabled, true);
   assert.equal(h.button("새 프로젝트").props["aria-pressed"], true);

@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
-from app.models import (AdminUser, Dataset, DatasetClass, Image, LabelingImport, LabelingListing, MarketImportJob,
+from app.models import (Dataset, DatasetClass, Image, LabelingImport, LabelingListing, MarketImportJob,
                         MarketListing, Project, UploadJob, Workspace)
 from app.services.adapter_coco import _normalized_box
 from app.services.adapter_labelme import adapt_labelme
@@ -27,7 +27,7 @@ from app.services.format_detect import detect_formats, find_voc_annotation_docum
 from app.services.ingest import ingest_collected
 from app.services.jobs import fail_job
 from app.services.labels import load_classes_with_source, parse_yolo_label
-from app.services.quota import set_quota_limit
+from app.services.quota import MARKET_STORAGE_LIMIT, set_quota_limit
 from app.services.storage import create_dataset_storage, finish_file_write, storage_relative_path
 from app.services.workspaces import create_team_workspace
 
@@ -442,12 +442,8 @@ async def _market_workspace(session, actor):
         MarketImportJob.workspace_id.is_not(None)).order_by(MarketImportJob.id).limit(1))
     workspace = await session.get(Workspace, workspace_id) if workspace_id else None
     if workspace is None:
-        workspace = await session.scalar(select(Workspace).where(
-            Workspace.kind == "team", Workspace.name == "AnnoDock",
-            Workspace.created_by.in_(select(AdminUser.user_id))).order_by(Workspace.id).limit(1))
-    if workspace is None:
         workspace = await create_team_workspace(session, user_id=actor, name="AnnoDock", limit=2**31 - 1)
-    await set_quota_limit(session, workspace.id, 2**63 - 1)
+    await set_quota_limit(session, workspace.id, MARKET_STORAGE_LIMIT)
     return workspace
 
 

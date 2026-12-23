@@ -14,17 +14,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.class_colors import class_color
 from app.config import Settings
 from app.db import set_local_lock_timeout
-from app.deps import CurrentWorkspace
+from app.deps import CurrentWorkspace, lock_actor_workspace
 from app.models import (
     Annotation, AutoLabelFrame, AutoLabelJob, Dataset, DatasetClass, Image, MediaObject,
     Project, ProjectClass, UploadJob,
 )
-from app.services.assignments import lock_actor_workspace
 from app.services.dataset_merge import (
     MERGE_BATCH_SIZE, DatasetMergeConflict, _MergeFiles, _stage_batch, copy_source_images,
 )
 from app.services.labels import yolo_line
-from app.services.quota import QuotaStatus, _locked_storage
+from app.services.quota import charge_storage
 from app.services.split import training_source_key
 from app.services.storage import (
     FileCommit, StorageBoundaryError, create_dataset_storage, finish_file_write,
@@ -204,7 +203,7 @@ async def complete_auto_label(
         try:
             await _stage(session, settings.storage_dir, files, workspace.id, source_id, job_id, total)
             await set_local_lock_timeout(session)
-            await lock_actor_workspace(session, workspace.id, user_id, "admin")
+            await lock_actor_workspace(session, workspace.id, user_id, "editor")
             project = await session.scalar(select(Project).where(
                 Project.id == project_id, Project.workspace_id == workspace.id,
             ).with_for_update())
@@ -247,15 +246,7 @@ async def complete_auto_label(
                                  for key, name in catalog.items()])
 
             required = await _copy_frames(session, source, job, targets, files, user_id, class_id)
-            if required:
-                storage = await _locked_storage(session, workspace.id)
-                quota = QuotaStatus(
-                    used_bytes=storage.bytes_used, required_bytes=required, workspace_kind=workspace.kind,
-                    limit_bytes=storage.quota_limit_bytes or settings.quota_bytes_per_user,
-                )
-                if not quota.allowed:
-                    raise HTTPException(413, detail=quota.detail)
-                storage.bytes_used += required
+            await charge_storage(session, workspace.id, required, settings=settings)
             project.updated_at = func.now()
             await session.delete(job)
             await session.flush()

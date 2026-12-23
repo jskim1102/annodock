@@ -7,15 +7,16 @@ const pages = await Promise.all(["MarketPage", "LabelingMarketPage", "MarketImpo
   .map(name => read(`../src/pages/${name}.tsx`)));
 const appCss = await read("../src/styles/app.css");
 
-test("market screens carry no kicker above the heading", () => {
+test("market screens share the app heading, content width and filters", () => {
   for (const page of pages) {
-    assert.doesNotMatch(page, /className="kicker"/);
-    assert.match(page, /<header className="page-head">\s*<div>\s*<h1>/);
+    assert.match(page, /<header className="page-head">\s*<div>\s*<p className="kicker" aria-hidden="true">[^<]+<\/p>\s*<h1>/);
   }
+  assert.match(pages[0], /className="list-filter market-filter"/);
+  assert.doesNotMatch(appCss, /\.market(-import)?-page\s*\{[^}]*max-width/);
 });
 
 test("workspace lists keep the same heading rows and toolbar dimensions", async () => {
-  for (const page of ["ProjectsPage", "RunsPage", "MembersPage"]) {
+  for (const page of ["ProjectsPage", "RunsPage", "MembersPage", "MarketPage", "LabelingMarketPage"]) {
     const source = await read(`../src/pages/${page}.tsx`);
     assert.match(source, /mainClassName="workspace-list\b/);
     assert.match(source, /<header className="page-head">\s*<div>\s*<p className="kicker"[^>]*>[^<]+<\/p>\s*<h1>[^<]+<\/h1>\s*<p className="page-head-sub"/);
@@ -38,8 +39,7 @@ test("no screen hides the page grid and glow; these screens use a flat primary b
 test("market headings and values use the same weight steps as the project list", () => {
   for (const [selector, weight] of [
     [String.raw`\.market-item h3`, 700], [String.raw`\.studio-item h3`, 700], [String.raw`\.market-import-item-body h2`, 700],
-    [String.raw`\.market-item-meta b`, 650], [String.raw`\.market-filter \.chip`, 600],
-    [String.raw`\.topbar-link\[aria-current="page"\]`, 700],
+    [String.raw`\.market-item-meta b`, 650],
   ]) {
     assert.match(appCss, new RegExp(`${selector} \\{[^}]*font-weight: ${weight};`), selector);
   }

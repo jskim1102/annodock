@@ -17,8 +17,8 @@ import {
 } from "../api/client";
 import { getRuns } from "../api/training";
 import { appHref, canLeave, followAppLink } from "../navigation";
-import { useAuthSession } from "../store/auth";
-import { getActiveWorkspaceId, useWorkspace } from "../store/workspace";
+import { useAuthSession, type AuthUser } from "../store/auth";
+import { getActiveWorkspaceId, useWorkspace, type WorkspaceRow } from "../store/workspace";
 import { getAccountPresentation } from "../utils/accountPresentation";
 import { cachedAdminAccess, probeAdminAccess, resetAdminProbe, subscribeAdminAccess } from "../utils/adminAccess";
 import { formatBytes } from "../utils/formatBytes";
@@ -59,23 +59,24 @@ export function Brand({ inverse = false }: { inverse?: boolean }) {
   );
 }
 
-export function StorageMeter({ quota = null }: { quota?: StorageQuota | null }) {
-  const usageLabel = quota === null
-    ? null
+export function StorageMeter({ quota, workspace }: { quota: StorageQuota | null; workspace: WorkspaceRow | null }) {
+  const label = !workspace ? "저장공간" : workspace.kind === "team" ? "팀 사용량" : "개인 사용량";
+  const usageLabel = !quota ? null : quota.limit_bytes == null
+    ? formatBytes(quota.used_bytes)
     : `${formatBytes(quota.used_bytes)} / ${formatBytes(quota.limit_bytes)}`;
-  const ariaLabel = usageLabel === null
-    ? "워크스페이스 용량 정보 없음"
-    : `워크스페이스 용량 사용 중 ${usageLabel}`;
-  const usedPercent = quota && quota.limit_bytes > 0
-    ? Math.min(100, quota.used_bytes / quota.limit_bytes * 100) : 0;
+  const usedPercent = quota?.limit_bytes != null && quota.limit_bytes > 0
+    ? Math.min(100, quota.used_bytes / quota.limit_bytes * 100) : null;
 
   return (
-    <div className="storage-meter" role="img" aria-label={ariaLabel} title="워크스페이스 용량">
-      <span className="storage-meter-line">
-        <span>{usageLabel ?? "—"}</span>
-        {quota ? <span>{Math.round(usedPercent)}%</span> : null}
-      </span>
-      <span className="bar"><i style={{ width: `${usedPercent}%` }} /></span>
+    <div className="sidebar-storage">
+      <strong>{label}</strong>
+      <div className="storage-meter" role="img" aria-label={`${label} ${usageLabel ?? "정보 없음"}`}>
+        <span className="storage-meter-line">
+          <span>{usageLabel ?? "—"}</span>
+          {usedPercent !== null ? <span>{Math.round(usedPercent)}%</span> : null}
+        </span>
+        {usedPercent !== null ? <span className="bar"><i style={{ width: `${usedPercent}%` }} /></span> : null}
+      </div>
     </div>
   );
 }
@@ -136,7 +137,6 @@ export function AppShell({
   const session = useAuthSession();
   const workspace = useWorkspace();
   const workspaceId = workspacePlaceholder ? null : workspace.active?.id ?? null;
-  const [loggingOut, setLoggingOut] = useState(false);
   const verdict = useAdminNavigation();
   const adminVisible = verdict === "unavailable" ? false : verdict;
   const storageTokenKey = session.accessToken;
@@ -186,13 +186,145 @@ export function AppShell({
     };
   }, [storageTokenKey, workspaceId]);
 
+  const logout = async () => {
+    resetAdminProbe();
+    resetStorageQuotaCache();
+    try {
+      await logoutCurrentSession();
+    } finally {
+      window.location.replace(appHref("/login"));
+    }
+  };
+
+  // 일반 사용자와 사이트 관리자 메뉴가 함께 쓰는 링크다.
+  const runsLink = (
+    <a
+      className="sidebar-link"
+      onClick={followAppLink} href={appHref("/runs")}
+      aria-current={active === "runs" ? "page" : undefined}
+    >
+      <Icon name="cpu" size={15} />
+      AI 학습
+      {workspaceId !== null && session.accessToken && <TrainingStatus key={workspaceId} running={trainingActive} />}
+    </a>
+  );
+
+  const sidebar = (
+    <>
+      <WorkspaceSwitcher placeholder={workspacePlaceholder} />
+      <nav className="sidebar-nav" aria-label="워크스페이스" aria-busy={adminVisible === null || undefined}>
+        {adminVisible === false && (
+          <>
+            <a
+              className="sidebar-link"
+              onClick={followAppLink} href={appHref("/projects")}
+              aria-current={active === "projects" ? "page" : undefined}
+            >
+              <Icon name="folder" size={15} />
+              프로젝트
+            </a>
+            {runsLink}
+            <a
+              className="sidebar-link"
+              onClick={followAppLink} href={appHref("/members")}
+              aria-current={active === "members" ? "page" : undefined}
+            >
+              <Icon name="users" size={15} />
+              팀 스페이스
+            </a>
+          </>
+        )}
+        {adminVisible && (
+          <>
+            <a
+              className="sidebar-link"
+              onClick={followAppLink} href={appHref("/admin")}
+              aria-current={active === "admin" ? "page" : undefined}
+            >
+              <Icon name="users" size={15} />
+              계정 관리
+            </a>
+            <a
+              className="sidebar-link"
+              onClick={followAppLink} href={appHref("/admin/market")}
+              aria-current={active === "admin-market" ? "page" : undefined}
+            >
+              <Icon name="store" size={15} />
+              마켓 관리
+            </a>
+            {runsLink}
+          </>
+        )}
+      </nav>
+      <StorageMeter quota={storageQuota} workspace={workspacePlaceholder ? null : workspace.active} />
+    </>
+  );
+  return (
+    <ShellLayout
+      homeHref={appHref("/projects")}
+      sidebar={sidebar}
+      headerAction={active !== "market" && active !== "labeling-market" && (
+        <a className="btn btn-secondary btn-sm" onClick={followAppLink} href="/market">
+          마켓 열기 <Icon name="arrow-up-right" size={16} />
+        </a>
+      )}
+      account={<AccountMenu user={session.user} error={workspacePlaceholder === "error"} onLogout={logout} />}
+      breadcrumb={breadcrumb}
+      mainClassName={mainClassName}
+    >
+      {children}
+    </ShellLayout>
+  );
+}
+
+interface ShellLayoutProps extends Pick<AppShellProps, "breadcrumb" | "mainClassName" | "children"> {
+  homeHref: string;
+  sidebar: ReactNode;
+  headerAction?: ReactNode;
+  account: ReactNode;
+}
+
+export function ShellLayout({ homeHref, sidebar, headerAction, account, breadcrumb, mainClassName, children }: ShellLayoutProps) {
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <a className="sidebar-brand" onClick={followAppLink} href={homeHref} aria-label="Annodock 홈">
+          <Brand inverse />
+        </a>
+        {sidebar}
+      </aside>
+
+      <div className="shell-content">
+        <header className="shell-header">
+          {/* 페이지 머리(.page-head)로 옮기지 않은 화면의 경로 줄 — 비면 CSS 가 숨긴다 */}
+          <div className="breadcrumbs">{breadcrumb}</div>
+          <div className="header-actions">
+            {headerAction}
+            <ThemeToggle />
+            {account}
+          </div>
+        </header>
+        <main className={mainClassName ? `shell-main ${mainClassName}` : "shell-main"}>
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+export function AccountMenu({ user, error, onLogout }: {
+  user: AuthUser | null;
+  error?: boolean;
+  onLogout: () => void | Promise<void>;
+}) {
+  const [loggingOut, setLoggingOut] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const accountTriggerRef = useRef<HTMLButtonElement>(null);
   const logoutItemRef = useRef<HTMLButtonElement>(null);
-  const { label: accountLabel, initials } = session.user ? getAccountPresentation(session.user)
-    : { label: workspacePlaceholder === "error" ? "—" : "불러오는 중", initials: "—" };
-  const accountMenuLabel = session.user ? `${accountLabel} 계정 메뉴` : "계정 메뉴";
+  const { label: accountLabel, initials } = user ? getAccountPresentation(user)
+    : { label: error ? "—" : "불러오는 중", initials: "—" };
+  const accountMenuLabel = user ? `${accountLabel} 계정 메뉴` : "계정 메뉴";
 
   useEffect(() => {
     if (!accountMenuOpen) return;
@@ -219,138 +351,53 @@ export function AppShell({
 
   const handleLogout = async () => {
     if (loggingOut || !canLeave()) return;
-    resetAdminProbe();
-    resetStorageQuotaCache();
     setAccountMenuOpen(false);
     setLoggingOut(true);
     try {
-      await logoutCurrentSession();
+      await onLogout();
     } finally {
-      window.location.replace(appHref("/login"));
+      setLoggingOut(false);
     }
   };
 
-  // 일반 사용자와 사이트 관리자 메뉴가 함께 쓰는 링크다.
-  const runsLink = (
-    <a
-      className="sidebar-link"
-      onClick={followAppLink} href={appHref("/runs")}
-      aria-current={active === "runs" ? "page" : undefined}
-    >
-      <Icon name="cpu" size={15} />
-      AI 학습
-      {workspaceId !== null && session.accessToken && <TrainingStatus key={workspaceId} running={trainingActive} />}
-    </a>
-  );
-
-  // 왼쪽 사이드바(로고 · 워크스페이스 · 메뉴 · 용량)와 오른쪽 위 머리줄(테마 · 계정) — 2026-12-21 사용자 "사이드 바 다시 살려"
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <a className="sidebar-brand" onClick={followAppLink} href={appHref("/projects")} aria-label="Annodock 홈">
-          <Brand inverse />
-        </a>
-        <WorkspaceSwitcher placeholder={workspacePlaceholder} />
-        <nav className="sidebar-nav" aria-label="워크스페이스" aria-busy={adminVisible === null || undefined}>
-          {adminVisible === false && (
-            <>
-              <a
-                className="sidebar-link"
-                onClick={followAppLink} href={appHref("/projects")}
-                aria-current={active === "projects" ? "page" : undefined}
-              >
-                <Icon name="folder" size={15} />
-                프로젝트
-              </a>
-              {runsLink}
-              <a
-                className="sidebar-link"
-                onClick={followAppLink} href={appHref("/members")}
-                aria-current={active === "members" ? "page" : undefined}
-              >
-                <Icon name="users" size={15} />
-                멤버
-              </a>
-            </>
-          )}
-          {adminVisible && (
-            <>
-              <a
-                className="sidebar-link"
-                onClick={followAppLink} href={appHref("/admin")}
-                aria-current={active === "admin" ? "page" : undefined}
-              >
-                <Icon name="users" size={15} />
-                계정 관리
-              </a>
-              <a
-                className="sidebar-link"
-                onClick={followAppLink} href={appHref("/admin/market")}
-                aria-current={active === "admin-market" ? "page" : undefined}
-              >
-                <Icon name="store" size={15} />
-                마켓 관리
-              </a>
-              {runsLink}
-            </>
-          )}
-        </nav>
-        <div className="sidebar-storage">
-          <strong>워크스페이스 용량</strong>
-          <StorageMeter quota={storageQuota} />
+    <div className="account-menu" ref={accountMenuRef}>
+      <button
+        className="user-chip"
+        type="button"
+        aria-label={accountMenuLabel}
+        aria-haspopup="menu"
+        aria-expanded={accountMenuOpen}
+        aria-controls="account-menu-popover"
+        disabled={loggingOut || (!user && !error)}
+        ref={accountTriggerRef}
+        onClick={() => setAccountMenuOpen((open) => !open)}
+      >
+        <span className="avatar">{initials}</span>
+        <span>{loggingOut ? "로그아웃 중…" : accountLabel}</span>
+        <span className={`account-menu-chevron${accountMenuOpen ? " is-open" : ""}`}>
+          <Icon name="chevron-down" size={15} />
+        </span>
+      </button>
+      {accountMenuOpen ? (
+        <div
+          className="account-menu-popover"
+          id="account-menu-popover"
+          role="menu"
+          aria-label={accountMenuLabel}
+        >
+          <button
+            className="account-menu-item"
+            type="button"
+            role="menuitem"
+            disabled={loggingOut}
+            ref={logoutItemRef}
+            onClick={() => void handleLogout()}
+          >
+            {loggingOut ? "로그아웃 중…" : "로그아웃"}
+          </button>
         </div>
-      </aside>
-
-      <div className="shell-content">
-        <header className="shell-header">
-          {/* 페이지 머리(.page-head)로 옮기지 않은 화면의 경로 줄 — 비면 CSS 가 숨긴다 */}
-          <div className="breadcrumbs">{breadcrumb}</div>
-          <div className="header-actions">
-            <ThemeToggle />
-            <div className="account-menu" ref={accountMenuRef}>
-              <button
-                className="user-chip"
-                type="button"
-                aria-label={accountMenuLabel}
-                aria-haspopup="menu"
-                aria-expanded={accountMenuOpen}
-                aria-controls="account-menu-popover"
-                disabled={loggingOut || (!session.user && workspacePlaceholder !== "error")}
-                ref={accountTriggerRef}
-                onClick={() => setAccountMenuOpen((open) => !open)}
-              >
-                <span className="avatar">{initials}</span>
-                <span>{loggingOut ? "로그아웃 중…" : accountLabel}</span>
-                <span className={`account-menu-chevron${accountMenuOpen ? " is-open" : ""}`}>
-                  <Icon name="chevron-down" size={15} />
-                </span>
-              </button>
-              {accountMenuOpen ? (
-                <div
-                  className="account-menu-popover"
-                  id="account-menu-popover"
-                  role="menu"
-                  aria-label={accountMenuLabel}
-                >
-                  <button
-                    className="account-menu-item"
-                    type="button"
-                    role="menuitem"
-                    disabled={loggingOut}
-                    ref={logoutItemRef}
-                    onClick={() => void handleLogout()}
-                  >
-                    {loggingOut ? "로그아웃 중…" : "로그아웃"}
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          </div>
-        </header>
-        <main className={mainClassName ? `shell-main ${mainClassName}` : "shell-main"}>
-          {children}
-        </main>
-      </div>
+      ) : null}
     </div>
   );
 }

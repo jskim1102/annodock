@@ -19,7 +19,9 @@ from app.models import (
     WorkspaceStorage,
 )
 from app.services import training
+from app.services.quota import set_quota_limit
 from app.services.storage import contained_storage_path, storage_relative_path
+from app.services.workspaces import create_team_workspace
 from tests.factories import image_with_media
 
 
@@ -329,6 +331,21 @@ async def test_training_quota_guard_follows_container_guard_and_precedes_cuda(
             )
         )
     assert run_count == 0
+
+
+async def test_team_training_rejects_estimate_over_team_cap_before_cuda(client, app, auth_headers, monkeypatch):
+    _quota_settings(app, limit=10**12)
+    async with app.state.session_factory() as session:
+        team = await create_team_workspace(session, user_id=ALLOWED_OWNER, name="test-team-cap", limit=2)
+        await set_quota_limit(session, team.id, 1000)
+        await session.commit()
+    client.headers["X-Workspace-Id"] = str(team.id)
+    dataset_id = await _create_dataset(client, app, auth_headers, ALLOWED_OWNER, ready_images=10)
+    monkeypatch.setattr(training, "is_container_environment", lambda: False)
+    monkeypatch.setattr(training.torch.cuda, "is_available", lambda: False)
+    response = await client.post(f"/api/datasets/{dataset_id}/train", headers=auth_headers(ALLOWED_OWNER),
+                                 json=_training_body())
+    assert response.status_code == 413 and "팀 저장 용량 한도" in response.json()["detail"]
 
 
 async def test_training_submission_allows_user_with_remaining_quota(

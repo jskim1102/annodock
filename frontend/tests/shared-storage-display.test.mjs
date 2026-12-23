@@ -29,7 +29,7 @@ test("dataset rows label referenced capacity and actual occupancy", () => {
   assert.match(projects, /formatBytes\(source\.physical_storage_bytes\)/);
 });
 
-test("the account meter shows only physical usage against its quota", () => {
+test("the workspace meter shows only physical usage against its quota", () => {
   const meterStart = shell.indexOf("export function StorageMeter");
   const meterEnd = shell.indexOf("export function AppShell", meterStart);
   const meter = shell.slice(meterStart, meterEnd);

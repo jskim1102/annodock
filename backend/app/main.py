@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 
@@ -39,6 +40,17 @@ from app.services.preparation import shutdown_preparation
 from app.services.reaper import run_reaper_loop
 from app.services.jobs import recover_upload_jobs
 from app.services.market_import import recover_market_imports
+
+
+def _redact_invite_path(record: logging.LogRecord) -> bool:
+    # Uvicorn passes the request path as the third access log argument.
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5 and str(args[2]).startswith("/api/invites/"):
+        record.args = (*args[:2], "/api/invites/[redacted]", *args[3:])
+    return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_redact_invite_path)
 
 
 def create_app(

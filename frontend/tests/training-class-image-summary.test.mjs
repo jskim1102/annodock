@@ -81,6 +81,19 @@ test("several datasets in one project train directly without creating a visible 
   assert.deepEqual(view.context.navigated, ["/runs/501"]);
 });
 
+test("single transferred dataset loads its photo in the team without switching training workspace", async t => {
+  const view = await harness(t, "TrainPage", "owner", { datasetId: 91 }, {
+    getTrainingInputs: trainingInputs("bbox", [{ id: 91, name: "팀 데이터", image_count: 10, workspace_id: 73 }]),
+    getDatasetImages: { items: [{ id: 27 }] },
+    imageResourceUrl: (id, kind) => `/images/${id}/${kind}`,
+  });
+  assert.equal(view.context.calls.find(([name]) => name === "getDatasetImages")[5].workspaceId, 73);
+  const thumb = view.find(node => node.type === "AuthenticatedImage");
+  assert.equal(await thumb.props.resourcePath, "/images/27/thumb");
+  assert.equal(thumb.props.workspaceId, 73);
+  assert.equal(view.context.workspace.active.id, 71);
+});
+
 test("one dataset shows the class count and starts without matching or editing", async (t) => {
   const view = await harness(t, "TrainPage", "owner", { datasetId: 91 });
   assert.deepEqual(view.context.calls.filter(([name]) => name === "getTrainingInputs").map(([, id]) => id), [91]);

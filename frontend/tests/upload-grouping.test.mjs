@@ -477,11 +477,11 @@ test("the upload page chooses grouping automatically and uploads each source seq
   assert.match(uploadPage, /uploadPlan\.length > 200/);
   // 묶음이 둘 이상이면 이름을 실어 한 번만 공개를 부르고, 서버의 합치기 작업을 기다린다
   assert.match(uploadPage, /const name = uploadPlan\.length > 1 \? datasetName\.trim\(\) : undefined;/);
-  assert.match(uploadPage, /mergeJobRef\.current \?\? await commitUploadDatasets\(Object\.values\(targetsRef\.current\), workspaceId, name\)/);
+  assert.match(uploadPage, /mergeJobRef\.current \?\? await commitUploadDatasets\(\s*Object\.values\(targetsRef\.current\), workspaceId, name,/);
   assert.match(uploadPage, /await waitForUploadMerge\(reserved, workspaceId, signal\);/);
   assert.match(uploadPage, /await waitForUploadMerge[\s\S]*?committedRef\.current = reserved\.datasets;[\s\S]*?navigateWithinApp\(appHref\("\/projects"\)\)/);
   assert.doesNotMatch(uploadPage, /mergeDatasets|extendMergedDataset|forMerge|for_merge/);
-  assert.match(apiClient, /const body = name === undefined \? \{ dataset_ids: ids \} : \{ dataset_ids: ids, name \};/);
+  assert.match(apiClient, /dataset_ids: ids, name, confirm_labeling:/);
   assert.doesNotMatch(apiClient, /for_merge/);
   assert.doesNotMatch(appCss, /\.upload-mode-options/);
   assert.doesNotMatch(appCss, /\.upload-mode-option:has\(input:checked\)/);

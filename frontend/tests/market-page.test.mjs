@@ -98,7 +98,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
     index = 0;
     const tree = component({ active: admin ? "admin" : "market" });
     effects.splice(0).forEach(effect => effect());
-    return tree;
+    return shell ? tree.type(tree.props) : tree;
   };
   const find = predicate => elements(render(), predicate);
   render();
@@ -127,7 +127,7 @@ test("market page uses its shell, page head and actual nine-item total", async t
   const h = await harness(t);
   assert.equal(h.render().props.active, "market");
   assert.equal(h.render().props.breadcrumb, undefined);
-  assert.equal(h.render().props.mainClassName, "market-page");
+  assert.equal(h.render().props.mainClassName, "workspace-list market-page");
   assert.equal(textOf(h.find(node => node.type === "h1")[0]), "데이터셋 마켓");
   assert.equal(h.summary(), "등록된 데이터셋 9개");
   assert.deepEqual(h.titles(), titles);
@@ -152,7 +152,7 @@ test("API cards keep counts, labels, prices and authenticated thumbnails", async
 
 test("NAS field chips keep one selection and calculate each category count", async t => {
   const h = await harness(t);
-  const chips = () => h.find(node => node.type === "button" && node.props.className === "chip");
+  const chips = () => h.find(node => node.type === "button" && node.props["aria-pressed"] !== undefined);
   const labels = ["전체", "산업·안전", "도로·교통", "해양·조선", "사람·행동", "빈 분류"];
   assert.deepEqual(chips().map(textOf), labels);
   for (const [i, field] of labels.entries()) {

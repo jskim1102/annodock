@@ -82,7 +82,7 @@ const eventAllowed = (type) => {
 
 const reserved = { datasets: [{ id: 20, name: "합본", status: "pending" }], job_id: 55 };
 
-async function finishedPage(t, { role = "owner", names = ["a.zip", "b.zip"], overrides = {} } = {}) {
+async function finishedPage(t, { role = "owner", names = ["a.zip", "b.zip"], overrides = {}, choose = "진행 중" } = {}) {
   let nextId = 10;
   const result = id => ({ id, name: String(id), status: "ready", image_count: 1, annotation_count: 2, class_count: 1 });
   const view = await harness(t, "UploadPage", role, {}, {
@@ -108,6 +108,7 @@ async function finishedPage(t, { role = "owner", names = ["a.zip", "b.zip"], ove
     await view.flush();
   }
   assert.ok(view.button("업로드 완료"));
+  if (choose && view.button(choose)) view.button(choose).props.onClick();
   return view;
 }
 
@@ -127,7 +128,7 @@ test("reselecting files replaces a discarded saved target and resumes a survivin
   assert.equal(view.context.calls.filter(([name]) => name === "createDatasetForUpload").length, 1);
   view.button("업로드 완료").props.onClick();
   await view.flush();
-  assert.deepEqual(finishingCalls(view)[0], ["commitUploadDatasets", [11, 42], 71, "합본"]);
+  assert.deepEqual(finishingCalls(view)[0], ["commitUploadDatasets", [11, 42], 71, "합본", false]);
 });
 
 for (const role of ["owner", "editor"]) {
@@ -137,13 +138,14 @@ for (const role of ["owner", "editor"]) {
       waitForUploadMerge: () => new Promise(resolve => { finishMerge = resolve; }),
     } });
     assert.deepEqual(finishingCalls(view), []);
+    assert.ok(view.button("진행 중"));
     assert.equal(view.context.calls.some(([n]) => n === "getDataset" || n === "clearUploadDatasetTarget"), false);
     view.button("업로드 완료").props.onClick();
     await view.flush();
     const signal = finishingCalls(view)[1][3];
     assert.ok(signal instanceof AbortSignal && !signal.aborted);
     assert.deepEqual(finishingCalls(view), [
-      ["commitUploadDatasets", [11, 12], 71, "합본"], ["waitForUploadMerge", reserved, 71, signal],
+      ["commitUploadDatasets", [11, 12], 71, "합본", false], ["waitForUploadMerge", reserved, 71, signal],
     ]);
     // 합치는 동안에는 떠나지 않고, 탭을 닫아도 초안을 지우지 않는다
     assert.deepEqual(view.context.navigated, []);
@@ -185,7 +187,7 @@ test("one bundle is committed without a name and waits for no merge job", async 
   } });
   view.button("업로드 완료").props.onClick();
   await view.flush();
-  assert.deepEqual(finishingCalls(view), [["commitUploadDatasets", [11], 71, undefined]]);
+  assert.deepEqual(finishingCalls(view), [["commitUploadDatasets", [11], 71, undefined, false]]);
   assert.deepEqual(view.context.navigated, ["/projects"]);
 });
 
@@ -196,13 +198,13 @@ test("pagehide preserves drafts during commit and after a failed commit", async 
   } });
   view.button("업로드 완료").props.onClick();
   eventAllowed("pagehide");
-  assert.deepEqual(finishingCalls(view), [["commitUploadDatasets", [11, 12], 71, "합본"]]);
+  assert.deepEqual(finishingCalls(view), [["commitUploadDatasets", [11, 12], 71, "합본", false]]);
   assert.equal(view.context.calls.some(([name]) => name === "clearUploadDatasetTarget"), false);
   rejectCommit(Error("commit failed"));
   await view.flush();
   eventAllowed("pagehide");
   assert.deepEqual(finishingCalls(view), [
-    ["commitUploadDatasets", [11, 12], 71, "합본"],
+    ["commitUploadDatasets", [11, 12], 71, "합본", false],
   ]);
 });
 
@@ -228,11 +230,13 @@ test("a lost poll waits for the same merge job again, and a failed merge job is 
   click();
   await view.flush();
   assert.match(view.text(), /network lost/);
+  assert.equal(view.button("완료").props.disabled, true);
   assert.equal(commits, 2);
   // 작업이 아직 돌 수 있다 — 다시 예약하지 않고 같은 작업을 기다린다
   click();
   await view.flush();
   assert.match(view.text(), /merge failed/);
+  assert.equal(view.button("완료").props.disabled, false);
   assert.equal(commits, 2);
   assert.equal(waits, 2);
   // 합치기가 끝나지 않았으므로 아직 초안이다 — 떠나기 전에 확인한다
@@ -283,14 +287,49 @@ const classDialog = view => view.find(node => node.type === "EditProjectClassesD
 
 test("an image-only upload puts 클래스 설정 left of 업로드 완료", async t => {
   const view = await finishedPage(t, { overrides: imageOnly });
+  assert.equal(view.button("진행 중"), undefined);
+  assert.equal(view.button("업로드 완료").props.disabled, false);
   // v3 06 (4차): 같은 줄 맨 왼쪽에 업로드 취소 (지금 동작, 전에는 줄 밖)
   assert.equal(textOf(view.find(node => node.props?.className === "drop-actions")), "업로드 취소클래스 설정업로드 완료");
   assert.equal(classDialog(view), undefined);
 });
 
-test("an upload that brought labels has no 클래스 설정", async t => {
-  const view = await finishedPage(t);
+test("a team member can publish images without editing the project catalog", async t => {
+  const view = await finishedPage(t, { role: "editor", overrides: imageOnly });
   assert.equal(view.button("클래스 설정"), undefined);
+  assert.equal(view.button("업로드 완료").props.disabled, false);
+});
+
+test("a labeled upload by a team member requires an explicit choice before publishing", async t => {
+  const view = await finishedPage(t, { role: "editor", choose: null });
+  assert.equal(view.button("클래스 설정"), undefined);
+  assert.equal(view.button("진행 중").props["aria-pressed"], false);
+  assert.equal(view.button("완료").props["aria-pressed"], false);
+  assert.equal(view.button("업로드 완료").props.disabled, true);
+  view.button("업로드 완료").props.onClick();
+  assert.deepEqual(finishingCalls(view), []);
+  view.button("완료").props.onClick();
+  assert.equal(view.button("완료").props["aria-pressed"], true);
+  assert.equal(view.button("업로드 완료").props.disabled, false);
+  view.context.workspace.viewCache.projects = [project];
+  view.button("업로드 완료").props.onClick();
+  await view.flush();
+  assert.deepEqual(finishingCalls(view)[0], ["commitUploadDatasets", [11, 12], 71, "합본", true]);
+  assert.equal(view.context.workspace.viewCache.projects, undefined);
+});
+
+test("matching background labels allow one confirmation for every split", async t => {
+  const view = await finishedPage(t, { names: ["bg.zip"], choose: "완료", overrides: {
+    pollUploadJob: id => ({
+      state: "done", has_label_source: true,
+      datasets: [id, id + 1].map(part => ({ ...readyRow(part), annotation_count: 0 })),
+    }),
+    commitUploadDatasets: () => ({ datasets: [readyRow(11), readyRow(12)], job_id: null }),
+  } });
+  assert.match(view.text(), /데이터셋 2개 모두/);
+  view.button("업로드 완료").props.onClick();
+  await view.flush();
+  assert.deepEqual(finishingCalls(view), [["commitUploadDatasets", [11], 71, undefined, true]]);
 });
 
 test("클래스 설정 edits the project as it is after the upload, without publishing the upload", async t => {
@@ -405,6 +444,7 @@ test("only explicit retry replaces a failed draft, retaining the other completed
   assert.deepEqual(files.map(item => item.file.name), ["two.zip"]);
   assert.deepEqual(ids("beginUploadBatch"), [11, 12, 13]);
   assert.deepEqual(ids("getAllIssues"), [11, 13]);
+  view.button("진행 중").props.onClick();
   view.button("업로드 완료").props.onClick();
   await view.flush();
   assert.deepEqual(ids("commitUploadDatasets"), [[11, 13]]);

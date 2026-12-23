@@ -5,7 +5,9 @@ import { createWorkspace } from "../api/workspaces";
 import { reloadWorkspaces, switchWorkspace } from "../store/workspace";
 import { Icon } from "./Icon";
 
-export function NewWorkspaceDialog({ onClose }: { onClose: () => void }) {
+export function NewWorkspaceDialog({ onClose, onCreated = switchWorkspace }: {
+  onClose: () => void; onCreated?: (id: number) => void;
+}) {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -51,7 +53,7 @@ export function NewWorkspaceDialog({ onClose }: { onClose: () => void }) {
       if (!mounted.current) return;
       await reloadWorkspaces();
       if (!mounted.current) return;
-      switchWorkspace(createdId.current);
+      onCreated(createdId.current);
       onClose();
     } catch (failure: unknown) {
       if (!mounted.current) return;

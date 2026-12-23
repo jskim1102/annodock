@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 from PIL import Image as PillowImage
 from sqlalchemy import delete, select
 
@@ -20,6 +21,7 @@ from app.models import (
 from app.services.collect import CollectedFile
 from app.services.ingest import ingest_collected
 from app.services.quota import get_bytes_used
+from app.services.workspaces import create_team_workspace
 from app.services.storage import (
     contained_storage_path,
     restore_staged_deletion,
@@ -61,6 +63,27 @@ async def _dataset_and_job(client, app) -> tuple[int, int]:
         session.add(job)
         await session.commit()
         return dataset_id, job.id
+
+
+async def test_ingest_checks_only_target_balance_before_publishing(client, app, tmp_path):
+    await _reset_usage(app)
+    dataset_id, job_id = await _dataset_and_job(client, app)
+    source = tmp_path / "quota.jpg"
+    PillowImage.new("RGB", (32, 32)).save(source, "JPEG")
+    async with app.state.session_factory() as session:
+        team = await create_team_workspace(session, user_id=1, name="test-quota-team", limit=2)
+        (await session.get(WorkspaceStorage, team.id)).bytes_used = 10_000
+        await session.commit()
+    with pytest.raises(HTTPException) as rejected:
+        await ingest_collected(
+            app.state.settings.model_copy(update={"quota_bytes_per_user": 1}),
+            app.state.session_factory, job_id, [CollectedFile(source.name, source, "image", None)],
+        )
+    assert rejected.value.status_code == 413
+    async with app.state.session_factory() as session:
+        assert await session.scalar(select(Image.id).where(Image.dataset_id == dataset_id)) is None
+        assert await get_bytes_used(session, 1) == 0
+        assert await get_bytes_used(session, team.id) == 10_000
 
 
 async def test_ingest_and_dataset_delete_keep_exact_counter(

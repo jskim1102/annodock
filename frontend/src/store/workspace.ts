@@ -7,16 +7,17 @@ import { navigateWithinApp } from "../navigation";
 import { clearAuthenticatedResourceCache } from "../utils/authenticatedResourceCache";
 import { readStoredString, writeStoredString } from "../utils/storage";
 
-export type WorkspaceRole = "viewer" | "editor" | "admin" | "owner";
+export type WorkspaceRole = "editor" | "owner";
 export interface WorkspaceRow {
   id: number;
   kind: "personal" | "team";
   name: string;
   role: WorkspaceRole;
 }
-export const WORKSPACE_ROLE_LABELS: Partial<Record<WorkspaceRole, string>> = {
-  viewer: "보기 전용", editor: "라벨러", admin: "관리자", owner: "소유자",
-};
+// Older responses can still contain the former role names.
+export const WORKSPACE_ROLE_LABELS = {
+  owner: "소유자", editor: "팀원", admin: "팀원", viewer: "팀원",
+} as const;
 
 // Only seed the first paint on a return visit. Each page still refreshes from the server.
 interface WorkspaceViewCache {
@@ -24,8 +25,13 @@ interface WorkspaceViewCache {
   projects?: ProjectRow[];
   runs?: { items: RunSummary[]; running: number; ended: number };
   recentRuns?: RunSummary[];
+  teamViews?: Record<number, TeamViewCache>;
+}
+
+export interface TeamViewCache {
+  role: WorkspaceRole;
   members?: WorkspaceMemberRow[];
-  invites?: WorkspaceInviteRow[];
+  invites?: Omit<WorkspaceInviteRow, "accept_url">[];
 }
 
 interface WorkspaceSnapshot {
@@ -49,12 +55,17 @@ const listeners = new Set<() => void>();
 
 function publish(next: WorkspaceSnapshot) {
   const changed = snapshot.active?.id !== next.active?.id || snapshot.userId !== next.userId;
+  const membershipsChanged = snapshot.items !== next.items;
+  const views = next.viewCache.teamViews;
+  if (views && membershipsChanged) {
+    for (const id of Object.keys(views).map(Number)) {
+      if (!next.items.some(item => item.id === id && item.role === views[id].role)) delete views[id];
+    }
+  }
   snapshot = changed || snapshot.active?.role !== next.active?.role || next.notFound
     ? { ...next, viewCache: {} } : next;
-  if (changed) {
-    clearAuthenticatedResourceCache();
-    invalidateStorageQuotaCache();
-  }
+  if (changed) clearAuthenticatedResourceCache();
+  if (changed || membershipsChanged) invalidateStorageQuotaCache();
   listeners.forEach((listener) => listener());
 }
 

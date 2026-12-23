@@ -1,6 +1,6 @@
 import { accessRefreshDelay, refreshAuthSession } from "./auth";
 import { getAuthSnapshot } from "../store/auth";
-import { getActiveWorkspaceId } from "../store/workspace";
+import { getActiveWorkspaceId, type WorkspaceRole } from "../store/workspace";
 
 export interface ApiRequestInit extends RequestInit {
   workspaceId?: number | null;
@@ -98,6 +98,7 @@ export interface Job {
   image_processed: number;
   phase: string;
   class_resolution?: ClassResolutionPlan | null;
+  has_label_source?: boolean;
   datasets: JobDataset[];
 }
 
@@ -136,7 +137,7 @@ export interface UploadCommitResult {
 
 export interface DatasetDetail extends DatasetRow {
   workspace_id: number;
-  my_role: "viewer" | "editor" | "admin" | "owner";
+  my_role: WorkspaceRole;
   splits: { split: string; image_count: number }[];
 }
 
@@ -160,7 +161,7 @@ export interface DatasetProgressSummary {
 export interface ProjectDatasetSourceRow extends DatasetRow {
   /** 마켓에서 가져온 데이터셋 — 직접 올린 것과 구분해 보여 준다. */
   is_purchased: boolean;
-  /** 관리자가 라벨링 완료로 확정한 시각 — 없으면 이미지가 전부 완료여도 완료가 아니다. */
+  /** 사용자 확인 또는 마켓 가져오기로 라벨링 완료가 기록된 시각. */
   labeling_confirmed_at: string | null;
   progress: DatasetProgressSummary;
   labeled_image_count: number;
@@ -177,6 +178,8 @@ export interface ProjectDatasetRow extends ProjectDatasetSourceRow {
 export interface ProjectRow {
   id: number;
   name: string;
+  transferred_team?: { id: number; name: string } | null;
+  can_return_to_personal?: boolean;
   label_type: "bbox" | "polygon";
   created_at: string;
   updated_at: string;
@@ -198,21 +201,6 @@ export interface ProjectCreateInput {
 export interface ProjectMergeClassSource {
   project_id: number;
   class_id: number;
-}
-
-export interface ProjectMergeClass {
-  name: string;
-  color: string;
-  sources: ProjectMergeClassSource[];
-}
-
-export interface ProjectMergeInput {
-  name: string;
-  projects: Array<{
-    project_id: number;
-    expected_updated_at: string;
-  }>;
-  classes: ProjectMergeClass[];
 }
 
 export interface ProjectRenameResponse {
@@ -340,10 +328,9 @@ async function errorFromResponse(response: Response): Promise<ApiError> {
     detail = body.detail;
     if (response.status === 403 && detail && typeof detail === "object"
       && "code" in detail && detail.code === "insufficient_role") {
-      const roles: Record<string, string> = { owner: "소유자", admin: "관리자", editor: "라벨러" };
-      const { required, actual } = detail as { required?: string; actual?: string };
-      const currentRole = roles[actual ?? ""];
-      message = `이 작업은 ${roles[required ?? ""] ?? "권한이 있는 사용자"} 이상만 할 수 있어요${currentRole ? ` (지금: ${currentRole})` : ""}`;
+      message = "required" in detail && detail.required === "owner"
+        ? "소유자만 할 수 있는 작업이에요."
+        : "이 작업을 수행할 권한이 없어요.";
       window.dispatchEvent(new CustomEvent("annodock:role-error", { detail: message }));
     } else if (typeof detail === "string") {
       message = detail;
@@ -614,8 +601,8 @@ export function jsonInit(method: string, body?: unknown): RequestInit {
   };
 }
 
-export function getProjects(signal?: AbortSignal): Promise<PageResponse<ProjectRow>> {
-  return requestJson("/api/projects", { signal });
+export function getProjects(signal?: AbortSignal, includeTransferred = false): Promise<PageResponse<ProjectRow>> {
+  return requestJson(includeTransferred ? "/api/projects?include_transferred=true" : "/api/projects", { signal });
 }
 
 export function getActiveProjectJobs(signal: AbortSignal): Promise<Record<number, ActiveJob["state"]>> {
@@ -638,20 +625,32 @@ export function getProjectClassImageCounts(
   projectId: number,
   datasetIds: readonly number[],
   signal?: AbortSignal,
+  workspaceId?: number,
 ): Promise<{ items: ProjectClassImageCount[] }> {
   const query = new URLSearchParams();
   datasetIds.forEach((datasetId) => {
     query.append("dataset_ids", String(datasetId));
   });
-  return requestJson(`/api/projects/${projectId}/class-image-counts?${query}`, { signal });
+  return requestJson(`/api/projects/${projectId}/class-image-counts?${query}`, { signal, workspaceId });
 }
 
 export function createProject(project: ProjectCreateInput): Promise<ProjectRow> {
   return requestJson("/api/projects", jsonInit("POST", project));
 }
 
-export function mergeProjects(input: ProjectMergeInput): Promise<ProjectRow> {
-  return requestJson<ProjectRow>("/api/projects/merge", jsonInit("POST", input));
+export interface ProjectTransferResult {
+  project_id: number;
+  workspace_id: number;
+  moved_bytes: number;
+}
+
+export function transferProject(
+  projectId: number, targetWorkspaceId: number, sourceWorkspaceId: number,
+): Promise<ProjectTransferResult> {
+  return requestJson(`/api/projects/${projectId}/transfer`, {
+    ...jsonInit("POST", { target_workspace_id: targetWorkspaceId }),
+    workspaceId: sourceWorkspaceId,
+  });
 }
 
 export function renameProject(
@@ -716,9 +715,10 @@ export function commitUploadDatasets(
   ids: number[],
   workspaceId?: number | null,
   name?: string,
+  confirmLabeling = false,
 ): Promise<UploadCommitResult> {
   // name is sent only when the upload has two or more bundles: the server joins them into one dataset.
-  const body = name === undefined ? { dataset_ids: ids } : { dataset_ids: ids, name };
+  const body = { dataset_ids: ids, name, confirm_labeling: confirmLabeling || undefined };
   return requestJson("/api/datasets/upload-commit", { ...jsonInit("POST", body), workspaceId });
 }
 
@@ -770,7 +770,7 @@ export function getDatasetImages(
   offset: number,
   limit: number,
   split: string | null = null,
-  options: { includeTotal?: boolean; signal?: AbortSignal } = {},
+  options: { includeTotal?: boolean; signal?: AbortSignal; workspaceId?: number } = {},
 ): Promise<{ items: ImageRow[]; total: number | null }> {
   const query = new URLSearchParams({
     offset: String(offset),
@@ -778,7 +778,7 @@ export function getDatasetImages(
   });
   if (split !== null) query.set("split", split);
   if (options.includeTotal === false) query.set("include_total", "false");
-  return requestJson(`/api/datasets/${datasetId}/images?${query}`, { signal: options.signal });
+  return requestJson(`/api/datasets/${datasetId}/images?${query}`, { signal: options.signal, workspaceId: options.workspaceId });
 }
 
 export function getImageAnnotations(
@@ -885,12 +885,12 @@ export interface AdminWorkspaceUsage {
   kind: "personal" | "team";
   name: string;
   bytes_used: number;
-  limit_bytes: number;
+  limit_bytes: number | null;
   quota_override: boolean;
 }
 
 export interface AdminUserWorkspaceRow extends AdminWorkspaceUsage {
-  role: "owner" | "admin" | "editor" | "viewer";
+  role: WorkspaceRole;
 }
 
 export interface AdminWorkspaceRow extends AdminWorkspaceUsage {
@@ -914,6 +914,11 @@ export interface AdminQuotaUpdateResponse {
   limit_bytes: number;
 }
 
+export interface AdminWorkspaceQuotaUpdateResponse {
+  workspace_id: number;
+  limit_bytes: number;
+}
+
 export interface AdminOverview {
   user_count: number;
   storage_total_bytes: number;
@@ -922,7 +927,9 @@ export interface AdminOverview {
 export interface StorageQuota {
   used_bytes: number;
   referenced_bytes: number;
-  limit_bytes: number;
+  workspace_used_bytes: number;
+  limit_bytes: number | null;
+  team_limit_bytes: number | null;
 }
 
 interface CachedQuota {
@@ -983,20 +990,22 @@ export function getAdminWorkspaces(signal?: AbortSignal): Promise<{ workspaces: 
   return requestJson("/api/admin/workspaces", { workspaceId: null, signal });
 }
 
-export function updateAdminWorkspaceQuota(
-  workspaceId: number, limitBytes: number,
-): Promise<{ workspace_id: number; limit_bytes: number }> {
-  return requestJson(`/api/admin/workspaces/${workspaceId}/quota`, {
-    ...jsonInit("PATCH", { limit_bytes: limitBytes }), workspaceId: null,
-  });
-}
-
 export function updateAdminUserQuota(
   userId: number,
   limitBytes: number,
 ): Promise<AdminQuotaUpdateResponse> {
   return requestJson(
     `/api/admin/users/${userId}/quota`,
+    { ...jsonInit("PATCH", { limit_bytes: limitBytes }), workspaceId: null },
+  );
+}
+
+export function updateAdminWorkspaceQuota(
+  workspaceId: number,
+  limitBytes: number,
+): Promise<AdminWorkspaceQuotaUpdateResponse> {
+  return requestJson(
+    `/api/admin/workspaces/${workspaceId}/quota`,
     { ...jsonInit("PATCH", { limit_bytes: limitBytes }), workspaceId: null },
   );
 }

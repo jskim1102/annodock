@@ -69,7 +69,7 @@ test("source details use a semantic nested table with selection, dataset, image,
   assert.match(projectsPage, /source\.annotation_count\.toLocaleString\(\)/);
   assert.match(
     projectsPage,
-    /appHref\(`\/datasets\/\$\{source\.id\}\/viewer`\)/,
+    /href=\{viewerHref\(source\.id\)\}/,
   );
   assert.match(
     projectsPage,

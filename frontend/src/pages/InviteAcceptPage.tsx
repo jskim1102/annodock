@@ -6,7 +6,7 @@ import { Icon } from "../components/Icon";
 import { appHref, navigateWithinApp } from "../navigation";
 import { AuthCard } from "./AuthPages";
 import { useAuthSession } from "../store/auth";
-import { reloadWorkspaces, switchWorkspace, WORKSPACE_ROLE_LABELS } from "../store/workspace";
+import { reloadWorkspaces, switchWorkspace } from "../store/workspace";
 
 function inviteError(error: unknown): string {
   if (error instanceof ApiError) {
@@ -86,10 +86,11 @@ export function InviteAcceptPage({ token }: { token: string }) {
         <>
           <h1>{preview.workspace_name}</h1>
           <p className="invite-question">
-            {WORKSPACE_ROLE_LABELS[preview.role]} 역할로 초대받았어요<br />
+            팀원으로 초대받았어요<br />
             {preview.workspace_name} 워크스페이스에 들어가시겠어요?
           </p>
-          <span className="tag invite-expiry">링크 만료 {new Date(preview.expires_at).toLocaleDateString("ko-KR")}</span>
+          <span className="tag invite-expiry">{preview.expires_at
+            ? `링크 만료 ${new Date(preview.expires_at).toLocaleDateString("ko-KR")}` : "만료 없음"}</span>
           <button className="btn btn-primary auth-submit" type="button" disabled={busy} onClick={accept}>{busy ? "들어가는 중…" : <>들어가기<Icon name="arrow-right" size={17} /></>}</button>
           <button className="btn btn-secondary auth-submit" type="button" disabled={busy} onClick={() => navigateWithinApp(appHref("/projects"))}>나중에</button>
           <p className="invite-account">{user?.email ?? user?.username ?? "현재 계정"} 으로 로그인됨</p>

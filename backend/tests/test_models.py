@@ -88,6 +88,7 @@ EXPECTED_COLUMNS = {
     Project: {
         "id",
         "workspace_id",
+        "personal_workspace_id",
         "name",
         "label_type",
         "archived_at",
@@ -213,7 +214,7 @@ EXPECTED_COLUMNS = {
     },
     Workspace: {"id", "kind", "name", "created_by", "created_at"},
     WorkspaceMember: {"workspace_id", "user_id", "role", "created_at"},
-    WorkspaceInvite: {"id", "workspace_id", "role", "token_hash", "created_by",
+    WorkspaceInvite: {"id", "workspace_id", "role", "token_hash", "encrypted_token", "created_by",
                       "created_at", "expires_at", "max_uses", "uses", "revoked_at"},
     TrainingRun: {
         "id",

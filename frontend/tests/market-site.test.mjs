@@ -89,7 +89,7 @@ function elements(tree, predicate) {
 
 test("market address: two public screens share the account header, other paths (open datasets too) become /market", async t => {
   const key = `__marketSite${Math.random().toString(16).slice(2)}`;
-  const state = globalThis[key] = { href: "/", moves: [], user: null };
+  const state = globalThis[key] = { href: "/", moves: [], user: null, logouts: 0 };
   const previousWindow = globalThis.window;
   globalThis.window = { location: { origin: "https://market.example.com", href: "https://market.example.com/market" } };
   t.after(() => { globalThis.window = previousWindow; delete globalThis[key]; });
@@ -99,9 +99,8 @@ test("market address: two public screens share the account header, other paths (
     export const useEffect = effect => effect(), useSyncExternalStore = (_subscribe, read) => read();
     export const getLocationSnapshot = () => s.href, subscribeNavigation = () => () => {}, followAppLink = () => {}, appSiteUrl = () => "https://app.example.com/";
     export const navigateWithinApp = (href, replace) => { s.moves.push([href, replace]); return true; };
-    export const getMarketUser = () => s.user, subscribeMarketUser = () => () => {}, logoutMarketUser = () => {}, getMarketStoreCatalog = async () => null, getMarketLabelingCatalog = async () => null;
-    export const getAccountPresentation = user => ({ label: user.username });
-    export const AppShell = "AppShell", Brand = "Brand", Icon = "Icon", ThemeToggle = "ThemeToggle", ThemeProvider = "ThemeProvider";
+    export const getMarketUser = () => s.user, subscribeMarketUser = () => () => {}, logoutMarketUser = () => s.logouts++, getMarketStoreCatalog = async () => null, getMarketLabelingCatalog = async () => null;
+    export const ShellLayout = "ShellLayout", AccountMenu = "AccountMenu", Icon = "Icon", ThemeProvider = "ThemeProvider";
     export const MarketPage = "MarketPage", LabelingMarketPage = "LabelingMarketPage";
   `);
   const screenAt = href => { state.href = href; state.moves.length = 0; return site.MarketSite().props.children; };
@@ -114,25 +113,35 @@ test("market address: two public screens share the account header, other paths (
     const screen = screenAt(href);
     assert.equal(screen.type, page);
     assert.deepEqual(state.moves, [], href);
-    const frame = screen.props.Shell({ active: "market", breadcrumb: "데이터셋 마켓", children: "body" });
-    assert.deepEqual(elements(frame, node => node.type === "a").map(node => node.props.href), [
-      "/market", "/market", "/labeling-market", "https://app.example.com/",
-      `https://app.example.com/login?next=${encodeURIComponent(window.location.href)}`,
-    ]);
-    assert.equal(elements(frame, node => node.type === "main")[0].props.children, "body");
+    const active = page === "MarketPage" ? "market" : "labeling-market";
+    const frame = screen.props.Shell({ active, mainClassName: "workspace-list market-page", children: "body" });
+    assert.equal(frame.type, "ShellLayout");
+    assert.equal(frame.props.homeHref, "/market");
+    assert.equal(frame.props.mainClassName, "workspace-list market-page");
+    assert.equal(frame.props.children, "body");
+    const links = elements(frame.props.sidebar, node => node.type === "a");
+    assert.deepEqual(links.map(node => node.props.href), ["/market", "/labeling-market"]);
+    assert.equal(frame.props.headerAction.props.href, "https://app.example.com/");
+    assert.equal(elements(frame.props.sidebar, node => node.props.className === "ws-switcher").length, 0);
+    assert.deepEqual(links.filter(node => node.props["aria-current"] === "page").map(node => node.props.href), ["/" + active]);
+    assert.equal(frame.props.account.props.children, "로그인");
+    assert.equal(frame.props.account.props.href, "https://app.example.com/login?next=" + encodeURIComponent(window.location.href));
   }
 
   const { Shell } = screenAt("/market").props;
-  const isLoginLink = node => node.type === "a" && node.props.children === "로그인";
   state.user = undefined;
-  const checking = Shell({});
-  assert.equal(elements(checking, isLoginLink).length, 0);
-  assert.equal(elements(checking, node => node.type === "button").length, 0);
+  assert.ok(!Shell({}).props.account);
   state.user = { username: "마켓 사용자" };
-  const signedIn = Shell({});
-  assert.equal(elements(signedIn, isLoginLink).length, 0);
-  assert.equal(elements(signedIn, node => node.type === "span" && node.props.children === state.user.username).length, 1);
-  assert.equal(elements(signedIn, node => node.type === "button" && node.props.children === "로그아웃").length, 1);
+  const { account, sidebar, headerAction } = Shell({}).props;
+  assert.equal(headerAction.props.href, "https://app.example.com/");
+  const workspace = elements(sidebar, node => node.props.className === "ws-switcher")[0];
+  assert.equal(workspace.type, "div");
+  assert.deepEqual(elements(workspace, node => ["ws-name", "ws-role"].includes(node.props.className))
+    .map(node => node.props.children), ["개인", "소유자"]);
+  assert.equal(account.type, "AccountMenu");
+  assert.equal(account.props.user, state.user);
+  account.props.onLogout();
+  assert.equal(state.logouts, 1);
 
   const source = await readFile(new URL("../src/pages/MarketSite.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(source, /store\/auth|useAuthSession|useWorkspace|from "\.\.\/App"/);

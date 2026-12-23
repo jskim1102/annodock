@@ -93,7 +93,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
     index = 0;
     const tree = component({ active: admin ? "admin" : "labeling-market" });
     effects.splice(0).forEach(effect => effect());
-    return tree;
+    return shell ? tree.type(tree.props) : tree;
   };
   const find = predicate => elements(render(), predicate);
   render();
@@ -171,6 +171,6 @@ for (const [kind, role] of [["personal", "owner"], ["team", "viewer"], ["team", 
     const h = await harness(t, { shell: true, kind, role });
     const links = h.find(node => node.props?.className === "sidebar-link");
     assert.deepEqual(links.map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71"]);
-    assert.deepEqual(links.map(textOf), ["프로젝트", "AI 학습", "멤버"]);
+    assert.deepEqual(links.map(textOf), ["프로젝트", "AI 학습", "팀 스페이스"]);
   });
 }

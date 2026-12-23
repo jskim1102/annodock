@@ -7,18 +7,16 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
-from fastapi import Request
 from sqlalchemy import delete, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.deps import CurrentUser, require_workspace_role
 from app.models import AdminUser, Dataset, Image, Project, Workspace, WorkspaceMember
-from app.services.workspaces import change_workspace_member_role
 from tests.factories import image_with_media
 
 
 pytestmark = pytest.mark.asyncio
+# Keep legacy role values in storage to test authorization before any backfill.
 USERS = {"owner": 950_101, "admin": 950_102, "editor": 950_103, "viewer": 950_104}
 OTHER_EDITOR = 950_105
 OUTSIDER = 950_999
@@ -82,26 +80,6 @@ async def _states(app, image_ids):
         return {row.id: {field: getattr(row, field) for field in STATE_FIELDS} for row in rows}
 
 
-async def _change_hidden_viewer_role(app, workspace_id, user_id):
-    """Exercise retained service behavior without the public role input schema."""
-    async with app.state.session_factory() as session:
-        # Reuse the real mutation dependency, including Workspace FOR UPDATE
-        # and fresh actor membership checks, rather than simulating its lock.
-        scope = await require_workspace_role("admin")(
-            workspace_id=workspace_id,
-            request=Request({"type": "http", "method": "PATCH", "headers": [],
-                             "path": f"/api/workspaces/{workspace_id}/members/{user_id}"}),
-            current_user=CurrentUser(id=USERS["owner"], subject=str(USERS["owner"]), claims={}),
-            session=session,
-        )
-        member = await change_workspace_member_role(
-            session, workspace_id=scope.id, user_id=user_id, role="viewer",
-        )
-        result = {"user_id": member.user_id, "role": member.role}
-        await session.commit()
-        return result
-
-
 def _image_response(response, image_id, status, assignee_id, version):
     assert response.status_code == 200, response.text
     body = response.json()
@@ -113,13 +91,14 @@ def _image_response(response, image_id, status, assignee_id, version):
     return body
 
 
-async def test_claim_follows_viewer_stem_split_nullsfirst_and_reports_list_position(client, app, auth_headers):
+@pytest.mark.parametrize("actor", ["editor", "admin", "viewer"])
+async def test_claim_follows_viewer_stem_split_nullsfirst_and_reports_list_position(client, app, auth_headers, actor):
     graph = await _seed(app, [
         {"stem": "z-last"}, {"stem": "a-first", "split": "valid"},
         {"stem": "a-first", "split": None}, {"stem": "a-first", "split": "train"},
         {"stem": "0-completed", "label_status": "labeled", "has_label_source": True},
     ])
-    headers = _headers(auth_headers, graph)
+    headers = _headers(auth_headers, graph, actor)
     listing = await client.get(f"/api/datasets/{graph['dataset_id']}/images", headers=headers)
     assert listing.status_code == 200, listing.text
     ids = graph["image_ids"]
@@ -131,7 +110,7 @@ async def test_claim_follows_viewer_stem_split_nullsfirst_and_reports_list_posit
         assert body["position"] == position
         image = body["image"]
         assert image["id"] == image_id and image["version"] == 8
-        assert image["label_status"] == "in_progress" and image["assignee_id"] == USERS["editor"]
+        assert image["label_status"] == "in_progress" and image["assignee_id"] == USERS[actor]
         assert image["labeled_by"] is None and image["labeled_at"] is None
         assert image["stem"] == listing.json()["items"][position]["stem"]
         assert image["split"] == listing.json()["items"][position]["split"]
@@ -244,7 +223,8 @@ async def test_claim_skips_image_while_complete_is_paused_after_actual_row_lock(
     _image_response(results[0], graph["image_ids"][0], "labeled", None, 8)
 
 
-async def test_progress_and_metadata_include_imported_labels_and_per_user_counts(client, app, auth_headers):
+@pytest.mark.parametrize("actor", ["editor", "admin", "viewer"])
+async def test_progress_and_metadata_include_imported_labels_and_per_user_counts(client, app, auth_headers, actor):
     graph = await _seed(app, [
         {}, {},
         {"label_status": "in_progress", "assignee_id": USERS["editor"]},
@@ -255,7 +235,7 @@ async def test_progress_and_metadata_include_imported_labels_and_per_user_counts
         {"label_status": "labeled", "has_label_source": True},
         {"label_status": "labeled", "has_label_source": True, "box_count": 2},
     ])
-    headers = _headers(auth_headers, graph, "viewer")
+    headers = _headers(auth_headers, graph, actor)
     response = await client.get(f"/api/datasets/{graph['dataset_id']}/progress", headers=headers)
     assert response.status_code == 200, response.text
     body = response.json()
@@ -278,11 +258,12 @@ async def test_progress_and_metadata_include_imported_labels_and_per_user_counts
         assert (datetime.fromisoformat(row["labeled_at"]) if row["labeled_at"] else None) == expected["labeled_at"]
     detail = await client.get(f"/api/datasets/{graph['dataset_id']}", headers=headers)
     assert detail.status_code == 200, detail.text
-    assert (detail.json()["workspace_id"], detail.json()["my_role"]) == (graph["workspace_id"], "viewer")
+    assert (detail.json()["workspace_id"], detail.json()["my_role"]) == (graph["workspace_id"], "editor")
 
 
 @pytest.mark.parametrize("actor,assignee", [("editor", None), ("editor", USERS["editor"]),
-                                            ("admin", OTHER_EDITOR), ("owner", OTHER_EDITOR)])
+                                            ("admin", USERS["admin"]), ("viewer", USERS["viewer"]),
+                                            ("owner", OTHER_EDITOR)])
 async def test_complete_records_actor_clears_assignment_and_allows_empty_labels(client, app, auth_headers, actor, assignee):
     graph = await _seed(app, [{"label_status": "in_progress" if assignee else "unlabeled", "assignee_id": assignee}])
     image_id = graph["image_ids"][0]
@@ -300,10 +281,11 @@ async def test_complete_records_actor_clears_assignment_and_allows_empty_labels(
         assert (await session.get(Image, image_id)).box_count == 0
 
 
-async def test_editor_cannot_complete_someone_elses_assignment(client, app, auth_headers):
+@pytest.mark.parametrize("actor", ["editor", "admin", "viewer"])
+async def test_member_cannot_complete_someone_elses_assignment(client, app, auth_headers, actor):
     graph = await _seed(app, [{"label_status": "in_progress", "assignee_id": OTHER_EDITOR}])
     before = await _states(app, graph["image_ids"])
-    response = await client.post(f"/api/images/{graph['image_ids'][0]}/complete", headers=_headers(auth_headers, graph))
+    response = await client.post(f"/api/images/{graph['image_ids'][0]}/complete", headers=_headers(auth_headers, graph, actor))
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["code"] == "image_assigned_to_other"
     assert await _states(app, graph["image_ids"]) == before
@@ -311,9 +293,11 @@ async def test_editor_cannot_complete_someone_elses_assignment(client, app, auth
 
 @pytest.mark.parametrize("actor,labeled_by,allowed", [
     ("editor", USERS["editor"], True), ("editor", OTHER_EDITOR, False), ("editor", None, False),
-    ("admin", OTHER_EDITOR, True), ("admin", None, True), ("owner", None, True),
+    ("admin", USERS["admin"], True), ("admin", OTHER_EDITOR, False), ("admin", None, False),
+    ("viewer", USERS["viewer"], True), ("viewer", OTHER_EDITOR, False), ("viewer", None, False),
+    ("owner", OTHER_EDITOR, True), ("owner", None, True),
 ])
-async def test_uncomplete_requires_original_labeler_or_admin_and_claims_for_actor(client, app, auth_headers, actor, labeled_by, allowed):
+async def test_uncomplete_requires_original_labeler_or_owner_and_claims_for_actor(client, app, auth_headers, actor, labeled_by, allowed):
     graph = await _seed(app, [{"label_status": "labeled", "labeled_by": labeled_by, "has_label_source": labeled_by is None}])
     image_id = graph["image_ids"][0]
     before = await _states(app, [image_id])
@@ -337,7 +321,7 @@ async def test_invalid_state_transitions_leave_version_and_history_unchanged(cli
     before = await _states(app, graph["image_ids"])
     response = await client.request("PATCH" if operation == "assignment" else "POST",
                                     f"/api/images/{graph['image_ids'][0]}/{operation}",
-                                    headers=_headers(auth_headers, graph, "admin"),
+                                    headers=_headers(auth_headers, graph, "owner"),
                                     json={"assignee_id": OTHER_EDITOR} if operation == "assignment" else None)
     assert response.status_code == 409, response.text
     assert await _states(app, graph["image_ids"]) == before
@@ -353,7 +337,7 @@ async def test_distribute_is_deterministic_round_robin_and_preserves_existing_wo
     ])
     before = await _states(app, graph["image_ids"])
     response = await client.post(f"/api/datasets/{graph['dataset_id']}/assignments/distribute",
-                                 headers=_headers(auth_headers, graph, "admin"),
+                                 headers=_headers(auth_headers, graph, "owner"),
                                  json={"user_ids": [OTHER_EDITOR, USERS["editor"]]})
     assert response.status_code == 200, response.text
     assert response.json() == {"assigned": {str(OTHER_EDITOR): 3, str(USERS["editor"]): 2}}
@@ -405,10 +389,10 @@ async def test_distribution_skips_locked_candidates_without_overwriting_or_waiti
     assert states[graph["image_ids"][1]]["assignee_id"] == USERS["editor"]
 
 
-@pytest.mark.parametrize("target_role", ["owner", "admin"])
-async def test_owner_and_admin_are_eligible_assignment_targets(client, app, auth_headers, target_role):
+@pytest.mark.parametrize("target_role", ["owner", "editor", "admin", "viewer"])
+async def test_owner_and_all_members_are_eligible_assignment_targets(client, app, auth_headers, target_role):
     graph = await _seed(app, [{}, {}])
-    headers = _headers(auth_headers, graph, "admin")
+    headers = _headers(auth_headers, graph, "owner")
     target_id = USERS[target_role]
     assigned = await client.patch(f"/api/images/{graph['image_ids'][0]}/assignment",
                                   headers=headers, json={"assignee_id": target_id})
@@ -424,7 +408,7 @@ async def test_owner_and_admin_are_eligible_assignment_targets(client, app, auth
 async def test_duplicate_distribution_targets_do_not_weight_the_round_robin(client, app, auth_headers):
     graph = await _seed(app, [{} for _ in range(6)])
     response = await client.post(f"/api/datasets/{graph['dataset_id']}/assignments/distribute",
-                                 headers=_headers(auth_headers, graph, "admin"),
+                                 headers=_headers(auth_headers, graph, "owner"),
                                  json={"user_ids": [OTHER_EDITOR, OTHER_EDITOR, USERS["editor"]]})
     assert response.status_code == 200, response.text
     assert response.json() == {"assigned": {str(OTHER_EDITOR): 3, str(USERS["editor"]): 3}}
@@ -433,17 +417,16 @@ async def test_duplicate_distribution_targets_do_not_weight_the_round_robin(clie
 
 
 @pytest.mark.parametrize("operation", ["distribute", "assignment"])
-@pytest.mark.parametrize("target", [USERS["viewer"], OUTSIDER])
-async def test_assignments_reject_ineligible_targets_before_any_changes(client, app, auth_headers, operation, target):
+async def test_assignments_reject_nonmembers_before_any_changes(client, app, auth_headers, operation):
     graph = await _seed(app, [{}, {}])
     before = await _states(app, graph["image_ids"])
     if operation == "distribute":
         response = await client.post(f"/api/datasets/{graph['dataset_id']}/assignments/distribute",
-                                     headers=_headers(auth_headers, graph, "admin"),
-                                     json={"user_ids": [USERS["editor"], target]})
+                                     headers=_headers(auth_headers, graph, "owner"),
+                                     json={"user_ids": [USERS["editor"], OUTSIDER]})
     else:
         response = await client.patch(f"/api/images/{graph['image_ids'][0]}/assignment",
-                                      headers=_headers(auth_headers, graph, "admin"), json={"assignee_id": target})
+                                      headers=_headers(auth_headers, graph, "owner"), json={"assignee_id": OUTSIDER})
     assert response.status_code == 422, response.text
     assert await _states(app, graph["image_ids"]) == before
 
@@ -459,7 +442,7 @@ async def test_reclaim_is_scoped_and_reassignment_increments_each_changed_versio
                         workspace_id=graph["workspace_id"])
     ids = [*graph["image_ids"], *other["image_ids"]]
     before = await _states(app, ids)
-    headers = _headers(auth_headers, graph, "admin")
+    headers = _headers(auth_headers, graph, "owner")
     response = await client.post(f"/api/datasets/{graph['dataset_id']}/assignments/reclaim",
                                  headers=headers, json={"user_id": USERS["editor"]})
     assert response.status_code == 200 and response.json() == {"reclaimed": 2}, response.text
@@ -478,19 +461,15 @@ async def test_reclaim_is_scoped_and_reassignment_increments_each_changed_versio
     assert (await _states(app, [target_id]))[target_id]["assigned_at"] is None
 
 
-@pytest.mark.parametrize("actor,operation,required", [
-    ("viewer", "claim", "editor"), ("viewer", "complete", "editor"), ("viewer", "uncomplete", "editor"),
-    ("viewer", "distribute", "admin"), ("editor", "distribute", "admin"),
-    ("viewer", "reclaim", "admin"), ("editor", "reclaim", "admin"),
-    ("viewer", "assignment", "admin"), ("editor", "assignment", "admin"),
-])
-async def test_assignment_role_matrix_rejects_mutations_without_changes(client, app, auth_headers, actor, operation, required):
+@pytest.mark.parametrize("actor", ["editor", "admin", "viewer"])
+@pytest.mark.parametrize("operation", ["distribute", "reclaim", "assignment"])
+async def test_only_owner_manages_assignments(client, app, auth_headers, actor, operation):
     graph = await _seed(app, [{}])
     before = await _states(app, graph["image_ids"])
     method, path, body = _operation_request(graph, operation)
     response = await client.request(method, path, headers=_headers(auth_headers, graph, actor), json=body)
     assert response.status_code == 403, response.text
-    assert response.json()["detail"] == {"code": "insufficient_role", "required": required, "actual": actor}
+    assert response.json()["detail"] == {"code": "insufficient_role", "required": "owner", "actual": "editor"}
     assert await _states(app, graph["image_ids"]) == before
 
 
@@ -508,7 +487,7 @@ def _operation_request(graph, operation):
 
 
 @pytest.mark.parametrize("scope", ["foreign_resource", "nonmember"])
-async def test_assignment_resources_are_404_outside_verified_workspace_even_for_viewers(client, app, auth_headers, scope):
+async def test_assignment_resources_are_404_outside_verified_workspace_even_for_members(client, app, auth_headers, scope):
     graph = await _seed(app, [{}])
     other = await _seed(app, [{}])
     headers = (_headers(auth_headers, other, "viewer") if scope == "foreign_resource"
@@ -533,7 +512,7 @@ async def test_member_departure_returns_in_progress_across_datasets_and_preserve
     other_team = await _seed(app, [{"label_status": "in_progress", "assignee_id": USERS["editor"]}])
     ids = [*graph["image_ids"], *same_team["image_ids"], *other_team["image_ids"]]
     before = await _states(app, ids)
-    suffix, actor = ("me", "editor") if action == "leave" else (str(USERS["editor"]), "admin")
+    suffix, actor = ("me", "editor") if action == "leave" else (str(USERS["editor"]), "owner")
     response = await client.delete(f"/api/workspaces/{graph['workspace_id']}/members/{suffix}",
                                    headers=_headers(auth_headers, graph, actor))
     assert response.status_code == 204, response.text
@@ -549,14 +528,14 @@ async def test_member_departure_returns_in_progress_across_datasets_and_preserve
         assert await session.get(WorkspaceMember, (graph["workspace_id"], USERS["editor"])) is None
         assert (await session.get(WorkspaceMember, (other_team["workspace_id"], USERS["editor"]))).role == "editor"
     progress = await client.get(f"/api/datasets/{graph['dataset_id']}/progress",
-                                headers=_headers(auth_headers, graph, "admin"))
+                                headers=_headers(auth_headers, graph, "owner"))
     assert progress.status_code == 200, progress.text
     former_member = next(row for row in progress.json()["members"] if row["user_id"] == USERS["editor"])
     assert (former_member["in_progress"], former_member["labeled"]) == (0, 1)
 
 
-@pytest.mark.parametrize("previous_role", ["editor", "admin"])
-async def test_viewer_demotion_after_distribution_returns_scoped_assignments_and_allows_other_editor_put(
+@pytest.mark.parametrize("previous_role", ["editor", "admin", "viewer"])
+async def test_owner_removal_after_distribution_returns_scoped_assignments_and_allows_other_editor_put(
     client, app, auth_headers, previous_role,
 ):
     target_id = USERS[previous_role]
@@ -580,15 +559,11 @@ async def test_viewer_demotion_after_distribution_returns_scoped_assignments_and
     released = [graph["image_ids"][0], graph["image_ids"][2], same_team["image_ids"][0]]
     assert all(before[image_id]["assignee_id"] == target_id for image_id in released)
 
-    response = await client.patch(
+    response = await client.delete(
         f"/api/workspaces/{graph['workspace_id']}/members/{target_id}",
-        headers=_headers(auth_headers, graph, "owner"), json={"role": "viewer"},
+        headers=_headers(auth_headers, graph, "owner"),
     )
-    assert response.status_code == 422, response.text
-    assert await _states(app, ids) == before
-    assert await _change_hidden_viewer_role(app, graph["workspace_id"], target_id) == {
-        "user_id": target_id, "role": "viewer",
-    }
+    assert response.status_code == 204, response.text
     after = await _states(app, ids)
     for image_id in released:
         assert after[image_id] == {
@@ -598,7 +573,7 @@ async def test_viewer_demotion_after_distribution_returns_scoped_assignments_and
     for image_id in set(ids) - set(released):
         assert after[image_id] == before[image_id]
     async with app.state.session_factory() as session:
-        assert (await session.get(WorkspaceMember, (graph["workspace_id"], target_id))).role == "viewer"
+        assert await session.get(WorkspaceMember, (graph["workspace_id"], target_id)) is None
         assert (await session.get(WorkspaceMember, (other_team["workspace_id"], target_id))).role == previous_role
     progress = await client.get(
         f"/api/datasets/{graph['dataset_id']}/progress", headers=_headers(auth_headers, graph, "owner"),
@@ -624,30 +599,7 @@ async def test_viewer_demotion_after_distribution_returns_scoped_assignments_and
     assert saved.json()["version"] == after[image_id]["version"] + 1
 
 
-async def test_admin_to_editor_demotion_keeps_assignments_and_labeled_history_unchanged(client, app, auth_headers):
-    graph = await _seed(app, [
-        {}, {}, {"label_status": "labeled", "labeled_by": USERS["admin"]},
-    ])
-    same_team = await _seed(app, [{"label_status": "in_progress", "assignee_id": USERS["admin"]}],
-                            workspace_id=graph["workspace_id"])
-    distributed = await client.post(
-        f"/api/datasets/{graph['dataset_id']}/assignments/distribute",
-        headers=_headers(auth_headers, graph, "owner"), json={"user_ids": [USERS["admin"]]},
-    )
-    assert distributed.status_code == 200, distributed.text
-    assert distributed.json() == {"assigned": {str(USERS["admin"]): 2}}
-    ids = [*graph["image_ids"], *same_team["image_ids"]]
-    before = await _states(app, ids)
-    response = await client.patch(
-        f"/api/workspaces/{graph['workspace_id']}/members/{USERS['admin']}",
-        headers=_headers(auth_headers, graph, "owner"), json={"role": "editor"},
-    )
-    assert response.status_code == 200, response.text
-    assert response.json() == {"user_id": USERS["admin"], "role": "editor"}
-    assert await _states(app, ids) == before
-
-
-async def test_viewer_demotion_waits_for_distribution_workspace_lock_and_returns_new_assignments(
+async def test_member_removal_waits_for_distribution_workspace_lock_and_returns_new_assignments(
     client, app, auth_headers, monkeypatch,
 ):
     graph = await _seed(app, [{}, {}])
@@ -664,7 +616,7 @@ async def test_viewer_demotion_waits_for_distribution_workspace_lock_and_returns
         result = await original_scalar(session, statement, *args, **kwargs)
         if workspace_query and "FOR SHARE" in sql and not paused:
             # Pause only after PostgreSQL granted the distribution's real lock.
-            # The role change must acquire its exclusive lock after this commits.
+            # Removal must acquire its exclusive lock after distribution commits.
             paused = True
             acquired.set()
             await asyncio.wait_for(release.wait(), timeout=15)
@@ -677,11 +629,12 @@ async def test_viewer_demotion_waits_for_distribution_workspace_lock_and_returns
     ))]
     try:
         await asyncio.wait_for(acquired.wait(), timeout=5)
-        requests.append(asyncio.create_task(_change_hidden_viewer_role(
-            app, graph["workspace_id"], USERS["editor"],
+        requests.append(asyncio.create_task(client.delete(
+            f"/api/workspaces/{graph['workspace_id']}/members/{USERS['editor']}",
+            headers=_headers(auth_headers, graph, "owner"),
         )))
         await asyncio.wait_for(contender.wait(), timeout=5)
-        assert not requests[1].done(), "membership change waits for the active distribution"
+        assert not requests[1].done(), "member removal waits for the active distribution"
     finally:
         release.set()
         results = await asyncio.wait_for(asyncio.gather(*requests, return_exceptions=True), timeout=10)
@@ -690,13 +643,15 @@ async def test_viewer_demotion_waits_for_distribution_workspace_lock_and_returns
         assert not isinstance(result, BaseException), result
     assert results[0].status_code == 200, results[0].text
     assert results[0].json() == {"assigned": {str(USERS["editor"]): 2}}
-    assert results[1] == {"user_id": USERS["editor"], "role": "viewer"}
+    assert results[1].status_code == 204, results[1].text
+    async with app.state.session_factory() as session:
+        assert await session.get(WorkspaceMember, (graph["workspace_id"], USERS["editor"])) is None
     states = await _states(app, graph["image_ids"])
     for state in states.values():
         assert state == {
             "label_status": "unlabeled", "assignee_id": None, "assigned_at": None,
             "labeled_by": None, "labeled_at": None, "version": 9,
-        }, "distribution and subsequent demotion each advance version exactly once"
+        }, "distribution and subsequent removal each advance version exactly once"
 
 
 @pytest.mark.parametrize("auth_fails_once", [False, True])

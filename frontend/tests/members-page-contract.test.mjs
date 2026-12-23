@@ -26,23 +26,19 @@ test("workspace helpers bind path IDs and send the documented mutation bodies", 
   await api.createWorkspace("Vision");
   await api.getInvitePreview("abc/def");
   await api.acceptInvite("abc/def");
-  await api.changeWorkspaceMemberRole(71, 5, "editor");
   await api.removeWorkspaceMember(71, 5);
-  await api.transferWorkspaceOwner(71, 5);
   await api.renameWorkspace(71, "Renamed");
   await api.leaveWorkspace(71);
   await api.deleteWorkspace(71);
-  await api.createWorkspaceInvite(71, { role: "editor", expires_in_days: 7, max_uses: null });
+  await api.enableDefaultInvite(71);
   await api.revokeWorkspaceInvite(71, 9);
   assert.deepEqual(calls.map(({ path, init }) => [path, init?.method ?? "GET", init?.body ? JSON.parse(init.body) : null]), [
     ["/api/workspaces", "POST", { name: "Vision" }],
     ["/api/invites/abc%2Fdef", "GET", null], ["/api/invites/abc%2Fdef/accept", "POST", null],
-    ["/api/workspaces/71/members/5", "PATCH", { role: "editor" }],
     ["/api/workspaces/71/members/5", "DELETE", null],
-    ["/api/workspaces/71/owner", "POST", { user_id: 5 }],
     ["/api/workspaces/71", "PATCH", { name: "Renamed" }],
     ["/api/workspaces/71/members/me", "DELETE", null], ["/api/workspaces/71", "DELETE", null],
-    ["/api/workspaces/71/invites", "POST", { role: "editor", expires_in_days: 7, max_uses: null }],
+    ["/api/workspaces/71/invites/default", "PUT", null],
     ["/api/workspaces/71/invites/9", "DELETE", null],
   ]);
   assert.ok(calls.every(({ init }) => init.workspaceId === undefined), "apiFetch captures the active header; management scope remains the path ID");
@@ -58,7 +54,7 @@ const ROLES = (await import(await compile("../src/store/workspace.ts", {
   react: storeDependencies, "../api/client": storeDependencies, "../navigation": storeDependencies,
   "../utils/authenticatedResourceCache": storeDependencies, "../utils/storage": storeDependencies,
 }))).WORKSPACE_ROLE_LABELS;
-// Historical viewer memberships stay in the fixture to preserve permission checks.
+// Both legacy non-owner roles must behave like current team members.
 const MEMBER_ROLES = ["owner", "admin", "editor", "viewer"];
 const members = MEMBER_ROLES.map((role, index) => ({
   user_id: index + 1, username: role, email: `${role}@example.test`, role, joined_at: "2026-10-01T00:00:00Z",
@@ -74,19 +70,19 @@ function textOf(node) {
   return [node.props?.children].flat(Infinity).map(textOf).join("");
 }
 
-async function renderHarness(t, { role = "owner", kind = "team", component = "MembersPage", respond } = {}) {
+async function renderHarness(t, { role = "owner", kind = "team", teams = [], component = "MembersPage", respond } = {}) {
   const key = `__membersUI${Math.random().toString(16).slice(2)}`;
   const personal = { id: 8, name: "개인", kind: "personal", role: "owner" };
   const active = kind === "personal" ? personal : { id: 71, name: "Vision", kind, role };
   const context = {
-    requests: [], reloads: 0, switched: [], copied: [], closed: 0, created: [],
-    workspace: { active, items: [personal, ...(kind === "team" ? [active] : [])], userId: MEMBER_ROLES.indexOf(role) + 1, viewCache: {} },
+    requests: [], reloads: 0, switched: [], copied: [],
+    workspace: { active, items: [personal, ...(kind === "team" ? [active] : []), ...teams], userId: MEMBER_ROLES.indexOf(role) + 1, viewCache: {} },
     members: structuredClone(members), invites: [{ id: 9, role: "editor", expires_at: "2099-10-20T00:00:00Z",
       max_uses: null, uses: 1, created_by: 2, created_at: "2026-10-01T00:00:00Z" }],
   };
   const originalWindow = globalThis.window;
   const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-  globalThis.window = { location: { origin: "https://annodock.test" }, addEventListener() {}, removeEventListener() {} };
+  globalThis.window = { location: { origin: "https://annodock.test", pathname: "/members" }, addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout };
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: { writeText: async (value) => context.copied.push(value) } } });
   globalThis[key] = context;
   const slots = [];
@@ -114,10 +110,6 @@ async function renderHarness(t, { role = "owner", kind = "team", component = "Me
     if (respond) return respond(path, init, context);
     if (path.endsWith("/members") && init.method === "GET") return { items: context.members };
     if (path.endsWith("/invites") && init.method === "GET") return context.invites;
-    if (path.endsWith("/invites") && init.method === "POST") return {
-      invite: { ...context.invites[0], ...JSON.parse(init.body), id: 10 }, accept_url: "/invites/transient-secret",
-    };
-    if (init.method === "PATCH" && path.includes("/members/")) return { user_id: Number(path.split("/").at(-1)), ...JSON.parse(init.body) };
     return {};
   };
   const clientModule = moduleUrl(`
@@ -130,23 +122,35 @@ async function renderHarness(t, { role = "owner", kind = "team", component = "Me
     export const {useState,useRef,useEffect,useId} = c.react;
     export const useWorkspace = () => c.workspace, getWorkspaceSnapshot = () => c.workspace;
     export const reloadWorkspaces = async () => { c.reloads++; if(c.onReload) c.onReload(); };
-    export const switchWorkspace = (id) => c.switched.push(id);
+    export const navigateWithinApp = (...args) => c.switched.push(args);
     export const WORKSPACE_ROLE_LABELS = ${JSON.stringify(ROLES)};
     export const jsx = (type, props) => ({type,props}), jsxs = jsx, Fragment = "fragment";
     export const AppShell = () => {}, Icon = () => {}, NewWorkspaceDialog = () => {};
   `);
   const dependencies = { react: stubModule, "react/jsx-runtime": stubModule,
     "../api/client": clientModule, "../api/workspaces": apiModule,
-    "../store/workspace": stubModule, "../components/AppShell": stubModule,
+    "../navigation": stubModule, "../store/workspace": stubModule, "../components/AppShell": stubModule,
     "../components/Icon": stubModule, "./Icon": stubModule,
     "../components/NewWorkspaceDialog": stubModule };
-  const dialogModule = await compile("../src/components/InviteLinkDialog.tsx", dependencies);
-  dependencies["../components/InviteLinkDialog"] = dialogModule;
-  const loaded = await import(component === "InviteLinkDialog" ? dialogModule : await compile("../src/pages/MembersPage.tsx", dependencies));
-  const props = { workspaceId: 71, onClose: () => { context.closed++; }, onCreated: (invite) => context.created.push(invite) };
+  dependencies["../components/WorkspaceDialog"] = await compile("../src/components/WorkspaceDialog.tsx", dependencies);
+  const loaded = await import(await compile("../src/pages/MembersPage.tsx", dependencies));
+  const props = { path: "/invites/transient-secret" };
+  let previousTeam;
   const render = () => {
     index = 0;
-    const tree = loaded[component](props);
+    let tree = loaded[component](props);
+    if (component === "MembersPage") {
+      const child = tree.props.children;
+      const { team } = child.props;
+      const key = [team?.id, team?.role].join(":");
+      if (key !== previousTeam) {
+        cleanups.forEach(cleanup => cleanup?.());
+        cleanups.clear();
+        mounted = false;
+        previousTeam = key;
+      }
+      tree = child.type(child.props);
+    }
     mounted = true;
     effects.splice(0).forEach((effect) => effect());
     return tree;
@@ -174,54 +178,107 @@ async function renderHarness(t, { role = "owner", kind = "team", component = "Me
 }
 
 for (const role of MEMBER_ROLES) {
-  test(`members controls follow the ${role} workspace role`, async (t) => {
+  test(`${role} sees the full directory with static owner/member labels and only allowed actions`, async t => {
     const view = await renderHarness(t, { role });
-    const manage = ["owner", "admin"].includes(role);
-    // v3: the "＋" is an icon now, so the button text is the label alone.
-    assert.equal(Boolean(view.button("초대 링크 만들기")), manage);
-    assert.equal(Boolean(view.button("변경")), manage);
-    assert.equal(Boolean(view.button("넘기기")), role === "owner");
-    assert.equal(Boolean(view.button("삭제")), role === "owner");
-    assert.equal(Boolean(view.find((node) => node.type === "select" && node.props["aria-label"] === "viewer 역할")), manage);
-    assert.equal(Boolean(view.find((node) => node.type === "select" && node.props["aria-label"] === "owner 역할")), false);
-    assert.ok(view.text().includes("owner@example.test"));
-    assert.equal(view.context.requests.filter(({path}) => path.endsWith("/invites")).length, manage ? 1 : 0);
+    const owner = role === "owner";
+    const rows = elements(view.render()).filter(node => node.type === "tr" && textOf(node).includes("@example.test"));
+    assert.equal(rows.length, 4);
+    assert.deepEqual(rows.map(row => textOf(elements(row).filter(node => node.type === "td")[1])),
+      ["소유자", "팀원", "팀원", "팀원"]);
+    assert.doesNotMatch(view.text(), /라벨러|보기 전용|관리자/);
+    assert.equal(view.find(node => node.type === "select" || node.props.ariaLabel?.endsWith(" 역할")), undefined);
+    assert.equal(Boolean(view.button("팀 설정")), owner);
+    assert.equal(Boolean(view.button("탈퇴")), !owner);
+    assert.equal(Boolean(view.button("철회")), owner);
+    assert.equal(view.button("초대 링크 만들기"), undefined);
+    assert.equal(view.button("팀 삭제"), undefined);
+    const menus = elements(view.render()).filter(node => node.props["aria-haspopup"] === "menu");
+    assert.deepEqual(menus.map(node => node.props["aria-label"]), owner ? ["admin 메뉴", "editor 메뉴", "viewer 메뉴"] : []);
+    if (owner) view.button("팀 설정").props.onClick();
+    assert.equal(Boolean(view.button("저장")), owner);
+    assert.equal(Boolean(view.button("팀 삭제")), owner);
+    assert.equal(view.find(node => node.type === "input" && node.props.type === "number"), undefined);
+    assert.doesNotMatch(view.text(), /소유권 위임|넘기기/);
+    assert.equal(view.context.requests.filter(({path}) => path.endsWith("/invites")).length, owner ? 1 : 0);
+    assert.equal(view.context.requests.some(({ init }) => init.method !== "GET"), false);
   });
 }
 
-for (const role of ["editor", "viewer"]) {
-  test(`${role} sees the historical viewer member's read-only role label`, async (t) => {
-    const view = await renderHarness(t, { role });
-    const row = view.find((node) => node.type === "tr" && textOf(node).includes("viewer@example.test"));
-    assert.ok(row);
-    const cells = elements(row).filter((node) => node.type === "td");
-    assert.equal(textOf(cells[1]), "보기 전용");
-    assert.equal(elements(row).some((node) => node.type === "select"), false);
-    assert.equal(view.context.requests.some(({ init }) => init.method === "PATCH"), false);
-  });
-}
-
-test("personal workspace shows the one-person empty state and performs no member requests", async (t) => {
+test("no teams shows an empty state and performs no member requests", async (t) => {
   const view = await renderHarness(t, { kind: "personal" });
-  assert.match(view.text(), /나만 쓰는 공간.*팀을 만들면 함께 작업할 수 있어요/);
+  assert.equal(textOf(view.find(node => node.type === "h1")), "팀 스페이스");
+  assert.match(view.text(), /아직 소속된 팀이 없어요.*새 팀을 만들거나 초대 링크로 참여하세요/);
   const actions = view.find(node => node.props.className === "page-head-actions");
   assert.equal(textOf(actions), "새 팀");
   view.button("새 팀").props.onClick();
-  assert.ok(view.find(node => node.type?.name === "NewWorkspaceDialog"));
+  const dialog = view.find(node => node.type?.name === "NewWorkspaceDialog");
   assert.equal(view.context.requests.length, 0);
+  view.context.workspace.items.push({ id: 99, kind: "team", name: "새 그룹", role: "owner" });
+  dialog.props.onCreated(99);
+  view.render(); await settle();
+  assert.match(view.text(), /새 그룹/);
+  assert.ok(view.button("팀 설정"));
+  assert.deepEqual(view.context.switched, []);
 });
 
-test("admin role changes update the row and reload role controls", async (t) => {
-  const view = await renderHarness(t, { role: "admin" });
-  const select = view.find((node) => node.type === "select" && node.props["aria-label"] === "viewer 역할");
-  select.props.onChange({ target: { value: "editor" } });
+const otherTeam = { id: 72, name: "다른 팀", kind: "team", role: "editor" };
+
+test("personal view opens a single team directly and uses its role for access", async t => {
+  const view = await renderHarness(t, { kind: "personal", teams: [otherTeam] });
+  assert.equal(view.button("다른 팀"), undefined);
+  assert.match(view.text(), /다른 팀 · 멤버 4명/);
+  assert.equal(view.button("팀 설정"), undefined);
+  assert.deepEqual(view.context.requests.map(r => r.path), ["/api/workspaces/72/members"]);
+  assert.equal(view.context.workspace.active.kind, "personal");
+});
+
+test("team buttons isolate roles, addresses and late responses without switching projects", async t => {
+  let release;
+  const view = await renderHarness(t, { teams: [otherTeam], respond: (path, init, context) => {
+    if (path.endsWith("/invites")) return [{ ...context.invites[0], accept_url: "/invites/owner-only" }];
+    if (path.includes("/72/")) return new Promise(resolve => { release = resolve; });
+    return { items: context.members };
+  } });
+  const address = () => view.find(node => node.type?.name === "InviteAddress");
+  assert.equal(view.button("Vision").props["aria-pressed"], true);
+  assert.equal(address().props.path, "/invites/owner-only");
+  view.button("다른 팀").props.onClick();
+  assert.doesNotMatch(view.text(), /owner@example.test|팀 설정/);
+  assert.equal(address(), undefined);
+  assert.equal(view.button("다른 팀").props["aria-pressed"], true);
+  assert.equal(view.context.requests.some(r => r.path.endsWith("/72/invites")), false);
+  view.button("Vision").props.onClick();
+  assert.match(view.text(), /owner@example.test/);
+  release({ items: [] });
   await settle();
-  const mutation = view.context.requests.find(({init}) => init.method === "PATCH");
-  assert.equal(mutation.path, "/api/workspaces/71/members/4");
-  assert.deepEqual(JSON.parse(mutation.init.body), { role: "editor" });
-  assert.equal(view.find((node) => node.type === "select" && node.props["aria-label"] === "viewer 역할").props.value, "editor");
-  assert.equal(view.context.workspace.viewCache.members.find((member) => member.user_id === 4).role, "editor");
-  assert.equal(view.context.reloads, 1);
+  assert.equal(address().props.path, "/invites/owner-only");
+  assert.match(view.text(), /owner@example.test/);
+  assert.equal(view.context.workspace.active.id, 71);
+  assert.deepEqual(view.context.switched, []);
+  assert.doesNotMatch(JSON.stringify(view.context.workspace.viewCache), /owner-only/);
+});
+
+test("personal view uses the selected team's ownership and stays put after leaving another team", async t => {
+  const teams = [{ ...otherTeam, role: "owner" }, { ...otherTeam, id: 73, name: "검수", role: "admin" }];
+  const view = await renderHarness(t, { kind: "personal", role: "admin", teams });
+  view.button("팀 설정").props.onClick();
+  view.find(node => node.props?.id === "workspace-team-name").props.onChange({ target: { value: "수정 팀" } });
+  view.find(node => node.type === "form").props.onSubmit({ preventDefault() {} });
+  await settle();
+  assert.equal(view.context.requests.at(-1).path, "/api/workspaces/72");
+  view.button("검수").props.onClick();
+  view.render(); await settle();
+  assert.equal(view.context.requests.at(-1).path, "/api/workspaces/73/members");
+  assert.equal(view.button("팀 설정"), undefined);
+  assert.equal(view.context.requests.some(r => r.path === "/api/workspaces/73/invites"), false);
+  view.context.onReload = () => { view.context.workspace.items = view.context.workspace.items.filter(item => item.id !== 73); };
+  view.button("탈퇴").props.onClick();
+  view.button("확인").props.onClick();
+  await settle();
+  assert.equal(view.context.requests.at(-1).path, "/api/workspaces/73/members/me");
+  assert.equal(view.context.workspace.active.kind, "personal");
+  assert.deepEqual(view.context.switched, []);
+  assert.match(view.text(), /다른 팀 · 멤버/);
 });
 
 test("directory 503 is shown where the member table would be with retry", async (t) => {
@@ -232,25 +289,32 @@ test("directory 503 is shown where the member table would be with retry", async 
   assert.ok(view.button("다시 시도"));
 });
 
-test("invite creation keeps its raw URL only in the dialog and copies it once requested", async (t) => {
-  const view = await renderHarness(t, { component: "InviteLinkDialog" });
-  const form = view.find((node) => node.type === "form");
-  form.props.onSubmit({ preventDefault() {} });
-  await settle();
-  const mutation = view.context.requests.find(({init}) => init.method === "POST");
-  assert.deepEqual(JSON.parse(mutation.init.body), { role: "editor", expires_in_days: 7, max_uses: null });
-  const input = view.find((node) => node.type === "input" && node.props.readOnly);
-  assert.equal(input.props.value, "https://annodock.test/invites/transient-secret");
+test("solo teams show the address once and allow the owner to delete the team", async t => {
+  const view = await renderHarness(t, { respond(path, init, context) {
+    if (path.endsWith("/members")) return { items: [{ ...context.members[0], username: "owner@example.test" }] };
+    return [];
+  } });
+  assert.equal(view.text().split("owner@example.test").length, 2);
+  assert.doesNotMatch(view.text(), /먼저 소유권|만든 사람/);
+  view.button("팀 설정").props.onClick();
+  assert.equal(view.button("넘기기"), undefined);
+  assert.ok(view.button("팀 삭제"));
+});
+
+test("an invite displays and copies the complete URL and leaves it selectable on clipboard failure", async t => {
+  const view = await renderHarness(t, { component: "InviteAddress" });
+  const url = "https://annodock.test/invites/transient-secret";
+  assert.equal(textOf(view.find(node => node.type === "code")), url);
+  navigator.clipboard.writeText = async () => { throw Error("not allowed"); };
   view.button("복사").props.onClick();
   await settle();
-  assert.deepEqual(view.context.copied, [input.props.value]);
-  assert.match(view.text(), /복사했어요/);
-  assert.equal(view.find((node) => node.props?.role === "status" && textOf(node) === "복사했어요").props.className, "toast");
-  assert.match(view.text(), /이 창을 닫으면 링크를 다시 볼 수 없어요/);
-  assert.equal(view.context.created.length, 1);
-  assert.equal(JSON.stringify(view.context.created).includes("transient-secret"), false);
-  view.button("닫기").props.onClick();
-  assert.equal(view.context.closed, 1);
+  assert.match(view.text(), /직접 복사/);
+  navigator.clipboard.writeText = async value => view.context.copied.push(value);
+  view.button("복사").props.onClick();
+  await settle();
+  assert.deepEqual(view.context.copied, [url]);
+  assert.match(view.text(), /복사됨/);
+  assert.doesNotMatch(view.text(), /직접 복사/);
 });
 
 const intercept = (view, predicate, action) => {
@@ -267,11 +331,11 @@ test("members and invite metadata render immediately on return and refresh in th
   view.context.members = view.context.members.slice(0, 3);
   view.context.invites = [];
   assert.match(textOf(view.remount()), /viewer@example.test/);
-  assert.doesNotMatch(view.text(), /멤버를 불러오는 중|활성 초대 링크가 없어요/);
+  assert.doesNotMatch(view.text(), /멤버를 불러오는 중|초대 링크 꺼짐/);
   assert.ok(view.button("철회"));
   await settle();
   assert.doesNotMatch(view.text(), /viewer@example.test/);
-  assert.match(view.text(), /활성 초대 링크가 없어요/);
+  assert.match(view.text(), /초대 링크 꺼짐/);
   assert.equal(view.context.requests.length, 4);
 });
 
@@ -281,12 +345,12 @@ test("no empty invite state before resolution and no cached links after access i
   view.remount();
   await settle();
   assert.equal(view.button("철회"), undefined);
-  assert.equal(view.context.workspace.viewCache.invites, undefined);
+  assert.equal(view.context.workspace.viewCache.teamViews[71].invites, undefined);
   view.context.workspace.viewCache = {};
   const firstPaint = textOf(view.remount());
-  assert.doesNotMatch(firstPaint, /활성 초대 링크가 없어요|owner@example.test|철회/);
+  assert.doesNotMatch(firstPaint, /초대 링크 꺼짐|owner@example.test|철회/);
   await settle();
-  assert.doesNotMatch(view.text(), /활성 초대 링크가 없어요/);
+  assert.doesNotMatch(view.text(), /초대 링크 꺼짐/);
 });
 
 test("a pending refresh cannot restore a revoked invite", async (t) => {
@@ -294,21 +358,70 @@ test("a pending refresh cannot restore a revoked invite", async (t) => {
   let resolve;
   intercept(view, (path) => path.endsWith("/invites"), () => new Promise((done) => { resolve = done; }));
   view.remount();
-  view.button("철회").props.onClick();
+  view.button("철회").props.onClick(); view.button("확인").props.onClick();
   await settle();
   resolve(view.context.invites);
   await settle();
-  assert.deepEqual(view.context.workspace.viewCache.invites, []);
-  assert.match(view.text(), /활성 초대 링크가 없어요/);
+  assert.deepEqual(view.context.workspace.viewCache.teamViews[71].invites, []);
+  assert.match(view.text(), /초대 링크 꺼짐/);
 });
 
-test("only invite metadata is retained after creation", async (t) => {
+for (const action of ["revoke first", "refresh first"]) {
+  test(`remaining invite URLs survive a write during cached refresh (${action})`, async t => {
+    const view = await renderHarness(t, { respond: (path, init, context) => {
+      if (path.endsWith("/members")) return { items: context.members };
+      return [9, 10].map(id => ({ ...context.invites[0], id, accept_url: `/invites/link-${id}` }));
+    } });
+    const links = () => elements(view.render()).filter(node => node.type?.name === "InviteAddress").map(node => node.props.path);
+    let refresh, revoke;
+    intercept(view, (path, init) => init.method === "GET" && path.endsWith("/invites"), () =>
+      new Promise(done => { refresh = () => done([9, 10].map(id => ({ ...view.context.invites[0], id, accept_url: `/invites/link-${id}` }))); }));
+    intercept(view, (path, init) => init.method === "DELETE", () => new Promise(done => { revoke = done; }));
+    view.remount();
+    assert.deepEqual(links(), []);
+    view.button("철회").props.onClick(); view.button("확인").props.onClick();
+    if (action === "refresh first") { refresh(); await settle(); revoke(); }
+    else { revoke(); await settle(); refresh(); }
+    await settle();
+    assert.deepEqual(links(), ["/invites/link-10"]);
+    assert.doesNotMatch(JSON.stringify(view.context.workspace.viewCache), /accept_url|\/invites\//);
+  });
+}
+
+test("default and manual links are visible together, and only metadata survives in the cache", async (t) => {
   const view = await renderHarness(t);
-  view.button("초대 링크 만들기").props.onClick();
-  const dialog = view.find((node) => node.props?.onCreated);
-  const invite = { ...view.context.invites[0], id: 10 };
-  dialog.props.onCreated({ ...invite, accept_url: "/invites/transient-secret" });
-  assert.deepEqual(view.context.workspace.viewCache.invites, [invite, ...view.context.invites]);
+  const original = { ...view.context.invites[0], expires_at: null };
+  const invite = { ...original, id: 10, expires_at: "2099-10-20T00:00:00Z" };
+  view.context.invites = [{ ...invite, accept_url: "/invites/transient-secret" }, { ...original, accept_url: "/invites/automatic" }];
+  const links = () => elements(view.render()).filter(node => node.type?.name === "InviteAddress").map(node => node.props.path);
+  view.remount();
+  await settle();
+  assert.match(view.text(), /팀원 · 만료 없음/);
+  assert.doesNotMatch(view.text(), /1970|한 번만|초대 링크 만들기|제한 없음|만든 사람/);
+  assert.deepEqual(links(), ["/invites/transient-secret", "/invites/automatic"]);
+  assert.deepEqual(view.context.workspace.viewCache.teamViews[71].invites, [invite, original]);
+  view.button("철회").props.onClick(); view.button("확인").props.onClick();
+  await settle();
+  assert.deepEqual(links(), ["/invites/automatic"]);
+  assert.deepEqual(view.context.workspace.viewCache.teamViews[71].invites, [original]);
+  view.context.invites.shift();
+  view.remount();
+  assert.deepEqual(links(), []);
+  await settle();
+  assert.deepEqual(links(), ["/invites/automatic"]);
+  view.context.workspace.active.role = "editor";
+  assert.deepEqual(links(), []);
+  await settle();
+  assert.equal(view.context.workspace.viewCache.teamViews[71].invites, undefined);
+});
+
+test("missing legacy addresses still support revocation without presenting a broken URL", async t => {
+  const view = await renderHarness(t, { respond: (path, init, context) => {
+    if (path.endsWith("/members")) return { items: context.members };
+    return [{ ...context.invites[0], accept_url: null }];
+  } });
+  assert.ok(view.button("철회"));
+  assert.equal(view.find(node => node.type?.name === "InviteAddress"), undefined);
 });
 
 test("membership loss discards both lists even if invite metadata arrives later", async (t) => {
@@ -317,7 +430,7 @@ test("membership loss discards both lists even if invite metadata arrives later"
   view.remount();
   await settle();
   assert.match(view.text(), /페이지를 찾을 수 없습니다/);
-  assert.deepEqual(view.context.workspace.viewCache, {});
+  assert.deepEqual(view.context.workspace.viewCache.teamViews[71], { role: "owner" });
 });
 
 function openMemberRemoval(view, name = "viewer") {
@@ -326,7 +439,7 @@ function openMemberRemoval(view, name = "viewer") {
 }
 
 test("removing a member requires confirmation and explains image unassignment", async (t) => {
-  const view = await renderHarness(t, { role: "admin" });
+  const view = await renderHarness(t);
   openMemberRemoval(view);
   assert.match(view.text(), /viewer 님을 내보낼까요\? 작업 중이던 이미지는 다시 미배정이 돼요/);
   assert.equal(view.context.requests.filter(({init}) => init.method === "DELETE").length, 0);
@@ -337,54 +450,46 @@ test("removing a member requires confirmation and explains image unassignment", 
   await settle();
   assert.ok(view.context.requests.some(({path, init}) => path === "/api/workspaces/71/members/4" && init.method === "DELETE"));
   assert.doesNotMatch(view.text(), /viewer@example.test/);
-  assert.equal(view.context.workspace.viewCache.members.some((member) => member.user_id === 4), false);
+  assert.equal(view.context.workspace.viewCache.teamViews[71].members.some((member) => member.user_id === 4), false);
   assert.deepEqual(view.context.switched, []);
 });
 
 test("nonowner leave and owner deletion reload then return to the personal workspace", async (t) => {
-  for (const [role, label, path] of [["editor", "탈퇴", "/api/workspaces/71/members/me"], ["owner", "삭제", "/api/workspaces/71"]]) {
+  for (const [role, label, path] of [["editor", "탈퇴", "/api/workspaces/71/members/me"], ["owner", "팀 삭제", "/api/workspaces/71"]]) {
     await t.test(label, async (t) => {
       const view = await renderHarness(t, { role });
+      if (role === "owner") view.button("팀 설정").props.onClick();
       view.button(label).props.onClick();
       view.button("확인").props.onClick();
       await settle();
       assert.ok(view.context.requests.some((request) => request.path === path && request.init.method === "DELETE"));
       assert.equal(view.context.reloads, 1);
-      assert.deepEqual(view.context.switched, [8]);
+      assert.deepEqual(view.context.switched, [["/members", true]]);
     });
   }
 });
 
-test("ownership transfer retains the team and removes former owner controls", async (t) => {
+test("team settings keep name, invite and delete actions without an ownership picker", async (t) => {
   const view = await renderHarness(t);
-  view.find((node) => node.type === "select" && node.props.id === "workspace-next-owner").props.onChange({ target: { value: "3" } });
-  view.button("넘기기").props.onClick();
-  assert.match(view.text(), /editor 님에게 소유권을 넘길까요\? 나는 관리자가 돼요/);
-  view.context.onReload = () => {
-    view.context.workspace.active = { ...view.context.workspace.active, role: "admin" };
-    view.context.members = view.context.members.map((member) => ({ ...member,
-      role: member.user_id === 1 ? "admin" : member.user_id === 3 ? "owner" : member.role }));
-  };
-  view.button("확인").props.onClick();
-  await settle();
-  view.render(); await settle();
-  const mutation = view.context.requests.find(({path}) => path.endsWith("/owner"));
-  assert.deepEqual(JSON.parse(mutation.init.body), { user_id: 3 });
-  assert.equal(view.context.reloads, 1);
-  assert.deepEqual(view.context.switched, []);
-  assert.equal(view.button("삭제"), undefined);
-  assert.equal(view.button("넘기기"), undefined);
-  assert.ok(view.button("초대 링크 만들기"));
+  view.button("팀 설정").props.onClick();
+  const dialog = view.find(node => node.props.title === "팀 설정");
+  assert.match(textOf(dialog), /팀 이름.*저장.*기본 초대 링크.*팀 삭제.*닫기/);
+  assert.equal(elements(dialog).some(node => node.type === "select"), false);
+  assert.doesNotMatch(textOf(dialog), /소유권|넘기기/);
+  assert.equal(view.context.requests.some(({ init }) => init.method !== "GET"), false);
 });
 
-test("self demotion reloads permissions and hides management controls", async (t) => {
-  const view = await renderHarness(t, { role: "admin" });
-  view.context.onReload = () => { view.context.workspace.active = { ...view.context.workspace.active, role: "editor" }; };
-  view.find((node) => node.type === "select" && node.props["aria-label"] === "admin 역할").props.onChange({ target: { value: "editor" } });
-  await settle(); view.render(); await settle();
-  assert.equal(view.button("초대 링크 만들기"), undefined);
-  assert.equal(view.button("변경"), undefined);
-  assert.equal(view.find((node) => node.type === "select" && node.props["aria-label"] === "viewer 역할"), undefined);
+test("losing ownership clears invite and management controls even for legacy admin payloads", async t => {
+  const view = await renderHarness(t);
+  view.button("팀 설정").props.onClick();
+  assert.ok(view.button("팀 삭제"));
+  view.context.workspace.active.role = "admin";
+  view.render(); await settle();
+  assert.equal(view.button("팀 설정"), undefined);
+  assert.equal(view.button("팀 삭제"), undefined);
+  assert.equal(view.button("철회"), undefined);
+  assert.equal(view.context.workspace.viewCache.teamViews[71].invites, undefined);
+  assert.equal(view.context.requests.filter(request => request.path.endsWith("/invites")).length, 1);
 });
 
 test("nonempty team deletion stays in the confirmation and displays blocking project names", async (t) => {
@@ -392,7 +497,7 @@ test("nonempty team deletion stays in the confirmation and displays blocking pro
   intercept(view, (path, init) => path === "/api/workspaces/71" && init.method === "DELETE", () => {
     throw new view.api.ApiError(409, "not empty", { code: "workspace_not_empty", projects: [{ id: 4, name: "Road signs" }, { id: 5, name: "Factory" }] });
   });
-  view.button("삭제").props.onClick(); view.button("확인").props.onClick();
+  view.button("팀 설정").props.onClick(); view.button("팀 삭제").props.onClick(); view.button("확인").props.onClick();
   await settle();
   assert.match(view.text(), /프로젝트나 학습 기록이 남아 있어 삭제할 수 없어요/);
   assert.match(view.text(), /Road signs/);
@@ -412,7 +517,7 @@ for (const [label, projects, runs, expectedItems] of [
     intercept(view, (path, init) => path === "/api/workspaces/71" && init.method === "DELETE", () => {
       throw new view.api.ApiError(409, "not empty", { code: "workspace_not_empty", projects, runs });
     });
-    view.button("삭제").props.onClick();
+    view.button("팀 설정").props.onClick(); view.button("팀 삭제").props.onClick();
     view.button("확인").props.onClick();
     await settle();
     assert.equal(textOf(view.find((node) => node.props?.role === "alert")), "프로젝트나 학습 기록이 남아 있어 삭제할 수 없어요");
@@ -432,7 +537,7 @@ for (const [label, projects, runs, expectedItems] of [
 }
 
 test("missing membership on a mutation falls back to the existing 404 page", async (t) => {
-  const view = await renderHarness(t, { role: "admin" });
+  const view = await renderHarness(t);
   intercept(view, (path, init) => path.endsWith("/members/4") && init.method === "DELETE", () => {
     throw new view.api.ApiError(404, "missing");
   });
@@ -447,16 +552,16 @@ test("revoking an already missing invite removes its row without navigating to 4
   intercept(view, (path, init) => path.endsWith("/invites/9") && init.method === "DELETE", () => {
     throw new view.api.ApiError(404, "missing");
   });
-  view.button("철회").props.onClick(); await settle();
+  view.button("철회").props.onClick(); view.button("확인").props.onClick(); await settle();
   assert.equal(view.button("철회"), undefined);
-  assert.match(view.text(), /활성 초대 링크가 없어요/);
+  assert.match(view.text(), /초대 링크 꺼짐/);
   assert.doesNotMatch(view.text(), /페이지를 찾을 수 없습니다/);
 });
 
 test("renaming trims the name, blocks whitespace, and refreshes the workspace", async (t) => {
-  const view = await renderHarness(t, { role: "admin" });
-  view.button("변경").props.onClick();
-  const input = () => view.find((node) => node.type === "input" && node.props["aria-label"] === "팀 이름");
+  const view = await renderHarness(t);
+  view.button("팀 설정").props.onClick();
+  const input = () => view.find((node) => node.type === "input" && node.props.id === "workspace-team-name");
   input().props.onChange({ target: { value: "   " } });
   assert.equal(view.button("저장").props.disabled, true);
   input().props.onChange({ target: { value: "  New team  " } });
@@ -467,22 +572,28 @@ test("renaming trims the name, blocks whitespace, and refreshes the workspace", 
   assert.equal(view.context.reloads, 1);
 });
 
-test("limited invite validates counts and submits selected role and expiration", async (t) => {
-  const view = await renderHarness(t, { component: "InviteLinkDialog" });
-  view.button("관리자").props.onClick();
-  view.find((node) => node.type === "select").props.onChange({ target: { value: "14" } });
-  view.find((node) => node.props?.type === "checkbox").props.onChange({ target: { checked: true } });
-  const count = () => view.find((node) => node.props?.["aria-label"] === "최대 사용 횟수");
-  for (const value of ["0", "-1", "1.5", "2147483648", ""]) {
-    count().props.onChange({ target: { value } });
-    assert.equal(view.button("만들기").props.disabled, true);
-    view.find((node) => node.type === "form").props.onSubmit({ preventDefault() {} });
-  }
-  assert.equal(view.context.requests.length, 0);
-  count().props.onChange({ target: { value: "3" } });
-  view.find((node) => node.type === "form").props.onSubmit({ preventDefault() {} });
+test("settings require confirmation before disabling the default link and refresh after enabling", async t => {
+  const view = await renderHarness(t);
+  const link = { ...view.context.invites[0], expires_at: null, accept_url: "/invites/first" };
+  view.context.invites = [link];
+  view.remount(); await settle();
+  assert.equal(view.button("철회"), undefined);
+  view.button("팀 설정").props.onClick();
+  view.button("끄기").props.onClick();
+  assert.match(view.text(), /더 이상 팀에 참여할 수 없어요/);
+  assert.equal(view.context.requests.some(r => r.init.method !== "GET"), false);
+  view.button("확인").props.onClick();
   await settle();
-  assert.deepEqual(JSON.parse(view.context.requests[0].init.body), { role: "admin", expires_in_days: 14, max_uses: 3 });
+  assert.match(view.text(), /초대 링크 꺼짐/);
+  view.button("팀 설정").props.onClick();
+  view.context.invites = [{ ...link, id: 22, accept_url: "/invites/second" }];
+  view.button("켜기").props.onClick();
+  await settle(); view.render(); await settle();
+  assert.equal(view.find(node => node.type?.name === "InviteAddress").props.path, "/invites/second");
+  assert.deepEqual(view.context.requests.filter(r => r.init.method !== "GET").map(r => [r.init.method, r.path]), [
+    ["DELETE", "/api/workspaces/71/invites/9"], ["PUT", "/api/workspaces/71/invites/default"],
+  ]);
+  assert.doesNotMatch(JSON.stringify(view.context.workspace.viewCache), /accept_url|\/invites\//);
 });
 
 test("invite expiry uses calendar days for today, tomorrow, and seven days remaining", async (t) => {
@@ -501,54 +612,4 @@ test("invite expiry uses calendar days for today, tomorrow, and seven days remai
   assert.match(view.text(), /\(오늘\)/);
   assert.match(view.text(), /\(내일\)/);
   assert.match(view.text(), /\(7일 남음\)/);
-});
-
-
-test("invite role choices are exactly admin and labeler with labeler selected by default", async (t) => {
-  const view = await renderHarness(t, { component: "InviteLinkDialog" });
-  const group = () => view.find((node) => node.props?.["aria-label"] === "초대 역할");
-  const options = () => elements(group()).filter((node) => node.type === "button");
-  assert.deepEqual(options().map((node) => [textOf(node), node.props["aria-pressed"]]), [
-    ["관리자", false], ["라벨러", true],
-  ]);
-  assert.doesNotMatch(view.text(), /편집자|보기 전용/);
-  view.button("관리자").props.onClick();
-  assert.deepEqual(options().map((node) => node.props["aria-pressed"]), [true, false]);
-  view.button("라벨러").props.onClick();
-  view.find((node) => node.type === "form").props.onSubmit({ preventDefault() {} });
-  await settle();
-  assert.equal(JSON.parse(view.context.requests[0].init.body).role, "editor");
-});
-
-for (const actor of ["owner", "admin"]) {
-  test(`${actor} member role selectors expose exactly admin and labeler`, async (t) => {
-    const view = await renderHarness(t, { role: actor });
-    const selectors = elements(view.render()).filter((node) => node.type === "select"
-      && node.props?.["aria-label"]?.endsWith(" 역할"));
-    assert.equal(selectors.length, 3, "each nonowner member remains manageable, including historical viewer");
-    for (const selector of selectors) {
-      assert.deepEqual(elements(selector).filter((node) => node.type === "option")
-        .map((node) => [node.props.value, textOf(node)]), [["admin", "관리자"], ["editor", "라벨러"]]);
-    }
-    assert.doesNotMatch(view.text(), /편집자|보기 전용/);
-  });
-}
-
-test("historical viewer role stays unselected while admin and labeler keep their displayed selection", async (t) => {
-  const view = await renderHarness(t, { role: "admin" });
-  for (const [role, initialIndex, expectedIndex] of [
-    ["viewer", 0, -1], ["admin", 0, 0], ["editor", 1, 1],
-  ]) {
-    const selector = view.find((node) => node.type === "select"
-      && node.props["aria-label"] === `${role} 역할`);
-    assert.ok(selector, `${role} member must retain the role control`);
-    assert.equal(selector.props.value, role);
-    assert.deepEqual(elements(selector).filter((node) => node.type === "option")
-      .map((node) => node.props.value), ["admin", "editor"]);
-    const selectElement = { selectedIndex: initialIndex };
-    selector.props.ref(selectElement);
-    assert.equal(selectElement.selectedIndex, expectedIndex,
-      "an unlisted historical role must not visually inherit the first admin option");
-  }
-  assert.equal(view.context.requests.filter(({ init }) => init.method === "PATCH").length, 0);
 });

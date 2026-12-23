@@ -162,44 +162,33 @@ async def test_row2_label_write_requires_editor(client, app, auth_headers, graph
                                 headers=headers,
                                 json={"boxes": [], "expected_version": current.json()["version"],
                                       "expected_catalog_version": current.json()["catalog_version"]})
-    if role == "viewer":
-        _denied(response, "editor", role)
-    else:
-        assert response.status_code == 200, response.text
-        assert response.json()["boxes"] == []
+    assert response.status_code == 200, response.text
+    assert response.json()["boxes"] == []
     async with app.state.session_factory() as session:
         boxes = (await session.scalars(select(Annotation).where(
             Annotation.image_id == graph["image_id"]))).all()
-        assert len(boxes) == (1 if role == "viewer" else 0)
+        assert boxes == []
 
 
+@pytest.mark.parametrize("role", ROLES)
+async def test_member_creates_projects_and_confirms_labeling(client, auth_headers, graph, role):
+    headers = _headers(auth_headers, graph, role)
+    created = await client.post("/api/projects", headers=headers, json={"name": _name("project-create")})
+    assert created.status_code == 201, created.text
+    url = f"/api/datasets/{graph['dataset_id']}/labeling-confirmation"
+    assert (await client.post(url, headers=headers)).json()["labeling_confirmed_at"]
+    assert (await client.delete(url, headers=headers)).json()["labeling_confirmed_at"] is None
 
-async def test_dataset_without_project_requires_admin_and_creates_nothing_for_editor(
-    client, app, auth_headers, graph,
+
+@pytest.mark.parametrize("role", ROLES)
+async def test_member_dataset_without_project_creates_an_implicit_project(
+    client, app, auth_headers, graph, role,
 ):
+    name = _name("implicit-project-member")
     async with app.state.session_factory() as session:
         before_projects = set(await session.scalars(select(Project.id).where(
             Project.workspace_id == graph["workspace_id"])))
-        before_datasets = set(await session.scalars(select(Dataset.id).where(
-            Dataset.workspace_id == graph["workspace_id"])))
-    response = await client.post("/api/datasets", headers=_headers(auth_headers, graph, "editor"),
-                                 json={"name": _name("implicit-project-denied")})
-    _denied(response, "admin", "editor")
-    async with app.state.session_factory() as session:
-        assert set(await session.scalars(select(Project.id).where(
-            Project.workspace_id == graph["workspace_id"]))) == before_projects
-        assert set(await session.scalars(select(Dataset.id).where(
-            Dataset.workspace_id == graph["workspace_id"]))) == before_datasets
-
-
-async def test_admin_dataset_without_project_creates_an_implicit_project(
-    client, app, auth_headers, graph,
-):
-    name = _name("implicit-project-admin")
-    async with app.state.session_factory() as session:
-        before_projects = set(await session.scalars(select(Project.id).where(
-            Project.workspace_id == graph["workspace_id"])))
-    response = await client.post("/api/datasets", headers=_headers(auth_headers, graph, "admin"),
+    response = await client.post("/api/datasets", headers=_headers(auth_headers, graph, role),
                                  json={"name": name})
     assert response.status_code == 201, response.text
     async with app.state.session_factory() as session:
@@ -268,7 +257,7 @@ def _upload_requests(graph):
     ]
 
 
-async def test_row3_viewer_cannot_mutate_any_upload_stage(client, app, auth_headers, graph):
+async def test_nonmember_cannot_mutate_any_upload_stage(client, app, auth_headers, graph):
     from app.models import UploadBatch
     batch_id = uuid4()
     async with app.state.session_factory() as session:
@@ -277,9 +266,10 @@ async def test_row3_viewer_cannot_mutate_any_upload_stage(client, app, auth_head
         await session.commit()
     cases = [*_upload_requests(graph), ("POST",
              f"/api/datasets/{graph['dataset_id']}/upload-batches/{batch_id}/complete", {})]
+    headers = {**auth_headers(919_999), "X-Workspace-Id": str(graph["workspace_id"])}
     for method, path, kwargs in cases:
-        response = await client.request(method, path, headers=_headers(auth_headers, graph, "viewer"), **kwargs)
-        _denied(response, "editor", "viewer")
+        response = await client.request(method, path, headers=headers, **kwargs)
+        assert response.status_code == 404, response.text
 
 
 @pytest.mark.parametrize("kind", ["single", "batch", "manifest", "chunk-batch", "abort"])
@@ -352,10 +342,9 @@ async def test_row3_editor_can_resolve_upload_class_conflicts(client, app, auth_
     assert response.status_code == 202, response.text
 
 
-def _admin_requests(graph):
+def _owner_requests(graph):
     dataset, project, run = graph["dataset_id"], graph["project_id"], graph["run_id"]
     return [
-        ("POST", "/api/projects", {"json": {"name": _name("project-create")}}),
         ("PATCH", f"/api/projects/{project}", {"json": {"name": _name("renamed")}}),
         ("PATCH", f"/api/projects/{project}/classes/0", {"json": {"name": "new-box"}}),
         ("PUT", f"/api/projects/{project}/classes", {"json": {
@@ -364,31 +353,38 @@ def _admin_requests(graph):
         ("DELETE", f"/api/projects/{project}", {}),
         ("PATCH", f"/api/datasets/{dataset}", {"json": {"name": _name("renamed")}}),
         ("PATCH", f"/api/datasets/{dataset}/classes/0", {"json": {"name": "new-box"}}),
-        ("POST", f"/api/datasets/{dataset}/labeling-confirmation", {}),
-        ("DELETE", f"/api/datasets/{dataset}/labeling-confirmation", {}),
         ("DELETE", f"/api/datasets/{dataset}", {}),
         ("POST", "/api/datasets/bulk-delete", {"json": {"dataset_ids": graph["dataset_ids"][:2]}}),
         ("POST", "/api/datasets/merge", {"json": {"name": _name("merge"),
             "dataset_ids": graph["dataset_ids"][:2]}}),
         ("POST", f"/api/datasets/{dataset}/merge-sources", {"json": {
             "dataset_ids": [graph["dataset_ids"][1]]}}),
-        ("POST", f"/api/datasets/{dataset}/train", {"json": TRAIN_BODY}),
         ("POST", f"/api/runs/{run}/cancel", {}),
         ("DELETE", f"/api/runs/{run}/artifacts", {}),
         ("DELETE", f"/api/runs/{run}", {}),
     ]
 
 
-@pytest.mark.parametrize("role", ["viewer", "editor"])
-async def test_rows4_and5_lower_roles_cannot_manage_catalog_or_training(client, auth_headers, graph, role):
-    for method, path, kwargs in _admin_requests(graph):
+@pytest.mark.parametrize("role", ["viewer", "editor", "admin"])
+async def test_members_cannot_manage_catalog_cancel_or_delete(client, auth_headers, graph, role):
+    for method, path, kwargs in _owner_requests(graph):
         response = await client.request(method, path, headers=_headers(auth_headers, graph, role), **kwargs)
-        _denied(response, "admin", role)
+        _denied(response, "owner", "editor")
 
 
-@pytest.mark.parametrize("role", ["admin", "owner"])
-async def test_row4_admin_and_owner_manage_projects_classes_and_dataset_names(client, auth_headers, graph, role):
-    headers = _headers(auth_headers, graph, role)
+async def test_owner_operations_recheck_membership_after_handoff(client, app, auth_headers, graph, monkeypatch):
+    from app.deps import CurrentWorkspace, get_current_workspace
+
+    # The request resolved its workspace before the previous owner lost ownership.
+    stale = CurrentWorkspace(graph["workspace_id"], "team", "owner")
+    monkeypatch.setitem(app.dependency_overrides, get_current_workspace, lambda: stale)
+    for method, path, kwargs in _owner_requests(graph):
+        response = await client.request(method, path, headers=_headers(auth_headers, graph, "editor"), **kwargs)
+        _denied(response, "owner", "editor")
+
+
+async def test_row4_owner_manage_projects_classes_and_dataset_names(client, auth_headers, graph):
+    headers = _headers(auth_headers, graph, "owner")
     project, dataset = graph["project_id"], graph["dataset_id"]
     for path in (f"/api/projects/{project}", f"/api/datasets/{dataset}"):
         renamed = await client.patch(path, headers=headers, json={"name": _name("rename")})
@@ -409,10 +405,9 @@ async def test_row4_admin_and_owner_manage_projects_classes_and_dataset_names(cl
     assert deleted_dataset.status_code == 204, deleted_dataset.text
 
 
-@pytest.mark.parametrize("role", ["admin", "owner"])
-async def test_bulk_delete_only_selected_datasets(client, app, auth_headers, graph, role):
+async def test_bulk_delete_only_selected_datasets(client, app, auth_headers, graph):
     first, second, survivor = graph["dataset_ids"]
-    response = await client.post("/api/datasets/bulk-delete", headers=_headers(auth_headers, graph, role),
+    response = await client.post("/api/datasets/bulk-delete", headers=_headers(auth_headers, graph, "owner"),
                                  json={"dataset_ids": [second, first]})
     assert response.status_code == 204, response.text
     root = app.state.settings.storage_dir / "datasets"
@@ -445,7 +440,7 @@ async def test_bulk_delete_fails_atomically(client, app, auth_headers, graph, ca
                 run.finished_at = None
             await session.commit()
 
-    response = await client.post("/api/datasets/bulk-delete", headers=_headers(auth_headers, graph, "admin"),
+    response = await client.post("/api/datasets/bulk-delete", headers=_headers(auth_headers, graph, "owner"),
                                  json={"dataset_ids": [valid, blocked]})
     assert response.status_code == status, response.text
     root = app.state.settings.storage_dir / "datasets"
@@ -457,7 +452,7 @@ async def test_bulk_delete_fails_atomically(client, app, auth_headers, graph, ca
 
 
 async def test_bulk_delete_requires_unique_positive_ids(client, auth_headers, graph):
-    headers = _headers(auth_headers, graph, "admin")
+    headers = _headers(auth_headers, graph, "owner")
     dataset = graph["dataset_id"]
     for ids in ([], [dataset, dataset], [0], [-1], [True], [str(dataset)], [2**31]):
         response = await client.post("/api/datasets/bulk-delete", headers=headers, json={"dataset_ids": ids})
@@ -465,22 +460,22 @@ async def test_bulk_delete_requires_unique_positive_ids(client, auth_headers, gr
     assert (await client.get(f"/api/datasets/{dataset}", headers=headers)).status_code == 200
 
 
-async def test_row4_editor_denied_admin_can_merge_projects(client, auth_headers, graph):
-    admin = _headers(auth_headers, graph, "admin")
+async def test_row4_editor_denied_owner_can_merge_projects(client, auth_headers, graph):
+    owner = _headers(auth_headers, graph, "owner")
     projects = []
     for _ in range(2):
-        created = await client.post("/api/projects", headers=admin, json={"name": _name("merge-source")})
+        created = await client.post("/api/projects", headers=owner, json={"name": _name("merge-source")})
         assert created.status_code == 201, created.text
         projects.append({"project_id": created.json()["id"], "expected_updated_at": created.json()["updated_at"]})
     body = {"name": _name("project-merge"), "projects": projects, "classes": []}
     denied = await client.post("/api/projects/merge", headers=_headers(auth_headers, graph, "editor"), json=body)
-    _denied(denied, "admin", "editor")
-    allowed = await client.post("/api/projects/merge", headers=admin, json=body)
+    _denied(denied, "owner", "editor")
+    allowed = await client.post("/api/projects/merge", headers=owner, json=body)
     assert allowed.status_code == 201, allowed.text
 
 
-async def test_row4_admin_can_merge_and_extend_datasets(client, auth_headers, graph):
-    headers = _headers(auth_headers, graph, "admin")
+async def test_row4_owner_can_merge_and_extend_datasets(client, auth_headers, graph):
+    headers = _headers(auth_headers, graph, "owner")
     merged = await client.post("/api/datasets/merge", headers=headers, json={
         "name": _name("merged"), "dataset_ids": graph["dataset_ids"][:2]})
     assert merged.status_code == 201, merged.text
@@ -498,8 +493,8 @@ def _host_ready(monkeypatch):
         pid=4242, pid_started_at="fixture", boot_id="fixture"))
 
 
-@pytest.mark.parametrize("role", ["admin", "owner"])
-async def test_row5_admin_and_owner_submit_cancel_and_delete_runs(client, app, auth_headers, graph, role, monkeypatch):
+@pytest.mark.parametrize("role", ROLES)
+async def test_any_member_can_train_but_only_owner_can_cancel_and_delete_runs(client, app, auth_headers, graph, role, monkeypatch):
     headers = _headers(auth_headers, graph, role)
     _host_ready(monkeypatch)
     submitted = await client.post(f"/api/datasets/{graph['dataset_id']}/train", headers=headers, json=TRAIN_BODY)
@@ -511,6 +506,9 @@ async def test_row5_admin_and_owner_submit_cancel_and_delete_runs(client, app, a
         # No process was started; the existing no-PID recovery path cancels safely.
         run.pid = None
         await session.commit()
+    if role != "owner":
+        _denied(await client.post(f"/api/runs/{run_id}/cancel", headers=headers), "owner", "editor")
+    headers = _headers(auth_headers, graph, "owner")
     canceled = await client.post(f"/api/runs/{run_id}/cancel", headers=headers)
     assert canceled.status_code == 202, canceled.text
     artifacts = await client.delete(f"/api/runs/{graph['run_id']}/artifacts", headers=headers)
@@ -551,7 +549,7 @@ async def test_scope_misses_stay_404_before_insufficient_role(client, app, auth_
         headers = _headers(auth_headers, other, "viewer")
     # Resource IDs in paths belong to the first workspace. Body-only
     # routes have no existing path resource to hide from an insufficient role.
-    for method, path, kwargs in [*_upload_requests(graph), *_admin_requests(graph)]:
+    for method, path, kwargs in [*_upload_requests(graph), *_owner_requests(graph)]:
         if path in {"/api/projects", "/api/datasets", "/api/datasets/merge", "/api/datasets/bulk-delete"}:
             continue
         response = await client.request(method, path, headers=headers, **kwargs)
@@ -603,12 +601,12 @@ async def test_registry_follows_nested_dependency_tree():
     from app.deps import require_role
 
     # The guard may live below a path-scoped resource dependency.
-    guard = require_role("admin")
+    guard = require_role("owner")
     async def nested(scope=Depends(guard)):
         return scope
     router = APIRouter()
     @router.patch("/api/role-registry-nested", dependencies=[Depends(nested)])
     async def guarded_probe():
         return {"ok": True}
-    assert _declared_roles(router.routes[0].dependant) == {"admin"}
+    assert _declared_roles(router.routes[0].dependant) == {"owner"}
     assert not _unguarded_mutations(router.routes)

@@ -20,7 +20,7 @@ from app.class_colors import class_color
 from app.services.labels import yolo_line
 from app.config import Settings
 from app.db import set_local_lock_timeout
-from app.services.assignments import lock_actor_workspace
+from app.deps import lock_actor_workspace
 from app.models import (
     Annotation,
     Dataset,
@@ -43,8 +43,8 @@ from app.services.image_names import (
 )
 from app.services.quota import (
     apply_dataset_storage_release,
+    charge_storage,
     decrease_bytes_used,
-    increase_bytes_used,
     plan_dataset_storage_release,
 )
 from app.services.storage import (
@@ -620,7 +620,7 @@ async def merge_datasets(
     async with _stage_merge_files(settings, session, dataset_ids, workspace_id) as files:
         await set_local_lock_timeout(session)
         if actor_id is not None:
-            await lock_actor_workspace(session, workspace_id, actor_id, "admin")
+            await lock_actor_workspace(session, workspace_id, actor_id, "owner")
         result = await _merge_locked(
             settings, session, name=name, dataset_ids=dataset_ids,
             workspace_id=workspace_id, purpose=purpose, files=files,
@@ -1008,7 +1008,7 @@ async def _merge_locked(
             quota_delta -= release_plan.released_bytes
             sources = []
         if quota_delta >= 0:
-            await increase_bytes_used(session, workspace_id, quota_delta)
+            await charge_storage(session, workspace_id, quota_delta, settings=settings)
         else:
             await decrease_bytes_used(session, workspace_id, -quota_delta)
         if merge_job_id is not None and copied.image_count:
@@ -1169,7 +1169,7 @@ async def extend_merged_dataset(
     async with _stage_merge_files(settings, session, dataset_ids, workspace_id) as files:
         await set_local_lock_timeout(session)
         if actor_id is not None:
-            await lock_actor_workspace(session, workspace_id, actor_id, "admin")
+            await lock_actor_workspace(session, workspace_id, actor_id, "owner")
         result = await _extend_locked(
             settings, session, merged_dataset_id=merged_dataset_id,
             dataset_ids=dataset_ids, workspace_id=workspace_id, purpose=purpose, files=files,
@@ -1349,7 +1349,6 @@ async def _extend_locked(
                     RunImage.run_id == TrainingRun.id, Image.dataset_id.in_(losing_ids),
                 ).exists(),
             ),
-            TrainingRun.workspace_id == workspace_id,
             TrainingRun.state.in_(("running", "canceling")),
         )
         .limit(1)
@@ -1466,7 +1465,7 @@ async def _extend_locked(
         project.updated_at = func.now()
         quota_delta = copied.accounted_bytes - release_plan.released_bytes
         if quota_delta > 0:
-            await increase_bytes_used(session, workspace_id, quota_delta)
+            await charge_storage(session, workspace_id, quota_delta, settings=settings)
         elif quota_delta < 0:
             await decrease_bytes_used(session, workspace_id, -quota_delta)
         await session.flush()

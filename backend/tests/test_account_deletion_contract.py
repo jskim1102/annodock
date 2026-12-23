@@ -67,7 +67,7 @@ async def _seed_historical_invites_without_membership(app):
         created[2].uses = 3
         created[3].revoked_at = now - timedelta(days=2)
         other_creator = [WorkspaceInvite(
-            workspace_id=workspace_id, role="viewer", token_hash=uuid4().hex * 2,
+            workspace_id=workspace_id, role="editor", token_hash=uuid4().hex * 2,
             created_by=2, expires_at=now + timedelta(days=1), uses=1, max_uses=3,
         ) for workspace_id in (3, other_team.id)]
         session.add_all([*created, *other_creator])

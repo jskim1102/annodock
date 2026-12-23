@@ -4,22 +4,23 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
 from app.deps import (
     CurrentUserDep,
-    PathAdminWorkspaceDep,
     PathOwnerWorkspaceDep,
-    PathViewerWorkspaceDep,
+    PathMemberWorkspaceDep,
     ensure_personal_workspace,
+    workspace_role,
 )
-from app.models import Workspace, WorkspaceMember
+from app.models import Workspace, WorkspaceMember, WorkspaceStorage
+from app.services import quota
 from app.services.admin import load_member_identities
+from app.services.invites import create_workspace_invite
 from app.services.workspaces import (
-    change_workspace_member_role,
     create_team_workspace,
     delete_team_workspace,
     remove_workspace_member,
@@ -43,11 +44,17 @@ class WorkspaceName(BaseModel):
         return name
 
 
+class WorkspaceCreate(WorkspaceName):
+    model_config = ConfigDict(extra="forbid")
+
+
 class WorkspaceRow(BaseModel):
     id: int
     kind: str
     name: str
     role: str
+    team_limit_bytes: int | None = None
+    is_market: Literal[True] | None = None
 
 
 class WorkspaceList(BaseModel):
@@ -58,16 +65,9 @@ class OwnerTransfer(BaseModel):
     user_id: int = Field(gt=0, le=2**31 - 1, strict=True)
 
 
-class MemberRoleUpdate(BaseModel):
-    role: Literal["admin", "editor"]
-
-
-class MemberRoleRow(BaseModel):
+class MemberRow(BaseModel):
     user_id: int
     role: str
-
-
-class MemberRow(MemberRoleRow):
     email: str | None
     username: str | None
     joined_at: datetime
@@ -77,41 +77,54 @@ class MemberList(BaseModel):
     items: list[MemberRow]
 
 
-def _workspace_row(workspace: Workspace, role: str) -> WorkspaceRow:
+def _workspace_row(
+    workspace: Workspace, role: str, team_limit_bytes: int | None = None, is_market: bool = False,
+) -> WorkspaceRow:
     return WorkspaceRow(
-        id=workspace.id, kind=workspace.kind, name=workspace.name, role=role,
+        id=workspace.id, kind=workspace.kind, name=workspace.name, role=workspace_role(role),
+        team_limit_bytes=team_limit_bytes if workspace.kind == "team" and not is_market else None,
+        is_market=True if is_market else None,
     )
 
 
-@router.get("", response_model=WorkspaceList)
-async def list_workspaces(current_user: CurrentUserDep, session: Session) -> WorkspaceList:
+@router.get("", response_model=WorkspaceList, response_model_exclude_none=True)
+async def list_workspaces(request: Request, current_user: CurrentUserDep, session: Session) -> WorkspaceList:
     await ensure_personal_workspace(session, current_user.id)
     await session.commit()
     rows = (await session.execute(
-        select(Workspace, WorkspaceMember.role)
+        select(Workspace, WorkspaceMember.role, WorkspaceStorage.quota_limit_bytes,
+               Workspace.id.in_(quota.market_storage_ids()))
         .join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
+        .outerjoin(WorkspaceStorage, WorkspaceStorage.workspace_id == Workspace.id)
         .where(WorkspaceMember.user_id == current_user.id)
         .order_by(Workspace.kind == "team", Workspace.id)
     )).all()
-    return WorkspaceList(items=[_workspace_row(workspace, role) for workspace, role in rows])
+    default_limit = request.app.state.settings.quota_bytes_per_team
+    return WorkspaceList(items=[
+        _workspace_row(workspace, role, limit or default_limit, is_market)
+        for workspace, role, limit, is_market in rows
+    ])
 
 
-@router.post("", status_code=201, response_model=WorkspaceRow)
+@router.post("", status_code=201, response_model=WorkspaceRow, response_model_exclude_none=True)
 async def create_workspace(
-    body: WorkspaceName, request: Request, current_user: CurrentUserDep, session: Session,
+    body: WorkspaceCreate, request: Request, current_user: CurrentUserDep, session: Session,
 ) -> WorkspaceRow:
     workspace = await create_team_workspace(
         session, user_id=current_user.id, name=body.name,
         limit=request.app.state.settings.team_create_limit,
     )
+    await create_workspace_invite(
+        session, workspace_id=workspace.id, user_id=current_user.id, storage_dir=request.app.state.settings.storage_dir,
+    )
     await session.commit()
-    return _workspace_row(workspace, "owner")
+    return _workspace_row(workspace, "owner", request.app.state.settings.quota_bytes_per_team)
 
 
-@router.patch("/{workspace_id}", response_model=WorkspaceRow)
+@router.patch("/{workspace_id}", response_model=WorkspaceRow, response_model_exclude_none=True)
 async def rename_workspace(
     workspace_id: int, body: WorkspaceName,
-    current_workspace: PathAdminWorkspaceDep, session: Session,
+    current_workspace: PathOwnerWorkspaceDep, session: Session,
 ) -> WorkspaceRow:
     workspace = await team_workspace(session, current_workspace.id)
     workspace.name = body.name
@@ -128,7 +141,7 @@ async def delete_workspace(
     return Response(status_code=204)
 
 
-@router.post("/{workspace_id}/owner", response_model=WorkspaceRow)
+@router.post("/{workspace_id}/owner", response_model=WorkspaceRow, response_model_exclude_none=True)
 async def transfer_owner(
     workspace_id: int, body: OwnerTransfer, current_workspace: PathOwnerWorkspaceDep,
     current_user: CurrentUserDep, session: Session,
@@ -139,13 +152,13 @@ async def transfer_owner(
     )
     workspace = await team_workspace(session, current_workspace.id)
     await session.commit()
-    return _workspace_row(workspace, "owner" if current_user.id == body.user_id else "admin")
+    return _workspace_row(workspace, "owner" if current_user.id == body.user_id else "editor")
 
 
 @router.get("/{workspace_id}/members", response_model=MemberList)
 async def list_members(
     workspace_id: int, request: Request,
-    current_workspace: PathViewerWorkspaceDep, session: Session,
+    current_workspace: PathMemberWorkspaceDep, session: Session,
 ) -> MemberList:
     members = (await session.scalars(
         select(WorkspaceMember).where(
@@ -162,27 +175,15 @@ async def list_members(
     for member in members:
         email, username = identities.get(member.user_id, (None, None))
         items.append(MemberRow(
-            user_id=member.user_id, role=member.role, joined_at=member.created_at,
+            user_id=member.user_id, role=workspace_role(member.role), joined_at=member.created_at,
             email=email, username=username,
         ))
     return MemberList(items=items)
 
 
-@router.patch("/{workspace_id}/members/{user_id}", response_model=MemberRoleRow)
-async def update_member_role(
-    workspace_id: int, user_id: int, body: MemberRoleUpdate,
-    current_workspace: PathAdminWorkspaceDep, session: Session,
-) -> MemberRoleRow:
-    member = await change_workspace_member_role(
-        session, workspace_id=current_workspace.id, user_id=user_id, role=body.role,
-    )
-    await session.commit()
-    return MemberRoleRow(user_id=member.user_id, role=member.role)
-
-
 @router.delete("/{workspace_id}/members/me", status_code=204)
 async def leave_workspace(
-    workspace_id: int, current_workspace: PathViewerWorkspaceDep,
+    workspace_id: int, current_workspace: PathMemberWorkspaceDep,
     current_user: CurrentUserDep, session: Session,
 ) -> Response:
     await remove_workspace_member(
@@ -195,7 +196,7 @@ async def leave_workspace(
 @router.delete("/{workspace_id}/members/{user_id}", status_code=204)
 async def delete_member(
     workspace_id: int, user_id: int,
-    current_workspace: PathAdminWorkspaceDep, session: Session,
+    current_workspace: PathOwnerWorkspaceDep, session: Session,
 ) -> Response:
     await remove_workspace_member(session, workspace_id=current_workspace.id, user_id=user_id)
     await session.commit()

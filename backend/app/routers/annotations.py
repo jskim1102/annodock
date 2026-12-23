@@ -12,9 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from app.db import get_session
-from app.deps import CurrentUserDep, CurrentWorkspaceDep, EditorWorkspaceDep
+from app.deps import CurrentUserDep, CurrentWorkspaceDep, EditorWorkspaceDep, lock_actor_workspace
 from app.models import Annotation, Dataset, DatasetClass, Image, Project
-from app.services.assignments import lock_actor_workspace
 from app.services.annotations_ir import polygon_bounds
 from app.services.labels import yolo_line
 
@@ -284,7 +283,7 @@ async def replace_annotations(
                 "catalog_version": catalog_version,
             },
         })
-    if image.label_status == "in_progress" and image.assignee_id != current_user.id and role not in {"admin", "owner"}:
+    if image.label_status == "in_progress" and image.assignee_id != current_user.id and role != "owner":
         raise HTTPException(status_code=409, detail={
             "code": "image_assigned_to_other", "assignee_id": image.assignee_id,
         })

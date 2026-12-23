@@ -60,13 +60,30 @@ test("last rendered lists only survive navigation in the same account, workspace
   assert.equal(views().trainingActive, true);
   w.switchWorkspace(202);
   assert.deepEqual(views(), {});
-  views().members = [{ user_id: 1 }];
+  views().teamViews = { 202: { role: "editor", members: [{ user_id: 1 }] } };
   w.h.items = [personal, { ...team, role: "viewer" }];
   await w.reloadWorkspaces();
   assert.deepEqual(views(), {});
   views().projects = [{ id: 55 }];
   await w.initializeWorkspaces(8, "202");
   assert.deepEqual(views(), {});
+});
+
+test("personal view clears team data after losing access or changing role in that team", async t => {
+  const w = await harness(t, { items: [personal, team, { ...team, id: 303, role: "owner" }] });
+  await w.initializeWorkspaces(7);
+  const views = w.getWorkspaceSnapshot().viewCache;
+  views.teamViews = { 202: { role: "editor", members: [] }, 303: { role: "owner", invites: [] } };
+  const initialQuotaInvalidations = w.h.quota;
+  w.h.items = [personal, team];
+  await w.reloadWorkspaces();
+  assert.equal(w.h.quota, initialQuotaInvalidations + 1);
+  assert.deepEqual(Object.keys(views.teamViews), ["202"]);
+  w.h.items = [personal, { ...team, role: "viewer" }];
+  await w.reloadWorkspaces();
+  assert.equal(w.h.quota, initialQuotaInvalidations + 2);
+  assert.deepEqual(views.teamViews, {});
+  assert.equal(w.getActiveWorkspaceId(), personal.id);
 });
 
 test("switch clears blobs and quota and navigates within document to unmount Viewer", async (t) => {

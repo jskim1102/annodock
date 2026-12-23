@@ -13,11 +13,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import func, select, text
+from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
+from app.config import Settings
 from app.models import AdminUser, Workspace, WorkspaceMember, WorkspaceStorage
+from app.services.quota import market_storage_ids
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,38 +30,56 @@ class WorkspaceUsageRow:
     user_id: int
     role: str
     bytes_used: int
-    quota_limit_bytes: int | None
+    limit_bytes: int | None
+    quota_override: bool
 
 
-async def load_workspace_usage(session: AsyncSession) -> list[WorkspaceUsageRow]:
+def _workspace_usage(settings: Settings):
+    """Report each workspace's local allowance, excluding the market's internal limit."""
+    default_limit = case(
+        (Workspace.kind == "team", settings.quota_bytes_per_team), else_=settings.quota_bytes_per_user,
+    )
+    market = market_storage_ids().distinct().subquery()
+    has_limit = market.c.workspace_id.is_(None)
+    return (
+        select(
+            Workspace.id, Workspace.kind, Workspace.name,
+            func.coalesce(WorkspaceStorage.bytes_used, 0).label("bytes_used"),
+            case((has_limit, func.coalesce(WorkspaceStorage.quota_limit_bytes, default_limit))).label("limit_bytes"),
+            (has_limit & WorkspaceStorage.quota_limit_bytes.is_not(None)).label("quota_override"),
+        )
+        .select_from(Workspace)
+        .outerjoin(WorkspaceStorage, WorkspaceStorage.workspace_id == Workspace.id)
+        .outerjoin(market, market.c.workspace_id == Workspace.id)
+        .subquery()
+    )
+
+
+async def load_workspace_usage(session: AsyncSession, settings: Settings) -> list[WorkspaceUsageRow]:
     """Read memberships without creating storage for unused workspaces."""
+    usage = _workspace_usage(settings).c
     rows = await session.execute(select(
-        Workspace.id, Workspace.kind, Workspace.name,
+        usage.id, usage.kind, usage.name,
         WorkspaceMember.user_id, WorkspaceMember.role,
-        func.coalesce(WorkspaceStorage.bytes_used, 0),
-        WorkspaceStorage.quota_limit_bytes,
-    ).join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
-     .outerjoin(WorkspaceStorage, WorkspaceStorage.workspace_id == Workspace.id)
-     .order_by(Workspace.id, WorkspaceMember.user_id))
+        usage.bytes_used, usage.limit_bytes, usage.quota_override,
+    ).join(WorkspaceMember, WorkspaceMember.workspace_id == usage.id)
+     .order_by(usage.id, WorkspaceMember.user_id))
     return [WorkspaceUsageRow(*row) for row in rows]
 
 
-async def load_workspace_totals(session: AsyncSession, default_limit_bytes: int):
+async def load_workspace_totals(session: AsyncSession, settings: Settings):
     """One row per workspace, including empty and directory-orphan workspaces."""
-    used = func.coalesce(WorkspaceStorage.bytes_used, 0)
+    usage = _workspace_usage(settings).c
     rows = await session.execute(
         select(
-            Workspace.id, Workspace.kind, Workspace.name,
-            used.label("bytes_used"),
-            func.coalesce(WorkspaceStorage.quota_limit_bytes, default_limit_bytes).label("limit_bytes"),
-            WorkspaceStorage.quota_limit_bytes.is_not(None).label("quota_override"),
+            usage.id, usage.kind, usage.name, usage.bytes_used,
+            usage.limit_bytes, usage.quota_override,
             func.max(WorkspaceMember.user_id).filter(WorkspaceMember.role == "owner").label("owner_user_id"),
             func.count(WorkspaceMember.user_id).label("member_count"),
         )
-        .outerjoin(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
-        .outerjoin(WorkspaceStorage, WorkspaceStorage.workspace_id == Workspace.id)
-        .group_by(Workspace.id, WorkspaceStorage.bytes_used, WorkspaceStorage.quota_limit_bytes)
-        .order_by(used.desc(), Workspace.id)
+        .outerjoin(WorkspaceMember, WorkspaceMember.workspace_id == usage.id)
+        .group_by(usage.id, usage.kind, usage.name, usage.bytes_used, usage.limit_bytes, usage.quota_override)
+        .order_by(usage.bytes_used.desc(), usage.id)
     )
     return rows.mappings().all()
 

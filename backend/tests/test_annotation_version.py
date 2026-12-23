@@ -237,7 +237,7 @@ async def test_repeated_expected_version_returns_complete_current_without_writes
     assert await _snapshot(app, case["images"]["blank"]) == before
 
 
-async def test_stale_autosave_cannot_implicitly_reclaim_after_admin_returns_assignment(
+async def test_stale_autosave_cannot_implicitly_reclaim_after_owner_returns_assignment(
     client, app, auth_headers, annotation_case,
 ):
     case = annotation_case
@@ -245,7 +245,7 @@ async def test_stale_autosave_cannot_implicitly_reclaim_after_admin_returns_assi
                      assignee_id=EDITOR, assigned_at=HISTORY_TIME, version=4)
     returned = await client.post(
         f"/api/datasets/{case['dataset_ids'][0]}/assignments/reclaim",
-        headers=_headers(auth_headers, case, ADMIN), json={"user_id": EDITOR},
+        headers=_headers(auth_headers, case, OWNER), json={"user_id": EDITOR},
     )
     assert returned.status_code == 200 and returned.json() == {"reclaimed": 1}
     before = await _snapshot(app, case["images"]["blank"])
@@ -312,7 +312,7 @@ async def test_other_editors_assignment_conflicts_without_any_writes(
 
 
 @pytest.mark.parametrize("actor", [ADMIN, OWNER], ids=["admin", "owner"])
-async def test_admin_can_edit_another_members_in_progress_image(
+async def test_only_owner_can_edit_another_members_in_progress_image(
     client, app, auth_headers, annotation_case, actor,
 ):
     case = annotation_case
@@ -324,6 +324,9 @@ async def test_admin_can_edit_another_members_in_progress_image(
         _url(case), headers=_headers(auth_headers, case, actor),
         json={"expected_version": 4, "expected_catalog_version": case["catalog_versions"]["blank"], "boxes": [BOX_ONE]},
     )
+    if actor != OWNER:
+        assert saved.status_code == 409 and saved.json()["detail"]["code"] == "image_assigned_to_other"
+        return
     assert saved.status_code == 200, saved.text
     after = await _snapshot(app, case["images"]["blank"])
     assert after["version"] == 5
@@ -358,12 +361,12 @@ async def test_class_id_swap_bumps_all_project_images_including_boxless_and_reje
     case = annotation_case
     before = {name: await _snapshot(app, image_id) for name, image_id in case["images"].items()}
     project = await client.get(
-        f"/api/projects/{case['project_id']}", headers=_headers(auth_headers, case, ADMIN),
+        f"/api/projects/{case['project_id']}", headers=_headers(auth_headers, case, OWNER),
     )
     assert project.status_code == 200, project.text
     swapped = await client.put(
         f"/api/projects/{case['project_id']}/classes",
-        headers=_headers(auth_headers, case, ADMIN),
+        headers=_headers(auth_headers, case, OWNER),
         json={
             "expected_updated_at": project.json()["updated_at"],
             "classes": [
@@ -573,9 +576,9 @@ async def test_annotation_get_keeps_version_boxes_and_classes_coherent_during_re
 ):
     case = annotation_case
     headers = _headers(auth_headers, case)
-    admin_headers = _headers(auth_headers, case, ADMIN)
+    owner_headers = _headers(auth_headers, case, OWNER)
     before = await _snapshot(app, case["images"]["labeled"])
-    project = await client.get(f"/api/projects/{case['project_id']}", headers=admin_headers)
+    project = await client.get(f"/api/projects/{case['project_id']}", headers=owner_headers)
     assert project.status_code == 200, project.text
     reader_locked, release_reader = asyncio.Event(), asyncio.Event()
     writer_attempted, writer_locked = asyncio.Event(), asyncio.Event()
@@ -611,7 +614,7 @@ async def test_annotation_get_keeps_version_boxes_and_classes_coherent_during_re
     try:
         await asyncio.wait_for(reader_locked.wait(), timeout=5)
         tasks.append(asyncio.create_task(client.put(
-            f"/api/projects/{case['project_id']}/classes", headers=admin_headers,
+            f"/api/projects/{case['project_id']}/classes", headers=owner_headers,
             json={"expected_updated_at": project.json()["updated_at"], "classes": [
                 {"class_id": 1, "name": "vehicle", "color": "#654321"},
                 {"class_id": 0, "name": "person", "color": "#123456"},
@@ -668,7 +671,7 @@ async def test_autosaves_on_different_images_share_dataset_and_preserve_both_del
         # The parent snapshot guard must allow a second image and a counter
         # change before the first writer has released its image lock.
         second = await asyncio.wait_for(client.put(
-            _url(case, "labeled"), headers=_headers(auth_headers, case, ADMIN),
+            _url(case, "labeled"), headers=_headers(auth_headers, case, OWNER),
             json={"expected_version": 3, "expected_catalog_version": case["catalog_versions"]["labeled"],
                   "boxes": [BOX_ZERO, BOX_ONE]},
         ), timeout=5)

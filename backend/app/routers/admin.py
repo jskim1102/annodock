@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
+from app.config import Settings
 from app.db import get_session, set_local_lock_timeout
 from app.deps import (
     CurrentUser,
@@ -24,6 +25,7 @@ from app.deps import (
     ensure_personal_workspace,
     find_personal_workspace,
     get_current_user,
+    workspace_role,
 )
 from app.models import (
     AdminUser,
@@ -52,7 +54,9 @@ from app.services.admin import (
 )
 from app.services.cleanup import contained_training_run_path
 from app.services.quota import (
+    _locked_storage,
     apply_dataset_storage_release,
+    market_storage_ids,
     plan_dataset_storage_release,
     set_quota_limit,
 )
@@ -99,7 +103,7 @@ class AdminWorkspaceBase(BaseModel):
     kind: str
     name: str
     bytes_used: int
-    limit_bytes: int
+    limit_bytes: int | None
     quota_override: bool
 
 
@@ -151,14 +155,13 @@ class AdminWorkspaceQuotaUpdateResponse(BaseModel):
 
 
 async def _memberships(
-    session: AsyncSession, default_limit_bytes: int,
+    session: AsyncSession, settings: Settings,
 ) -> dict[int, list[AdminUserWorkspaceRow]]:
     by_user: dict[int, list[AdminUserWorkspaceRow]] = {}
-    for row in await load_workspace_usage(session):
+    for row in await load_workspace_usage(session, settings):
         by_user.setdefault(row.user_id, []).append(AdminUserWorkspaceRow(
             id=row.id, kind=row.kind, name=row.name, bytes_used=row.bytes_used,
-            limit_bytes=row.quota_limit_bytes if row.quota_limit_bytes is not None else default_limit_bytes,
-            quota_override=row.quota_limit_bytes is not None, role=row.role,
+            limit_bytes=row.limit_bytes, quota_override=row.quota_override, role=workspace_role(row.role),
         ))
     return by_user
 
@@ -227,7 +230,7 @@ async def admin_users(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AdminUsersResponse:
     directory = await _auth_query(request, load_auth_directory)
-    memberships = await _memberships(session, request.app.state.settings.quota_bytes_per_user)
+    memberships = await _memberships(session, request.app.state.settings)
     rows = [
         _row(
             user,
@@ -246,7 +249,7 @@ async def admin_workspaces(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AdminWorkspacesResponse:
     await _auth_query(request, auth_directory_summary, count_users=False)
-    workspaces = await load_workspace_totals(session, request.app.state.settings.quota_bytes_per_user)
+    workspaces = await load_workspace_totals(session, request.app.state.settings)
     return AdminWorkspacesResponse(workspaces=workspaces)
 
 
@@ -259,11 +262,25 @@ async def admin_update_workspace_quota(
     if not 0 < workspace_id <= 2**31 - 1:
         raise HTTPException(status_code=404, detail="Not Found")
     await set_local_lock_timeout(session)
-    workspace = await session.scalar(select(Workspace.id).where(
+    kind = await session.scalar(select(Workspace.kind).where(
         Workspace.id == workspace_id,
     ).with_for_update())
-    if workspace is None:
+    if kind is None:
         raise HTTPException(status_code=404, detail="Not Found")
+    if kind == "team":
+        storage = await _locked_storage(session, workspace_id)
+        if await session.scalar(select(Workspace.id).where(
+            Workspace.id == workspace_id, Workspace.id.in_(market_storage_ids()),
+        )):
+            raise HTTPException(status_code=409, detail={
+                "code": "market_quota_fixed",
+                "message": "마켓 원본 저장소에는 팀 한도를 설정할 수 없습니다.",
+            })
+        if body.limit_bytes < storage.bytes_used:
+            raise HTTPException(status_code=409, detail={
+                "code": "team_limit_below_usage",
+                "message": "현재 팀 사용량보다 낮은 한도를 설정할 수 없습니다.",
+            })
     limit_bytes = await set_quota_limit(session, workspace_id, body.limit_bytes)
     await session.commit()
     return AdminWorkspaceQuotaUpdateResponse(workspace_id=workspace_id, limit_bytes=limit_bytes)

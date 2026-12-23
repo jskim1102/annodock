@@ -1,7 +1,6 @@
 import { ApiError, requestJson, type ApiRequestInit } from "./client";
 import type { WorkspaceRole, WorkspaceRow } from "../store/workspace";
 
-export type InvitableRole = Extract<WorkspaceRole, "admin" | "editor">;
 export interface WorkspaceMemberRow {
   user_id: number;
   email: string | null;
@@ -11,24 +10,19 @@ export interface WorkspaceMemberRow {
 }
 export interface WorkspaceInviteRow {
   id: number;
-  role: InvitableRole;
-  expires_at: string;
+  role: Exclude<WorkspaceRole, "owner">;
+  expires_at: string | null;
+  accept_url?: string | null;
   max_uses: number | null;
   uses: number;
   created_by: number;
   created_at: string;
 }
-export interface InviteCreateInput {
-  role: InvitableRole;
-  expires_in_days: number;
-  max_uses: number | null;
-}
-export interface InviteCreated { invite: WorkspaceInviteRow; accept_url: string }
 export interface InvitePreview {
   workspace_id: number;
   workspace_name: string;
   role: WorkspaceRole;
-  expires_at: string;
+  expires_at: string | null;
   already_member: boolean;
 }
 export interface InviteAccepted { workspace_id: number; role: WorkspaceRole; already_member: boolean }
@@ -59,14 +53,11 @@ export function getWorkspaceMembers(id: number): Promise<{ items: WorkspaceMembe
 export function getWorkspaceInvites(id: number): Promise<WorkspaceInviteRow[]> {
   return requestJson(`/api/workspaces/${id}/invites`, scopedInit());
 }
-export function createWorkspaceInvite(id: number, input: InviteCreateInput): Promise<InviteCreated> {
-  return requestJson(`/api/workspaces/${id}/invites`, scopedInit("POST", input));
+export function enableDefaultInvite(id: number): Promise<void> {
+  return requestJson(`/api/workspaces/${id}/invites/default`, scopedInit("PUT"));
 }
 export function revokeWorkspaceInvite(id: number, inviteId: number): Promise<void> {
   return requestJson(`/api/workspaces/${id}/invites/${inviteId}`, scopedInit("DELETE"));
-}
-export function changeWorkspaceMemberRole(id: number, userId: number, role: InvitableRole): Promise<{ user_id: number; role: WorkspaceRole }> {
-  return requestJson(`/api/workspaces/${id}/members/${userId}`, scopedInit("PATCH", { role }));
 }
 export function removeWorkspaceMember(id: number, userId: number): Promise<void> {
   return requestJson(`/api/workspaces/${id}/members/${userId}`, scopedInit("DELETE"));
@@ -77,9 +68,6 @@ export function leaveWorkspace(id: number): Promise<void> {
 export function renameWorkspace(id: number, name: string): Promise<WorkspaceRow> {
   return requestJson(`/api/workspaces/${id}`, scopedInit("PATCH", { name }));
 }
-export function transferWorkspaceOwner(id: number, userId: number): Promise<WorkspaceRow> {
-  return requestJson(`/api/workspaces/${id}/owner`, scopedInit("POST", { user_id: userId }));
-}
 export function deleteWorkspace(id: number): Promise<void> {
   return requestJson(`/api/workspaces/${id}`, scopedInit("DELETE"));
 }
@@ -89,8 +77,8 @@ export function workspaceErrorCode(error: unknown): string | null {
 }
 export function workspaceErrorMessage(error: unknown): string {
   switch (workspaceErrorCode(error)) {
-    case "owner_role_fixed": return "소유자 역할은 소유권 넘기기로만 바꿀 수 있어요";
-    case "owner_must_transfer": return "소유자는 먼저 소유권을 다른 멤버에게 넘겨야 해요";
+    case "owner_role_fixed": return "팀 소유자는 내보낼 수 없어요.";
+    case "owner_must_transfer": return "팀 소유자는 팀을 탈퇴할 수 없어요.";
     case "personal_workspace_fixed": return "개인 워크스페이스에서는 할 수 없어요";
     case "workspace_not_empty": return "프로젝트나 학습 기록이 남아 있어 삭제할 수 없어요";
     default: return error instanceof Error ? error.message : "요청을 처리하지 못했어요. 다시 시도해 주세요.";

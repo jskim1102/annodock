@@ -109,18 +109,29 @@ def _selection_order(parts: list[Dataset], ids: list[int]) -> list[Dataset]:
     return sorted(parts, key=lambda part: (group_order[groups[part.id]], part.upload_part_index or 0))
 
 
-async def _require_processed(session: AsyncSession, drafts: list[Dataset]) -> None:
+async def has_upload_labels(session: AsyncSession, drafts: list[Dataset]) -> bool:
+    if any(part.annotation_count for part in drafts):
+        return True
+    # Background images can have a matching label file with no objects.
+    return bool(await session.scalar(select(Image.id).where(
+        Image.dataset_id.in_([part.id for part in drafts]), Image.has_label_source.is_(True),
+    ).limit(1)))
+
+
+async def _require_processed(session: AsyncSession, drafts: list[Dataset], *, confirm_labeling: bool) -> None:
     active = await session.scalar(select(UploadJob.id).where(
         UploadJob.dataset_id.in_([part.id for part in drafts]),
         UploadJob.state.in_(("queued", "running", "awaiting_class_resolution")),
     ).limit(1))
     if active is not None or any(part.status != "ready" for part in drafts):
         raise HTTPException(409, "업로드 처리가 끝나지 않았습니다.")
+    if confirm_labeling and not await has_upload_labels(session, drafts):
+        raise HTTPException(422, "이미지와 라벨을 함께 올린 경우에만 완료를 선택할 수 있습니다.")
 
 
 async def commit_uploads(
     session: AsyncSession, workspace_id: int, user_id: int, ids: list[int],
-    *, commit: bool = True, require_drafts: bool = False,
+    *, commit: bool = True, require_drafts: bool = False, confirm_labeling: bool = False,
 ):
     scope = _upload_parts(workspace_id, user_id, ids, include_visible=not require_drafts)
     if require_drafts:
@@ -133,8 +144,10 @@ async def commit_uploads(
     drafts = [part for part in parts if part.is_placeholder]
     if drafts:
         draft_ids = [part.id for part in drafts]
-        await _require_processed(session, drafts)
+        await _require_processed(session, drafts, confirm_labeling=confirm_labeling)
+        confirmed_at = datetime.now(timezone.utc) if confirm_labeling else None
         for part in drafts:
+            part.labeling_confirmed_at = confirmed_at
             part.is_placeholder = False
         published = (await session.execute(
             update(ProjectClass).where(
@@ -170,6 +183,7 @@ def _merge_targets(source_ids: list[int]):
 
 async def reserve_upload_merge(
     session: AsyncSession, storage_dir: Path, workspace_id: int, user_id: int, ids: list[int], name: str,
+    *, confirm_labeling: bool = False,
 ) -> tuple[Dataset, UploadJob]:
     """Reserve the single dataset that one multi-bundle upload becomes.
 
@@ -189,7 +203,7 @@ async def reserve_upload_merge(
             "code": "too_many_merge_sources",
             "message": f"올릴 항목이 {len(parts)}개입니다. 한 번에 올릴 수 있는 항목은 {MAX_MERGE_SOURCES}개까지입니다.",
         })
-    await _require_processed(session, parts)
+    await _require_processed(session, parts, confirm_labeling=confirm_labeling)
     part_ids = [part.id for part in parts]
     targets = list(await session.scalars(_merge_targets(part_ids).where(
         Dataset.workspace_id == workspace_id, Dataset.created_by == user_id,
@@ -221,6 +235,8 @@ async def reserve_upload_merge(
         else:
             target.name = name
             target.status = "pending"
+        # The target stays hidden until the merge succeeds. A new attempt can change the choice.
+        target.labeling_confirmed_at = datetime.now(timezone.utc) if confirm_labeling else None
         await session.execute(delete(DatasetMergeSource).where(or_(
             DatasetMergeSource.merged_dataset_id.in_([item.id for item in targets]),
             DatasetMergeSource.source_dataset_id.in_(part_ids),

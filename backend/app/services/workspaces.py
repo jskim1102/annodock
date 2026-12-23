@@ -108,27 +108,16 @@ async def transfer_workspace_owner(
     if actor_id == user_id:
         return
     owner = await workspace_member(session, workspace_id, actor_id)
-    owner.role = "admin"
+    # Old owners lose invite authority. A former admin's old links must not
+    # become valid again when they acquire ownership.
+    await revoke_created_workspace_invites(session, actor_id, workspace_id=workspace_id)
+    await revoke_created_workspace_invites(session, user_id, workspace_id=workspace_id)
+    owner.role = "editor"
     # The partial unique index is immediate: demote before promoting while the
     # workspace lock keeps other ownership mutations outside this transaction.
     await session.flush()
     target.role = "owner"
     await session.flush()
-
-
-async def change_workspace_member_role(
-    session: AsyncSession, *, workspace_id: int, user_id: int, role: str,
-) -> WorkspaceMember:
-    await team_workspace(session, workspace_id)
-    member = await workspace_member(session, workspace_id, user_id)
-    if member.role == "owner":
-        raise HTTPException(status_code=409, detail={"code": "owner_role_fixed"})
-    if role not in {"admin", "owner"}:
-        await revoke_created_workspace_invites(session, user_id, workspace_id=workspace_id)
-    if role == "viewer":
-        await reclaim_workspace_assignments(session, workspace_id, user_id)
-    member.role = role
-    return member
 
 
 async def remove_workspace_member(

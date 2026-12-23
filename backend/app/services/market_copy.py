@@ -13,13 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.class_colors import class_color
 from app.config import Settings
-from app.deps import CurrentWorkspace, check_workspace_role
+from app.deps import CurrentWorkspace
 from app.models import (
     Annotation, Dataset, DatasetClass, Image, MarketListing, MediaObject, Project, ProjectClass,
 )
 from app.services.dataset_merge import _link_or_copy
 from app.services.labels import yolo_line
-from app.services.quota import QuotaStatus, _locked_storage
+from app.services.quota import charge_storage
 from app.services.split import training_group_key, training_source_key
 from app.services.storage import contained_storage_path, create_dataset_storage, storage_relative_path
 from app.services.upload_drafts import add_classes_to_project_datasets
@@ -65,7 +65,7 @@ async def copy_listing_to_project(
     project_id: int | None, project_name: str | None, dataset_name: str,
     classes: dict[str, str] | None = None,
 ) -> Dataset:
-    """Create an ordinary, fully labeled dataset named ``dataset_name`` from the listing, in
+    """Create a confirmed dataset named ``dataset_name`` from the listing, in
     ``project_id`` or in a new project.
 
     ``classes`` maps the listing's class names the buyer wants to the names they get in the
@@ -90,7 +90,6 @@ async def copy_listing_to_project(
         if project.label_type != listing.label_type:
             _conflict("label_type_mismatch", "라벨 종류가 다른 프로젝트에는 가져올 수 없습니다.")
     else:
-        check_workspace_role(workspace, "admin")
         project = Project(workspace_id=workspace.id, name=project_name, label_type=listing.label_type)
         session.add(project)
         try:
@@ -148,16 +147,10 @@ async def copy_listing_to_project(
         remap = {class_id: by_name[name] for class_id, name in source_names.items()}
         await add_classes_to_project_datasets(session, project.id, added, skip=[])
 
-        storage = await _locked_storage(session, workspace.id)
-        quota = QuotaStatus(
-            used_bytes=storage.bytes_used, limit_bytes=storage.quota_limit_bytes or settings.quota_bytes_per_user,
-            required_bytes=int(required), workspace_kind=workspace.kind,
+        await charge_storage(
+            session, workspace.id, int(required), settings=settings,
+            error_code="import_quota_exceeded",
         )
-        if not quota.allowed:
-            raise HTTPException(413, detail={
-                "code": "import_quota_exceeded", "message": quota.detail,
-                "required_bytes": int(required), "remaining_bytes": quota.remaining_bytes,
-            })
 
         dataset = Dataset(workspace_id=workspace.id, project_id=project.id, name=dataset_name,
                           status="pending", storage_path="", is_purchased=True)
@@ -229,8 +222,8 @@ async def copy_listing_to_project(
         dataset.annotation_count = annotation_count
         dataset.class_count = len(catalog)
         dataset.status = "ready"
+        dataset.labeling_confirmed_at = func.now()
         project.updated_at = func.now()
-        storage.bytes_used += int(required)
         await session.commit()
     except BaseException:
         try:

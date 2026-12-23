@@ -13,8 +13,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
-    Dataset, Project, TrainingRun, Workspace, WorkspaceInvite, WorkspaceMember, WorkspaceStorage,
+    Dataset, MarketImportJob, Project, TrainingRun, Workspace, WorkspaceInvite, WorkspaceMember, WorkspaceStorage,
 )
+from app.services.quota import MARKET_STORAGE_LIMIT
 
 
 pytestmark = pytest.mark.asyncio
@@ -46,15 +47,17 @@ async def _team(app):
         return team.id
 
 
-async def test_list_lazily_creates_personal_first_and_includes_memberships_only(client, app, auth_headers):
+@pytest.mark.parametrize("role", ["editor", "admin", "viewer"])
+async def test_list_lazily_creates_personal_first_and_includes_memberships_only(client, app, auth_headers, role):
     team_id = await _team(app)
-    user_id = USERS["editor"]
+    user_id = USERS[role]
     response = await client.get("/api/workspaces", headers=auth_headers(user_id))
     assert response.status_code == 200, response.text
     rows = response.json()["items"]
     assert len(rows) == 2
     assert rows[0]["kind"] == "personal" and rows[0]["role"] == "owner"
     assert rows[1]["id"] == team_id and rows[1]["role"] == "editor"
+    assert rows[1]["team_limit_bytes"] == app.state.settings.quota_bytes_per_team
     again = await client.get("/api/workspaces", headers=auth_headers(user_id))
     assert again.json() == response.json()
     async with app.state.session_factory() as session:
@@ -64,12 +67,13 @@ async def test_list_lazily_creates_personal_first_and_includes_memberships_only(
         assert membership.role == "owner"
 
 
-async def test_team_creation_initializes_owner_and_free_quota_and_default_limit(client, app, auth_headers):
+async def test_team_creation_initializes_owner_and_zero_usage_without_quota_override(client, app, auth_headers):
     assert app.state.settings.team_create_limit == 2
     first = await _create(client, auth_headers)
     second = await _create(client, auth_headers)
     assert first["kind"] == second["kind"] == "team"
     assert first["role"] == second["role"] == "owner"
+    assert first["team_limit_bytes"] == second["team_limit_bytes"] == app.state.settings.quota_bytes_per_team
     async with app.state.session_factory() as session:
         row = await session.get(Workspace, first["id"])
         assert row.created_by == USERS["owner"]
@@ -81,6 +85,44 @@ async def test_team_creation_initializes_owner_and_free_quota_and_default_limit(
     assert third.status_code == 409, third.text
     detail = third.json()["detail"]
     assert detail["code"] == "team_limit_reached" and detail["limit"] == 2
+
+
+async def test_team_limit_is_set_by_the_service_only(client, app, auth_headers):
+    app.state.settings = app.state.settings.model_copy(update={"quota_bytes_per_user": 100, "quota_bytes_per_team": 200})
+    headers = auth_headers(USERS["owner"])
+    for value in (150, None):
+        supplied = await client.post("/api/workspaces", headers=headers,
+                                     json={"name": _name(), "team_limit_bytes": value})
+        assert supplied.status_code == 422
+        assert supplied.json()["detail"][0]["loc"] == ["body", "team_limit_bytes"]
+
+    created = await _create(client, auth_headers)
+    assert created["team_limit_bytes"] == 200
+    denied = await client.patch(f"/api/workspaces/{created['id']}/quota", headers=headers,
+                                json={"team_limit_bytes": 150})
+    assert denied.status_code == 404
+    personal, team = (await client.get("/api/workspaces", headers=headers)).json()["items"]
+    assert "team_limit_bytes" not in personal
+    assert team == created
+
+
+async def test_market_storage_is_identified_without_exposing_the_internal_limit(client, app, auth_headers):
+    team_id = await _team(app)
+    headers = auth_headers(USERS["owner"])
+    async with app.state.session_factory() as session:
+        (await session.get(WorkspaceStorage, team_id)).quota_limit_bytes = MARKET_STORAGE_LIMIT
+        job = MarketImportJob(workspace_id=team_id, created_by=USERS["owner"], state="done", source_folder=_name())
+        session.add(job)
+        await session.commit()
+        try:
+            personal, team = (await client.get("/api/workspaces", headers=headers)).json()["items"]
+            assert "is_market" not in personal
+            assert team["is_market"] is True and "team_limit_bytes" not in team
+            usage = (await client.get("/api/storage", headers={**headers, "X-Workspace-Id": str(team_id)})).json()
+            assert usage["limit_bytes"] is None and usage["team_limit_bytes"] is None
+        finally:
+            await session.delete(job)
+            await session.commit()
 
 
 async def test_team_creation_stops_when_personal_workspace_was_deleted(client, app, auth_headers, monkeypatch):
@@ -102,14 +144,14 @@ async def test_team_creation_stops_when_personal_workspace_was_deleted(client, a
         assert await session.scalar(select(WorkspaceMember.user_id).where(WorkspaceMember.user_id == user_id)) is None
 
 
-@pytest.mark.parametrize("role,expected", [("viewer", 403), ("editor", 403), ("admin", 200), ("owner", 200)])
-async def test_rename_uses_path_scope_and_requires_admin(client, app, auth_headers, role, expected):
+@pytest.mark.parametrize("role,expected", [("viewer", 403), ("editor", 403), ("admin", 403), ("owner", 200)])
+async def test_rename_uses_path_scope_and_requires_owner(client, app, auth_headers, role, expected):
     team_id = await _team(app)
     headers = {**auth_headers(USERS[role]), "X-Workspace-Id": "invalid-is-ignored"}
     response = await client.patch(f"/api/workspaces/{team_id}", headers=headers, json={"name": _name("renamed")})
     assert response.status_code == expected, response.text
     if expected == 403:
-        assert response.json()["detail"] == {"code": "insufficient_role", "required": "admin", "actual": role}
+        assert response.json()["detail"] == {"code": "insufficient_role", "required": "owner", "actual": "editor"}
 
 
 @pytest.mark.parametrize("name", ["", "x" * 256])
@@ -205,7 +247,6 @@ async def test_nonmembers_receive_404_on_every_path_scoped_operation(client, app
         ("PATCH", base, {"name": _name()}), ("DELETE", base, None),
         ("POST", f"{base}/owner", {"user_id": USERS["admin"]}),
         ("GET", f"{base}/members", None),
-        ("PATCH", f"{base}/members/{USERS['viewer']}", {"role": "editor"}),
         ("DELETE", f"{base}/members/{USERS['viewer']}", None),
         ("DELETE", f"{base}/members/me", None),
     ]
@@ -234,7 +275,7 @@ async def test_only_owner_can_delete_or_transfer_workspace(client, app, auth_hea
                                ("POST", f"/api/workspaces/{team_id}/owner", {"user_id": USERS["viewer"]})):
         response = await client.request(method, path, headers=headers, json=body)
         assert response.status_code == 403, response.text
-        assert response.json()["detail"] == {"code": "insufficient_role", "required": "owner", "actual": role}
+        assert response.json()["detail"] == {"code": "insufficient_role", "required": "owner", "actual": "editor"}
 
 
 async def test_empty_team_delete_cascades_members_invites_and_storage_only_for_target(client, app, auth_headers):
@@ -360,12 +401,57 @@ async def test_owner_transfer_keeps_one_owner_and_demotes_previous_owner_atomica
     response = await client.post(f"/api/workspaces/{team_id}/owner", json={"user_id": USERS["editor"]},
                                   headers={**auth_headers(USERS["owner"]), "X-Workspace-Id": "invalid"})
     assert response.status_code == 200, response.text
-    assert response.json()["role"] == "admin"
+    assert response.json()["role"] == "editor"
     async with app.state.session_factory() as session:
         members = (await session.scalars(select(WorkspaceMember).where(WorkspaceMember.workspace_id == team_id))).all()
         assert [row.user_id for row in members if row.role == "owner"] == [USERS["editor"]]
-        assert next(row.role for row in members if row.user_id == USERS["owner"]) == "admin"
+        assert next(row.role for row in members if row.user_id == USERS["owner"]) == "editor"
         assert (await session.get(Workspace, team_id)).created_by == USERS["owner"]
+
+
+async def test_owner_transfer_preserves_team_quota_when_new_owner_is_over_personal_limit(client, app, auth_headers):
+    team_id = await _team(app)
+    recipient = USERS["admin"]
+    other_team = (await _create(client, auth_headers, user_id=recipient))["id"]
+    async with app.state.session_factory() as session:
+        personal = await session.scalar(select(Workspace.id).where(
+            Workspace.kind == "personal", Workspace.created_by == recipient,
+        ))
+        await session.merge(WorkspaceStorage(workspace_id=personal, bytes_used=50, quota_limit_bytes=40))
+        (await session.get(WorkspaceStorage, other_team)).bytes_used = 20
+        team_storage = await session.get(WorkspaceStorage, team_id)
+        team_storage.bytes_used = 30
+        team_storage.quota_limit_bytes = 200
+        await session.commit()
+
+    owner = auth_headers(USERS["owner"])
+    path = f"/api/workspaces/{team_id}/owner"
+    transferred = await client.post(path, json={"user_id": recipient}, headers=owner)
+    assert transferred.status_code == 200, transferred.text
+    for user_id in USERS.values():
+        headers = {**auth_headers(user_id), "X-Workspace-Id": str(team_id)}
+        usage = (await client.get("/api/storage", headers=headers)).json()
+        assert (usage["workspace_used_bytes"], usage["used_bytes"]) == (30, 30)
+        assert (usage["limit_bytes"], usage["team_limit_bytes"]) == (200, 200)
+        listed = (await client.get("/api/workspaces", headers=headers)).json()["items"]
+        assert next(row for row in listed if row["id"] == team_id)["team_limit_bytes"] == 200
+    for workspace, used, limit in ((personal, 50, 40), (other_team, 20, app.state.settings.quota_bytes_per_team)):
+        headers = {**auth_headers(recipient), "X-Workspace-Id": str(workspace)}
+        usage = (await client.get("/api/storage", headers=headers)).json()
+        assert (usage["used_bytes"], usage["limit_bytes"]) == (used, limit)
+
+
+async def test_transfer_to_member_without_personal_workspace_ignores_personal_limit(client, app, auth_headers):
+    team_id = await _team(app)
+    app.state.settings = app.state.settings.model_copy(update={"quota_bytes_per_user": 40})
+    async with app.state.session_factory() as session:
+        (await session.get(WorkspaceStorage, team_id)).bytes_used = 41
+        await session.commit()
+    path, owner = f"/api/workspaces/{team_id}/owner", auth_headers(USERS["owner"])
+    same = await client.post(path, headers=owner, json={"user_id": USERS["owner"]})
+    assert same.status_code == 200 and same.json()["role"] == "owner"
+    transferred = await client.post(path, headers=owner, json={"user_id": USERS["admin"]})
+    assert transferred.status_code == 200 and transferred.json()["role"] == "editor"
 
 
 async def test_owner_transfer_to_nonmember_is_404_and_preserves_current_owner(client, app, auth_headers):
@@ -416,7 +502,7 @@ async def test_every_member_can_read_member_directory_ignoring_selected_header(c
     assert sorted(params["ids"]) == sorted(USERS.values())
     for row in members:
         expected_role = next(role for role, user_id in USERS.items() if user_id == row["user_id"])
-        assert row["role"] == expected_role
+        assert row["role"] == ("owner" if expected_role == "owner" else "editor")
         assert row["email"] == f"{expected_role}@example.test"
         assert row["username"] == expected_role
         assert datetime.fromisoformat(row["joined_at"]).tzinfo is not None
@@ -429,50 +515,27 @@ async def test_member_directory_outage_is_503(client, app, auth_headers, fake_di
     assert response.status_code == 503, response.text
 
 
-@pytest.mark.parametrize("role", ["viewer", "editor"])
-async def test_member_management_requires_admin(client, app, auth_headers, role):
+@pytest.mark.parametrize("role", ["viewer", "editor", "admin"])
+async def test_member_removal_requires_owner(client, app, auth_headers, role):
     team_id = await _team(app)
-    for method, body in (("PATCH", {"role": "editor"}), ("DELETE", None)):
-        response = await client.request(method, f"/api/workspaces/{team_id}/members/{USERS['viewer']}",
-                                        headers=auth_headers(USERS[role]), json=body)
-        assert response.status_code == 403, response.text
-        assert response.json()["detail"] == {"code": "insufficient_role", "required": "admin", "actual": role}
+    response = await client.delete(f"/api/workspaces/{team_id}/members/{USERS['viewer']}",
+                                   headers=auth_headers(USERS[role]))
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == {"code": "insufficient_role", "required": "owner", "actual": "editor"}
 
 
-@pytest.mark.parametrize("new_role", ["admin", "editor"])
-async def test_admin_can_assign_nonowner_roles(client, app, auth_headers, new_role):
+async def test_owner_cannot_be_removed_through_member_endpoint(client, app, auth_headers):
     team_id = await _team(app)
-    response = await client.patch(f"/api/workspaces/{team_id}/members/{USERS['viewer']}",
-                                  headers=auth_headers(USERS["admin"]), json={"role": new_role})
-    assert response.status_code == 200, response.text
-    assert response.json()["user_id"] == USERS["viewer"] and response.json()["role"] == new_role
-    async with app.state.session_factory() as session:
-        assert (await session.get(WorkspaceMember, (team_id, USERS["viewer"]))).role == new_role
+    response = await client.delete(f"/api/workspaces/{team_id}/members/{USERS['owner']}",
+                                   headers=auth_headers(USERS["owner"]))
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "owner_role_fixed"
 
 
-@pytest.mark.parametrize("role", ["admin", "owner"])
-async def test_owner_role_cannot_be_edited_or_removed_through_member_endpoints(client, app, auth_headers, role):
-    team_id = await _team(app)
-    for method, body in (("PATCH", {"role": "admin"}), ("DELETE", None)):
-        response = await client.request(method, f"/api/workspaces/{team_id}/members/{USERS['owner']}",
-                                        headers=auth_headers(USERS[role]), json=body)
-        assert response.status_code == 409, response.text
-        if method == "PATCH":
-            assert response.json()["detail"]["code"] == "owner_role_fixed"
-
-
-@pytest.mark.parametrize("role", ["owner", "bogus"])
-async def test_owner_promotion_requires_transfer_endpoint(client, app, auth_headers, role):
-    team_id = await _team(app)
-    response = await client.patch(f"/api/workspaces/{team_id}/members/{USERS['viewer']}",
-                                  headers=auth_headers(USERS["owner"]), json={"role": role})
-    assert response.status_code == 422, response.text
-
-
-async def test_admin_removes_member_only_from_path_workspace(client, app, auth_headers):
+async def test_owner_removes_member_only_from_path_workspace(client, app, auth_headers):
     team_id, other_id = await _team(app), await _team(app)
     response = await client.delete(f"/api/workspaces/{team_id}/members/{USERS['editor']}",
-                                   headers={**auth_headers(USERS["admin"]), "X-Workspace-Id": str(other_id)})
+                                   headers={**auth_headers(USERS["owner"]), "X-Workspace-Id": str(other_id)})
     assert response.status_code == 204, response.text
     async with app.state.session_factory() as session:
         assert await session.get(WorkspaceMember, (team_id, USERS["editor"])) is None
@@ -481,10 +544,9 @@ async def test_admin_removes_member_only_from_path_workspace(client, app, auth_h
 
 async def test_missing_target_member_remains_404(client, app, auth_headers):
     team_id = await _team(app)
-    for method, body in (("PATCH", {"role": "editor"}), ("DELETE", None)):
-        response = await client.request(method, f"/api/workspaces/{team_id}/members/929999",
-                                        headers=auth_headers(USERS["admin"]), json=body)
-        assert response.status_code == 404, response.text
+    response = await client.delete(f"/api/workspaces/{team_id}/members/929999",
+                                   headers=auth_headers(USERS["owner"]))
+    assert response.status_code == 404, response.text
 
 
 @pytest.mark.parametrize("role", ["admin", "editor", "viewer"])
@@ -508,15 +570,10 @@ async def test_owner_must_transfer_before_leaving(client, app, auth_headers):
 
 
 @pytest.mark.parametrize("user_id", [0, -1, -(2 ** 31), 2 ** 31, 10 ** 100, -(10 ** 100)])
-@pytest.mark.parametrize("method", ["PATCH", "DELETE"])
-async def test_out_of_range_member_id_returns_korean_404(
-    client, app, auth_headers, user_id, method,
-):
+async def test_out_of_range_member_id_returns_korean_404(client, app, auth_headers, user_id):
     team_id = await _team(app)
-    response = await client.request(
-        method, f"/api/workspaces/{team_id}/members/{user_id}",
-        headers=auth_headers(USERS["admin"]),
-        **({"json": {"role": "editor"}} if method == "PATCH" else {}),
+    response = await client.delete(
+        f"/api/workspaces/{team_id}/members/{user_id}", headers=auth_headers(USERS["owner"]),
     )
     assert response.status_code == 404, response.text
     assert response.json()["detail"] == "멤버를 찾을 수 없습니다."
@@ -527,8 +584,8 @@ async def test_out_of_range_member_id_returns_korean_404(
 
 
 @pytest.mark.parametrize("actor", ["admin", "owner"])
-@pytest.mark.parametrize("target_role", ["admin", "editor", "viewer"])
-async def test_viewer_role_change_is_rejected_without_membership_or_invite_changes(
+@pytest.mark.parametrize("target_role", ["owner", "admin", "editor", "viewer"])
+async def test_role_change_endpoint_is_absent_and_preserves_memberships_and_invites(
     client, app, auth_headers, actor, target_role,
 ):
     team_id = await _team(app)
@@ -551,9 +608,8 @@ async def test_viewer_role_change_is_rejected_without_membership_or_invite_chang
 
     before = await snapshot()
     response = await client.patch(
-        f"/api/workspaces/{team_id}/members/{USERS[target_role]}",
-        headers=auth_headers(USERS[actor]), json={"role": "viewer"},
+        f"/api/workspaces/{team_id}/members/{USERS['editor']}",
+        headers=auth_headers(USERS[actor]), json={"role": target_role},
     )
-    assert response.status_code == 422, response.text
-    assert any(error["loc"] == ["body", "role"] for error in response.json()["detail"])
+    assert response.status_code == 405, response.text
     assert await snapshot() == before

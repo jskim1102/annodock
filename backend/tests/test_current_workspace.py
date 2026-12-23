@@ -232,11 +232,13 @@ async def test_storage_and_upload_quota_use_selected_team_instead_of_actor(
     actor = 900_009
     personal = await _workspace(app, actor, kind="personal")
     team = await _workspace(app, 900_010)
+    owner_personal = await _workspace(app, 900_010, kind="personal")
     async with app.state.session_factory() as session:
         session.add_all([
             WorkspaceMember(workspace_id=team, user_id=actor, role="admin"),
             WorkspaceStorage(workspace_id=personal, bytes_used=90, quota_limit_bytes=100),
-            WorkspaceStorage(workspace_id=team, bytes_used=7, quota_limit_bytes=1000),
+            WorkspaceStorage(workspace_id=owner_personal, bytes_used=1000, quota_limit_bytes=1000),
+            WorkspaceStorage(workspace_id=team, bytes_used=7, quota_limit_bytes=50),
         ])
         await session.commit()
     personal_headers = auth_headers(actor)
@@ -244,8 +246,15 @@ async def test_storage_and_upload_quota_use_selected_team_instead_of_actor(
     personal_quota = await client.get("/api/storage", headers=personal_headers)
     team_quota = await client.get("/api/storage", headers=team_headers)
     assert personal_quota.status_code == team_quota.status_code == 200
-    assert personal_quota.json() == {"used_bytes": 90, "referenced_bytes": 0, "limit_bytes": 100}
-    assert team_quota.json() == {"used_bytes": 7, "referenced_bytes": 0, "limit_bytes": 1000}
+    assert team_quota.headers["cache-control"] == "private, no-store"
+    assert personal_quota.json() == {
+        "used_bytes": 90, "workspace_used_bytes": 90, "referenced_bytes": 0, "limit_bytes": 100,
+        "team_limit_bytes": None,
+    }
+    assert team_quota.json() == {
+        "used_bytes": 7, "workspace_used_bytes": 7, "referenced_bytes": 0, "limit_bytes": 50,
+        "team_limit_bytes": 50,
+    }
 
     datasets = []
     for headers in (personal_headers, team_headers):
@@ -266,6 +275,12 @@ async def test_storage_and_upload_quota_use_selected_team_instead_of_actor(
     )
     assert denied.status_code == 413, denied.text
     assert allowed.status_code == 204, allowed.text
+    exceeds_team = await client.post(
+        f"/api/datasets/{datasets[1]}/upload-batches/preflight", headers=team_headers,
+        json={**manifest, "expected_extracted_size": 44, "total_size": 44, "largest_file_size": 44},
+    )
+    assert exceeds_team.status_code == 413 and "팀 저장 용량 한도" in exceeds_team.text
+    assert "잔여" not in exceeds_team.text
     async with app.state.session_factory() as session:
         personal_storage = await session.get(WorkspaceStorage, personal)
         team_storage = await session.get(WorkspaceStorage, team)
@@ -277,11 +292,11 @@ async def test_storage_and_upload_quota_use_selected_team_instead_of_actor(
     ("personal", 876, 2345,
      "사용자 저장공간 쿼터를 초과합니다. 잔여 용량 1,124 B, 필요 용량 2,345 B입니다."),
     ("team", 876, 2345,
-     "워크스페이스 저장공간 쿼터를 초과합니다. 잔여 용량 1,124 B, 필요 용량 2,345 B입니다."),
+     "팀 저장 용량 한도를 초과합니다. 필요 용량 2,345 B입니다."),
     ("personal", None, 6000,
      "사용자 저장공간 쿼터를 초과합니다. 잔여 용량 5,000 B, 필요 용량 6,000 B입니다."),
     ("team", None, 6000,
-     "워크스페이스 저장공간 쿼터를 초과합니다. 잔여 용량 5,000 B, 필요 용량 6,000 B입니다."),
+     "팀 저장 용량 한도를 초과합니다. 필요 용량 6,000 B입니다."),
 ])
 async def test_upload_quota_detail_preserves_personal_message_and_names_team(
     app, client: httpx.AsyncClient, auth_headers, kind: str,
@@ -292,7 +307,7 @@ async def test_upload_quota_detail_preserves_personal_message_and_names_team(
     actor = 900_020
     workspace_id = await _workspace(app, actor, kind=kind, workspace_id=700_020)
     app.state.settings = app.state.settings.model_copy(
-        update={"quota_bytes_per_user": 5000},
+        update={"quota_bytes_per_user": 5000, "quota_bytes_per_team": 5000},
     )
     if used_bytes is not None:
         async with app.state.session_factory() as session:

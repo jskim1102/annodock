@@ -2,7 +2,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.models import (
-    Annotation, Dataset, DatasetClass, Image, MarketListing, MediaObject, Project, ProjectClass, Workspace,
+    Annotation, Dataset, DatasetClass, Image, MarketListing, MediaObject, Project, ProjectClass,
     WorkspaceMember, WorkspaceStorage,
 )
 from tests.test_market_import import label, market_admin, picture, start_import  # noqa: F401 (fixture)
@@ -47,7 +47,9 @@ async def test_copy_into_a_new_project_is_an_independent_labeled_dataset(client,
         assert (dataset.workspace_id, dataset.status, dataset.image_count, dataset.annotation_count,
                 dataset.class_count, dataset.is_merged, dataset.is_placeholder) == (2, "ready", 3, 6, 2, False, False)
         # The copy is marked as bought; the dataset behind the listing, which its owner brought in, is not.
-        assert (dataset.is_purchased, (await session.get(Dataset, row["dataset_id"])).is_purchased) == (True, False)
+        original = await session.get(Dataset, row["dataset_id"])
+        assert dataset.is_purchased and dataset.labeling_confirmed_at is not None
+        assert not original.is_purchased and original.labeling_confirmed_at is None
         assert classes_of(await session.scalars(select(ProjectClass).where(
             ProjectClass.project_id == project.id))) == {0: "fire", 1: "smoke"}
         assert classes_of(await session.scalars(select(DatasetClass).where(
@@ -75,6 +77,7 @@ async def test_copy_into_a_new_project_is_an_independent_labeled_dataset(client,
     mine = (await client.get("/api/projects", headers=buyer)).json()["items"]
     assert [(item["name"], item["image_count"]) for item in mine] == [("test-bought", 3)]
     assert [item["is_purchased"] for item in mine[0]["datasets"]] == [True]
+    assert mine[0]["datasets"][0]["labeling_confirmed_at"]
     assert (await client.delete(f"/api/datasets/{made['dataset_id']}", headers=buyer)).status_code == 204
     async with app.state.session_factory() as session:
         assert (await session.get(WorkspaceStorage, 2)).bytes_used == 0
@@ -134,6 +137,8 @@ async def test_copy_brings_only_the_chosen_classes_under_the_chosen_names(client
     bare = await client.post(url, headers=buyer, json={"project_name": "test-bare", "dataset_name": "test-bare-copy", "classes": []})
     assert (picked.status_code, merged.status_code, bare.status_code) == (201, 201, 201), (picked.text, merged.text, bare.text)
     async with app.state.session_factory() as session:
+        for response in (picked, merged, bare):
+            assert (await session.get(Dataset, response.json()["dataset_id"])).labeling_confirmed_at is not None
         catalog = lambda made: session.scalars(select(ProjectClass).where(ProjectClass.project_id == made.json()["project_id"]))
         boxes = lambda made: session.execute(select(Annotation.class_id, Annotation.w).join(Image).where(
             Image.dataset_id == made.json()["dataset_id"]).order_by(Annotation.class_id, Annotation.w))
@@ -155,6 +160,29 @@ async def test_copy_brings_only_the_chosen_classes_under_the_chosen_names(client
     async with app.state.session_factory() as session:
         assert await session.scalar(select(func.count(Project.id)).where(Project.name == "test-refused")) == 0
         assert await session.scalar(select(func.count(Dataset.id)).where(Dataset.name == "test-refused-copy")) == 0
+
+
+async def test_member_can_copy_into_a_new_team_project(client, app, market_admin, auth_headers):
+    row = await listing(client, app, market_admin, "team", ["fire"], "0 .5 .5 .4 .4\n")
+    team = await client.post("/api/workspaces", json={"name": "test-team"})
+    assert team.status_code == 201, team.text
+    team_id = team.json()["id"]
+    buyer = {**auth_headers(2), "X-Workspace-Id": str(team_id)}
+    url = f"/api/market/listings/{row['id']}/import"
+    body = {"project_name": "test-team-new", "dataset_name": "test-team-copy"}
+    assert (await client.post(url, headers=buyer, json=body)).status_code == 404
+    async with app.state.session_factory() as session:
+        session.add(WorkspaceMember(workspace_id=team_id, user_id=2, role="editor"))
+        await session.commit()
+
+    response = await client.post(url, headers=buyer, json=body)
+    assert response.status_code == 201, response.text
+    async with app.state.session_factory() as session:
+        project = await session.get(Project, response.json()["project_id"])
+        dataset = await session.get(Dataset, response.json()["dataset_id"])
+        assert (project.workspace_id, project.name) == (team_id, body["project_name"])
+        assert (dataset.workspace_id, dataset.project_id) == (team_id, project.id)
+        assert (await session.get(WorkspaceStorage, team_id)).bytes_used > 0
 
 
 async def test_copy_refusals_leave_nothing_behind(client, app, market_admin, auth_headers):
@@ -181,22 +209,25 @@ async def test_copy_refusals_leave_nothing_behind(client, app, market_admin, aut
     assert (await client.post(url, headers={"Authorization": ""},
                               json={"project_name": "test-anon", **named})).status_code == 401
 
+    team = await client.post("/api/workspaces", headers=buyer, json={"name": "test-buyer"})
+    team_id = team.json()["id"]
+    app.state.settings = app.state.settings.model_copy(update={"quota_bytes_per_team": 1})
+    over_cap = await client.post(url, headers={**buyer, "X-Workspace-Id": str(team_id)},
+                                 json={"project_name": "test-rejected-team-purchase", **named})
+    assert over_cap.status_code == 413, over_cap.text
+    assert "팀 저장 용량 한도" in over_cap.json()["detail"]["message"]
+    assert "remaining_bytes" not in over_cap.json()["detail"]
+    async with app.state.session_factory() as session:
+        assert (await session.get(WorkspaceStorage, team_id)).bytes_used == 0
+        assert await session.scalar(select(Project.id).where(Project.workspace_id == team_id)) is None
+
     app.state.settings = app.state.settings.model_copy(update={"quota_bytes_per_user": 1})
     full = await client.post(url, headers=buyer, json={"project_name": "test-full", **named})
     assert full.status_code == 413 and full.json()["detail"]["code"] == "import_quota_exceeded", full.text
     async with app.state.session_factory() as session:
-        # A team member below admin may add to a project but not create one.
-        team = Workspace(kind="team", name="test-team", created_by=1)
-        session.add(team)
-        await session.flush()
-        session.add(WorkspaceMember(workspace_id=team.id, user_id=2, role="editor"))
-        await session.commit()
-        team_id = team.id
         assert set(await session.scalars(select(Project.name).where(Project.workspace_id == 2))) == {"test-polygon"}
         assert await session.scalar(select(func.count(Dataset.id)).where(Dataset.workspace_id == 2)) == 0
         assert await session.scalar(select(func.count(MediaObject.id)).where(MediaObject.workspace_id == 2)) == 0
         assert await session.scalar(select(func.count(MarketListing.id))) >= 2
-    editor = {**buyer, "X-Workspace-Id": str(team_id)}
-    assert (await client.post(url, headers=editor, json={"project_name": "test-team-new", **named})).status_code == 403
     listed = sorted(path.name for path in (app.state.settings.storage_dir / "datasets").iterdir())
     assert listed == sorted(str(item["dataset_id"]) for item in (row, draft))

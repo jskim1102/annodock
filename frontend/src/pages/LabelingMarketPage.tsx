@@ -30,9 +30,10 @@ export function LabelingMarketPage({ Shell = AppShell, loadStudio = getLabelingS
     : `${catalog.some(item => item.status === "draft" || item.status === "unlisted") ? "라벨링 항목" : "공개된 라벨링 항목"} ${datasets.length}개`;
 
   return (
-    <Shell active="labeling-market" mainClassName="market-page">
+    <Shell active="labeling-market" mainClassName="workspace-list market-page">
       <header className="page-head">
         <div>
+          <p className="kicker" aria-hidden="true">Labeling studio</p>
           <h1>라벨링 스튜디오</h1>
           <p className="page-head-sub" aria-live="polite">{summary}</p>
         </div>

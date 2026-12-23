@@ -16,6 +16,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -80,11 +81,12 @@ class WorkspaceInvite(Base):
     )
     role: Mapped[str] = mapped_column(String(32), nullable=False)
     token_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    encrypted_token: Mapped[bytes | None] = mapped_column(LargeBinary)
     created_by: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     max_uses: Mapped[int | None] = mapped_column(Integer, nullable=True)
     uses: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -100,6 +102,9 @@ class Project(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     workspace_id: Mapped[int] = mapped_column(
         ForeignKey("workspaces.id", ondelete="RESTRICT"), nullable=False
+    )
+    personal_workspace_id: Mapped[int | None] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="SET NULL")
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     label_type: Mapped[str] = mapped_column(String(16), nullable=False, default="bbox", server_default="bbox")
@@ -207,8 +212,7 @@ class Dataset(Base):
     is_purchased: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
-    # When an admin confirmed the labelling as finished; NULL until someone does.
-    # Uploading labels marks images labelled by itself, so that alone is not "done".
+    # Set by an admin's confirmation or a market import, independently of image progress.
     labeling_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Rows created by the pre-project UI are retained during migration. Empty,
     # untouched rows become hidden placeholders so no user data is deleted or

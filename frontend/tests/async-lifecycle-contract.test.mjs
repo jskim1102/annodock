@@ -48,7 +48,7 @@ test("project polling retries after failure and preserves successful thumbnails"
   assert.match(projectsPage, /imageResourceUrl\(dataset\.thumbnail_image_id, "thumb"\)/);
   assert.equal(projectsPage.match(/await getProjects\(/g)?.length, 1);
   assert.match(projectsPage, /listRequest\.current\?\.abort\(\)/);
-  assert.match(pollingEffect, /await getProjects\(signal\);\s*if \(signal\.aborted\) return;/);
+  assert.match(pollingEffect, /await getProjects\(signal, active\?\.kind === "personal" && canManage\);\s*if \(signal\.aborted\) return;/);
   assert.match(pollingEffect, /await getActiveProjectJobs\(signal\);\s*if \(signal\.aborted\) return;/);
   assert.match(pollingEffect, /if \(!changed && Date\.now\(\) - lastSnapshot < 30_000\)[\s\S]*?scheduleRefresh\(\);\s*return;/);
   assert.match(pollingEffect, /if \(finished\) invalidateStorageQuotaCache\(\)/);

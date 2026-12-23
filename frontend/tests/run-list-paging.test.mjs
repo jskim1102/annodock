@@ -1,12 +1,86 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { harness } from "./helpers/page-harness.mjs";
+import { harness, textOf } from "./helpers/page-harness.mjs";
 
 const row = id => ({
   id, state: "done", dataset_name: `데이터셋-${id}`, dataset_id: id, weights: "yolo26s.pt",
   epoch: 1, epochs: 1, started_at: null, finished_at: null, artifacts_deleted_at: null,
 });
 const select = (view, id) => view.find(node => node.props?.["aria-label"] === `run ${id} 선택`).props.onClick();
+
+test("team rows only show badges for runs from a personal or different team space", async t => {
+  const view = await harness(t, "RunsPage", "owner", {}, {
+    getRuns: group => group === "running"
+      ? { total: 1, other_total: 2, items: [
+        { ...row(3), state: "running", origin_workspace: { kind: "personal", name: "개인" } },
+      ] }
+      : { total: 2, other_total: 1, items: [
+        { ...row(2), run_name: "탐지 실험", origin_workspace: { kind: "team", name: "딥아이" } }, row(1),
+      ] },
+  });
+  view.context.workspace.active.name = "현재 팀";
+  await view.flush();
+  const badge = title => view.find(node => node.props?.title === title);
+  assert.match(badge("학습 시작 공간 · 개인").props.className, /tag-neutral/);
+  assert.match(badge("학습 시작 공간 · 딥아이").props.className, /tag-info/);
+  assert.equal(badge("현재 소속 공간 · 현재 팀"), undefined);
+  view.button("전체 보기").props.onClick();
+  await view.flush();
+  assert.ok(badge("학습 시작 공간 · 딥아이"));
+  assert.match(view.text(), /탐지 실험.*딥아이/);
+  view.context.workspace.active.name = "딥아이";
+  assert.equal(badge("학습 시작 공간 · 딥아이"), undefined);
+  assert.match(view.text(), /탐지 실험/);
+});
+
+test("running and recent team runs share a creator lookup across polls", async t => {
+  const view = await harness(t, "RunsPage", "editor", {}, {
+    getWorkspaceMembers: { items: [
+      { user_id: 12, username: "김진수", email: "jinsu@example.test" },
+      { user_id: 13, username: null, email: "lee@example.test" },
+    ] },
+    getRuns: group => group === "running"
+      ? { total: 1, other_total: 3, items: [
+        { ...row(4), state: "running", created_by: 12, origin_workspace: { kind: "team", name: "딥아이" } },
+      ] }
+      : { total: 3, other_total: 1, items: [
+        { ...row(3), created_by: 13 }, { ...row(2), created_by: 14 },
+        { ...row(1), origin_workspace: { kind: "personal", name: "개인" } },
+      ] },
+  });
+  view.context.workspace.active.name = "딥아이";
+  assert.doesNotMatch(view.text(), /딥아이/);
+  const creator = name => view.find(node => node.props?.title === `학습 실행자 · ${name}`);
+  assert.ok(view.find(node => node.type === "th" && textOf(node) === "실행자"));
+  assert.ok(creator("김진수"));
+  assert.equal(textOf(creator("lee@example.test")), "학습 실행자 lee");
+  assert.ok(creator("확인 불가"));
+  assert.equal(view.text().match(/학습 실행자/g)?.length, 3);
+  [...view.context.timers.values()].find(timer => timer.delay === 2500).fire();
+  await view.flush();
+  assert.deepEqual(view.context.calls.filter(([name]) => name === "getWorkspaceMembers"), [["getWorkspaceMembers", 71]]);
+});
+
+test("personal runs have no creator column or team lookup", async t => {
+  const view = await harness(t, "RunsPage", "owner", {}, {
+    getRuns: { total: 1, other_total: 0, items: [row(1)] },
+  });
+  view.context.workspace.active.kind = "personal";
+  await view.flush();
+  assert.doesNotMatch(view.text(), /실행자/);
+  assert.ok(!view.context.calls.some(([name]) => name === "getWorkspaceMembers"));
+});
+
+test("a directory outage leaves the team's training detail available", async t => {
+  const view = await harness(t, "RunDetailPage", "owner", { runId: 7 }, {
+    getRunStatus: { ...row(7), state: "running", created_by: 42 },
+    getWorkspaceMembers: () => { throw new Error("unavailable"); },
+    getRunMetrics: [], getRunLog: "",
+  });
+  assert.match(view.text(), /학습 실행자 확인 불가/);
+  assert.match(view.text(), /데이터셋-7/);
+  assert.doesNotMatch(view.text(), /unavailable/);
+});
 
 test("changing pages clears the previous page's selection", async t => {
   const view = await harness(t, "RunsPage", "owner", {}, {
@@ -105,9 +179,15 @@ test("after partial deletion and a failed refresh, retry targets only the remain
   assert.doesNotMatch(view.text(), /데이터셋-9/);
   assert.match(view.text(), /새로고침 실패/);
   assert.match(view.text(), /삭제 대상 run 1개/);
+  assert.equal(view.find(node => node.props.className === "toast workspace-toast"), undefined);
   view.button("run 삭제").props.onClick();
   await view.flush();
   assert.deepEqual(deleted, [9, 10, 10]);
+  assert.match(view.text(), /학습 기록 1개를 삭제했습니다/);
+  view.button("닫기").props.onClick();
+  await view.flush();
+  assert.doesNotMatch(view.text(), /학습 기록 1개를 삭제했습니다/);
+  assert.ok(![...view.context.timers.values()].some(timer => timer.delay === 3000));
 });
 
 test("run deletion ignores Escape and backdrop clicks while the request is pending", async t => {
@@ -141,7 +221,14 @@ test("run deletion ignores Escape and backdrop clicks while the request is pendi
   clickOutside();
   window.dispatchEvent({ type: "keydown", key: "Escape" });
   assert.ok(backdrop());
+  view.context.workspace.message = "팀 워크스페이스로 전환됨";
   release();
   await view.flush();
   assert.equal(backdrop(), undefined);
+  assert.equal(view.context.workspace.message, null);
+  const toast = () => view.find(node => node.props.className === "toast workspace-toast");
+  assert.equal(toast().props.role, "status");
+  assert.match(textOf(toast()), /학습 기록 1개를 삭제했습니다/);
+  [...view.context.timers.values()].find(timer => timer.delay === 3000).fire();
+  assert.equal(toast(), undefined);
 });

@@ -109,7 +109,7 @@ test("an expanded project always lists its class names; selected datasets add pe
   assert.match(strip, /<span>\{item\.name\}<\/span>/);
   // 장수는 고른 데이터셋의 집계가 왔을 때만 — 안 고르면 이름만
   assert.match(strip, /\{classImageCounts \? \([\s\S]*classImageCounts\.get\(item\.class_id\) \?\? 0\)\.toLocaleString\(\)\}장[\s\S]*\) : null\}/);
-  assert.match(projectsPage, /getProjectClassImageCounts\(project\.id, datasetIds, controller\.signal\)/);
+  assert.match(projectsPage, /getProjectClassImageCounts\(project\.id, datasetIds, controller\.signal, team\?\.id\)/);
   assert.match(client, /query\.append\("dataset_ids", String\(datasetId\)\)/);
   assert.match(strip, /<span className="sr-only" role="status">\{classImageCountsStatus\}<\/span>/);
   assert.doesNotMatch(strip, /is-total|전체 이미지/);
@@ -166,30 +166,13 @@ test("project toolbar keeps the sort menu fixed-width beside intrinsic controls"
   assert.match(scopedSortRule, /width:\s*164px;/);
   assert.match(scopedSortRule, /flex:\s*0 0 164px;/);
   assert.match(scopedSortRule, /margin-left:\s*auto;/);
+  assert.match(appCss, /\.project-toolbar-end\s*\{[^}]*margin-left:\s*auto;/);
 });
 
-// 2026-12-21: 프로젝트 줄의 체크박스는 없다 — 통합은 프로젝트 메뉴에서 열고, 함께 통합할 프로젝트는 창 안에서 고른다.
-test("projects are consolidated from the row menu with an explicit class plan", () => {
+test("project transfer replaces consolidation without adding project checkboxes", () => {
   assert.doesNotMatch(projectsPage, /selectedProjectIds|project-select-checkbox|project-merge-button/);
-  assert.match(projectsPage, />다른 프로젝트와 통합</);
-  const dialog = projectsPage.slice(projectsPage.indexOf("function MergeProjectsDialog"), projectsPage.indexOf("interface RenameProjectDialogProps"));
-  assert.match(dialog, /aria-label=\{`\$\{project\.name\} 프로젝트 선택`\}/);
-  assert.match(dialog, /disabled=\{busy \|\| project === origin\}/);
-  assert.match(appCss, /\.project-toolbar-end\s*\{[^}]*margin-left:\s*auto;/);
-  assert.match(client, /export interface ProjectMergeInput/);
-  assert.match(client, /export function mergeProjects/);
-  assert.match(client, /"\/api\/projects\/merge"/);
-  assert.match(projectsPage, /expected_updated_at: project\.updated_at/);
-  assert.match(projectsPage, /function MergeProjectsDialog/);
-  assert.match(projectsPage, /동일한 이름끼리 통합/);
-  assert.match(projectsPage, /프로젝트별 분리/);
-  assert.match(projectsPage, /통합 프로젝트 이름/);
-  assert.match(projectsPage, /className="class-order-index mono"/);
-  assert.match(projectsPage, /draggable=\{!busy\}/);
-  assert.match(projectsPage, /결과 클래스 인덱스/);
-  assert.match(projectsPage, /이미지 파일은 복사하지 않습니다/);
-  assert.match(projectsPage, /원본 프로젝트는 사라집니다/);
-  assert.match(appCss, /\.project-merge-class-sources/);
+  assert.doesNotMatch(projectsPage, /다른 프로젝트와 통합|MergeProjectsDialog|mergeProjects/);
+  assert.match(projectsPage, /팀으로 이동/);
 });
 
 test("new project dialog has no class input — classes come from the first dataset upload", () => {

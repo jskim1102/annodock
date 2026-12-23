@@ -7,30 +7,11 @@ from sqlalchemy import Integer, and_, any_, bindparam, func, or_, select, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.deps import CurrentWorkspace, check_workspace_role
-from app.models import Dataset, Image, Workspace, WorkspaceMember
+from app.models import Dataset, Image, WorkspaceMember
 
 
 def image_order(columns=Image):
     return columns.stem, columns.split.asc().nullsfirst(), columns.id
-
-
-async def lock_actor_workspace(
-    session: AsyncSession, workspace_id: int, actor_id: int, minimum_role: str,
-) -> str:
-    # Shared locks let image workers proceed concurrently, while member removal
-    # takes the workspace's exclusive lock before returning their assignments.
-    workspace = await session.scalar(select(Workspace).where(
-        Workspace.id == workspace_id,
-    ).with_for_update(read=True))
-    role = await session.scalar(select(WorkspaceMember.role).where(
-        WorkspaceMember.workspace_id == workspace_id,
-        WorkspaceMember.user_id == actor_id,
-    ))
-    if workspace is None or role is None:
-        raise HTTPException(status_code=404, detail="워크스페이스를 찾을 수 없습니다.")
-    check_workspace_role(CurrentWorkspace(workspace.id, workspace.kind, role), minimum_role)
-    return role
 
 
 async def dataset_or_404(session: AsyncSession, dataset_id: int, workspace_id: int) -> Dataset:
@@ -91,7 +72,7 @@ async def claim_image(
 
 def complete_image(image: Image, *, actor_id: int, role: str) -> None:
     if image.label_status == "in_progress":
-        if image.assignee_id != actor_id and role not in {"admin", "owner"}:
+        if image.assignee_id != actor_id and role != "owner":
             raise HTTPException(status_code=409, detail={
                 "code": "image_assigned_to_other", "assignee_id": image.assignee_id,
             })
@@ -108,7 +89,7 @@ def complete_image(image: Image, *, actor_id: int, role: str) -> None:
 def uncomplete_image(image: Image, *, actor_id: int, role: str) -> None:
     if image.label_status != "labeled":
         raise HTTPException(status_code=409, detail={"code": "invalid_label_state"})
-    if image.labeled_by != actor_id and role not in {"admin", "owner"}:
+    if image.labeled_by != actor_id and role != "owner":
         raise HTTPException(status_code=403, detail={"code": "label_completion_forbidden"})
     assign_image(image, actor_id)
     image.labeled_by = None
@@ -120,7 +101,6 @@ async def eligible_assignees(session: AsyncSession, workspace_id: int, user_ids:
     eligible = set(await session.scalars(select(WorkspaceMember.user_id).where(
         WorkspaceMember.workspace_id == workspace_id,
         WorkspaceMember.user_id == any_(bindparam(None, distinct, type_=ARRAY(Integer))),
-        WorkspaceMember.role.in_(["editor", "admin", "owner"]),
     )))
     if any(user_id not in eligible for user_id in distinct):
         raise HTTPException(status_code=422, detail={"code": "invalid_assignee"})

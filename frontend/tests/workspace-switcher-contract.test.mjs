@@ -39,7 +39,7 @@ async function harness(t, componentName, overrides = {}) {
   const state = {
     calls,
     snapshot: { items: [personal, team], active: team },
-    createWorkspace: async (name) => { calls.push(["create", name]); return team; },
+    createWorkspace: async (...args) => { calls.push(["create", ...args]); return team; },
     getInvitePreview: async (token) => { calls.push(["preview", token]); return preview; },
     acceptInvite: async (token) => { calls.push(["accept", token]); return { workspace_id: 7, role: "editor", already_member: false }; },
     reloadWorkspaces: async () => { calls.push(["reload"]); },
@@ -107,15 +107,15 @@ async function harness(t, componentName, overrides = {}) {
   };
 }
 
-test("workspace display labels retain historical viewer alongside owner, admin, and labeler", () => {
-  assert.deepEqual(labels, { owner: "소유자", admin: "관리자", editor: "라벨러", viewer: "보기 전용" });
+test("the workspace switcher uses one team member label for all non-owner roles", () => {
+  assert.deepEqual(labels, { owner: "소유자", admin: "팀원", editor: "팀원", viewer: "팀원" });
 });
 
 test("switcher shows personal first, marks active scope and switches selected workspace", async (t) => {
   const h = await harness(t, "WorkspaceSwitcher");
   let tree = h.render();
   const trigger = elements(tree, (item) => item.props?.["aria-haspopup"] === "menu")[0];
-  assert.match(text(trigger), /비전팀라벨러/);
+  assert.match(text(trigger), /비전팀팀원/);
   trigger.props.onClick();
   tree = h.render();
   const choices = elements(tree, (item) => item.props?.className?.includes("ws-menu-item"));
@@ -132,6 +132,7 @@ test("team creation trims name, waits for refreshed membership, then switches an
   const h = await harness(t, "NewWorkspaceDialog", { reloadWorkspaces: () => wait });
   const props = { onClose: () => h.calls.push(["close"]) };
   let tree = h.render(props);
+  assert.deepEqual(elements(tree, item => item.type === "input").map(item => item.props.id), ["workspace-name"]);
   assert.equal(elements(tree, (item) => item.props?.type === "submit")[0].props.disabled, true);
   elements(tree, (item) => item.type === "input")[0].props.onChange({ target: { value: "  비전팀  " } });
   tree = h.render(props);
@@ -141,6 +142,14 @@ test("team creation trims name, waits for refreshed membership, then switches an
   release();
   await submit;
   assert.deepEqual(h.calls, [["create", "비전팀"], ["switch", 7], ["close"]]);
+});
+
+test("creating from team space selects the new team locally after refreshing", async t => {
+  const h = await harness(t, "NewWorkspaceDialog");
+  const props = { onCreated: id => h.calls.push(["select", id]), onClose: () => h.calls.push(["close"]) };
+  elements(h.render(props), item => item.type === "input")[0].props.onChange({ target: { value: "비전팀" } });
+  await elements(h.render(props), item => item.type === "form")[0].props.onSubmit({ preventDefault() {} });
+  assert.deepEqual(h.calls, [["create", "비전팀"], ["reload"], ["select", 7], ["close"]]);
 });
 
 test("team limit response keeps dialog open and displays returned limit", async (t) => {
@@ -176,10 +185,20 @@ test("invite preview needs confirmation and later leaves the active scope unchan
   await settle();
   const tree = h.render({ token: "secret" });
   assert.match(text(tree), /비전팀 워크스페이스에 들어가시겠어요\?/);
-  assert.match(text(tree), /라벨러 역할로 초대받았어요/);
+  assert.match(text(tree), /팀원으로 초대받았어요/);
   assert.match(text(tree), /kim@example.com 으로 로그인됨/);
   elements(tree, (item) => item.type === "button" && text(item) === "나중에")[0].props.onClick();
   assert.deepEqual(h.calls, [["preview", "secret"], ["navigate", "/projects"]]);
+});
+
+test("the default team invite shows no expiration and requires confirmation", async t => {
+  const h = await harness(t, "InviteAcceptPage", { getInvitePreview: async () => ({ ...preview, expires_at: null }) });
+  h.render({ token: "secret" });
+  await settle();
+  const tree = h.render({ token: "secret" });
+  assert.match(text(tree), /만료 없음/);
+  assert.doesNotMatch(text(tree), /1970/);
+  assert.deepEqual(h.calls, []);
 });
 
 test("existing membership opens the team without consuming invitation again", async (t) => {

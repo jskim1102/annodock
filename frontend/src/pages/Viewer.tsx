@@ -20,7 +20,7 @@ import {
 } from "../api/client";
 import { getWorkspaceMembers, type WorkspaceMemberRow } from "../api/workspaces";
 import { useAuthSession } from "../store/auth";
-import { WorkspaceDialog } from "../components/InviteLinkDialog";
+import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { Brand } from "../components/AppShell";
 import {
   prefetchAuthenticatedResource,
@@ -187,7 +187,7 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
   const reloadRef = useRef<(() => Promise<void>) | null>(null);
   const [claimEmpty, setClaimEmpty] = useState(false);
   const [changingAssignee, setChangingAssignee] = useState(false);
-  const canManage = dataset?.my_role === "admin" || dataset?.my_role === "owner";
+  const canManage = dataset?.my_role === "owner";
   const canEdit = canManage || dataset?.my_role === "editor";
   const readOnly = forcedReadOnly || !canEdit || (loadedImage?.label_status === "in_progress"
     && loadedImage.assignee_id !== user?.id && !canManage);
@@ -891,7 +891,7 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
     </p> : null}
     {canManage ? <button className="btn btn-ghost btn-sm" disabled={actionBlocked} onClick={() => setChangingAssignee(!changingAssignee)}>바꾸기 ⌄</button> : null}
     {canManage && changingAssignee ? <select className="select" aria-label="이미지 담당 변경" disabled={actionBlocked} value={loadedImage?.assignee_id ?? ""} onChange={(event) => void changeAssignee(event.target.value ? Number(event.target.value) : null)}>
-      <option value="">회수</option>{members.filter((member) => ["owner", "admin", "editor"].includes(member.role)).map((member) => <option key={member.user_id} value={member.user_id}>{memberName(member.user_id)}</option>)}</select> : null}
+      <option value="">회수</option>{members.filter((member) => ["owner", "editor"].includes(member.role)).map((member) => <option key={member.user_id} value={member.user_id}>{memberName(member.user_id)}</option>)}</select> : null}
   </div>;
 
   return (

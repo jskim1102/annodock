@@ -1,4 +1,4 @@
-"""Transactional per-workspace storage accounting and quota estimates."""
+"""Independent quotas and byte counters for personal and team workspaces."""
 
 from __future__ import annotations
 
@@ -8,14 +8,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from fastapi import HTTPException
 from sqlalchemy import Integer, any_, bindparam, delete, func, select
 from sqlalchemy.dialects.postgresql import ARRAY, insert as postgresql_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import Settings
 from app.models import (
     Dataset,
     ExportArtifact,
     Image,
+    MarketImportJob,
     MediaObject,
     TrainingRun,
     Workspace,
@@ -27,6 +30,14 @@ from app.services.storage import StorageBoundaryError, contained_storage_path
 MIB = 1024**2
 TRAINING_METADATA_BYTES_PER_EPOCH = 64 * 1024
 EXPORT_ENTRY_OVERHEAD_BYTES = 256
+MARKET_STORAGE_LIMIT = 2**63 - 1
+
+
+def market_storage_ids():
+    """Only the service-managed catalog holds the original market assets."""
+    return select(MarketImportJob.workspace_id).join(
+        WorkspaceStorage, WorkspaceStorage.workspace_id == MarketImportJob.workspace_id,
+    ).where(WorkspaceStorage.quota_limit_bytes == MARKET_STORAGE_LIMIT).correlate(None)
 
 
 class SyncCursor(Protocol):
@@ -39,6 +50,7 @@ class QuotaStatus:
     limit_bytes: int
     required_bytes: int
     workspace_kind: str
+    is_market: bool
 
     @property
     def remaining_bytes(self) -> int:
@@ -50,9 +62,10 @@ class QuotaStatus:
 
     @property
     def detail(self) -> str:
-        subject = "워크스페이스" if self.workspace_kind == "team" else "사용자"
+        if self.workspace_kind == "team":
+            return f"팀 저장 용량 한도를 초과합니다. 필요 용량 {self.required_bytes:,} B입니다."
         return (
-            f"{subject} 저장공간 쿼터를 초과합니다. "
+            "사용자 저장공간 쿼터를 초과합니다. "
             f"잔여 용량 {self.remaining_bytes:,} B, "
             f"필요 용량 {self.required_bytes:,} B입니다."
         )
@@ -218,32 +231,43 @@ async def decrease_bytes_used(
 
 
 async def quota_status(
-    session: AsyncSession,
-    workspace_id: int,
-    *,
-    limit_bytes: int,
-    required_bytes: int,
+    session: AsyncSession, workspace_id: int, *, settings: Settings, required_bytes: int,
 ) -> QuotaStatus:
-    default_limit = _validated_limit(limit_bytes)
-    row = (
-        await session.execute(
-            select(
-                Workspace.kind,
-                WorkspaceStorage.bytes_used,
-                WorkspaceStorage.quota_limit_bytes,
-            )
-            .outerjoin(WorkspaceStorage, WorkspaceStorage.workspace_id == Workspace.id)
-            .where(Workspace.id == workspace_id)
-        )
-    ).one_or_none()
-    used_bytes = int(row.bytes_used or 0) if row is not None else 0
-    override = row.quota_limit_bytes if row is not None else None
+    row = (await session.execute(
+        select(Workspace.kind, WorkspaceStorage.bytes_used, WorkspaceStorage.quota_limit_bytes,
+               Workspace.id.in_(market_storage_ids()).label("catalog"))
+        .outerjoin(WorkspaceStorage, WorkspaceStorage.workspace_id == Workspace.id)
+        .where(Workspace.id == workspace_id)
+    )).one_or_none()
+    if row is None:
+        raise HTTPException(404, detail="워크스페이스를 찾을 수 없습니다.")
+    default_limit = settings.quota_bytes_per_team if row.kind == "team" else settings.quota_bytes_per_user
     return QuotaStatus(
-        used_bytes=used_bytes,
-        limit_bytes=(int(override) if override is not None else default_limit),
+        used_bytes=int(row.bytes_used or 0), limit_bytes=_validated_limit(row.quota_limit_bytes or default_limit),
         required_bytes=_validated_amount(required_bytes, field="required_bytes"),
-        workspace_kind=row.kind if row is not None else "personal",
+        workspace_kind=row.kind, is_market=row.catalog,
     )
+
+
+async def charge_storage(
+    session: AsyncSession, workspace_id: int, amount: int, *, settings: Settings,
+    error_code: str | None = None,
+) -> None:
+    """Check actual new bytes under the workspace lock before publishing."""
+    if not amount:
+        return
+    storage = await _locked_storage(session, workspace_id)
+    status = await quota_status(
+        session, workspace_id, required_bytes=amount, settings=settings,
+    )
+    if not status.allowed:
+        if error_code:
+            raise HTTPException(413, detail={
+                "code": error_code, "message": status.detail, "required_bytes": amount,
+                **({"remaining_bytes": status.remaining_bytes} if status.workspace_kind == "personal" else {}),
+            })
+        raise HTTPException(413, detail=status.detail)
+    storage.bytes_used += amount
 
 
 async def run_accounted_bytes(storage_dir: Path, run: TrainingRun) -> int:

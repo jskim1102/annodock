@@ -13,7 +13,7 @@ from sqlalchemy import func, insert, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
-from app.deps import AdminWorkspaceDep, CurrentUserDep
+from app.deps import EditorWorkspaceDep, CurrentUserDep
 from app.inference.models_dir import PRESET_MODELS
 from app.models import AutoLabelFrame, AutoLabelJob, Dataset, DatasetMergeSource, Image, Project
 from app.services.assignments import image_order
@@ -26,7 +26,7 @@ MODEL_DIR = Path(__file__).resolve().parents[2] / "webgpu_models"
 CHANGED = "다른 화면에서 검수 내용이 변경됐습니다. 새로고침해 주세요."
 
 
-async def require_storage(session: Session, workspace: AdminWorkspaceDep) -> None:
+async def require_storage(session: Session, workspace: EditorWorkspaceDep) -> None:
     if not await session.scalar(select(func.to_regclass("auto_label_jobs").is_not(None))):
         raise HTTPException(503, "오토 라벨링 저장소가 준비되지 않았습니다.")
 
@@ -121,7 +121,7 @@ async def model(name: str):
 
 
 @router.post("", status_code=201)
-async def start(body: Start, session: Session, workspace: AdminWorkspaceDep, user: CurrentUserDep):
+async def start(body: Start, session: Session, workspace: EditorWorkspaceDep, user: CurrentUserDep):
     if body.model not in _models() or body.model_class_id >= len(_classes()):
         raise HTTPException(422, "사용할 수 없는 모델 또는 클래스입니다.")
     if len(set(body.dataset_ids)) != len(body.dataset_ids):
@@ -195,13 +195,13 @@ async def _get(session: AsyncSession, workspace_id: int, review_id: int, *, lock
 
 
 @router.get("")
-async def listing(session: Session, workspace: AdminWorkspaceDep):
+async def listing(session: Session, workspace: EditorWorkspaceDep):
     rows = await session.execute(_jobs(workspace.id).order_by(AutoLabelJob.updated_at.desc()))
     return {"items": [_summary(*row) for row in rows]}
 
 
 @router.get("/{review_id}")
-async def detail(review_id: Id, session: Session, workspace: AdminWorkspaceDep):
+async def detail(review_id: Id, session: Session, workspace: EditorWorkspaceDep):
     row = await _get(session, workspace.id, review_id)
     frames = (await session.execute(select(
         AutoLabelFrame.image_id, Image.filename, Image.width, Image.height,
@@ -214,7 +214,7 @@ async def detail(review_id: Id, session: Session, workspace: AdminWorkspaceDep):
 
 
 @router.post("/{review_id}/detections", status_code=204)
-async def save_batch(review_id: Id, body: Batch, session: Session, workspace: AdminWorkspaceDep):
+async def save_batch(review_id: Id, body: Batch, session: Session, workspace: EditorWorkspaceDep):
     job = (await _get(session, workspace.id, review_id, lock=True))[0]
     end = body.start + len(body.items)
     if body.start != job.processed or end > job.total:
@@ -233,7 +233,7 @@ async def save_batch(review_id: Id, body: Batch, session: Session, workspace: Ad
 
 
 @router.get("/{review_id}/boxes")
-async def boxes(review_id: Id, session: Session, workspace: AdminWorkspaceDep,
+async def boxes(review_id: Id, session: Session, workspace: EditorWorkspaceDep,
                 start: int = Query(ge=0, le=2**31 - 1)):
     job = (await _get(session, workspace.id, review_id))[0]
     if job.status != "ready":
@@ -245,7 +245,7 @@ async def boxes(review_id: Id, session: Session, workspace: AdminWorkspaceDep,
 
 
 @router.patch("/{review_id}")
-async def save_review(review_id: Id, body: Review, session: Session, workspace: AdminWorkspaceDep):
+async def save_review(review_id: Id, body: Review, session: Session, workspace: EditorWorkspaceDep):
     job = (await _get(session, workspace.id, review_id, lock=True))[0]
     if job.version != body.version or job.status != "ready":
         raise HTTPException(409, CHANGED)
@@ -266,7 +266,7 @@ async def save_review(review_id: Id, body: Review, session: Session, workspace: 
 
 
 @router.delete("/{review_id}", status_code=204)
-async def discard(review_id: Id, session: Session, workspace: AdminWorkspaceDep,
+async def discard(review_id: Id, session: Session, workspace: EditorWorkspaceDep,
                   version: int = Query(ge=0)):
     job = (await _get(session, workspace.id, review_id, lock=True))[0]
     if job.version != version:
@@ -278,7 +278,7 @@ async def discard(review_id: Id, session: Session, workspace: AdminWorkspaceDep,
 
 @router.post("/{review_id}/complete")
 async def complete(review_id: Id, body: Revision, request: Request, session: Session,
-                   workspace: AdminWorkspaceDep, user: CurrentUserDep):
+                   workspace: EditorWorkspaceDep, user: CurrentUserDep):
     passed, failed = await complete_auto_label(
         session, request.app.state.settings, workspace=workspace, user_id=user.id,
         job_id=review_id, version=body.version,

@@ -64,17 +64,22 @@ export async function prepareAuthenticatedImage(
   }
 }
 
+function resourceKey(path: string | null | undefined, workspaceId?: number) {
+  return path && workspaceId !== undefined ? `${workspaceId}:${path}` : path ?? null;
+}
+
 export function useAuthenticatedObjectUrl(
   resourcePath: string | null | undefined,
+  workspaceId?: number,
 ): ObjectUrlState {
-  const normalizedPath = resourcePath ?? null;
+  const normalizedPath = resourceKey(resourcePath, workspaceId);
   const [state, setState] = useState<ResourceState>(EMPTY_STATE);
   const cachedUrl = normalizedPath
     ? peekAuthenticatedResource(normalizedPath)
     : null;
 
   useEffect(() => {
-    if (!normalizedPath) {
+    if (!normalizedPath || !resourcePath) {
       setState(EMPTY_STATE);
       return;
     }
@@ -89,7 +94,8 @@ export function useAuthenticatedObjectUrl(
       loading: immediateUrl === null,
       error: null,
     });
-    void acquireAuthenticatedResource(normalizedPath, loadAuthenticatedResource, controller.signal)
+    void acquireAuthenticatedResource(normalizedPath,
+      (_, signal) => downloadResponse(resourcePath, { signal, workspaceId }), controller.signal)
       .then((lease) => {
         if (!active) {
           lease.release();
@@ -118,7 +124,7 @@ export function useAuthenticatedObjectUrl(
       controller.abort();
       release?.();
     };
-  }, [normalizedPath]);
+  }, [normalizedPath, resourcePath, workspaceId]);
 
   if (cachedUrl) return { url: cachedUrl, loading: false, error: null };
   if (state.resourcePath === normalizedPath) return state;
@@ -127,15 +133,18 @@ export function useAuthenticatedObjectUrl(
 
 interface AuthenticatedImageProps extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> {
   resourcePath: string | null | undefined;
+  workspaceId?: number;
 }
 
 export function AuthenticatedImage({
   resourcePath,
+  workspaceId,
   ...props
 }: AuthenticatedImageProps) {
-  const defer = props.loading === "lazy" && !(resourcePath && peekAuthenticatedResource(resourcePath));
+  const key = resourceKey(resourcePath, workspaceId);
+  const defer = props.loading === "lazy" && !(key && peekAuthenticatedResource(key));
   const { ref, ready } = useNearViewport<HTMLImageElement>(defer);
-  const resource = useAuthenticatedObjectUrl(ready ? resourcePath : null);
+  const resource = useAuthenticatedObjectUrl(ready ? resourcePath : null, workspaceId);
   return (
     <img
       {...props}

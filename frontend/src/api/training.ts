@@ -119,6 +119,8 @@ export interface StartTrainingResponse {
 export interface RunSummary {
   id: number;
   run_name: string | null;
+  origin_workspace?: { kind: "personal" | "team"; name: string };
+  created_by?: number;
   dataset_id: number | null;
   dataset_name: string;
   class_names: string[] | null;
@@ -185,7 +187,7 @@ export interface TrainingInputs {
   project_id: number;
   label_type: "bbox" | "polygon";
   catalog_versions: Record<number, number>;
-  datasets: Array<{ id: number; name: string; image_count: number }>;
+  datasets: Array<{ id: number; workspace_id: number; name: string; image_count: number }>;
   projects: Array<{
     id: number;
     name: string;

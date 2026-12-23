@@ -13,7 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.class_colors import class_color
 from app.db import get_session
 from app.deps import (
-    AdminWorkspaceDep,
+    EditorWorkspaceDep,
+    LockedOwnerWorkspaceDep,
     CurrentUserDep,
 )
 from app.inference.models_dir import is_preset
@@ -26,6 +27,7 @@ from app.services.cancel import (
     TrainingRunNotFoundError,
     cancel_training_run,
 )
+from app.services.project_transfer import training_project_scope
 from app.services.training import (
     MIXED_LABEL_DETAIL,
     TrainingClass,
@@ -235,6 +237,7 @@ class CancelResponse(BaseModel):
 
 class TrainingDatasetRow(BaseModel):
     id: int
+    workspace_id: int
     name: str
     image_count: int
 
@@ -263,17 +266,17 @@ class TrainingInputs(BaseModel):
 
 
 async def _training_datasets(
-    session: AsyncSession, workspace_id: int, dataset_id: int, extra_dataset_ids: list[int],
+    session: AsyncSession, workspace_id: int, user_id: int, dataset_id: int, extra_dataset_ids: list[int],
 ):
     ids = list(dict.fromkeys([dataset_id, *extra_dataset_ids]))
     rows = (await session.execute(
-        select(Dataset.id, Dataset.name, Dataset.project_id, Dataset.image_count,
+        select(Dataset.id, Dataset.workspace_id, Dataset.name, Dataset.project_id, Dataset.image_count,
                Dataset.class_catalog_version, Project.label_type, Project.name.label("project_name"))
         .join(Project, Project.id == Dataset.project_id)
         .where(
             Dataset.id.in_(ids),
-            Dataset.workspace_id == workspace_id,
-            Project.workspace_id == workspace_id,
+            Dataset.workspace_id == Project.workspace_id,
+            training_project_scope(workspace_id, user_id),
             Dataset.is_placeholder.is_(False),
         )
     )).all()
@@ -288,11 +291,12 @@ async def _training_datasets(
 @router.get("/{dataset_id}/training-inputs", response_model=TrainingInputs)
 async def training_inputs(
     dataset_id: int,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
     session: Session,
     extra_dataset_ids: Annotated[list[int], Query(max_length=199)] = [],
 ) -> TrainingInputs:
-    rows = await _training_datasets(session, current_workspace.id, dataset_id, extra_dataset_ids)
+    rows = await _training_datasets(session, current_workspace.id, current_user.id, dataset_id, extra_dataset_ids)
     projects = {row.project_id: row.project_name for row in rows}
     dataset_projects = {row.id: row.project_id for row in rows}
     try:
@@ -304,7 +308,7 @@ async def training_inputs(
         .select_from(Annotation)
         .join(Image, Image.id == Annotation.image_id)
         .join(Dataset, Dataset.id == Image.dataset_id)
-        .where(Dataset.id.in_(dataset_projects), Dataset.workspace_id == current_workspace.id)
+        .where(Dataset.id.in_(dataset_projects))
         .group_by(Dataset.project_id, Annotation.class_id)
     )
     stats = {(pid, cid): (images, labels) for pid, cid, images, labels in counts}
@@ -328,7 +332,7 @@ async def training_inputs(
         project_id=rows[0].project_id,
         label_type=rows[0].label_type,
         catalog_versions={row.id: row.class_catalog_version for row in rows},
-        datasets=[TrainingDatasetRow(id=row.id, name=row.name, image_count=row.image_count) for row in rows],
+        datasets=[TrainingDatasetRow.model_validate(row, from_attributes=True) for row in rows],
         projects=inputs,
     )
 
@@ -337,8 +341,8 @@ async def training_inputs(
 @router.post("/{dataset_id}/training-recommendation")
 async def training_recommendation(
     dataset_id: int,
-    # Read-only, but it is also a POST and only the admin-only training screen calls it.
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: EditorWorkspaceDep,
+    current_user: CurrentUserDep,
     session: Session,
     weights: str = Query(),
     imgsz: int = Query(default=640, ge=1),
@@ -356,7 +360,7 @@ async def training_recommendation(
     if not is_preset(weights):
         raise HTTPException(status_code=422, detail="허용된 preset이 아닙니다.")
     dataset_ids = {dataset_id, *extra_dataset_ids}
-    datasets = await _training_datasets(session, current_workspace.id, dataset_id, extra_dataset_ids)
+    datasets = await _training_datasets(session, current_workspace.id, current_user.id, dataset_id, extra_dataset_ids)
     dataset = datasets[0]
     if not is_preset(weights, dataset.label_type):
         raise HTTPException(status_code=422, detail="프로젝트 라벨 유형에 맞는 학습 모델을 선택하세요.")
@@ -430,7 +434,7 @@ async def submit_training(
     body: TrainRequest,
     request: Request,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: EditorWorkspaceDep,
     current_user: CurrentUserDep,
 ) -> TrainResponse:
     assert body.ratios is not None
@@ -477,7 +481,7 @@ async def submit_training(
 async def cancel_training(
     run_id: int,
     request: Request,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> CancelResponse:
     try:
         result = await cancel_training_run(

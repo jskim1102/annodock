@@ -7,6 +7,7 @@ export type IconName =
   | "branch"
   | "clock"
   | "cloud-check"
+  | "copy"
   | "play"
   | "box"
   | "polygon"
@@ -59,6 +60,7 @@ interface IconProps extends SVGProps<SVGSVGElement> {
 }
 
 const paths: Record<IconName, ReactNode> = {
+  copy: <><rect x="8" y="8" width="13" height="13" rx="2" /><path d="M16 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2" /></>,
   "arrow-right": <path d="M3 12H21M15 6l6 6-6 6" />,
   "arrow-up-right": <path d="M6 18 18 6M6 6h12v12" />,
   "auto-label": <><path d="M4 9V5a1 1 0 0 1 1-1h4M4 15v4a1 1 0 0 0 1 1h4M15 20h4a1 1 0 0 0 1-1v-4M14 4h5a1 1 0 0 1 1 1v4" /><path d="M12 6.8c.8 3.7 1.6 4.4 5.2 5.2-3.6.8-4.4 1.6-5.2 5.2-.8-3.6-1.6-4.4-5.2-5.2 3.6-.8 4.4-1.5 5.2-5.2Z" fill="currentColor" strokeWidth=".8" /></>,

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { getDatasetProgress, distributeDatasetAssignments, reclaimDatasetAssignments, type DatasetProgress, type DatasetProgressSummary } from "../api/client";
 import { getWorkspaceMembers, type WorkspaceMemberRow } from "../api/workspaces";
-import { WorkspaceDialog } from "./InviteLinkDialog";
+import { WorkspaceDialog } from "./WorkspaceDialog";
 
 export function DatasetProgressBar({ progress }: { progress: DatasetProgressSummary }) {
   const percent = (value: number) => progress.total ? Math.round(value / progress.total * 100) : 0;
@@ -66,7 +66,7 @@ export function DatasetProgressPanel({ dataset, workspaceId, canManage, onClose,
           const { total, unlabeled, in_progress, labeled } = value;
           onChanged?.(dataset.id, { progress: { total, unlabeled, in_progress, labeled } });
         }
-        setSelected((ids) => ids.filter((id) => response.items.some((member) => member.user_id === id && ["owner", "admin", "editor"].includes(member.role))));
+        setSelected((ids) => ids.filter((id) => response.items.some((member) => member.user_id === id && ["owner", "editor"].includes(member.role))));
       }).catch((reason: unknown) => { if (active) setError(reason instanceof Error ? reason.message : "진행률을 불러오지 못했어요"); });
     return () => { active = false; };
   }, [dataset.id, workspaceId, revision, onChanged]);
@@ -105,7 +105,7 @@ export function DatasetProgressPanel({ dataset, workspaceId, canManage, onClose,
         <tr><td>가져온 라벨</td><td>—</td><td>{progress.imported_labeled}</td>{canManage ? <td /> : null}</tr>
       </tbody></table>
       {canManage ? <section><h3>남은 {progress.unlabeled}장을 나눠 맡기기</h3>
-        <div className="assignment-members">{members.filter((member) => ["owner", "admin", "editor"].includes(member.role)).map((member) => <label key={member.user_id} className="assignment-member">
+        <div className="assignment-members">{members.filter((member) => ["owner", "editor"].includes(member.role)).map((member) => <label key={member.user_id} className="assignment-member">
           <input type="checkbox" checked={selected.includes(member.user_id)} disabled={busy} onChange={(event) => setSelected((ids) => event.target.checked ? [...ids.filter((id) => id !== member.user_id), member.user_id] : ids.filter((id) => id !== member.user_id))} />
           <span>{memberName(member.user_id)}</span></label>)}</div>
         {selected.length ? <p>선택 {selected.length}명 → 1인당 약 {Math.ceil(progress.unlabeled / selected.length)}장</p> : null}

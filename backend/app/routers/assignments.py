@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
-from app.deps import AdminWorkspaceDep, CurrentUserDep, EditorWorkspaceDep, ViewerWorkspaceDep
+from app.deps import CurrentUserDep, EditorWorkspaceDep, LockedOwnerWorkspaceDep, lock_actor_workspace
 from app.routers.images import ImageRow
 from app.services import assignments
 
@@ -43,7 +43,7 @@ async def claim(
     dataset_id: int, body: ClaimInput, session: Session,
     current_workspace: EditorWorkspaceDep, current_user: CurrentUserDep,
 ) -> ClaimResult:
-    await assignments.lock_actor_workspace(session, current_workspace.id, current_user.id, "editor")
+    await lock_actor_workspace(session, current_workspace.id, current_user.id, "editor")
     await assignments.dataset_or_404(session, dataset_id, current_workspace.id)
     image, position = await assignments.claim_image(
         session, dataset_id=dataset_id, actor_id=current_user.id, split=body.split,
@@ -58,7 +58,7 @@ async def claim(
 async def complete(
     image_id: int, session: Session, current_workspace: EditorWorkspaceDep, current_user: CurrentUserDep,
 ) -> ImageRow:
-    role = await assignments.lock_actor_workspace(session, current_workspace.id, current_user.id, "editor")
+    role = await lock_actor_workspace(session, current_workspace.id, current_user.id, "editor")
     image = await assignments.locked_image_or_404(session, image_id, current_workspace.id)
     assignments.complete_image(image, actor_id=current_user.id, role=role)
     await session.commit()
@@ -69,7 +69,7 @@ async def complete(
 async def uncomplete(
     image_id: int, session: Session, current_workspace: EditorWorkspaceDep, current_user: CurrentUserDep,
 ) -> ImageRow:
-    role = await assignments.lock_actor_workspace(session, current_workspace.id, current_user.id, "editor")
+    role = await lock_actor_workspace(session, current_workspace.id, current_user.id, "editor")
     image = await assignments.locked_image_or_404(session, image_id, current_workspace.id)
     assignments.uncomplete_image(image, actor_id=current_user.id, role=role)
     await session.commit()
@@ -79,9 +79,8 @@ async def uncomplete(
 @router.post("/datasets/{dataset_id}/assignments/distribute")
 async def distribute(
     dataset_id: int, body: DistributeInput, session: Session,
-    current_workspace: AdminWorkspaceDep, current_user: CurrentUserDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> dict:
-    await assignments.lock_actor_workspace(session, current_workspace.id, current_user.id, "admin")
     await assignments.dataset_or_404(session, dataset_id, current_workspace.id)
     counts = await assignments.distribute_images(
         session, dataset_id=dataset_id, workspace_id=current_workspace.id, user_ids=body.user_ids,
@@ -93,9 +92,8 @@ async def distribute(
 @router.post("/datasets/{dataset_id}/assignments/reclaim")
 async def reclaim(
     dataset_id: int, body: ReclaimInput, session: Session,
-    current_workspace: AdminWorkspaceDep, current_user: CurrentUserDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> dict:
-    await assignments.lock_actor_workspace(session, current_workspace.id, current_user.id, "admin")
     await assignments.dataset_or_404(session, dataset_id, current_workspace.id)
     count = await assignments.reclaim_images(session, dataset_ids=[dataset_id], user_id=body.user_id)
     await session.commit()
@@ -105,9 +103,8 @@ async def reclaim(
 @router.patch("/images/{image_id}/assignment", response_model=ImageRow)
 async def reassign(
     image_id: int, body: AssignmentInput, session: Session,
-    current_workspace: AdminWorkspaceDep, current_user: CurrentUserDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> ImageRow:
-    await assignments.lock_actor_workspace(session, current_workspace.id, current_user.id, "admin")
     image = await assignments.locked_image_or_404(session, image_id, current_workspace.id)
     if image.label_status == "labeled":
         raise HTTPException(status_code=409, detail={"code": "invalid_label_state"})
@@ -119,6 +116,6 @@ async def reassign(
 
 
 @router.get("/datasets/{dataset_id}/progress")
-async def progress(dataset_id: int, session: Session, current_workspace: ViewerWorkspaceDep) -> dict:
+async def progress(dataset_id: int, session: Session, current_workspace: EditorWorkspaceDep) -> dict:
     await assignments.dataset_or_404(session, dataset_id, current_workspace.id)
     return await assignments.dataset_progress(session, dataset_id)

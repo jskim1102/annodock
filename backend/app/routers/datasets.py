@@ -14,11 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.class_colors import class_color
 from app.db import get_session, is_lock_not_available, set_local_lock_timeout
 from app.deps import (
-    AdminWorkspaceDep,
+    LockedOwnerWorkspaceDep,
     CurrentUserDep,
     CurrentWorkspaceDep,
     EditorWorkspaceDep,
-    check_workspace_role,
 )
 from app.models import (
     Dataset,
@@ -190,6 +189,7 @@ class UploadDatasetIds(BaseModel):
 
 
 class UploadCommitRequest(UploadDatasetIds):
+    confirm_labeling: bool = Field(default=False, strict=True)
     # Sent only when the upload has two or more bundles: they become one dataset of this name.
     name: str | None = Field(default=None, min_length=1, max_length=255)
 
@@ -270,7 +270,6 @@ async def create_dataset(
     current_workspace: EditorWorkspaceDep,
 ) -> Dataset:
     if body.project_id is None:
-        check_workspace_role(current_workspace, "admin")
         project = await session.scalar(
             select(Project).where(
                 Project.workspace_id == current_workspace.id,
@@ -475,12 +474,14 @@ async def commit_dataset_uploads(
     current_user: CurrentUserDep,
 ):
     if body.name is None:
-        datasets = await commit_uploads(session, current_workspace.id, current_user.id, body.dataset_ids)
+        datasets = await commit_uploads(
+            session, current_workspace.id, current_user.id, body.dataset_ids, confirm_labeling=body.confirm_labeling,
+        )
         return {"datasets": datasets, "job_id": None}
     try:
         target, job = await reserve_upload_merge(
             session, request.app.state.settings.storage_dir, current_workspace.id, current_user.id,
-            body.dataset_ids, body.name,
+            body.dataset_ids, body.name, confirm_labeling=body.confirm_labeling,
         )
     except IntegrityError as error:
         raise _duplicate_name() from error
@@ -506,7 +507,7 @@ async def bulk_delete_datasets(
     body: DatasetBulkDeleteRequest,
     request: Request,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> Response:
     await set_local_lock_timeout(session)
     targets = (await session.scalars(
@@ -531,7 +532,7 @@ async def create_merged_dataset(
     request: Request,
     response: Response,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
     current_user: CurrentUserDep,
 ) -> DatasetListRow:
     try:
@@ -578,7 +579,7 @@ async def add_merged_dataset_sources(
     body: DatasetMergeSourcesRequest,
     request: Request,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
     current_user: CurrentUserDep,
 ) -> DatasetListRow:
     if dataset_id in body.dataset_ids:
@@ -674,7 +675,7 @@ async def get_dataset_classes(
 async def confirm_labeling(
     dataset_id: int,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: EditorWorkspaceDep,
 ) -> DatasetLabelingConfirmation:
     """Record a manual confirmation independently of image-level progress."""
     dataset = await _dataset_or_404(session, dataset_id, current_workspace.id, for_update=True)
@@ -692,7 +693,7 @@ async def confirm_labeling(
 async def unconfirm_labeling(
     dataset_id: int,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: EditorWorkspaceDep,
 ) -> DatasetLabelingConfirmation:
     dataset = await _dataset_or_404(session, dataset_id, current_workspace.id, for_update=True)
     dataset.labeling_confirmed_at = None
@@ -705,7 +706,7 @@ async def rename_dataset(
     dataset_id: int,
     body: DatasetName,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> DatasetRenamed:
     dataset = await _dataset_or_404(session, dataset_id, current_workspace.id)
     dataset.name = body.name
@@ -726,7 +727,7 @@ async def rename_dataset_class(
     class_id: int,
     body: ClassName,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> ClassUpdated:
     # Renames wait behind autosave, with the parent and all siblings locked
     # in the same order as ingestion and dataset mutations.
@@ -820,7 +821,7 @@ async def delete_dataset(
     dataset_id: int,
     request: Request,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> Response:
     dataset = await _dataset_or_404(
         session,

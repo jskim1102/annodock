@@ -24,11 +24,12 @@ from ultralytics.utils import is_online
 
 from app.config import Settings
 from app.db import set_local_lock_timeout
-from app.services.assignments import lock_actor_workspace
-from app.models import Dataset, DatasetClass, Image, Project, TrainingRun
+from app.deps import lock_actor_workspace
+from app.models import Dataset, DatasetClass, Image, Project, TrainingRun, Workspace
 from app.training_params import AUTOBATCH_FLOOR
 from app.inference.models_dir import is_preset
 from app.services.cleanup import stage_run_workdir_async
+from app.services.project_transfer import training_project_scope
 from app.services.rundir import build_run_directory
 from app.services.quota import (
     estimate_training_artifact_bytes,
@@ -292,7 +293,7 @@ def _dataset_state(datasets: Sequence[Dataset]) -> tuple:
     # Box edits after submission belong to the next run. A changed catalog,
     # membership or storage location must not be attached to the old snapshot.
     return tuple(
-        (row.id, row.project_id, row.project.label_type, row.storage_path, row.image_count,
+        (row.id, row.workspace_id, row.project_id, row.project.label_type, row.storage_path, row.image_count,
          row.class_catalog_version, row.is_merged, row.is_extracted, row.upload_group_id)
         for row in datasets
     )
@@ -408,7 +409,7 @@ async def _check_run_quota(
     session: AsyncSession, settings: Settings, workspace_id: int, required_bytes: int,
 ) -> None:
     status = await quota_status(
-        session, workspace_id, limit_bytes=settings.quota_bytes_per_user,
+        session, workspace_id, settings=settings,
         required_bytes=required_bytes,
     )
     if not status.allowed:
@@ -437,8 +438,8 @@ async def start_training(
         .options(contains_eager(Dataset.project))
         .where(
             Dataset.id.in_(dataset_ids),
-            Dataset.workspace_id == workspace_id,
-            Project.workspace_id == workspace_id,
+            Dataset.workspace_id == Project.workspace_id,
+            training_project_scope(workspace_id, created_by),
             Dataset.is_placeholder.is_(False),
         )
         .order_by(Dataset.id)
@@ -463,6 +464,7 @@ async def start_training(
     )
     await _check_run_quota(session, settings, workspace_id, expected_artifact_bytes)
     snapshot_state = _dataset_state(datasets)
+    workspaces = {workspace_id} | {row.workspace_id for row in datasets}
     # End the request's read-only preflight (including workspace resolution).
     await session.rollback()
     if not await asyncio.to_thread(torch.cuda.is_available):
@@ -570,7 +572,9 @@ async def start_training(
             raise TrainingRequestError(409, SNAPSHOT_CHANGED_DETAIL) from error
 
         await set_local_lock_timeout(session)
-        await lock_actor_workspace(session, workspace_id, created_by, "admin")
+        # Recheck every source team after preparation, in the same lock order as project transfers.
+        for source_id in sorted(workspaces):
+            await lock_actor_workspace(session, source_id, created_by, "editor" if source_id == workspace_id else "owner")
         datasets = (await session.scalars(scope.with_for_update(
             read=True, key_share=True, of=Dataset,
         ))).all()
@@ -578,6 +582,10 @@ async def start_training(
             raise TrainingRequestError(409, SNAPSHOT_CHANGED_DETAIL)
         await _check_run_quota(session, settings, workspace_id, expected_artifact_bytes)
         dataset = next(row for row in datasets if row.id == dataset_id)
+        # A later project transfer can change the run's storage workspace.
+        kind, name = (await session.execute(
+            select(Workspace.kind, Workspace.name).where(Workspace.id == workspace_id)
+        )).one()
         run = TrainingRun(
             id=run_id,
             workspace_id=workspace_id,
@@ -595,7 +603,10 @@ async def start_training(
             ratios=dict(config.ratios),
             seed=seed,
             # Internal metadata is filtered out by normalize_training_args before API display and YOLO.
-            training_args={**config.training_args, "_data_version": data_version},
+            training_args={
+                **config.training_args, "_data_version": data_version,
+                "_origin_workspace": {"kind": kind, "name": name if kind == "team" else "개인"},
+            },
             class_map=class_map,
             project_datasets=project_datasets,
             state="running",
@@ -611,7 +622,7 @@ async def start_training(
             session, run_id, split_result.assignments,
             inference_split=inference_split, reserved_ids=archive_ids,
         )
-        if dataset.is_merged and len(catalog) == 1:
+        if dataset.workspace_id == workspace_id and dataset.is_merged and len(catalog) == 1:
             classes = catalog[dataset.project_id]
             if list(class_names.values()) == list(classes.values()) and all(
                 remap.get((dataset.project_id, cid)) == index for index, cid in enumerate(classes)

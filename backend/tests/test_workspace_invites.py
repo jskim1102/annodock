@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -19,6 +20,17 @@ USERS = {"owner": 930_101, "admin": 930_102, "editor": 930_103, "viewer": 930_10
 NEW_USER = 930_201
 
 
+async def test_invite_token_is_omitted_from_access_logs():
+    logger = logging.getLogger("uvicorn.access")
+    for path in ["/api/invites/example-token", "/api/invites/example-token/accept", "/api/workspaces/1/invites"]:
+        record = logger.makeRecord(logger.name, logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
+                                   ("localhost", "GET", path, "1.1", 200), None)
+        assert logger.filter(record)
+        assert "example-token" not in record.getMessage()
+        if path.startswith("/api/workspaces/"):
+            assert path in record.getMessage()
+
+
 async def _team(app):
     async with app.state.session_factory() as session:
         team = Workspace(kind="team", name=f"test-invite-{uuid4().hex}", created_by=USERS["owner"])
@@ -30,8 +42,8 @@ async def _team(app):
         return team.id
 
 
-async def _mint(client, auth_headers, team_id, *, actor="admin", **values):
-    response = await client.post(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS[actor]),
+async def _mint(client, auth_headers, team_id, **values):
+    response = await client.post(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS["owner"]),
                                  json={"role": "editor", **values})
     assert response.status_code == 201, response.text
     body = response.json()
@@ -39,28 +51,119 @@ async def _mint(client, auth_headers, team_id, *, actor="admin", **values):
     return body["invite"], body["accept_url"].removeprefix("/invites/")
 
 
-async def test_minted_token_is_returned_once_and_persisted_only_as_sha256(client, app, auth_headers):
+async def _legacy_admin_link(client, app, auth_headers, team_id, **values):
+    invite, token = await _mint(client, auth_headers, team_id, **values)
+    async with app.state.session_factory() as session:
+        row = await session.get(WorkspaceInvite, invite["id"])
+        row.role = "admin"
+        row.created_by = USERS["admin"]
+        await session.commit()
+    return invite, token
+
+
+async def test_team_creation_issues_one_permanent_editor_link_until_revoked(client, app, auth_headers):
+    owner = auth_headers(USERS["owner"])
+    created = await client.post("/api/workspaces", headers=owner, json={"name": "test-invites"})
+    assert created.status_code == 201, created.text
+    team_id = created.json()["id"]
+    path = f"/api/workspaces/{team_id}/invites"
+    async with app.state.session_factory() as session:
+        row = (await session.scalars(select(WorkspaceInvite).where(WorkspaceInvite.workspace_id == team_id))).one()
+        assert (row.created_by, row.role, row.uses) == (USERS["owner"], "editor", 0)
+        assert row.expires_at is None and row.max_uses is None and row.encrypted_token
+    listing = await client.get(path, headers=owner)
+    assert listing.status_code == 200, listing.text
+    [link] = listing.json()
+    assert link["id"] == row.id and link["expires_at"] is None and link["max_uses"] is None
+    token = link["accept_url"].removeprefix("/invites/")
+    assert row.token_hash == hashlib.sha256(token.encode()).hexdigest()
+    assert token not in repr(row.encrypted_token) and row.token_hash not in listing.text
+    url = f"/api/invites/{token}"
+    assert (await client.get(url, headers=auth_headers(NEW_USER))).json()["expires_at"] is None
+    for user_id in (NEW_USER, NEW_USER + 1):
+        accepted = await client.post(f"{url}/accept", headers=auth_headers(user_id))
+        assert accepted.json() == {"workspace_id": team_id, "role": "editor", "already_member": False}
+    assert (await client.get(path, headers=owner)).json() == [{**link, "uses": 2}]
+    assert (await client.get(path, headers=auth_headers(NEW_USER))).status_code == 403
+    assert (await client.delete(f"{path}/{row.id}", headers=owner)).status_code == 204
+    assert (await client.get(path, headers=owner)).json() == []
+    assert (await client.post(f"{url}/accept", headers=auth_headers(NEW_USER + 2))).status_code == 404
+    assert (await client.get(path, headers=owner)).json() == []
+    assert (await client.put(f"{path}/default", headers=owner)).status_code == 204
+    [replacement] = (await client.get(path, headers=owner)).json()
+    assert replacement["id"] != link["id"] and replacement["accept_url"] != link["accept_url"]
+    assert (await client.post(f"{url}/accept", headers=auth_headers(NEW_USER + 2))).status_code == 404
+    accepted = await client.post(f"/api{replacement['accept_url']}/accept", headers=auth_headers(NEW_USER + 2))
+    assert accepted.json() == {"workspace_id": team_id, "role": "editor", "already_member": False}
+
+
+async def test_handoff_revokes_previous_links_and_new_owner_can_enable_default(client, app, auth_headers):
+    team_id = await _team(app)
+    path = f"/api/workspaces/{team_id}"
+    owner = auth_headers(USERS["owner"])
+    recipient = auth_headers(USERS["admin"])
+    assert (await client.put(f"{path}/invites/default", headers=owner)).status_code == 204
+    [previous] = (await client.get(f"{path}/invites", headers=owner)).json()
+    _, legacy_token = await _legacy_admin_link(client, app, auth_headers, team_id)
+    transferred = await client.post(f"{path}/owner", headers=owner, json={"user_id": USERS["admin"]})
+    assert transferred.status_code == 200, transferred.text
+    assert (await client.get(f"{path}/invites", headers=owner)).status_code == 403
+    assert (await client.get(f"{path}/invites", headers=recipient)).json() == []
+    for link in (previous["accept_url"], f"/invites/{legacy_token}"):
+        rejected = await client.post(f"/api{link}/accept", headers=auth_headers(NEW_USER))
+        assert rejected.status_code in (404, 410), rejected.text
+    assert (await client.put(f"{path}/invites/default", headers=recipient)).status_code == 204
+    [current] = (await client.get(f"{path}/invites", headers=recipient)).json()
+    assert current["created_by"] == USERS["admin"] and current["role"] == "editor"
+    assert current["accept_url"] != previous["accept_url"]
+
+
+async def test_invite_urls_can_be_reopened_by_owner_without_exposing_stored_secrets(client, app, auth_headers):
     team_id = await _team(app)
     before = datetime.now(timezone.utc)
     invite, token = await _mint(client, auth_headers, team_id)
+    assert set(invite) == {"id", "role", "expires_at", "max_uses", "uses", "created_by", "created_at"}
     assert len(token) >= 43
     assert invite["role"] == "editor" and invite["uses"] == 0
-    assert invite["max_uses"] is None and invite["created_by"] == USERS["admin"]
+    assert invite["max_uses"] is None and invite["created_by"] == USERS["owner"]
     assert before + timedelta(days=7) <= datetime.fromisoformat(invite["expires_at"]) <= datetime.now(timezone.utc) + timedelta(days=7)
     async with app.state.session_factory() as session:
         row = await session.get(WorkspaceInvite, invite["id"])
         assert row.token_hash == hashlib.sha256(token.encode()).hexdigest()
-        assert row.workspace_id == team_id
+        assert row.workspace_id == team_id and row.encrypted_token
         assert token not in repr({column.name: getattr(row, column.name) for column in WorkspaceInvite.__table__.columns})
-    listing = await client.get(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS["admin"]))
+    second, second_token = await _mint(client, auth_headers, team_id)
+    listing = await client.get(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS["owner"]))
     assert listing.status_code == 200, listing.text
-    assert [row["id"] for row in listing.json()] == [invite["id"]]
-    assert token not in listing.text and "token_hash" not in listing.text
+    assert "no-store" in listing.headers["cache-control"]
+    assert listing.json() == [
+        {**second, "accept_url": f"/invites/{second_token}"},
+        {**invite, "accept_url": f"/invites/{token}"},
+    ]
+    assert row.token_hash not in listing.text
 
 
-async def test_link_preview_and_accept_use_link_role_without_changing_existing_members(client, app, auth_headers):
+async def test_legacy_hash_only_link_still_works_without_a_recoverable_url(client, app, auth_headers):
     team_id = await _team(app)
-    invite, token = await _mint(client, auth_headers, team_id, role="editor")
+    invite, token = await _mint(client, auth_headers, team_id)
+    async with app.state.session_factory() as session:
+        row = await session.get(WorkspaceInvite, invite["id"])
+        row.encrypted_token = None
+        await session.commit()
+    listing = await client.get(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS["owner"]))
+    assert listing.json() == [{**invite, "accept_url": None}]
+    assert (await client.post(f"/api/invites/{token}/accept", headers=auth_headers(NEW_USER))).status_code == 200
+
+
+@pytest.mark.parametrize("stored_role", ["editor", "admin"])
+async def test_owner_link_only_grants_editor_even_for_legacy_admin_invite(client, app, auth_headers, stored_role):
+    team_id = await _team(app)
+    invite, token = await _mint(client, auth_headers, team_id)
+    async with app.state.session_factory() as session:
+        (await session.get(WorkspaceInvite, invite["id"])).role = stored_role
+        await session.commit()
+    listing = await client.get(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS["owner"]))
+    assert listing.json()[0]["role"] == "editor"
     preview = await client.get(f"/api/invites/{token}", headers=auth_headers(NEW_USER))
     assert preview.status_code == 200, preview.text
     assert preview.json()["workspace_id"] == team_id
@@ -73,28 +176,25 @@ async def test_link_preview_and_accept_use_link_role_without_changing_existing_m
         assert (await session.get(WorkspaceInvite, invite["id"])).uses == 1
 
 
-@pytest.mark.parametrize("role", ["editor", "viewer"])
-async def test_invite_creation_requires_workspace_admin(client, app, auth_headers, role):
+@pytest.mark.parametrize("role", ["editor", "viewer", "admin"])
+async def test_invite_creation_requires_workspace_owner(client, app, auth_headers, role):
     team_id = await _team(app)
     response = await client.post(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS[role]), json={"role": "editor"})
     assert response.status_code == 403, response.text
-    assert response.json()["detail"] == {"code": "insufficient_role", "required": "admin", "actual": role}
+    assert response.json()["detail"] == {"code": "insufficient_role", "required": "owner", "actual": "editor"}
 
 
-@pytest.mark.parametrize("actor", ["owner", "admin"])
-@pytest.mark.parametrize("role", ["admin", "editor"])
-async def test_admin_or_owner_can_mint_each_supported_link_role_with_explicit_limits(client, app, auth_headers, role, actor):
+async def test_owner_can_mint_editor_link_with_explicit_limits(client, app, auth_headers):
     team_id = await _team(app)
     before = datetime.now(timezone.utc)
-    invite, _token = await _mint(client, auth_headers, team_id, actor=actor, role=role,
-                                expires_in_days=30, max_uses=2)
-    assert invite["role"] == role and invite["max_uses"] == 2
-    assert invite["created_by"] == USERS[actor]
+    invite, _token = await _mint(client, auth_headers, team_id, expires_in_days=30, max_uses=2)
+    assert invite["role"] == "editor" and invite["max_uses"] == 2
+    assert invite["created_by"] == USERS["owner"]
     assert before + timedelta(days=30) <= datetime.fromisoformat(invite["expires_at"]) <= datetime.now(timezone.utc) + timedelta(days=30)
 
 
 @pytest.mark.parametrize("body", [
-    {"role": "owner"}, {"role": "bogus"}, {},
+    {"role": "owner"}, {"role": "bogus"}, {"role": "admin"},
     {"role": "editor", "expires_in_days": 0}, {"role": "editor", "expires_in_days": 31},
     {"role": "editor", "expires_in_days": 1.5},
     {"role": "editor", "max_uses": 0}, {"role": "editor", "max_uses": -1},
@@ -102,14 +202,14 @@ async def test_admin_or_owner_can_mint_each_supported_link_role_with_explicit_li
 ])
 async def test_invite_parameters_reject_invalid_roles_and_limits(client, app, auth_headers, body):
     team_id = await _team(app)
-    response = await client.post(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS["admin"]), json=body)
+    response = await client.post(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS["owner"]), json=body)
     assert response.status_code == 422, response.text
     async with app.state.session_factory() as session:
         assert await session.scalar(select(func.count()).select_from(WorkspaceInvite).where(
             WorkspaceInvite.workspace_id == team_id)) == 0
 
 
-async def test_personal_workspace_rejects_invite_creation(client, auth_headers):
+async def test_personal_workspace_rejects_invite_creation(client, app, auth_headers):
     headers = auth_headers(USERS["owner"])
     listing = await client.get("/api/workspaces", headers=headers)
     assert listing.status_code == 200, listing.text
@@ -117,6 +217,9 @@ async def test_personal_workspace_rejects_invite_creation(client, auth_headers):
     response = await client.post(f"/api/workspaces/{personal_id}/invites", headers=headers, json={"role": "editor"})
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["code"] == "personal_workspace_fixed"
+    assert (await client.put(f"/api/workspaces/{personal_id}/invites/default", headers=headers)).status_code == 409
+    async with app.state.session_factory() as session:
+        assert await session.scalar(select(WorkspaceInvite.id).where(WorkspaceInvite.workspace_id == personal_id)) is None
 
 
 async def test_invite_routes_require_login(client, app, auth_headers):
@@ -127,27 +230,30 @@ async def test_invite_routes_require_login(client, app, auth_headers):
              ("POST", f"/api/invites/{token}/accept", None),
              ("GET", f"/api/workspaces/{team_id}/invites", None),
              ("POST", f"/api/workspaces/{team_id}/invites", {"role": "editor"}),
+             ("PUT", f"/api/workspaces/{team_id}/invites/default", None),
              ("DELETE", f"/api/workspaces/{team_id}/invites/{invite['id']}", None)]
     for method, path, body in cases:
         response = await client.request(method, path, headers=headers, json=body)
         assert response.status_code == 401, response.text
 
 
-@pytest.mark.parametrize("role", ["editor", "viewer"])
-async def test_listing_and_revocation_require_admin(client, app, auth_headers, role):
+@pytest.mark.parametrize("role", ["editor", "viewer", "admin"])
+async def test_invite_management_requires_owner(client, app, auth_headers, role):
     team_id = await _team(app)
     invite, _token = await _mint(client, auth_headers, team_id)
-    for method, suffix in (("GET", ""), ("DELETE", f"/{invite['id']}")):
+    for method, suffix in (("GET", ""), ("PUT", "/default"), ("DELETE", f"/{invite['id']}")):
         response = await client.request(method, f"/api/workspaces/{team_id}/invites{suffix}", headers=auth_headers(USERS[role]))
         assert response.status_code == 403, response.text
-        assert response.json()["detail"] == {"code": "insufficient_role", "required": "admin", "actual": role}
+        assert response.json()["detail"] == {"code": "insufficient_role", "required": "owner", "actual": "editor"}
 
 
 async def test_invite_management_uses_path_workspace_ignoring_invalid_header(client, app, auth_headers):
     team_id = await _team(app)
-    headers = {**auth_headers(USERS["admin"]), "X-Workspace-Id": "invalid-is-ignored"}
-    minted = await client.post(f"/api/workspaces/{team_id}/invites", headers=headers, json={"role": "editor"})
+    headers = {**auth_headers(USERS["owner"]), "X-Workspace-Id": "invalid-is-ignored"}
+    minted = await client.post(f"/api/workspaces/{team_id}/invites", headers=headers, json={})
     assert minted.status_code == 201, minted.text
+    assert minted.json()["invite"]["role"] == "editor"
+    assert "no-store" in minted.headers["cache-control"]
     invite_id = minted.json()["invite"]["id"]
     listing = await client.get(f"/api/workspaces/{team_id}/invites", headers=headers)
     assert listing.status_code == 200, listing.text
@@ -160,11 +266,12 @@ async def test_nonmember_management_and_cross_workspace_invite_are_404(client, a
     team_id, other_id = await _team(app), await _team(app)
     invite, _token = await _mint(client, auth_headers, team_id)
     for method, suffix, body in (("GET", "", None), ("POST", "", {"role": "editor"}),
+                                 ("PUT", "/default", None),
                                  ("DELETE", f"/{invite['id']}", None)):
         response = await client.request(method, f"/api/workspaces/{team_id}/invites{suffix}",
                                         headers=auth_headers(NEW_USER), json=body)
         assert response.status_code == 404, response.text
-    foreign = await client.delete(f"/api/workspaces/{other_id}/invites/{invite['id']}", headers=auth_headers(USERS["admin"]))
+    foreign = await client.delete(f"/api/workspaces/{other_id}/invites/{invite['id']}", headers=auth_headers(USERS["owner"]))
     assert foreign.status_code == 404, foreign.text
 
 
@@ -184,15 +291,15 @@ async def test_active_list_omits_revoked_expired_exhausted_links(client, app, au
     response = await client.get(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS["owner"]))
     assert response.status_code == 200, response.text
     assert [item["id"] for item in response.json()] == [invites[0][0]["id"]]
-    assert all(token not in response.text for _invite, token in invites)
-    assert "token_hash" not in response.text and "accept_url" not in response.text
+    assert response.json()[0]["accept_url"] == f"/invites/{invites[0][1]}"
+    assert all(token not in response.text for _invite, token in invites[1:])
+    assert "token_hash" not in response.text and "encrypted_token" not in response.text
 
 
-@pytest.mark.parametrize("actor", ["owner", "admin"])
-async def test_revoked_link_and_repeat_revocation_are_404(client, app, auth_headers, actor):
+async def test_revoked_link_and_repeat_revocation_are_404(client, app, auth_headers):
     team_id = await _team(app)
     invite, token = await _mint(client, auth_headers, team_id)
-    headers = auth_headers(USERS[actor])
+    headers = auth_headers(USERS["owner"])
     url = f"/api/workspaces/{team_id}/invites/{invite['id']}"
     first = await client.delete(url, headers=headers)
     assert first.status_code == 204, first.text
@@ -248,7 +355,8 @@ async def test_last_slot_retry_is_idempotent_and_does_not_consume_more_uses(clie
 
 
 @pytest.mark.parametrize("state", ["active", "expired", "exhausted"])
-async def test_existing_member_keeps_actual_role_and_never_consumes_uses(client, app, auth_headers, state):
+@pytest.mark.parametrize("role", ["admin", "viewer", "owner"])
+async def test_existing_member_keeps_actual_role_and_never_consumes_uses(client, app, auth_headers, state, role):
     team_id = await _team(app)
     invite, token = await _mint(client, auth_headers, team_id, role="editor", max_uses=1)
     uses = 1 if state == "exhausted" else 0
@@ -258,15 +366,17 @@ async def test_existing_member_keeps_actual_role_and_never_consumes_uses(client,
         if state == "expired":
             row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
         await session.commit()
-    headers = auth_headers(USERS["admin"])
+    headers = auth_headers(USERS[role])
     preview = await client.get(f"/api/invites/{token}", headers=headers)
     assert preview.status_code == 200 and preview.json()["already_member"] is True, preview.text
+    expected = "owner" if role == "owner" else "editor"
+    assert preview.json()["role"] == expected
     accepted = await client.post(f"/api/invites/{token}/accept", headers=headers)
     assert accepted.status_code == 200, accepted.text
-    assert accepted.json() == {"workspace_id": team_id, "role": "admin", "already_member": True}
+    assert accepted.json() == {"workspace_id": team_id, "role": expected, "already_member": True}
     async with app.state.session_factory() as session:
         assert (await session.get(WorkspaceInvite, invite["id"])).uses == uses
-        assert (await session.get(WorkspaceMember, (team_id, USERS["admin"]))).role == "admin"
+        assert (await session.get(WorkspaceMember, (team_id, USERS[role]))).role == role
 
 
 async def test_unlimited_link_accepts_multiple_accounts(client, app, auth_headers):
@@ -306,6 +416,22 @@ def _synchronize_workspace_lock(monkeypatch, participants):
     monkeypatch.setattr(AsyncSession, "execute", execute_before_lock)
     monkeypatch.setattr(AsyncSession, "scalar", scalar_before_lock)
     return arrivals
+
+
+async def test_concurrent_default_invite_enable_preserves_manual_links(client, app, auth_headers, monkeypatch):
+    team_id = await _team(app)
+    path = f"/api/workspaces/{team_id}/invites"
+    owner = auth_headers(USERS["owner"])
+    manual, token = await _mint(client, auth_headers, team_id)
+    arrivals = _synchronize_workspace_lock(monkeypatch, 2)
+    responses = await asyncio.gather(*(client.put(f"{path}/default", headers=owner) for _ in range(2)))
+    assert len(arrivals) == 2 and all(r.status_code == 204 and not r.content for r in responses)
+    rows = (await client.get(path, headers=owner)).json()
+    default, existing = rows
+    assert existing == {**manual, "accept_url": f"/invites/{token}"}
+    assert default["role"] == "editor" and default["expires_at"] is None and default["max_uses"] is None
+    assert (await client.put(f"{path}/default", headers=owner)).status_code == 204
+    assert (await client.get(path, headers=owner)).json() == rows
 
 
 async def test_concurrent_acceptances_cannot_exceed_remaining_use_limit(client, app, auth_headers, monkeypatch):
@@ -369,18 +495,18 @@ async def test_invite_lifecycle_never_queries_or_mutates_auth_database(client, a
     assert preview.status_code == 200, preview.text
     accepted = await client.post(f"/api/invites/{token}/accept", headers=auth_headers(NEW_USER))
     assert accepted.status_code == 200, accepted.text
-    listing = await client.get(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS["admin"]))
+    listing = await client.get(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS["owner"]))
     assert listing.status_code == 200, listing.text
-    revoked = await client.delete(f"/api/workspaces/{team_id}/invites/{invite['id']}", headers=auth_headers(USERS["admin"]))
+    revoked = await client.delete(f"/api/workspaces/{team_id}/invites/{invite['id']}", headers=auth_headers(USERS["owner"]))
     assert revoked.status_code == 204, revoked.text
 
 
-@pytest.mark.parametrize("creator_role", [None, "editor", "viewer"])
+@pytest.mark.parametrize("creator_role", [None, "editor", "viewer", "admin"])
 async def test_ineligible_creator_is_rejected_before_existing_member_shortcut(
     client, app, auth_headers, creator_role,
 ):
     team_id = await _team(app)
-    invite, token = await _mint(client, auth_headers, team_id, role="admin", max_uses=5)
+    invite, token = await _legacy_admin_link(client, app, auth_headers, team_id, max_uses=5)
     async with app.state.session_factory() as session:
         creator = await session.get(WorkspaceMember, (team_id, USERS["admin"]))
         if creator_role is None:
@@ -393,6 +519,8 @@ async def test_ineligible_creator_is_rejected_before_existing_member_shortcut(
         assert row.revoked_at is None
         await session.commit()
 
+    listing = await client.get(f"/api/workspaces/{team_id}/invites", headers=auth_headers(USERS["owner"]))
+    assert listing.json() == []
     for user_id in (NEW_USER, USERS["viewer"], USERS["admin"]):
         for method, suffix in (("GET", ""), ("POST", "/accept")):
             response = await client.request(
@@ -415,19 +543,17 @@ async def _change_invite_creator(client, auth_headers, team_id, action):
             f"/api/workspaces/{team_id}/members/me", headers=auth_headers(USERS["admin"]),
         )
     url = f"/api/workspaces/{team_id}/members/{USERS['admin']}"
-    if action == "remove":
-        return await client.delete(url, headers=auth_headers(USERS["owner"]))
-    return await client.patch(url, headers=auth_headers(USERS["owner"]), json={"role": action})
+    return await client.delete(url, headers=auth_headers(USERS["owner"]))
 
 
-@pytest.mark.parametrize("action", ["remove", "leave", "editor"])
+@pytest.mark.parametrize("action", ["remove", "leave"])
 async def test_membership_loss_revokes_all_creator_links_in_only_that_workspace(
     client, app, auth_headers, action,
 ):
     team_id, other_team_id = await _team(app), await _team(app)
-    links = [await _mint(client, auth_headers, team_id, role="admin", max_uses=3)
+    links = [await _legacy_admin_link(client, app, auth_headers, team_id, max_uses=3)
              for _ in range(4)]
-    owner_link, owner_token = await _mint(client, auth_headers, team_id, actor="owner")
+    owner_link, owner_token = await _mint(client, auth_headers, team_id)
     other_link, other_token = await _mint(client, auth_headers, other_team_id)
     previous_revocation = datetime.now(timezone.utc) - timedelta(days=2)
     async with app.state.session_factory() as session:
@@ -441,7 +567,7 @@ async def test_membership_loss_revokes_all_creator_links_in_only_that_workspace(
         await session.commit()
 
     changed = await _change_invite_creator(client, auth_headers, team_id, action)
-    assert changed.status_code == (200 if action == "editor" else 204), changed.text
+    assert changed.status_code == 204, changed.text
     async with app.state.session_factory() as session:
         for index, (invite, token) in enumerate(links):
             row = await session.get(WorkspaceInvite, invite["id"])
@@ -468,24 +594,24 @@ async def test_membership_loss_revokes_all_creator_links_in_only_that_workspace(
                 assert rejected.json()["detail"] == {"code": "invite_revoked"}
     async with app.state.session_factory() as session:
         creator = await session.get(WorkspaceMember, (team_id, USERS["admin"]))
-        assert (creator.role if creator else None) == (action if action == "editor" else None)
+        assert creator is None
         assert (await session.get(WorkspaceMember, (team_id, USERS["viewer"]))).role == "viewer"
         assert await session.get(WorkspaceMember, (team_id, NEW_USER)) is None
         assert [(await session.get(WorkspaceInvite, row["id"])).uses for row, _token in links] == [1, 1, 3, 1]
 
-    # A different creator and this same creator in another team remain eligible.
+    # Owner links remain eligible in both teams.
     for token, workspace_id in ((owner_token, team_id), (other_token, other_team_id)):
         accepted = await client.post(f"/api/invites/{token}/accept", headers=auth_headers(NEW_USER))
         assert accepted.status_code == 200, accepted.text
         assert accepted.json() == {"workspace_id": workspace_id, "role": "editor", "already_member": False}
 
 
-@pytest.mark.parametrize("action", ["remove", "leave", "editor"])
+@pytest.mark.parametrize("action", ["remove", "leave"])
 async def test_failed_membership_change_rolls_back_role_and_invite_revocation_together(
     client, app, auth_headers, monkeypatch, action,
 ):
     team_id = await _team(app)
-    invite, token = await _mint(client, auth_headers, team_id, role="admin")
+    invite, token = await _legacy_admin_link(client, app, auth_headers, team_id)
     observed = []
 
     async def fail_after_flush(session):
@@ -503,18 +629,17 @@ async def test_failed_membership_change_rolls_back_role_and_invite_revocation_to
         patch.setattr(AsyncSession, "commit", fail_after_flush)
         with pytest.raises(RuntimeError, match="fixture membership and invite commit failed"):
             await _change_invite_creator(client, auth_headers, team_id, action)
-    assert observed == [(action if action == "editor" else None, True)]
+    assert observed == [(None, True)]
     async with app.state.session_factory() as session:
         assert (await session.get(WorkspaceMember, (team_id, USERS["admin"]))).role == "admin"
         row = await session.get(WorkspaceInvite, invite["id"])
         assert row.revoked_at is None and row.uses == 0
     accepted = await client.post(f"/api/invites/{token}/accept", headers=auth_headers(NEW_USER))
-    assert accepted.status_code == 200, accepted.text
-    assert accepted.json()["role"] == "admin"
+    assert accepted.status_code == 410, accepted.text
+    assert accepted.json()["detail"] == {"code": "invite_revoked"}
 
 
-@pytest.mark.parametrize("actor", ["admin", "owner"])
-async def test_viewer_invite_is_rejected_without_creating_or_changing_rows(client, app, auth_headers, actor):
+async def test_viewer_invite_is_rejected_without_creating_or_changing_rows(client, app, auth_headers):
     team_id = await _team(app)
     await _mint(client, auth_headers, team_id, role="editor")
 
@@ -530,7 +655,7 @@ async def test_viewer_invite_is_rejected_without_creating_or_changing_rows(clien
 
     before = await snapshot()
     response = await client.post(f"/api/workspaces/{team_id}/invites",
-                                 headers=auth_headers(USERS[actor]), json={"role": "viewer"})
+                                 headers=auth_headers(USERS["owner"]), json={"role": "viewer"})
     assert response.status_code == 422, response.text
     assert any(error["loc"] == ["body", "role"] for error in response.json()["detail"])
     assert await snapshot() == before

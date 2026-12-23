@@ -191,7 +191,7 @@ export function SelectMenu({
         <Icon name={open ? "chevron-up" : "chevron-down"} size={15} />
       </button>
       {open ? (
-        <div className="select-menu-popover" ref={popoverRef} style={floatingStyle} id={listboxId} role="listbox" aria-labelledby={ariaLabel ? undefined : triggerId}>
+        <div className="select-menu-popover" ref={popoverRef} style={floatingStyle} id={listboxId} role="listbox" aria-labelledby={triggerId}>
           {options.map((option, index) => (
             <button
               className={`select-menu-option${option.value === selectedValue ? " is-selected" : ""}`}

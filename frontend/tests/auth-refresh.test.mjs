@@ -645,6 +645,10 @@ test("a multi-bundle upload follows its durable merge job instead of extending o
   ]);
   assert.deepEqual(requestedDeadlines, [120_000, 120_000]);
   assert.equal(harness.refreshCalls, 0);
+  await client.commitUploadDatasets([303], null, undefined, true);
+  assert.deepEqual(requests.at(-1), [
+    "/api/datasets/upload-commit", JSON.stringify({ dataset_ids: [303], confirm_labeling: true }),
+  ]);
 });
 
 test("apiFetch preserves an explicit caller cancellation", async (t) => {

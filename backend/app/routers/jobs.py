@@ -25,6 +25,7 @@ from app.services.class_resolution import (
 )
 from app.services.jobs import enqueue_upload_batch_job
 from app.services.labels import class_catalog_issue
+from app.services.upload_drafts import has_upload_labels
 from app.services.uploads import polygon_sample_path
 
 
@@ -94,6 +95,7 @@ class JobResponse(BaseModel):
     image_processed: int
     phase: str
     class_resolution: ClassResolutionPlanResponse | None
+    has_label_source: bool | None = None
     datasets: list[JobDatasetResponse]
 
 
@@ -214,6 +216,8 @@ async def get_job(
         image_total=job.image_total,
         image_processed=job.image_processed,
         phase=job.phase,
+        has_label_source=await has_upload_labels(session, datasets)
+        if job.state == "done" and dataset.is_placeholder else None,
         class_resolution=(
             job.class_resolution_plan
             if job.state == "awaiting_class_resolution"

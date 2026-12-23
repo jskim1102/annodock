@@ -87,7 +87,7 @@ from app.services.labels import (
     yolo_line,
 )
 from app.services.preparation import run_preparation
-from app.services.quota import increase_bytes_used
+from app.services.quota import charge_storage
 from app.services.storage import (
     FileCommit,
     StoragePaths,
@@ -1645,10 +1645,8 @@ async def _ingest_attempt(
                     annotations=chunk_annotation_count, classes=len(new_dataset_classes),
                     image_limit=settings.dataset_max_images,
                 )
-                await increase_bytes_used(
-                    session,
-                    current_dataset.workspace_id,
-                    chunk_bytes,
+                await charge_storage(
+                    session, current_dataset.workspace_id, chunk_bytes, settings=settings,
                 )
 
                 await session.flush()

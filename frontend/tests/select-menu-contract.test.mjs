@@ -27,7 +27,7 @@ test("all dropdown selections use the shared custom menu instead of native selec
   }
   assert.equal(
     componentSources.reduce((count, source) => count + (source.match(/<SelectMenu\b/g)?.length ?? 0), 0),
-    5,  // 학습 설정 4개와 프로젝트 정렬. 고정된 로그 줄 수는 제목에 표시
+    6,  // 학습 설정 4개, 프로젝트 정렬, 이동할 팀
   );
 });
 
@@ -56,14 +56,19 @@ test("the custom popover follows the existing row-menu visual language", () => {
   assert.match(optionRule, /text-align:\s*left/);
 });
 
-// 업로드 클래스 연결 표 (annodock-9) — 스크롤 상자 안의 메뉴만 목록을 화면 기준으로 띄운다
-test("only the class mapping table floats its menus over the scroll box", async () => {
+test("the class mapping table and team picker float their menus over the scroll box", async () => {
   const panel = await readFile(
     new URL("../src/components/ClassConflictResolutionPanel.tsx", import.meta.url),
     "utf8",
   );
   assert.match(panel, /^\s+floating$/m);
+  const projects = componentSources[1];
+  assert.match(projects, /<SelectMenu\s+id="transfer-team"[^>]*\bfloating\b/);
   for (const source of componentSources) {
+    if (source === projects) {
+      assert.equal(source.match(/\bfloating\b/g)?.length, 1);
+      continue;
+    }
     assert.doesNotMatch(source, /\bfloating\b/);
   }
   assert.match(

@@ -8,13 +8,16 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import case, delete, func, select, tuple_, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from app.db import get_session, is_lock_not_available, set_local_lock_timeout
-from app.deps import AdminWorkspaceDep, CurrentWorkspaceDep
+from app.deps import (
+    CurrentUserDep, CurrentWorkspaceDep, EditorWorkspaceDep,
+    LockedOwnerWorkspaceDep, OwnerWorkspaceDep, find_personal_workspace,
+)
 from app.models import (
     Annotation,
     Dataset,
@@ -27,6 +30,7 @@ from app.models import (
     ProjectClass,
     UploadJob,
     UploadSession,
+    Workspace,
 )
 from app.services.assignments import image_order
 from app.services.cleanup import contained_training_run_path
@@ -44,7 +48,7 @@ from app.services.project_merge import (
     ProjectMergeNotFound,
     merge_projects as merge_projects_service,
 )
-from app.services.project_transfer import lock_project_runs
+from app.services.project_transfer import lock_project_runs, training_project_scope, transfer_project
 from app.services.storage import (
     commit_deletions,
     stage_deletions_async,
@@ -119,6 +123,18 @@ class ProjectName(BaseModel):
         if "\x00" in normalized:
             raise ValueError("name must not contain null bytes")
         return normalized
+
+
+class ProjectTransferRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_workspace_id: int = Field(gt=0, le=2**31 - 1, strict=True)
+
+
+class ProjectTransferResult(BaseModel):
+    project_id: int
+    workspace_id: int
+    moved_bytes: int
 
 
 class ProjectMergeClassSource(BaseModel):
@@ -258,6 +274,11 @@ class UploadProjectSummary(ProjectSummary):
     datasets: list[UploadDatasetName]
 
 
+class TransferredTeam(BaseModel):
+    id: int
+    name: str
+
+
 class ProjectRow(BaseModel):
     id: int
     name: str
@@ -271,6 +292,8 @@ class ProjectRow(BaseModel):
     class_count: int
     classes: list[ProjectClassRow]
     datasets: list[ProjectDatasetRow]
+    transferred_team: TransferredTeam | None = Field(default=None, exclude_if=lambda team: team is None)
+    can_return_to_personal: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ProjectPage(BaseModel):
@@ -345,19 +368,25 @@ async def _project_rows(
     workspace_id: int,
     *,
     project_id: int | None = None,
+    include_transferred_for: int | None = None,
+    return_for: int | None = None,
 ) -> list[ProjectRow]:
-    statement = select(Project).where(Project.workspace_id == workspace_id)
+    scope = (training_project_scope(workspace_id, include_transferred_for)
+             if include_transferred_for is not None else Project.workspace_id == workspace_id)
+    statement = select(Project, Workspace.name).join(Workspace, Workspace.id == Project.workspace_id).where(scope)
     if project_id is not None:
         statement = statement.where(Project.id == project_id)
-    projects = (
-        await session.scalars(
-            statement.order_by(Project.created_at.desc(), Project.id.desc())
-        )
-    ).all()
+    projects = (await session.execute(statement.order_by(Project.created_at.desc(), Project.id.desc()))).all()
     if not projects:
         return []
 
-    project_ids = [project.id for project in projects]
+    personal = None
+    if return_for is not None and any(project.personal_workspace_id is not None for project, _ in projects):
+        personal = await find_personal_workspace(session, return_for)
+    project_ids = [project.id for project, _ in projects]
+    dataset_scope = tuple_(Dataset.project_id, Dataset.workspace_id).in_(
+        [(project.id, project.workspace_id) for project, _ in projects]
+    )
     latest_active_job_id = (
         select(func.max(UploadJob.id))
         .where(
@@ -390,8 +419,7 @@ async def _project_rows(
             .options(job_fields)
             .outerjoin(UploadJob, UploadJob.id == latest_active_job_id)
             .where(
-                Dataset.project_id.in_(project_ids),
-                Dataset.workspace_id == workspace_id,
+                dataset_scope,
                 Dataset.is_placeholder.is_(False),
                 ~Dataset.id.in_(source_dataset_ids),
             )
@@ -422,7 +450,7 @@ async def _project_rows(
                     DatasetMergeSource.merged_dataset_id.in_(
                         visible_dataset_ids
                     ),
-                    Dataset.workspace_id == workspace_id,
+                    dataset_scope,
                     Dataset.is_placeholder.is_(False),
                 )
                 .order_by(
@@ -571,7 +599,7 @@ async def _project_rows(
         )
 
     rows: list[ProjectRow] = []
-    for project in projects:
+    for project, workspace_name in projects:
         datasets = datasets_by_project.get(project.id, [])
         classes = classes_by_project.get(project.id, [])
         rows.append(
@@ -590,6 +618,9 @@ async def _project_rows(
                 class_count=len(classes),
                 classes=classes,
                 datasets=datasets,
+                transferred_team=TransferredTeam(id=project.workspace_id, name=workspace_name)
+                if project.workspace_id != workspace_id else None,
+                can_return_to_personal=personal is not None and project.personal_workspace_id == personal.id,
             )
         )
     return rows
@@ -619,7 +650,7 @@ async def _owned_project_or_404(
 async def create_project(
     body: ProjectCreate,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: EditorWorkspaceDep,
 ) -> ProjectRow:
     project = Project(workspace_id=current_workspace.id, name=body.name, label_type=body.label_type)
     session.add(project)
@@ -652,11 +683,35 @@ async def create_project(
     return rows[0]
 
 
+@router.post("/{project_id}/transfer", response_model=ProjectTransferResult)
+async def move_project(
+    project_id: int,
+    body: ProjectTransferRequest,
+    request: Request,
+    session: Session,
+    current_workspace: OwnerWorkspaceDep,
+    current_user: CurrentUserDep,
+) -> ProjectTransferResult:
+    await set_local_lock_timeout(session)
+    try:
+        result = await transfer_project(
+            session, project_id=project_id, source_workspace_id=current_workspace.id,
+            target_workspace_id=body.target_workspace_id, user_id=current_user.id,
+            settings=request.app.state.settings,
+        )
+        await session.commit()
+    except DBAPIError as error:
+        if not is_lock_not_available(error):
+            raise
+        raise HTTPException(409, "다른 작업이 진행 중입니다. 잠시 후 다시 시도해 주세요.") from error
+    return ProjectTransferResult(**result)
+
+
 @router.post("/merge", status_code=201, response_model=ProjectRow)
 async def create_merged_project(
     body: ProjectMergeRequest,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> ProjectRow:
     try:
         result = await merge_projects_service(
@@ -706,8 +761,14 @@ async def create_merged_project(
 async def list_projects(
     session: Session,
     current_workspace: CurrentWorkspaceDep,
+    current_user: CurrentUserDep,
+    include_transferred: bool = False,
 ) -> ProjectPage:
-    rows = await _project_rows(session, current_workspace.id)
+    rows = await _project_rows(
+        session, current_workspace.id,
+        include_transferred_for=current_user.id if include_transferred and current_workspace.kind == "personal" else None,
+        return_for=current_user.id if current_workspace.kind == "team" and current_workspace.role == "owner" else None,
+    )
     return ProjectPage(items=rows, total=len(rows))
 
 
@@ -858,7 +919,7 @@ async def rename_project(
     project_id: int,
     body: ProjectName,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> ProjectRenamed:
     project = await _owned_project_or_404(
         session,
@@ -901,7 +962,7 @@ async def update_project_class(
     class_id: int,
     body: ProjectClassUpdate,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> ProjectClassUpdated:
     # 프로젝트 잠금으로 rename 전파와 학습 제출 스냅샷을 직렬화한다
     # (datasets.rename_dataset_class 와 같은 계약).
@@ -981,7 +1042,7 @@ async def replace_project_classes(
     project_id: int,
     body: ProjectClassBulkUpdate,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
 ) -> ProjectClassList:
     """Atomically add/reorder classes and preserve persisted class references."""
     active_job_statement = (
@@ -1279,7 +1340,7 @@ async def delete_project(
     project_id: int,
     request: Request,
     session: Session,
-    current_workspace: AdminWorkspaceDep,
+    current_workspace: LockedOwnerWorkspaceDep,
     confirm: Annotated[bool, Query()] = False,
 ) -> Response:
     project = await _owned_project_or_404(
@@ -1321,6 +1382,7 @@ async def delete_project(
                         "state": run.state,
                     }
                     for run, dataset in active_runs
+                    if run.workspace_id == current_workspace.id
                 ],
             },
         )

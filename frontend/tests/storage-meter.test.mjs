@@ -30,18 +30,18 @@ const runsPage = await readFile(
 test("the API client exposes the authenticated storage quota endpoint", () => {
   assert.match(client, /export interface StorageQuota\s*\{/);
   assert.match(client, /used_bytes:\s*number/);
-  assert.match(client, /limit_bytes:\s*number/);
+  assert.match(client, /limit_bytes:\s*number \| null/);
   assert.match(client, /export function getStorageQuota\(/);
   assert.match(client, /requestJson<StorageQuota>\("\/api\/storage", \{ workspaceId \}\)/);
 });
 
-test("the shell fetches once and passes the result to the top bar meter", () => {
+test("the shell fetches once and passes the result and scope to the sidebar meter", () => {
   assert.equal(
     appShell.match(/getStorageQuota\(/g)?.length,
     1,
     "the parent shell, not each meter, must start the cached request",
   );
-  assert.equal(appShell.match(/<StorageMeter quota=\{storageQuota\} \/>/g)?.length, 1);
+  assert.equal(appShell.match(/<StorageMeter quota=\{storageQuota\} workspace=/g)?.length, 1);
 });
 
 test("quota loads with an access token and a known workspace", () => {
@@ -86,7 +86,7 @@ test("run list polling detects completions even outside the current page", () =>
   assert.match(runsPage, /previousCounts\.current = \{ running, ended \}/);
 });
 
-test("the meter always pairs used bytes with the total quota", () => {
+test("the sidebar meter pairs the current workspace usage with its own quota", () => {
   const meterStart = appShell.indexOf("export function StorageMeter");
   const meterEnd = appShell.indexOf("export function AppShell", meterStart);
   const meter = appShell.slice(meterStart, meterEnd);

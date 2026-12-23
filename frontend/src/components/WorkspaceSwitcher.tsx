@@ -65,7 +65,7 @@ export function WorkspaceSwitcher({ placeholder }: { placeholder?: "loading" | "
       >
         <span className="ws-avatar" aria-hidden="true">{active?.name.slice(0, 1) ?? "—"}</span>
         <span className="ws-label">
-          <span className="ws-name">{active?.name ?? "워크스페이스"}</span>
+          <span className="ws-name" title={active?.name}>{active?.name ?? "워크스페이스"}</span>
           <span className="ws-role">{active ? WORKSPACE_ROLE_LABELS[active.role] : placeholder === "error" ? "—" : "불러오는 중"}</span>
         </span>
         <span className="ws-caret"><Icon name="chevron-down" size={14} /></span>
@@ -81,7 +81,7 @@ export function WorkspaceSwitcher({ placeholder }: { placeholder?: "loading" | "
             >
               <span className="ws-avatar" aria-hidden="true">{item.name.slice(0, 1)}</span>
               <span className="ws-label">
-                <span className="ws-name">{item.name}</span>
+                <span className="ws-name" title={item.name}>{item.name}</span>
                 <span className="ws-role">{item.kind === "personal" ? "나만 사용" : WORKSPACE_ROLE_LABELS[item.role]}</span>
               </span>
               {item.id === active?.id ? <span className="ws-check" aria-hidden="true">✓</span> : null}

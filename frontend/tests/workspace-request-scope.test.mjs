@@ -120,6 +120,32 @@ test("an explicit operation workspace overrides a later active selection", async
   assert.ok(h.calls.every((call) => !Object.hasOwn(call.init, "workspaceId")));
 });
 
+test("personal project links are opt-in, with class counts and image lists scoped to their team", async t => {
+  const h = await harness(t, () => json({ items: [] }));
+  await h.client.getProjects();
+  await h.client.getProjects(undefined, true);
+  await h.client.getProjectClassImageCounts(31, [32], undefined, 22);
+  await h.client.getDatasetImages(32, 0, 1, null, { workspaceId: 22 });
+  assert.deepEqual(h.calls.map(call => [call.path, call.headers.get("X-Workspace-Id")]), [
+    ["/api/projects", "11"], ["/api/projects?include_transferred=true", "11"],
+    ["/api/projects/31/class-image-counts?dataset_ids=32", "22"],
+    ["/api/datasets/32/images?offset=0&limit=1", "22"],
+  ]);
+});
+
+test("a project transfer scopes the request to the source and sends the target team in the body", async t => {
+  const result = { project_id: 31, workspace_id: 22, moved_bytes: 2048 };
+  const h = await harness(t, () => json(result));
+  h.workspaceId = 22;
+  assert.deepEqual(await h.client.transferProject(31, 22, 11), result);
+  assert.equal(h.calls.length, 1);
+  const [request] = h.calls;
+  assert.equal(request.path, "/api/projects/31/transfer");
+  assert.equal(request.init.method, "POST");
+  assert.equal(request.headers.get("X-Workspace-Id"), "11");
+  assert.deepEqual(JSON.parse(request.init.body), { target_workspace_id: 22 });
+});
+
 for (const legacy of [false, true]) {
   test(`issue pagination retains scope with ${legacy ? "offset" : "after_id"} pages`, async t => {
     const urls = [];
@@ -278,12 +304,12 @@ for (const workspaceId of [11, 22]) {
   });
 }
 
-test("insufficient_role responses explain required and current roles", async (t) => {
+test("an owner-only operation explains the required role", async (t) => {
   const h = await harness(t, () => json({ detail: {
-    code: "insufficient_role", required: "admin", actual: "editor",
+    code: "insufficient_role", required: "owner", actual: "editor",
   } }, 403));
-  await assert.rejects(h.client.requestJson("/api/projects", { method: "POST" }), (error) => (
-    error.status === 403 && error.message === "이 작업은 관리자 이상만 할 수 있어요 (지금: 라벨러)"
+  await assert.rejects(h.client.requestJson("/api/projects/2", { method: "DELETE" }), (error) => (
+    error.status === 403 && error.message === "소유자만 할 수 있는 작업이에요."
   ));
   assert.deepEqual(h.events, ["annodock:role-error"]);
 });
@@ -294,7 +320,7 @@ test("hidden viewer denial preserves the security response without displaying a 
   await assert.rejects(h.client.requestJson("/api/datasets", { method: "POST" }), (error) => {
     assert.equal(error.status, 403);
     assert.deepEqual(error.detail, detail);
-    assert.match(error.message, /라벨러 이상만 할 수 있어요/);
+    assert.equal(error.message, "이 작업을 수행할 권한이 없어요.");
     assert.doesNotMatch(error.message, /viewer|보기 전용|편집자/);
     return true;
   });

@@ -14,6 +14,7 @@ import { AppShell } from "../components/AppShell";
 import { Icon } from "../components/Icon";
 import { SelectMenu } from "../components/SelectMenu";
 import { appHref, followAppLink, navigateWithinApp } from "../navigation";
+import { useWorkspace } from "../store/workspace";
 import { CLASS_COLOR_PRESETS } from "../utils/classColors";
 
 const kindLabel = { bbox: "박스", polygon: "다각형" } as const;
@@ -22,6 +23,8 @@ const nameWidth = (value: string) => Math.max(3, [...value].reduce((width, char)
 
 // 결제를 마친 마켓 데이터셋을 지금 워크스페이스의 프로젝트로 가져온다 — 있던 프로젝트에 넣거나, 새 프로젝트를 만들어 넣는다.
 export function MarketImportPage({ listingId }: { listingId: number }) {
+  const { active, viewCache } = useWorkspace();
+  const canImport = active?.role === "owner" || active?.role === "editor";
   // undefined = 불러오는 중, null = 없는 데이터셋
   const [listing, setListing] = useState<MarketListing | null>();
   const [projects, setProjects] = useState<ProjectRow[]>([]);
@@ -85,7 +88,7 @@ export function MarketImportPage({ listingId }: { listingId: number }) {
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!listing || busy) return;
+    if (!canImport || !listing || busy) return;
     setBusy(true);
     setError("");
     const target = mode === "existing" ? { project_id: Number(projectId) } : { project_name: name.trim() };
@@ -96,6 +99,7 @@ export function MarketImportPage({ listingId }: { listingId: number }) {
     void importMarketListing(listing.id, { ...target, dataset_name: datasetName.trim(), ...classes })
       .then(() => {
         invalidateStorageQuotaCache();
+        delete viewCache.projects;
         navigateWithinApp(appHref("/projects"));
       })
       .catch((reason: unknown) => {
@@ -108,6 +112,7 @@ export function MarketImportPage({ listingId }: { listingId: number }) {
     <AppShell active="projects" mainClassName="market-import-page">
       <header className="page-head">
         <div>
+          <p className="kicker" aria-hidden="true">Dataset import</p>
           <h1>내 프로젝트로 가져오기</h1>
         </div>
         <div className="page-head-actions">
@@ -194,7 +199,7 @@ export function MarketImportPage({ listingId }: { listingId: number }) {
           <div className="market-import-actions">
             <a className="btn btn-secondary" onClick={followAppLink} href={appHref("/market")}>취소</a>
             <button className="btn btn-primary" type="submit"
-              disabled={busy || !datasetName.trim() || (mode === "existing" ? !projectId : !name.trim()) || kept.some(item => !item.name)}>
+              disabled={!canImport || busy || !datasetName.trim() || (mode === "existing" ? !projectId : !name.trim()) || kept.some(item => !item.name)}>
               {busy ? null : <Icon name="download" size={18} />}{busy ? "가져오는 중…" : "가져오기"}
             </button>
           </div>
