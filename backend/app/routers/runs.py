@@ -31,6 +31,7 @@ from app.deps import (
     CurrentWorkspaceDep,
     EditorWorkspaceDep,
 )
+from app.inference.models_dir import PRESET_MODELS
 from app.models import Dataset, Image, Project, RunImage, RunMetric, TrainingRun
 from app.routers.images import THUMB_CACHE_CONTROL
 from app.services.cleanup import (
@@ -91,6 +92,7 @@ class RunSummary(BaseModel):
     started_at: datetime | None
     finished_at: datetime | None
     artifacts_deleted_at: datetime | None
+    checkpoints: list[Literal["best.pt", "last.pt"]] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RunPage(BaseModel):
@@ -432,8 +434,29 @@ def _ensure_run_can_infer(run: TrainingRun) -> None:
         raise HTTPException(status_code=410, detail="산출물이 삭제되었습니다.")
 
 
+def auto_label_run_filter(user_id: int):
+    return (
+        (TrainingRun.created_by == user_id) & (TrainingRun.state == "done")
+        & TrainingRun.artifacts_deleted_at.is_(None) & TrainingRun.weights.in_(PRESET_MODELS)
+    )
+
+
+def _checkpoints(root: Path, run: TrainingRun):
+    names = []
+    for name in ("best.pt", "last.pt"):
+        try:
+            _artifact_file_or_404(root, run, name)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+        else:
+            names.append(name)
+    return names
+
+
 @router.get("", response_model=RunPage, response_model_exclude_unset=True)
 async def list_runs(
+    request: Request,
     session: Session,
     current_workspace: CurrentWorkspaceDep,
     current_user: CurrentUserDep,
@@ -441,14 +464,17 @@ async def list_runs(
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     group: Literal["running", "ended"] | None = None,
+    for_auto_label: bool = False,
 ) -> RunPage:
     workspace_predicate = TrainingRun.workspace_id == current_workspace.id
+    if for_auto_label:
+        workspace_predicate &= auto_label_run_filter(current_user.id)
     page_query = select(TrainingRun, _latest_epoch()).options(
         load_only(
             TrainingRun.id, TrainingRun.created_by, TrainingRun.dataset_id, TrainingRun.dataset_name,
             TrainingRun.weights, TrainingRun.state, TrainingRun.epochs, TrainingRun.started_at,
             TrainingRun.finished_at, TrainingRun.artifacts_deleted_at, TrainingRun.class_map,
-            TrainingRun.training_args,
+            TrainingRun.training_args, *([TrainingRun.out_dir] if for_auto_label else []),
         )
     ).where(workspace_predicate)
     active = TrainingRun.state.in_(ACTIVE_RUN_DELETE_STATES)
@@ -472,6 +498,11 @@ async def list_runs(
         )
     ).all()
     items = [_summary(run, int(epoch), current_workspace.kind) for run, epoch in rows]
+    if for_auto_label:
+        root = request.app.state.settings.storage_dir
+        available = await asyncio.to_thread(lambda: [_checkpoints(root, run) for run, _ in rows])
+        for item, checkpoints in zip(items, available, strict=True):
+            item.checkpoints = checkpoints
     if group is None:
         return RunPage(items=items, total=await session.scalar(count_query) or 0)
     total, running = (await session.execute(count_query)).one()

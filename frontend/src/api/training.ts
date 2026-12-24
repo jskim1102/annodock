@@ -116,7 +116,10 @@ export interface StartTrainingResponse {
   warnings: string[];
 }
 
+export type RunCheckpoint = "best.pt" | "last.pt";
+
 export interface RunSummary {
+  checkpoints?: RunCheckpoint[];
   id: number;
   run_name: string | null;
   origin_workspace?: { kind: "personal" | "team"; name: string };
@@ -253,8 +256,10 @@ export const startTraining = (datasetId: number, body: StartTrainingBody) =>
 
 export type RunGroup = "running" | "ended";
 
-export function getRuns(group: RunGroup, offset: number, limit: number, signal: AbortSignal) {
+export function getRuns(group: RunGroup, offset: number, limit: number, signal: AbortSignal,
+  options?: { forAutoLabel: boolean }) {
   const query = new URLSearchParams({ group, offset: String(offset), limit: String(limit) });
+  if (options?.forAutoLabel) query.set("for_auto_label", "true");
   return requestJson<PageResponse<RunSummary> & { other_total: number }>(`/api/runs?${query}`, { signal });
 }
 

@@ -91,7 +91,67 @@
 .al-target .tag { margin-left: auto; }
 .al-options { display: grid; min-width: 0; gap: 26px; padding: 0; margin: 0; border: 0; }
 .al-options .field { margin: 0; }
-.al-classes { min-width: 0; }
+.al-modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 4px;
+  border-radius: 11px;
+  background: var(--color-fill);
+}
+.al-modes button {
+  min-height: 38px;
+  padding: 5px 2px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-muted);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 650;
+  word-break: keep-all;
+  cursor: pointer;
+}
+.al-modes button:hover { color: var(--color-accent); }
+.al-modes button[aria-pressed="true"] {
+  background: var(--color-card);
+  color: var(--color-accent);
+  border-color: var(--color-line);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 6%);
+}
+.al-classes, .al-weights { min-width: 0; }
+.al-weights .input { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.al-weights .hint { overflow-wrap: anywhere; line-height: 1.65; }
+.al-weights .error-text .btn { margin-left: 8px; }
+.al-weights .hint { color: var(--color-muted); }
+.al-checkpoints { display: flex; gap: 8px; margin-top: 10px; }
+.al-checkpoints .btn { flex: 1; height: 38px; }
+.al-checkpoints .btn[aria-pressed="true"] {
+  color: var(--color-accent);
+  border-color: var(--color-accent);
+  background: var(--color-pale);
+}
+.al-run-classes { max-height: 68px; overflow-y: auto; color: var(--color-text); }
+.al-file {
+  display: flex;
+  position: relative;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  gap: 8px;
+  padding: 17px;
+  border: 1px dashed var(--color-accent);
+  border-radius: 10px;
+  background: var(--color-pale);
+  color: var(--color-accent);
+  font-size: var(--text-md);
+  font-weight: 650;
+}
+.al-file:hover, .al-file:focus-within { background: var(--color-accent-weak); }
+.al-file:focus-within { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.al-file span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.al-file small, .al-file svg { flex: none; }
+.al-file input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .al-class-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 10px; }
 .al-class-entry .input {
   field-sizing: content;

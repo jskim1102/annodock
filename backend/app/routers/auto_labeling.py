@@ -16,17 +16,26 @@ from sqlalchemy import func, insert, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
-from app.deps import EditorWorkspaceDep, CurrentUserDep, LockedOwnerWorkspaceDep
+from app.deps import EditorWorkspaceDep, CurrentUserDep, LockedOwnerWorkspaceDep, lock_actor_workspace
 from app.inference.models_dir import PRESET_MODELS
-from app.models import AutoLabelFrame, AutoLabelJob, Dataset, DatasetMergeSource, Image, Project, ProjectClass
+from app.models import (
+    AutoLabelFrame, AutoLabelJob, Dataset, DatasetMergeSource, Image, Project, ProjectClass, TrainingRun, Workspace,
+)
+from app.routers.runs import _artifact_file_or_404, auto_label_run_filter
 from app.services.assignments import image_order
 from app.services.auto_label_embeddings import embeddings
 from app.services.auto_label_names import resolve_classes
 from app.services.auto_label_results import complete_auto_label, review_catalog
+from app.services.auto_label_weights import (
+    CHUNK_BYTES, MAX_BYTES, cancel_part, part_path, prepare_weights, upload_part, weight_dir, weight_info,
+)
 
 Session = Annotated[AsyncSession, Depends(get_session)]
 Id = Annotated[int, Field(gt=0, le=2**31 - 1)]
 Threshold = Annotated[float, Field(ge=0.1, le=1)]
+WeightFormat = Annotated[Literal["pt", "onnx"], Query(alias="format")]
+PartId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
+FileSize = Annotated[int, Field(gt=0, le=MAX_BYTES)]
 MODEL_DIR = Path(__file__).resolve().parents[2] / "webgpu_models"
 MODEL = "yolo26x.onnx"
 WORLD = "objects-v1.onnx"
@@ -48,12 +57,20 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class Start(Input):
+class JobInput(Input):
     dataset_ids: list[Id] = Field(min_length=1, max_length=200)
+    threshold: Threshold
+
+
+class RunInput(JobInput):
+    run_id: Id
+    checkpoint: Literal["best.pt", "last.pt"]
+
+
+class Start(JobInput):
     model: str = MODEL
     class_names: list[Annotated[str, Field(max_length=64)]] | None = Field(default=None, min_length=1, max_length=100)
     model_class_ids: list[Annotated[int, Field(ge=0)]] | None = Field(default=None, min_length=1, max_length=80)
-    threshold: Threshold
 
     @model_validator(mode="before")
     @classmethod
@@ -141,7 +158,10 @@ def _classes() -> list[str]:
 
 @router.get("/options")
 async def options():
-    return {"models": [MODEL] if MODEL in _models() else [], "classes": _classes()}
+    available = find_spec("onnx") is not None
+    return {"models": [MODEL] if MODEL in _models() else [], "classes": _classes(),
+            "upload_formats": ["pt", "onnx"] if available else [], "weight_chunk_bytes": CHUNK_BYTES,
+            "weight_error": None if available else "서버에 ONNX 변환 패키지가 설치되지 않았습니다. 관리자에게 문의해 주세요."}
 
 
 @router.get("/models/{name}")
@@ -175,13 +195,100 @@ async def start(body: Start, session: Session, workspace: EditorWorkspaceDep, us
         raise HTTPException(422, "사용할 수 없는 모델입니다.")
     if any("prompt" in item for item in selected) and (WORLD not in available or not (MODEL_DIR / TEXT).is_file()):
         raise HTTPException(503, "사용자 지정 객체 탐지를 준비 중입니다. 잠시 후 다시 시도해 주세요.")
+    return await _create_jobs(body, session, workspace, user, MODEL, selected)
+
+
+def _eligible_run(workspace_id: int, user_id: int, run_id: int):
+    return select(TrainingRun).where(
+        TrainingRun.workspace_id == workspace_id, TrainingRun.id == run_id, auto_label_run_filter(user_id),
+    )
+
+
+@router.post("/weights/run", status_code=201)
+async def start_run(body: RunInput, request: Request, session: Session, workspace: EditorWorkspaceDep,
+                    user: CurrentUserDep):
+    run = await session.scalar(_eligible_run(workspace.id, user.id, body.run_id))
+    if run is None:
+        raise HTTPException(404, "사용할 수 있는 학습 가중치를 찾을 수 없습니다.")
+    artifact = _artifact_file_or_404(request.app.state.settings.storage_dir, run, body.checkpoint)
+    source = f"run{run.id}-{artifact.stem}"
+    return await _start_weights(body, request, session, workspace, user, source, artifact)
+
+
+@router.put("/weights/parts/{upload_id}", status_code=204)
+async def put_weight_part(upload_id: PartId, size: FileSize, offset: Annotated[int, Query(ge=0, lt=MAX_BYTES)],
+                          file_format: WeightFormat, request: Request, session: Session,
+                          workspace: EditorWorkspaceDep, user: CurrentUserDep):
+    path = part_path(request.app.state.settings.storage_dir, workspace.id, user.id, upload_id, size, file_format)
+    await session.commit()
+    await upload_part(request, path, offset, size)
+    return Response(status_code=204)
+
+
+@router.delete("/weights/parts/{upload_id}", status_code=204)
+async def cancel_weight_part(upload_id: PartId, size: FileSize, file_format: WeightFormat, request: Request,
+                             workspace: EditorWorkspaceDep, user: CurrentUserDep):
+    path = part_path(request.app.state.settings.storage_dir, workspace.id, user.id, upload_id, size, file_format)
+    await run_in_threadpool(cancel_part, path)
+    return Response(status_code=204)
+
+
+@router.post("/weights/upload", status_code=201)
+async def start_upload(request: Request, session: Session, workspace: EditorWorkspaceDep, user: CurrentUserDep,
+                       dataset_ids: Annotated[list[Id], Query(min_length=1, max_length=200)],
+                       threshold: Threshold, file_format: WeightFormat, upload_id: PartId | None = None,
+                       size: FileSize | None = None):
+    # Stream only the file body. No client-supplied filename is ever used as a path.
+    body = JobInput(dataset_ids=dataset_ids, threshold=threshold)
+    part = None
+    if upload_id is not None or size is not None:
+        if not upload_id or not size:
+            raise HTTPException(422, "가중치 업로드 정보를 확인해 주세요.")
+        root = request.app.state.settings.storage_dir
+        part = (part_path(root, workspace.id, user.id, upload_id, size, file_format), size)
+    return await _start_weights(body, request, session, workspace, user, file_format, part=part)
+
+
+async def _start_weights(body, request, session, workspace, user, source, artifact=None, part=None):
+    # Reject invalid targets before doing CPU work. Release the read transaction
+    # during upload/export, then recheck access and lock the datasets at creation.
+    targets = await session.scalar(select(func.count()).select_from(_targets(body, workspace.id).subquery()))
+    if targets != len(body.dataset_ids):
+        raise HTTPException(404, "박스 프로젝트의 원본 데이터셋을 찾을 수 없습니다.")
+    await session.commit()
+    path, names = await prepare_weights(request, source, artifact, part)
+    try:
+        await session.scalar(select(Workspace.id).where(Workspace.id == workspace.id).with_for_update())
+        await lock_actor_workspace(session, workspace.id, user.id, "editor")
+        if isinstance(body, RunInput) and not await session.scalar(
+            _eligible_run(workspace.id, user.id, body.run_id)
+        ):
+            raise HTTPException(404, "사용할 수 있는 학습 가중치를 찾을 수 없습니다.")
+        models = await session.scalars(select(AutoLabelJob.model).join(Dataset).where(
+            Dataset.workspace_id == workspace.id, AutoLabelJob.status != "ready",
+        ).distinct())
+        if sum(weight_info(model) is not None for model in models) >= 8:
+            raise HTTPException(409, "대기 중인 가중치가 8개입니다. 기존 추론을 먼저 완료해 주세요.")
+        selected = [{"class_id": i, "name": name} for i, name in enumerate(names)]
+        return await _create_jobs(body, session, workspace, user, path.name, selected)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _targets(body: JobInput, workspace_id: int):
     if len(set(body.dataset_ids)) != len(body.dataset_ids):
         raise HTTPException(422, "같은 데이터셋을 두 번 선택할 수 없습니다.")
-    sources = (await session.scalars(select(Dataset).join(Project).where(
-        Dataset.id.in_(body.dataset_ids), Dataset.workspace_id == workspace.id,
+    return select(Dataset).join(Project).where(
+        Dataset.id.in_(body.dataset_ids), Dataset.workspace_id == workspace_id,
         Dataset.is_placeholder.is_(False), Project.archived_at.is_(None),
-        Project.workspace_id == workspace.id, Project.label_type == "bbox",
-    ).order_by(Dataset.id).with_for_update(of=Dataset))).all()
+        Project.workspace_id == workspace_id, Project.label_type == "bbox",
+    )
+
+
+async def _create_jobs(body: JobInput, session: AsyncSession, workspace, user, model: str, selected: list[dict]):
+    query = _targets(body, workspace.id).order_by(Dataset.id).with_for_update(of=Dataset)
+    sources = (await session.scalars(query)).all()
     if len(sources) != len(body.dataset_ids):
         raise HTTPException(404, "박스 프로젝트의 원본 데이터셋을 찾을 수 없습니다.")
     if any(row.status != "ready" or row.image_count < 1 or len(row.name) > 250 for row in sources):
@@ -201,7 +308,7 @@ async def start(body: Start, session: Session, workspace: EditorWorkspaceDep, us
 
     jobs = {source.id: AutoLabelJob(
         dataset_id=source.id, created_by=user.id, total=source.image_count,
-        model=MODEL, model_classes=selected, model_class_id=selected[0]["class_id"],
+        model=model, model_classes=selected, model_class_id=selected[0]["class_id"],
         class_name=selected[0]["name"], threshold=body.threshold,
     ) for source in sources}
     session.add_all(jobs.values())
@@ -240,7 +347,7 @@ def _summary(job, name, project_id, thumbnail):
     return dict(id=job.id, dataset_id=job.dataset_id, dataset_name=name, project_id=project_id,
                 thumbnail_image_id=thumbnail, status=job.status, model=job.model,
                 model_class_id=job.model_class_id, class_name=job.class_name,
-                model_classes=job.selected_classes,
+                model_classes=job.selected_classes, weight_source=weight_info(job.model),
                 threshold=job.threshold, total=job.total, processed=job.processed, reviewed=job.reviewed,
                 cursor=job.cursor, version=job.version, updated_at=job.updated_at)
 
@@ -272,6 +379,17 @@ async def detail(review_id: Id, session: Session, workspace: EditorWorkspaceDep)
     if len(frames) != row[0].total:
         raise HTTPException(409, "원본 이미지 구성이 변경됐습니다.")
     return {**_summary(*row), "frames": frames, **await review_catalog(session, row.project_id, row[0])}
+
+
+@router.get("/{review_id}/weights")
+async def download_weight(review_id: Id, request: Request, session: Session, workspace: EditorWorkspaceDep):
+    job = (await _get(session, workspace.id, review_id))[0]
+    if job.status == "ready" or not weight_info(job.model):
+        raise HTTPException(404, "추론 가중치를 찾을 수 없습니다.")
+    path = weight_dir(request.app.state.settings.storage_dir) / job.model
+    if path.is_symlink() or not path.is_file():
+        raise HTTPException(410, "임시 가중치가 없습니다. 작업을 삭제하고 다시 시작해 주세요.")
+    return FileResponse(path, media_type="application/octet-stream", headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/{review_id}/embeddings")

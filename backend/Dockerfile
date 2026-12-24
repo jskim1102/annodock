@@ -8,6 +8,9 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install --no-install-recommends -y \
         libgomp1 \
+        libseccomp2 \
+        libgl1 \
+        libglib2.0-0t64 \
         libheif1 \
         libopenjp2-7 \
         libraw23t64 \

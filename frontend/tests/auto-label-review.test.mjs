@@ -180,7 +180,7 @@ const webgpu = ts.transpileModule(await readFile(new URL("../src/api/webgpu.ts",
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function gpuQueue(classes, onRun) {
+function gpuQueue(classes, onRun, weights) {
   const controller = new AbortController();
   const loaded = [], released = [], runs = [], saved = [], embeddings = [];
   const vectors = classes.map(entries => entries.filter(c => c.prompt).map(c => Array(512).fill(c.class_id)));
@@ -188,7 +188,7 @@ function gpuQueue(classes, onRun) {
   const modules = {
     "../utils/autoLabelReview": review,
     "./autoLabel": { getAutoLabel: id => ({
-      model_classes: classes[id - 1], model: "yolo26x.onnx", total: 1, processed: 0, frames: [{ image_id: id }],
+      weight_source: weights, model_classes: classes[id - 1], model: "yolo26x.onnx", total: 1, processed: 0, frames: [{ image_id: id }],
     }) },
     "./client": {
       ApiError: class extends Error {}, imageResourceUrl: id => id, downloadResponse: id => id,
@@ -205,10 +205,12 @@ function gpuQueue(classes, onRun) {
       InferenceSession: { create(model) {
         loaded.push(model);
         return {
+          inputNames: ["rgb"], outputNames: ["pred"],
           release: () => released.push(model),
           run(feeds) {
             runs.push(feeds);
             onRun?.(controller);
+            if (weights) return { pred: weights.output };
             if (model.endsWith("/objects-v1.onnx")) return { output0: world };
             const data = Float32Array.from(Array(300).fill([0, 0, 320, 320, .5, 0]).flat());
             return { output0: { data, dims: [1, 300, 6] } };
@@ -272,4 +274,113 @@ test("malformed embeddings or invalid World output cannot advance a checkpoint",
   await assert.rejects(invalid.run(), error => error.cause?.message === "Invalid YOLO output");
   assert.deepEqual(invalid.released, ["/api/auto-labeling/models/objects-v1.onnx"]);
   assert.deepEqual(invalid.saved, []);
+});
+
+test("custom YOLO weights use their input size, output names and class-aware suppression", async () => {
+  const labels = [preset, { class_id: 1 }];
+  const queue = gpuQueue([labels, labels], null, { size: 320, output: {
+    dims: [1, 6, 3], data: Float32Array.from([
+      160, 160, 160, 80, 80, 80, 160, 160, 160, 80, 80, 80, .75, .5, 0, 0, 0, .875,
+    ]),
+  } });
+  await queue.run();
+  assert.deepEqual(queue.loaded, ["/api/auto-labeling/1/weights"]);
+  assert.deepEqual(queue.released, queue.loaded);
+  assert.deepEqual(queue.runs[0].rgb.dims, [1, 3, 320, 320]);
+  assert.deepEqual(queue.saved[1], [
+    { cx: .5, cy: .25, w: .5, h: .25, class_id: 1, confidence: .875 },
+    { cx: .5, cy: .25, w: .5, h: .25, class_id: 0, confidence: .75 },
+  ]);
+  const e2e = gpuQueue([labels], null, { size: 640, output: {
+    dims: [1, 1, 6], data: Float32Array.from([0, 0, 320, 160, .75, 1]),
+  } });
+  await e2e.run();
+  assert.deepEqual(e2e.saved[0], [{ cx: .25, cy: .125, w: .5, h: .25, class_id: 1, confidence: .75 }]);
+  const invalid = gpuQueue([labels], null, { size: 320, output: { dims: [1, 5, 3], data: new Float32Array(15) } });
+  await assert.rejects(invalid.run(), /YOLO/);
+  assert.deepEqual(invalid.saved, []);
+});
+
+test("weight uploads check server support first and send the file only in the chosen workspace", async () => {
+  const source = await readFile(new URL("../src/api/autoLabel.ts", import.meta.url), "utf8");
+  const js = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const calls = [], api = {};
+  let options = {};
+  new Function("require", "exports", js)(() => ({
+    captureWorkspaceId: () => 17,
+    requestJson: (path, init) => {
+      calls.push([path, init]);
+      return path.endsWith("/options") ? options : { ids: [5, 4] };
+    },
+  }), api);
+  const input = { dataset_ids: [2, 1], threshold: .25 };
+  const onProgress = () => {};
+  const file = { name: "best.PT" };
+  await assert.rejects(api.uploadAutoLabels(input, file, onProgress), /준비 중/);
+  assert.deepEqual(calls, [["/api/auto-labeling/options", { workspaceId: 17 }]]);
+  options = { upload_formats: [], weight_error: "ONNX 변환 패키지가 없습니다." };
+  await assert.rejects(api.uploadAutoLabels(input, file, onProgress), /ONNX/);
+  assert.ok(calls.every(([path]) => path.endsWith("/options")));
+  options = { upload_formats: ["onnx", "pt"] };
+  assert.deepEqual(await api.uploadAutoLabels(input, file, onProgress), { ids: [5, 4] });
+  const [path, init] = calls.at(-1);
+  assert.equal(path, "/api/auto-labeling/weights/upload?threshold=0.25&format=pt&dataset_ids=2&dataset_ids=1");
+  assert.equal(init.body, file);
+  assert.equal(init.workspaceId, 17);
+  assert.equal(init.method, "POST");
+  assert.equal(init.onUploadProgress, onProgress);
+  options.weight_chunk_bytes = 4 * 1024 ** 2;
+  const progress = [];
+  const large = { name: "large.onnx", size: 256 * 1024 ** 2, slice: (from, to) => ({ from, to }) };
+  await api.uploadAutoLabels(input, large, value => progress.push(value));
+  const parts = calls.filter(([, request]) => request.method === "PUT");
+  assert.equal(parts.length, 64);
+  for (const [index, [path, request]] of parts.entries()) {
+    const offset = index * options.weight_chunk_bytes;
+    assert.match(path, /^\/api\/auto-labeling\/weights\/parts\/[a-f0-9]{32}\?/);
+    assert.equal(Number(new URLSearchParams(path.split("?")[1]).get("offset")), offset);
+    assert.deepEqual(request.body, { from: offset, to: offset + options.weight_chunk_bytes });
+    assert.equal(request.workspaceId, 17);
+  }
+  const [finish, post] = calls.at(-1);
+  assert.equal(post.body, undefined);
+  assert.equal(post.method, "POST");
+  assert.equal(post.workspaceId, 17);
+  assert.equal(new URLSearchParams(finish.split("?")[1]).get("upload_id"), parts[0][0].split("?")[0].split("/").at(-1));
+  assert.equal(progress.at(-1), 1);
+});
+
+test("a busy conversion retries the final request only, while failed uploads discard their parts", async () => {
+  const source = await readFile(new URL("../src/api/autoLabel.ts", import.meta.url), "utf8");
+  const js = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const calls = [], api = {};
+  class ApiError extends Error {}
+  let busy = true, offline = false;
+  new Function("require", "exports", js)(() => ({
+    ApiError, captureWorkspaceId: () => 23,
+    requestJson: async (path, init) => {
+      if (path.endsWith("/options")) return { upload_formats: ["pt"], weight_chunk_bytes: 4 };
+      calls.push([path, init.method, init.workspaceId]);
+      if (init.method === "PUT" && offline) throw new TypeError("offline");
+      if (init.method === "POST" && busy) {
+        busy = false;
+        throw Object.assign(new ApiError(), { status: 429, retryAfterMs: 1 });
+      }
+      return { ids: [99] };
+    },
+  }), api);
+  const file = { name: "custom.pt", size: 6, slice: (start, end) => ({ start, end }) };
+  const submit = () => api.uploadAutoLabels({ dataset_ids: [1], threshold: .5 }, file, () => {});
+  assert.deepEqual(await submit(), { ids: [99] });
+  assert.deepEqual(calls.map(([, method]) => method), ["PUT", "PUT", "POST", "POST"]);
+  assert.deepEqual(calls[2], calls[3]);
+  offline = true;
+  await assert.rejects(submit(), /offline/);
+  assert.deepEqual(calls.slice(-2).map(([, method]) => method), ["PUT", "DELETE"]);
+  assert.equal(calls.at(-1)[0], calls.at(-2)[0].split("&offset")[0]);
+  assert.ok(calls.every(([, , id]) => id === 23));
 });

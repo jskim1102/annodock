@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
-import { discardAutoLabel, startAutoLabels, type AutoLabelJob } from "../api/autoLabel";
+import {
+  discardAutoLabel, startAutoLabels, startRunAutoLabels, uploadAutoLabels, type AutoLabelJob,
+} from "../api/autoLabel";
+import { getRuns, type RunCheckpoint, type RunSummary } from "../api/training";
 import { runAutoLabels, webgpuSupportError } from "../api/webgpu";
-import { getDatasetImages, getProjects, imageResourceUrl, type ProjectDatasetRow, type ProjectRow } from "../api/client";
+import { ApiError, getDatasetImages, getProjects, imageResourceUrl, type ProjectDatasetRow, type ProjectRow } from "../api/client";
 import { AppShell } from "../components/AppShell";
 import { AuthenticatedImage } from "../components/AuthenticatedImage";
 import { Icon } from "../components/Icon";
 import { autoLabelState, useAutoLabels } from "../hooks/useAutoLabels";
 import { appHref, followAppLink, navigateWithinApp } from "../navigation";
+import { useAuthSession } from "../store/auth";
 import { useWorkspace } from "../store/workspace";
 import { CLASS_COLOR_PRESETS } from "../utils/classColors";
 import { getProjectSelectionRows } from "../utils/datasetSelectionSummary";
@@ -21,6 +25,7 @@ let pendingRun: { workspace: number; ids: number[] } | null = null;
 // deep-i v3 07 · 08: 위쪽 막대가 있는 일반 화면 (라이트 · 다크). 검수 화면(09 · 10)만 전용 다크다.
 export function AutoLabelPage({ datasetIds }: { datasetIds?: string }) {
   const { active } = useWorkspace();
+  const { user } = useAuthSession();
   const canAutoLabel = active?.role === "owner" || active?.role === "editor";
   const setup = datasetIds !== undefined;
 
@@ -33,15 +38,15 @@ export function AutoLabelPage({ datasetIds }: { datasetIds?: string }) {
           : "임시 데이터셋을 선택하면 마지막으로 저장한 위치에서 이어집니다."}</p>
       </div>
       <div className="page-head-actions">
-        {/* 전의 머리 경로(오토 라벨링 ›)가 하던 검수 목록 이동 */}
-        {setup ? <a className="btn btn-ghost" href={appHref("/auto-labeling")} onClick={followAppLink}>검수 목록</a> : null}
         <a className="btn btn-ghost" href={appHref("/projects")} onClick={followAppLink}>
           <Icon name="chevron-left" size={18} />프로젝트로 돌아가기
         </a>
       </div>
     </header>
     {!canAutoLabel ? <p className="al-alert" role="alert">오토 라벨링 권한을 확인해 주세요.</p>
-      : setup ? <Setup datasetIds={datasetIds} workspace={active.id} /> : <ReviewList workspace={active.id} canDiscard={active.role === "owner"} />}
+      : setup ? <Setup key={user?.id + "/" + active.id + "/" + datasetIds} datasetIds={datasetIds}
+        workspace={active.id} personal={active.kind === "personal"} userId={user?.id} />
+        : <ReviewList workspace={active.id} canDiscard={active.role === "owner"} />}
   </AppShell>;
 }
 
@@ -107,17 +112,62 @@ function parseNames(tags: string[], draft: string) {
   return { names: [...names.values()] };
 }
 
-function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: number }) {
+const modes = { names: "객체명 입력", run: "학습 가중치", upload: "파일 업로드" };
+type Mode = keyof typeof modes;
+
+const defaultCheckpoints: RunCheckpoint[] = ["best.pt", "last.pt"];
+
+async function loadTrainingHistory(signal: AbortSignal, personal: boolean, userId?: number) {
+  const choices = new Map<number, RunSummary>();
+  let offset = 0;
+  while (!signal.aborted) {
+    const page = await getRuns("ended", offset, 200, signal, { forAutoLabel: true });
+    for (const run of page.items) {
+      // Older servers return the full history. Only personal runs omit the creator there.
+      const mine = run.created_by != null ? run.created_by === userId : personal || !!run.checkpoints;
+      if (mine && run.state === "done" && !run.artifacts_deleted_at && /^yolo26[nsmlx]\.pt$/.test(run.weights)
+          && run.checkpoints?.length !== 0) choices.set(run.id, run);
+    }
+    offset += page.items.length;
+    if (!page.items.length || offset >= page.total) break;
+  }
+  return [...choices.values()];
+}
+
+function Setup({ datasetIds, workspace, personal, userId }: {
+  datasetIds: string; workspace: number; personal: boolean; userId?: number;
+}) {
   const [sources, setSources] = useState<Source[]>();
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [mode, setMode] = useState<Mode>("names");
+  const [runs, setRuns] = useState<RunSummary[]>();
+  const [runError, setRunError] = useState("");
+  const [retry, setRetry] = useState(0);
+  const [runId, setRunId] = useState<number>();
+  const [checkpoint, setCheckpoint] = useState<RunCheckpoint>("best.pt");
+  const [file, setFile] = useState<File>();
+  const [progress, setProgress] = useState(0);
   const [tags, setTags] = useState<string[]>([]);
   const [draft, setDraft] = useState("");
   const input = useRef<HTMLTextAreaElement>(null);
   const [threshold, setThreshold] = useState(.5);
   const mounted = useRef(false);
   const unsupported = webgpuSupportError();
+
+  useEffect(() => {
+    if (mode !== "run") return;
+    const controller = new AbortController();
+    setRunError("");
+    setRuns(undefined);
+    void loadTrainingHistory(controller.signal, personal, userId).then(items => {
+      if (!controller.signal.aborted) setRuns(items);
+    }).catch(() => {
+      if (!controller.signal.aborted) setRunError("AI 학습 내역을 불러오지 못했습니다.");
+    });
+    return () => controller.abort();
+  }, [mode, retry, personal, userId]);
 
   useEffect(() => {
     mounted.current = true;
@@ -138,7 +188,11 @@ function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: numbe
 
   const { names, error: nameError } = parseNames(tags, draft);
   const hasDraft = /[^\s,，]/.test(draft);
-  const canStart = !busy && !unsupported && tags.length > 0 && !hasDraft;
+  const selected = runs?.find(item => item.id === runId);
+  const checkpoints = selected?.checkpoints ?? defaultCheckpoints;
+  const chosen = checkpoints.includes(checkpoint) ? checkpoint : checkpoints[0];
+  const canStart = !busy && !unsupported && (mode === "names" ? tags.length > 0 && !hasDraft
+    : mode === "run" ? !!selected : !!file);
   const addNames = () => {
     if (!hasDraft || !names) return;
     setError(null);
@@ -156,16 +210,23 @@ function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: numbe
     event.preventDefault();
     if (!canStart) return;
     setBusy(true);
+    setProgress(0);
     setError(null);
     try {
-      const { ids } = await startAutoLabels({
-        dataset_ids: sources.map(({ dataset }) => dataset.id), class_names: tags, threshold,
-      });
+      const options = { dataset_ids: sources.map(({ dataset }) => dataset.id), threshold };
+      const { ids } = mode === "names" ? await startAutoLabels({ ...options, class_names: tags })
+        : mode === "run" ? await startRunAutoLabels({ ...options, run_id: selected!.id, checkpoint: chosen })
+        : await uploadAutoLabels(options, file!, setProgress);
       if (!mounted.current) return;
       pendingRun = { workspace, ids };
       if (!navigateWithinApp(appHref(`/auto-labeling?run=${ids.join(",")}`), true)) pendingRun = null;
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "오토 라벨링을 시작하지 못했습니다.");
+      if (mode !== "names" && reason instanceof ApiError &&
+        (reason.status === 405 || (reason.status === 404 && reason.detail === "Not Found"))) {
+        setError("현재 서버에는 가중치 추론 기능이 아직 반영되지 않았습니다.");
+      } else {
+        setError(reason instanceof Error ? reason.message : "오토 라벨링을 시작하지 못했습니다.");
+      }
     } finally {
       setBusy(false);
     }
@@ -197,7 +258,13 @@ function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: numbe
       <div className="sec"><span className="sec-num">02</span><h2>추론 설정</h2>
         <span className="tag tag-accent"><span className="dot" />WebGPU</span></div>
       <fieldset className="al-options" disabled={busy}>
-        <div className="field al-classes">
+        <div className="al-modes" role="group" aria-label="추론 방식">
+          {(Object.keys(modes) as Mode[]).map(key => <button key={key} type="button"
+            aria-pressed={key === mode} onClick={() => { setMode(key); setError(null); }}>
+            {modes[key]}
+          </button>)}
+        </div>
+        {mode === "names" ? <div className="field al-classes">
           <label htmlFor="al-class-names">탐지할 객체</label>
           <div className="al-class-entry">
             <textarea id="al-class-names" ref={input} className="input" rows={1} value={draft}
@@ -228,7 +295,53 @@ function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: numbe
               {name}<Icon name="x" size={13} />
             </button>)}
           </div>
-        </div>
+        </div> : mode === "run" ? <div className="field al-weights">
+          <label htmlFor="al-run">내 AI 학습 내역</label>
+          {runError ? <div className="error-text" role="alert">{runError}
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setRetry(n => n + 1)}>다시 시도</button>
+          </div> : !runs ? <div role="status" className="hint">AI 학습 내역을 불러오는 중…</div>
+            : !runs.length ? <div className="hint">현재 워크스페이스에 내 계정으로 학습한 박스 가중치가 없습니다.</div>
+              : <>
+                <select className="input" id="al-run" value={selected?.id ?? ""}
+                  onChange={e => { setRunId(Number(e.currentTarget.value)); setCheckpoint("best.pt"); setError(null); }}>
+                  <option value="">학습 결과를 선택하세요</option>
+                  {runs.map(run => <option key={run.id} value={run.id}>
+                    #{run.id} · {run.run_name || run.dataset_name} · {run.weights}
+                  </option>)}
+                </select>
+                {selected ? <>
+                  {!!selected.class_names?.length && <div className="hint">
+                    <div className="al-run-classes">
+                      클래스 {selected.class_names.length}개 · {selected.class_names.join(", ")}
+                    </div>
+                  </div>}
+                  <div className="al-checkpoints" role="group" aria-label="학습 가중치 파일">
+                    {checkpoints.map(name => <button key={name} type="button" aria-pressed={name === chosen}
+                      className="btn btn-secondary" onClick={() => { setCheckpoint(name); setError(null); }}>
+                      {name}
+                    </button>)}
+                  </div>
+                </> : <div className="hint">이 워크스페이스에서 내 계정으로 완료한 박스 학습만 표시합니다.</div>}
+              </>}
+        </div> : <div className="field al-weights">
+          <label htmlFor="al-weight-file">YOLO 객체 탐지 가중치</label>
+          <div className="al-file">
+            <Icon name="upload" size={20} />
+            <span>{file ? file.name : "가중치 파일 선택"}</span>
+            {file && <small>{(file.size / 1024 ** 2).toFixed(1)} MB</small>}
+            <input type="file" id="al-weight-file" accept=".pt,.onnx" aria-describedby="al-file-hint" onChange={e => {
+              const next = e.currentTarget.files?.[0];
+              if (!next) return;
+              e.currentTarget.value = "";
+              const warning = !/\.(pt|onnx)$/i.test(next.name) ? ".pt 또는 .onnx 파일을 선택해 주세요."
+                : !next.size || next.size > 256 * 1024 ** 2 ? "빈 파일이나 256MB를 넘는 파일은 사용할 수 없습니다." : null;
+              setFile(warning ? undefined : next);
+              setError(warning);
+            }} />
+          </div>
+          <div className="hint" id="al-file-hint">YOLOv8·11·26 .pt 또는 클래스 이름이 포함된 FP32 .onnx · 최대 256MB
+            <br />시작하면 모델에 저장된 모든 클래스를 탐지합니다.</div>
+        </div>}
         <div className="field al-level">
           <div className="al-level-head">
             <label htmlFor="al-threshold">신뢰도 임계값</label>
@@ -244,22 +357,21 @@ function Setup({ datasetIds, workspace }: { datasetIds: string; workspace: numbe
       </fieldset>
     </section>
     {unsupported && <div className="al-alert" role="alert">{unsupported}</div>}
-    {error && <div className="al-alert" role="alert">{error}
-      <a className="btn btn-secondary btn-sm" href={appHref("/auto-labeling")} onClick={followAppLink}>검수 목록 보기</a>
-    </div>}
+    {error && <div className="al-alert" role="alert">{error}</div>}
     <div className="card al-send">
       <Icon name="cpu" size={22} />
       <span className="al-send-text"><strong>이 브라우저에서 WebGPU로 추론합니다.</strong>
         <small>검수 목록을 벗어나면 추론이 일시 중지됩니다.</small></span>
       <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => navigateWithinApp(appHref("/projects"))}>취소</button>
       <button type="submit" className="btn btn-primary btn-lg" disabled={!canStart}>
-        <Icon name="auto-label" size={19} />{busy ? "시작하는 중…" : "오토 라벨링 시작"}
+        <Icon name="auto-label" size={19} />{!busy ? "오토 라벨링 시작" : mode === "names" ? "시작하는 중…"
+          : mode === "upload" && progress < 1 ? `업로드 중 ${Math.floor(progress * 100)}%` : "가중치 준비 중…"}
       </button>
     </div>
     <details className="al-info">
       <summary>검수 결과와 클래스는 어떻게 저장되나요?<Icon name="chevron-down" size={18} /></summary>
       <p>_pass에는 판정 당시 임계값 이상의 AI 박스가 저장됩니다. _fail에는 검수 중 수정한 라벨이 저장되고, 수정하지 않은 이미지는 라벨 없이 남습니다.</p>
-      <p>프로젝트에 일치하는 클래스가 있으면 그대로 사용합니다. 새 클래스는 영어 이름으로 저장합니다.</p>
+      <p>프로젝트에 일치하는 클래스가 있으면 그대로 사용합니다. 새 클래스는 {mode === "names" ? "영어 이름" : "모델에 저장된 이름"}으로 저장합니다.</p>
     </details>
   </form>;
 }
@@ -397,7 +509,7 @@ function ReviewList({ workspace, canDiscard }: { workspace: number; canDiscard: 
         <div className="al-description">
           <div className="al-meta">
             <span className={`tag${tone}`}><span className="dot" />{running && !ready ? "추론 중" : autoLabelState(job)}</span>
-            <span title={classNames.join(", ")}>{classNames.slice(0, 2).join(", ")}
+            <span title={classNames.join(", ")}>{job.weight_source && job.weight_source.label + " · "}{classNames.slice(0, 2).join(", ")}
               {classNames.length > 2 && ` 외 ${classNames.length - 2}개`} · 신뢰도 임계값 {job.threshold.toFixed(2)}</span>
           </div>
           <h2>{ready ? <a href={href} onClick={followAppLink}>{name}</a> : name}</h2>

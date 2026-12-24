@@ -148,7 +148,7 @@ export function readDetections(rows: Float32Array, classIds: ReadonlySet<number>
   for (let i = 0; i < rows.length; i += 6) {
     const confidence = rows[i + 4];
     const classId = rows[i + 5];
-    if (!classIds.has(classId) || confidence < MIN_CONFIDENCE) continue;
+    if (!classIds.has(classId) || confidence < MIN_CONFIDENCE || confidence > 1) continue;
     addBox(boxes, input, classId, confidence, rows[i], rows[i + 1], rows[i + 2], rows[i + 3]);
   }
   return boxes;
@@ -163,22 +163,22 @@ function duplicate(a: Detection, b: Detection) {
   return intersection > 0.5 * (a.w * a.h + b.w * b.h - intersection);
 }
 
-// YOLO-World outputs channels of cx, cy, w, h, then a score per prompt. Ignore padded channels.
-export function readWorldDetections(rows: Float32Array, classIds: number[], input: Letterbox): Detection[] {
+// Raw YOLO outputs cx, cy, w, h, then one score per class. Ignore padded YOLO-World prompts.
+export function readWorldDetections(rows: Float32Array, classIds: number[], input: Letterbox, anchors = WORLD_ANCHORS): Detection[] {
   const candidates: Detection[] = [];
-  for (let i = 0; i < WORLD_ANCHORS; i++) {
+  for (let i = 0; i < anchors; i++) {
     let best = -1;
     let confidence = 0;
     for (let c = 0; c < classIds.length; c++) {
-      const score = rows[(4 + c) * WORLD_ANCHORS + i];
+      const score = rows[(4 + c) * anchors + i];
       if (score > confidence) {
         best = c;
         confidence = score;
       }
     }
-    if (confidence < MIN_CONFIDENCE) continue;
-    const cx = rows[i], cy = rows[WORLD_ANCHORS + i];
-    const dx = rows[2 * WORLD_ANCHORS + i] / 2, dy = rows[3 * WORLD_ANCHORS + i] / 2;
+    if (confidence < MIN_CONFIDENCE || confidence > 1) continue;
+    const cx = rows[i], cy = rows[anchors + i];
+    const dx = rows[2 * anchors + i] / 2, dy = rows[3 * anchors + i] / 2;
     addBox(candidates, input, classIds[best], confidence, cx - dx, cy - dy, cx + dx, cy + dy);
   }
   const boxes: Detection[] = [];

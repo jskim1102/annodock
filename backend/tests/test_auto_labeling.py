@@ -588,3 +588,227 @@ async def test_cannot_process_merged_dataset_and_its_source_together(client, app
         await session.commit()
     assert (await client.post(BASE, json=_request(merged, original))).status_code == 409
     assert (await client.get(BASE)).json()["items"] == []
+
+
+def _onnx(*, names="{0: 'person', 1: '지게차'}", task="detect", output=(1, 6, 2100)):
+    from onnx import TensorProto, helper
+
+    image = helper.make_tensor_value_info("rgb", TensorProto.FLOAT, [1, 3, 320, 320])
+    result = helper.make_tensor_value_info("pred", TensorProto.FLOAT, list(output))
+    shape = helper.make_tensor("shape", TensorProto.INT64, [len(output)], list(output))
+    graph = helper.make_graph([helper.make_node("ConstantOfShape", ["shape"], ["pred"])],
+                              "detector", [image], [result], initializer=[shape])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    helper.set_model_props(model, {"task": task, "names": names})
+    return model.SerializeToString()
+
+
+async def test_upload_model_resumes_across_datasets_and_is_private_until_inference_finishes(client, app, sources):
+    import os
+    from app.services.auto_label_weights import sweep_weights, weight_dir
+
+    root = app.state.settings.storage_dir
+    model = _onnx()
+    params = dict(threshold=.6, format="onnx", dataset_ids=[s.id for s in sources])
+    response = await client.post(BASE + "/weights/upload", params=params, content=model)
+    assert response.status_code == 201, response.text
+    first, second = [f"{BASE}/{i}" for i in response.json()["ids"]]
+    review = await _review(client, first)
+    assert review["weight_source"] == {"label": "업로드 · .onnx", "size": 320}
+    assert review["model_classes"] == [dict(class_id=0, name="person"), dict(class_id=1, name="지게차")]
+    assert [c["name"] for c in review["review_classes"]] == ["0", "person", "지게차"]
+    assert (await client.get(first + "/weights", headers={"X-Workspace-Id": "2"})).status_code == 404
+    assert (await client.get(BASE + "/models/" + review["model"])).status_code == 404
+    download = await client.get(first + "/weights")
+    assert download.content == model and "no-store" in download.headers["cache-control"]
+    path, = weight_dir(root).iterdir()
+    os.utime(path, (1, 1))
+    for url in (first, second):
+        await sweep_weights(app.state.session_factory, root)
+        assert (await client.get(url + "/weights")).content == model
+        batch = _batch(await _review(client, url))
+        for frame in batch["items"]:
+            frame["boxes"] = [dict(BOX, class_id=1)]
+        assert (await client.post(url + "/detections", json=batch)).status_code == 204
+        assert (await client.get(url + "/weights")).status_code == 404
+    await sweep_weights(app.state.session_factory, root)
+    assert not path.exists()
+    version = await _save(client, second, 0, 0, "pass")
+    result = await client.post(second + "/complete", json={"version": version})
+    assert result.status_code == 200, result.text
+    async with app.state.session_factory() as session:
+        assert await session.scalar(select(ProjectClass.name).where(
+            ProjectClass.project_id == sources[1].project_id, ProjectClass.class_id == 6,
+        )) == "지게차"
+
+
+async def test_bad_weights_do_not_create_jobs_or_keep_files(client, app, sources, monkeypatch):
+    from app.services import auto_label_weights
+    params = dict(threshold=.5, dataset_ids=[sources[0].id])
+    for fmt, data in (("pt", b"invalid"), ("onnx", b""), ("onnx", _onnx(task="segment")),
+                      ("onnx", _onnx(names="")), ("onnx", _onnx(output=(1, 8, 8400))),
+                      ("onnx", _onnx(names="['a', 'a']")), ("bin", b"invalid")):
+        response = await client.post(BASE + "/weights/upload", params=dict(params, format=fmt), content=data)
+        assert response.status_code == 422, response.text
+    monkeypatch.setattr(auto_label_weights, "MAX_BYTES", 10)
+    response = await client.post(BASE + "/weights/upload", params=dict(params, format="onnx"), content=_onnx())
+    assert response.status_code == 413
+    assert (await client.get(BASE)).json()["items"] == []
+    assert not list(auto_label_weights.weight_dir(app.state.settings.storage_dir).iterdir())
+
+
+async def test_workspace_checkpoints_and_uploaded_pt_are_exported_as_detection_models(client, app, sources):
+    import onnx
+    import torch
+    from ultralytics.nn.tasks import DetectionModel
+    from app.models import TrainingRun
+
+    folder = app.state.settings.storage_dir / "train" / "artifacts"
+    folder.mkdir(parents=True)
+    model = DetectionModel("yolo26n.yaml", nc=2, verbose=False)
+    model.names = {0: "truck", 1: "차량"}
+    torch.save({"model": model.half(), "ema": None}, folder / "best.pt")
+    (folder / "last.pt").symlink_to(folder / "best.pt")
+    async with app.state.session_factory() as session:
+        def run(state="done", weights="yolo26n.pt"):
+            return TrainingRun(workspace_id=sources[0].workspace_id, created_by=1, dataset_name="test-auto-warehouse",
+                               out_dir="train", epochs=1, imgsz=640, batch=1, split_mode="2way", ratios={},
+                               seed=1, state=state, weights=weights, training_args={"_run_name": "day"},
+                               class_map=[{"name": "truck"}, {"name": "차량"}])
+        valid = run()
+        teammate = run()
+        teammate.created_by = 2
+        session.add_all([valid, teammate, run("failed"), run(weights="yolo26n-seg.pt")])
+        await session.commit()
+    other = {"X-Workspace-Id": "1"}
+    history = "/api/runs?group=ended&for_auto_label=true"
+    assert (await client.get(history, headers=other)).json()["items"] == []
+    page = (await client.get(history)).json()
+    assert page["total"] == 1
+    item, = page["items"]
+    assert item["id"] == valid.id and item["run_name"] == "day"
+    assert item["class_names"] == ["truck", "차량"] and item["checkpoints"] == ["best.pt"]
+    normal = (await client.get("/api/runs?group=ended")).json()
+    assert normal["total"] == 4 and all("checkpoints" not in r for r in normal["items"])
+    body = dict(run_id=valid.id, dataset_ids=[sources[0].id], threshold=.6, checkpoint="best.pt")
+    route = BASE + "/weights/run"
+    assert (await client.post(route, json=dict(body, run_id=teammate.id))).status_code == 404
+    assert (await client.post(route, headers=other, json=body)).status_code == 404
+    assert (await client.post(route, json=dict(body, checkpoint="last.pt"))).status_code == 404
+    assert (await client.post(route, json=dict(body, checkpoint="../best.pt"))).status_code == 422
+    trained = await client.post(route, json=body)
+    uploaded = await client.post(BASE + "/weights/upload", params=dict(
+        dataset_ids=[sources[1].id], threshold=.3, format="pt",
+    ), content=(folder / "best.pt").read_bytes())
+    for response in (trained, uploaded):
+        assert response.status_code == 201, response.text
+        url = BASE + "/" + str(response.json()["ids"][0])
+        job = await _review(client, url)
+        assert job["model_classes"] == [dict(class_id=0, name="truck"), dict(class_id=1, name="차량")]
+        assert job["weight_source"]["size"] == 640
+        exported = onnx.load_from_string((await client.get(url + "/weights")).content)
+        onnx.checker.check_model(exported)
+        assert [d.dim_value for d in exported.graph.output[0].type.tensor_type.shape.dim] == [1, 300, 6]
+
+
+async def test_weight_chunks_are_private_ordered_and_consumed_once(client, app, sources):
+    from app.services.auto_label_weights import weight_dir
+    root = app.state.settings.storage_dir
+    model = _onnx()
+    token = "f" * 32
+    parts = BASE + "/weights/parts/" + token
+    params = dict(format="onnx", size=len(model))
+    start = dict(params, dataset_ids=[sources[1].id], threshold=.5, upload_id=token)
+    assert (await client.put(parts, params=dict(params, offset=0), content=model[:40])).status_code == 204
+    assert (await client.put(parts, headers={"X-Workspace-Id": "1"}, params=dict(params, offset=40),
+                             content=model[40:])).status_code == 409
+    assert (await client.put(parts, params=dict(params, offset=41), content=model[40:50])).status_code == 409
+    assert (await client.post(BASE + "/weights/upload", params=start)).status_code == 409
+    assert (await client.put(parts, params=dict(params, offset=40), content=model[40:])).status_code == 204
+    response = await client.post(BASE + "/weights/upload", params=start)
+    assert response.status_code == 201, response.text
+    url = f"{BASE}/{response.json()['ids'][0]}/weights"
+    assert (await client.get(url)).content == model
+    assert (await client.post(BASE + "/weights/upload", params=start)).status_code == 409
+    assert len(list(weight_dir(root).iterdir())) == 1
+
+
+async def test_weight_conversion_waits_for_previous_request(client, sources, monkeypatch):
+    import asyncio
+    from app.services import auto_label_weights
+
+    lock = asyncio.Lock()
+    monkeypatch.setattr(auto_label_weights, "_conversion", lock)
+    await lock.acquire()
+    request = asyncio.create_task(client.post(
+        BASE + "/weights/upload", params=dict(format="onnx", dataset_ids=[sources[0].id], threshold=.4),
+        content=_onnx(),
+    ))
+    try:
+        await asyncio.sleep(.15)
+        assert not request.done()
+    finally:
+        lock.release()
+    assert (await request).status_code == 201
+
+
+async def test_missing_onnx_is_reported_as_a_server_dependency(client, sources, monkeypatch):
+    from app.services import auto_label_weights
+
+    monkeypatch.setattr(auto_label_weights, "WORKER_FLAGS", ("-I", "-S"))
+    monkeypatch.setattr(auto_label_weights, "find_spec", lambda name: None)
+    response = await client.post(BASE + "/weights/upload", params=dict(
+        format="onnx", threshold=.3, dataset_ids=[sources[1].id],
+    ), content=_onnx())
+    assert response.status_code == 503 and "ONNX" in response.json()["detail"]
+    assert (await client.get(BASE)).json()["items"] == []
+
+
+async def test_converter_blocks_unrelated_files_and_sockets(tmp_path):
+    import subprocess
+    import sys
+    from app.services import auto_label_sandbox
+
+    for name in ("source", "output", "unrelated"):
+        (tmp_path / name).write_text("sample")
+    check = """
+import runpy, socket, sys
+from pathlib import Path
+source, output, unrelated = map(Path, ("source", "output", "unrelated"))
+runpy.run_path(sys.argv[1])["isolate"](source, [output])
+assert source.read_text() == "sample"
+output.write_text("ok")
+for action in (unrelated.read_bytes, lambda: unrelated.write_bytes(b""), lambda: source.write_bytes(b""),
+               lambda: Path("another").touch(), socket.socket, lambda: socket.socket(socket.AF_UNIX)):
+    try:
+        action()
+    except PermissionError:
+        continue
+    raise AssertionError("sandbox allowed an unrelated operation")
+"""
+    subprocess.run([sys.executable, "-I", "-B", "-c", check, auto_label_sandbox.__file__],
+                   cwd=tmp_path, env={}, check=True, timeout=5)
+    assert (tmp_path / "output").read_text() == "ok"
+
+
+async def test_unfinished_weight_upload_limits_cancel_and_expiry(client, app, sources, monkeypatch):
+    import os
+    from app.services import auto_label_weights as weights
+
+    root = app.state.settings.storage_dir
+    monkeypatch.setattr(weights, "CHUNK_BYTES", 4)
+    url = BASE + "/weights/parts/" + "f" * 32
+    params = dict(format="pt", size=8, offset=0)
+    assert (await client.put(url, params=params, content=b"12345")).status_code == 413
+    assert (await client.put(url, params=dict(params, size=weights.MAX_BYTES + 1), content=b"x")).status_code == 422
+    assert (await client.put(url, params=params, content=b"1234")).status_code == 204
+    path, = weights.weight_dir(root).iterdir()
+    assert (await client.delete(url, params=params, headers={"X-Workspace-Id": "1"})).status_code == 204
+    await weights.sweep_weights(app.state.session_factory, root)
+    assert path.exists()
+    assert (await client.delete(url, params=params)).status_code == 204
+    assert not path.exists()
+    assert (await client.put(url, params=params, content=b"1234")).status_code == 204
+    os.utime(path, (1, 1))
+    await weights.sweep_weights(app.state.session_factory, root)
+    assert not path.exists()

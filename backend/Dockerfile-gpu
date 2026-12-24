@@ -11,6 +11,7 @@ RUN apt-get update \
     && apt-get install --no-install-recommends -y \
         python3.12-venv \
         libgomp1 \
+        libseccomp2 \
         libgl1 \
         libglib2.0-0t64 \
         libheif1 \

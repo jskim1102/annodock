@@ -2,6 +2,7 @@ alembic==1.16.5
 asyncpg==0.30.0
 fastapi==0.116.1
 httpx==0.28.1
+onnx==1.17.0
 pillow==11.3.0
 pillow-avif-plugin==1.5.2
 pillow-heif==1.1.0

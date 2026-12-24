@@ -4,8 +4,9 @@ import { getActiveWorkspaceId, type WorkspaceRole } from "../store/workspace";
 
 export interface ApiRequestInit extends RequestInit {
   workspaceId?: number | null;
-  /** Only used for resumable binary uploads. Counts bytes sent, before the server ACK. */
+  /** Used for binary uploads. Counts bytes sent, before the server ACK. */
   onUploadProgress?: (fraction: number) => void;
+  uploadResponseTimeoutMs?: number;
 }
 
 export function captureWorkspaceId(): number | null {
@@ -383,7 +384,8 @@ function abortReason(signal: AbortSignal): unknown {
 
 // Fetch has no request-body progress events. Keep workspace, auth rotation and
 // the one-shot 401 retry in scopedApiFetch for both transports.
-function uploadOnce(path: string, init: RequestInit, onProgress: (fraction: number) => void): Promise<Response> {
+function uploadOnce(path: string, init: RequestInit, onProgress: (fraction: number) => void,
+  responseTimeoutMs?: number): Promise<Response> {
   const signal = init.signal;
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -395,12 +397,12 @@ function uploadOnce(path: string, init: RequestInit, onProgress: (fraction: numb
       reject(abortReason(signal!));
       xhr.abort();
     };
-    const resetDeadline = () => {
+    const resetDeadline = (ms = 30_000) => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        reject(new ApiRequestTimeoutError("30초간 전송 진행이나 서버 응답이 없어 요청을 중지했습니다."));
+        reject(new ApiRequestTimeoutError(`${ms / 1000}초간 전송 진행이나 서버 응답이 없어 요청을 중지했습니다.`));
         xhr.abort();
-      }, 30_000);
+      }, ms);
     };
     const cleanup = () => {
       window.clearTimeout(timer);
@@ -414,7 +416,7 @@ function uploadOnce(path: string, init: RequestInit, onProgress: (fraction: numb
       if (event.lengthComputable && event.total > 0) onProgress(Math.min(1, loaded / event.total));
     };
     xhr.upload.onload = () => {
-      resetDeadline();
+      resetDeadline(responseTimeoutMs);
       onProgress(1);
     };
     xhr.onerror = () => reject(new TypeError("Failed to fetch"));
@@ -452,7 +454,7 @@ async function fetchApiOnce(
   if (callerSignal?.aborted) throw abortReason(callerSignal);
   if (init?.onUploadProgress && typeof XMLHttpRequest !== "undefined") {
     const options = authorizedInit(init, accessToken, callerSignal ?? new AbortController().signal);
-    return uploadOnce(path, options, init.onUploadProgress);
+    return uploadOnce(path, options, init.onUploadProgress, init.uploadResponseTimeoutMs);
   }
 
   const controller = new AbortController();

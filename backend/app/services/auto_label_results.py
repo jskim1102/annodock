@@ -30,6 +30,7 @@ from app.services.storage import (
     FileCommit, StorageBoundaryError, create_dataset_storage, finish_file_write,
     merge_staging_directory, storage_relative_path,
 )
+from app.services.auto_label_weights import weight_info
 from app.services.upload_drafts import add_classes_to_project_datasets
 
 
@@ -67,11 +68,14 @@ async def _catalog_plan(
     next_id = rows[-1].class_id + 1 if rows else 0
     added = []
     class_remap = {}
+    custom = weight_info(job.model or "") is not None
     for selected in job.selected_classes:
         model_id, name = selected["class_id"], selected["name"]
-        match = by_name.get(name) or aliases.get(name)
+        match = by_name.get(name)
+        if match is None and not custom:
+            match = aliases.get(name)
         # Some imported YOLO datasets use '0' for person.
-        if match is None and name == "person" and model_id == 0:
+        if match is None and not custom and name == "person" and model_id == 0:
             match = by_name.get("0")
         if match is None:
             match = ProjectClass(project_id=project_id, class_id=next_id, name=name, color=class_color(next_id))

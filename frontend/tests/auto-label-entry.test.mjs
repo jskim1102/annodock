@@ -97,6 +97,8 @@ test("setup requires confirmation of each draft and launches only the new jobs i
     listAutoLabels: { items: [{ ...queued, id: 103 }, { ...queued, id: 101 }, queued] },
     runAutoLabels: () => {},
   });
+  assert.equal(link(view, "검수 목록"), undefined);
+  assert.equal(link(view, "프로젝트로 돌아가기"), "/projects");
   assert.match(view.text(), /2개 · 20장.*출입구 B \(오토 라벨링\).*산책로 A \(오토 라벨링\)/);
   assert.equal(calls(view, "startAutoLabels").length, 0);
   assert.equal(calls(view, "getAutoLabelOptions").length, 0);
@@ -194,6 +196,7 @@ test("a server validation error leaves the names available for correction", asyn
   type(view, "person, truk");
   addNames(view);
   await submit(view);
+  assert.equal(link(view, "검수 목록 보기"), undefined);
   assert.match(view.text(), /truk 이름을 확인/);
   assert.ok(view.button("person"));
   click(view, "truk 삭제");
@@ -283,4 +286,87 @@ test("completion link opens the actual result project with both datasets", async
   assert.ok(view.find(node => node.props["aria-label"] === "도로 프로젝트 접기"));
   assert.match(view.text(), /생성됨산책로 A_pass · 산책로 A_fail/);
   assert.deepEqual(view.context.navigated, ["/projects"]);
+});
+
+test("training mode uses my AI training history even when the server has no dedicated weight list", async t => {
+  const run = { id: 5, created_by: 1, run_name: "배송", dataset_name: "창고", weights: "yolo26s.pt",
+    state: "done", artifacts_deleted_at: null, finished_at: "2026-12-23T00:00:00Z", class_names: ["상자", "지게차"] };
+  const others = [
+    { ...run, id: 7, run_name: "다른 계정", created_by: 9 },
+    { ...run, id: 8, run_name: "삭제됨", artifacts_deleted_at: "2026-12-20" },
+    { ...run, id: 9, run_name: "실패함", state: "failed" },
+    { ...run, id: 10, run_name: "폴리곤", weights: "yolo26s-seg.pt" },
+    { ...run, id: 11, run_name: "파일 없음", checkpoints: [] },
+  ];
+  const view = await harness(t, "AutoLabelPage", "editor", { datasetIds: "2,1" }, {
+    getProjects, getRuns: (group, offset) => ({
+      items: offset === 0 ? others : [run], total: others.length + 1,
+    }), startRunAutoLabels: { ids: [102, 101] },
+  });
+  type(view, "보류");
+  assert.equal(calls(view, "getRuns").length, 0);
+  view.button("학습 가중치").props.onClick();
+  await view.flush();
+  assert.equal(view.button("오토 라벨링 시작").props.disabled, true);
+  assert.deepEqual(calls(view, "getRuns").map(([, group, offset]) => [group, offset]), [["ended", 0], ["ended", 5]]);
+  assert.match(view.text(), /내 AI 학습 내역.*배송/);
+  assert.doesNotMatch(view.text(), /준비 중|다른 계정|삭제됨|실패함|폴리곤|파일 없음/);
+  view.find(node => node.props.id === "al-run").props.onChange({ currentTarget: { value: "5" } });
+  assert.equal(view.button("best.pt").props["aria-pressed"], true);
+  assert.doesNotMatch(view.text(), /창고|2026|검증 성능이 가장 좋았던/);
+  view.button("last.pt").props.onClick();
+  assert.doesNotMatch(view.text(), /마지막 학습 시점의 가중치/);
+  assert.match(view.text(), /상자, 지게차/);
+  await submit(view);
+  assert.deepEqual(calls(view, "startRunAutoLabels")[0][1],
+    { dataset_ids: [2, 1], threshold: .5, run_id: 5, checkpoint: "last.pt" });
+  assert.equal(calls(view, "startAutoLabels").length, 0);
+  assert.deepEqual(view.context.navigated, ["/auto-labeling?run=102,101"]);
+});
+
+test("personal history does not require a creator field and honors remaining checkpoints", async t => {
+  const view = await harness(t, "AutoLabelPage", "owner", { datasetIds: "1" }, {
+    getProjects, getRuns: { items: [
+      { id: 1, state: "done", dataset_name: "개인 학습", weights: "yolo26n.pt", class_names: null, artifacts_deleted_at: null },
+      { id: 2, state: "done", dataset_name: "최근 학습", weights: "yolo26s.pt", checkpoints: ["last.pt"],
+        class_names: ["버스"], artifacts_deleted_at: null },
+    ], total: 2 }, startRunAutoLabels: { ids: [101] },
+  });
+  view.context.workspace.active.kind = "personal";
+  view.button("학습 가중치").props.onClick();
+  await view.flush();
+  assert.match(view.text(), /개인 학습/);
+  view.find(node => node.props.id === "al-run").props.onChange({ currentTarget: { value: "2" } });
+  assert.equal(view.button("best.pt"), undefined);
+  assert.equal(view.button("last.pt").props["aria-pressed"], true);
+  await submit(view);
+  assert.deepEqual(calls(view, "startRunAutoLabels")[0][1],
+    { dataset_ids: [1], threshold: .5, run_id: 2, checkpoint: "last.pt" });
+});
+
+test("only valid PT and ONNX uploads can start, even after switching modes", async t => {
+  const view = await harness(t, "AutoLabelPage", "owner", { datasetIds: "1" }, {
+    getProjects, getRuns: { items: [] }, uploadAutoLabels: { ids: [101] },
+  });
+  view.button("학습 가중치").props.onClick();
+  await view.flush();
+  assert.match(view.text(), /가중치가 없습니다/);
+  view.button("파일 업로드").props.onClick();
+  const choose = file => view.find(node => node.props.type === "file").props.onChange({ currentTarget: { files: [file] } });
+  for (const file of [{ name: "a.txt", size: 1 }, { name: "a.pt", size: 0 }, { name: "a.onnx", size: 257 * 1024 ** 2 }]) {
+    choose(file);
+    assert.equal(view.button("오토 라벨링 시작").props.disabled, true);
+    await submit(view);
+  }
+  assert.equal(calls(view, "uploadAutoLabels").length, 0);
+  choose({ name: "model.PT", size: 123 });
+  assert.equal(view.button("오토 라벨링 시작").props.disabled, false);
+  view.button("객체명 입력").props.onClick();
+  assert.equal(view.button("오토 라벨링 시작").props.disabled, true);
+  view.button("파일 업로드").props.onClick();
+  const model = { name: "model.onnx", size: 1024 };
+  choose(model);
+  await submit(view);
+  assert.equal(calls(view, "uploadAutoLabels")[0][2], model);
+  assert.deepEqual(view.context.navigated, ["/auto-labeling?run=101"]);
 });

@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import TrainingRun
+from app.services.auto_label_weights import sweep_weights
 from app.services.cancel import is_cancel_in_progress
 from app.services.cleanup import (
     finalize_pending_deletions,
@@ -207,6 +208,7 @@ async def run_reaper_loop(
         # A delete still in progress at startup can end later.
         await recover_dataset_deletions(storage_dir, session_factory, periodic=True)
         await asyncio.to_thread(finalize_pending_deletions, storage_dir)
+        await sweep_weights(session_factory, storage_dir)
 
     async with asyncio.TaskGroup() as group:
         group.create_task(_periodic(reconcile, interval_seconds))

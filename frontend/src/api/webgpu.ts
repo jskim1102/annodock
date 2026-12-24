@@ -5,8 +5,7 @@ import { MAX_DETECTIONS, WORLD_ANCHORS, readDetections, readWorldDetections } fr
 import { getAutoLabel } from "./autoLabel";
 import { ApiError, apiFetch, downloadResponse, imageResourceUrl, jsonInit, requestJson, responseOrThrow } from "./client";
 
-const SIZE = 640;
-const AREA = SIZE * SIZE;
+const DEFAULT_SIZE = 640;
 const PROMPTS = 16;
 const EMBEDDING_SIZE = 512;
 
@@ -16,21 +15,22 @@ export function webgpuSupportError(): string | null {
   return null;
 }
 
-function prepare(ctx: CanvasRenderingContext2D, image: ImageBitmap) {
-  const scale = SIZE / Math.max(image.width, image.height);
+function prepare(ctx: CanvasRenderingContext2D, image: ImageBitmap, size: number) {
+  const area = size * size;
+  const scale = size / Math.max(image.width, image.height);
   const w = Math.max(1, Math.round(image.width * scale));
   const h = Math.max(1, Math.round(image.height * scale));
-  const x = Math.floor((SIZE - w) / 2);
-  const y = Math.floor((SIZE - h) / 2);
+  const x = Math.floor((size - w) / 2);
+  const y = Math.floor((size - h) / 2);
   ctx.fillStyle = "rgb(114,114,114)";
-  ctx.fillRect(0, 0, SIZE, SIZE);
+  ctx.fillRect(0, 0, size, size);
   ctx.drawImage(image, x, y, w, h);
-  const rgba = ctx.getImageData(0, 0, SIZE, SIZE).data;
-  const pixels = new Float32Array(AREA * 3);
-  for (let i = 0; i < AREA; i++) {
+  const rgba = ctx.getImageData(0, 0, size, size).data;
+  const pixels = new Float32Array(area * 3);
+  for (let i = 0; i < area; i++) {
     pixels[i] = rgba[4 * i] / 255;
-    pixels[i + AREA] = rgba[4 * i + 1] / 255;
-    pixels[i + 2 * AREA] = rgba[4 * i + 2] / 255;
+    pixels[i + area] = rgba[4 * i + 1] / 255;
+    pixels[i + 2 * area] = rgba[4 * i + 2] / 255;
   }
   return { pixels, x, y, w, h };
 }
@@ -47,15 +47,33 @@ async function infer(session: InferenceSession, images: Tensor, signal: AbortSig
   return rows;
 }
 
+async function inferWeights(session: InferenceSession, images: Tensor, signal: AbortSignal,
+  classIds: Set<number>, input: ReturnType<typeof prepare>) {
+  const results = await session.run({ [session.inputNames[0]]: images });
+  signal.throwIfAborted();
+  const { data, dims } = results[session.outputNames[0]];
+  const [, channels, count] = dims;
+  if (dims.length === 3 && dims[0] === 1 && data instanceof Float32Array &&
+    data.length === channels * count && data.every(Number.isFinite)) {
+    if (count === 6 && channels <= 33600) {
+      return readDetections(data, classIds, input).sort((a, b) => b.confidence - a.confidence);
+    }
+    if (channels === 4 + classIds.size && count <= 33600) {
+      return readWorldDetections(data, [...classIds], input, count);
+    }
+  }
+  throw new Error("Invalid YOLO detection output");
+}
+
 export async function runAutoLabels(ids: number[], signal: AbortSignal,
   progress: (id: number, processed: number, total: number) => void) {
   const unsupported = webgpuSupportError();
   if (unsupported) throw new Error(unsupported);
   const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = SIZE;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) throw new Error("브라우저에서 이미지 처리를 시작할 수 없습니다.");
   const sessions = new Map<string, InferenceSession>();
+  let activeWeight: string | undefined;
   let error = "WebGPU를 초기화하지 못했습니다. 브라우저의 하드웨어 가속 설정을 확인해 주세요.";
   try {
     const gpu = (navigator as Navigator & { gpu: { requestAdapter(): Promise<unknown> } }).gpu;
@@ -64,13 +82,14 @@ export async function runAutoLabels(ids: number[], signal: AbortSignal,
     const ort = await import("onnxruntime-web/webgpu");
     ort.env.wasm.numThreads = 1;
     ort.env.wasm.wasmPaths = { wasm: new URL(wasmUrl, location.href).href };
-    async function load(model: string) {
+    async function load(model: string, reviewId?: number) {
       signal.throwIfAborted();
       const cached = sessions.get(model);
       if (cached) return cached;
       error = "WebGPU 모델을 불러오지 못했습니다. 하드웨어 가속 설정과 GPU 메모리를 확인해 주세요.";
-      const path = "/api/auto-labeling/models/" + encodeURIComponent(model);
-      const response = await responseOrThrow(await apiFetch(path, { signal, cache: "default" }));
+      const path = reviewId ? `/api/auto-labeling/${reviewId}/weights`
+        : "/api/auto-labeling/models/" + encodeURIComponent(model);
+      const response = await responseOrThrow(await apiFetch(path, { signal, cache: reviewId ? "no-store" : "default" }));
       const weights = await response.arrayBuffer();
       signal.throwIfAborted();
       const session = await ort.InferenceSession.create(weights, { executionProviders: ["webgpu"] });
@@ -82,6 +101,13 @@ export async function runAutoLabels(ids: number[], signal: AbortSignal,
       signal.throwIfAborted();
       const job = await getAutoLabel(id, signal);
       if (job.status === "ready") continue;
+      // A resumed queue can contain many unrelated uploaded models.
+      if (activeWeight && activeWeight !== job.model) {
+        const previous = sessions.get(activeWeight);
+        sessions.delete(activeWeight);
+        await previous?.release();
+      }
+      activeWeight = job.weight_source ? job.model : undefined;
       progress(id, job.processed, job.total);
       const classIds = new Set(job.model_classes.filter(c => !c.prompt).map(c => c.class_id));
       const customIds = job.model_classes.filter(c => c.prompt).map(c => c.class_id);
@@ -102,7 +128,9 @@ export async function runAutoLabels(ids: number[], signal: AbortSignal,
           prompts.push({ ids: customIds.slice(start, start + PROMPTS), texts });
         }
       }
-      const base = classIds.size ? await load(job.model) : null;
+      const size = job.weight_source?.size ?? DEFAULT_SIZE;
+      canvas.width = canvas.height = size;
+      const base = classIds.size ? await load(job.model, job.weight_source ? id : undefined) : null;
       const world = prompts.length ? await load("objects-v1.onnx") : null;
 
       for (let start = job.processed; start < job.total; start += 4) {
@@ -113,11 +141,13 @@ export async function runAutoLabels(ids: number[], signal: AbortSignal,
           const file = await downloadResponse(imageResourceUrl(frame.image_id), { signal });
           const image = await createImageBitmap(file);
           let input;
-          try { input = prepare(ctx, image); } finally { image.close(); }
+          try { input = prepare(ctx, image, size); } finally { image.close(); }
           signal.throwIfAborted();
           error = "WebGPU 추론이 중단됐습니다. GPU 상태를 확인하고 이어서 실행해 주세요.";
-          const images = new ort.Tensor("float32", input.pixels, [1, 3, SIZE, SIZE]);
-          const boxes = base ? readDetections(await infer(base, images, signal), classIds, input) : [];
+          const images = new ort.Tensor("float32", input.pixels, [1, 3, size, size]);
+          if (job.weight_source) error = "가중치의 YOLO 탐지 출력과 WebGPU 호환성을 확인해 주세요.";
+          const boxes = !base ? [] : job.weight_source ? await inferWeights(base, images, signal, classIds, input)
+            : readDetections(await infer(base, images, signal), classIds, input);
           if (world) {
             for (const { ids, texts } of prompts) {
               const rows = await infer(world, images, signal, texts);
