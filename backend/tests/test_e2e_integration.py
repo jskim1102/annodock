@@ -2,9 +2,8 @@
 
 The auth service is deployed separately from this backend.  The product flow uses
 its public signup/login contract and a real RS256 token accepted by the backend.
-An isolated subprocess additionally executes the auth module's real local-auth and
-OAuth routes against its dedicated ``auth_test`` database.  OAuth provider network
-I/O is replaced only at the transport boundary by that module's own E2E tests.
+The embedded Spring tests exercise the real auth routes with an isolated
+PostgreSQL container, local mail server and stub OAuth providers.
 """
 
 from __future__ import annotations
@@ -22,9 +21,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from dotenv import dotenv_values
 from PIL import Image as PillowImage
-from sqlalchemy.engine import make_url
 
 from app.models import Dataset, TrainingRun, WorkspaceStorage
 from app.services import training
@@ -34,86 +31,6 @@ from app.worker import callbacks, train_worker
 
 
 pytestmark = pytest.mark.asyncio
-
-AUTH_SERVICE_ROOT = Path(__file__).resolve().parents[4] / "modules" / "auth-service"
-
-AUTH_LOCAL_ROUND_TRIP = r"""
-import asyncio
-import uuid
-
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-
-from app.db import get_session
-from app.main import app
-from app.routes import auth_local
-from app.tokens import verify_access
-
-
-async def main():
-    engine = create_async_engine(__import__("os").environ["TEST_DATABASE_URL"])
-    connection = await engine.connect()
-    outer_transaction = await connection.begin()
-
-    async def isolated_session():
-        async with AsyncSession(
-            bind=connection,
-            expire_on_commit=False,
-            join_transaction_mode="create_savepoint",
-        ) as session:
-            yield session
-
-    app.dependency_overrides[get_session] = isolated_session
-    mailed_tokens = []
-
-    async def capture_verification(_to, token):
-        mailed_tokens.append(token)
-
-    auth_local.send_verification_email = capture_verification
-    tag = uuid.uuid4().hex[:12]
-    credentials = {
-        "username": f"e2e-{tag}",
-        "email": f"e2e-{tag}@e.com",
-        "password": "S3cret-pass!",
-    }
-    try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app),
-            base_url="http://auth.test",
-        ) as client:
-            signup = await client.post("/auth/signup", json=credentials)
-            assert signup.status_code == 201, signup.text
-            login_payload = {
-                "identifier": credentials["username"],
-                "password": credentials["password"],
-            }
-            login = await client.post("/auth/login", json=login_payload)
-            # auth-service v1.3.0 lets an unverified account in; later versions need the mailed token.
-            if login.status_code == 403:
-                assert login.json()["detail"]["code"] == "email_not_verified"
-                assert login.cookies.get("refresh_token") is None
-                login = await client.post(
-                    "/auth/login",
-                    json={**login_payload, "verification_token": mailed_tokens[-1]},
-                )
-            assert login.status_code == 200, login.text
-            body = login.json()
-            assert body["access_token"]
-            assert login.cookies.get("refresh_token")
-            assert "httponly" in login.headers.get("set-cookie", "").lower()
-            claims = verify_access(body["access_token"])
-            assert claims["sub"] == str(signup.json()["id"])
-            assert claims["email"] == credentials["email"]
-    finally:
-        app.dependency_overrides.clear()
-        await outer_transaction.rollback()
-        await connection.close()
-        await engine.dispose()
-
-
-asyncio.run(main())
-print("AUTH_LOCAL_ROUND_TRIP_OK")
-"""
 
 
 @dataclass
@@ -555,109 +472,22 @@ async def test_signup_to_artifact_round_trip_enforces_owner_and_quota_boundaries
 
 
 async def test_auth_service_actual_routes_in_isolated_process() -> None:
-    """Exercise the read-only auth module without importing its ``app`` package.
-
-    Importing both services in this pytest process would alias two unrelated
-    top-level ``app`` packages.  A child interpreter gives the auth module its own
-    import graph and explicitly pins it to ``auth_test`` before pytest starts.
-    """
-
-    auth_python = AUTH_SERVICE_ROOT / ".venv" / "bin" / "python"
-    assert auth_python.is_file(), f"auth test interpreter missing: {auth_python}"
-    env_values = dotenv_values(AUTH_SERVICE_ROOT / ".env")
-    auth_test_database_url = env_values.get("TEST_DATABASE_URL")
-    assert auth_test_database_url, "auth-service TEST_DATABASE_URL is required"
-    test_url = make_url(str(auth_test_database_url))
-    assert (
-        test_url.drivername == "postgresql+asyncpg"
-        and test_url.host in {"localhost", "127.0.0.1"}
-        and test_url.port == 5435
-        and test_url.database == "auth_test"
-    ), (
-        "auth subprocess may only use the dedicated auth_test database"
-    )
-
-    child_env = os.environ.copy()
-    child_env.update(
-        {
-            key: str(value)
-            for key, value in env_values.items()
-            if value is not None
-        }
-    )
-    child_env.update(
-        {
-            "DATABASE_URL": str(auth_test_database_url),
-            "OAUTH_REDIRECT_BASE": "http://localhost:5176",
-            "ALLOWED_REDIRECT_URIS": "http://localhost:5176/auth/callback",
-            "CORS_ORIGINS": "http://localhost:5176",
-            "COOKIE_SECURE": "false",
-            "GOOGLE_CLIENT_ID": "test-google-id",
-            "GOOGLE_CLIENT_SECRET": "test-google-secret",
-            "GOOGLE_SCOPE": "openid email profile",
-            "KAKAO_CLIENT_ID": "test-kakao-id",
-            "KAKAO_CLIENT_SECRET": "test-kakao-secret",
-            "KAKAO_SCOPE": "",
-            "NAVER_CLIENT_ID": "test-naver-id",
-            "NAVER_CLIENT_SECRET": "test-naver-secret",
-            "NAVER_SCOPE": "name email",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONPATH": str(AUTH_SERVICE_ROOT),
-            "PYTEST_ADDOPTS": "",
-            "TEST_DATABASE_URL": str(auth_test_database_url),
-        }
-    )
-    common_options = {
-        "cwd": AUTH_SERVICE_ROOT,
-        "env": child_env,
-        "capture_output": True,
-        "text": True,
-        "timeout": 180,
-        "check": False,
-    }
-
-    migrated = await asyncio.to_thread(
-        subprocess.run,
-        [str(auth_python), "-m", "alembic", "upgrade", "head"],
-        **common_options,
-    )
-    assert migrated.returncode == 0, (
-        "auth_test additive migration failed\n"
-        f"stdout:\n{migrated.stdout}\n"
-        f"stderr:\n{migrated.stderr}"
-    )
-
-    local_round_trip = await asyncio.to_thread(
-        subprocess.run,
-        [str(auth_python), "-c", AUTH_LOCAL_ROUND_TRIP],
-        **common_options,
-    )
-    assert local_round_trip.returncode == 0, (
-        "actual signup -> same-account login route failed\n"
-        f"stdout:\n{local_round_trip.stdout}\n"
-        f"stderr:\n{local_round_trip.stderr}"
-    )
-    assert "AUTH_LOCAL_ROUND_TRIP_OK" in local_round_trip.stdout
-
-    selected_contracts = (
-        "tests/test_oauth_e2e.py::test_oauth_full_round_trip_real_provider_shape",
-        "tests/test_oauth_e2e.py::test_oauth_state_is_single_use_across_round_trip",
-    )
-    completed = await asyncio.to_thread(
+    """Run the bundled Spring API contracts without inheriting application settings."""
+    tools = ("PATH", "HOME", "JAVA_HOME", "GRADLE_USER_HOME", "LANG", "LC_ALL", "DOCKER_HOST", "XDG_RUNTIME_DIR")
+    await asyncio.to_thread(
         subprocess.run,
         [
-            str(auth_python),
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            *selected_contracts,
+            "./gradlew", "--no-daemon", "test", "--rerun",
+            "--tests", "ai.deepi.auth.signup.SignupApiTest",
+            "--tests", "ai.deepi.auth.session.LoginApiTest",
+            "--tests", "ai.deepi.auth.session.TokenRefreshApiTest",
+            "--tests", "ai.deepi.auth.jwt.TokenApiTest",
+            "--tests", "ai.deepi.auth.oauth.OAuthCallbackApiTest",
+            "--tests", "ai.deepi.auth.oauth.OAuthExchangeApiTest",
+            "--tests", "ai.deepi.auth.oauth.OAuthFlowTest",
         ],
-        **common_options,
-    )
-    assert completed.returncode == 0, (
-        "isolated auth-service route contracts failed\n"
-        f"stdout:\n{completed.stdout}\n"
-        f"stderr:\n{completed.stderr}"
+        cwd=Path(__file__).resolve().parents[2] / "auth",
+        env={name: os.environ[name] for name in tools if name in os.environ},
+        timeout=600,
+        check=True,
     )

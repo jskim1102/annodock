@@ -53,12 +53,17 @@ require_oauth_credentials() {
 }
 
 pre_up() {
+  if [ "${AUTH_SHARED:-false}" = true ]; then
+    : "${AUTH_BASE_URL:?AUTH_BASE_URL is required for shared auth}"
+    return 0
+  fi
   # Compose inspection remains available without provider keys, while the
   # actual host-managed auth startup fails closed before touching Docker.
   require_oauth_credentials
   docker compose -f docker-compose.auth.yml up -d auth
 }
 post_down() {
+  [ "${AUTH_SHARED:-false}" = true ] && return 0
   docker compose -f docker-compose.auth.yml stop auth
   wait_port_free "${AUTH_PORT}"
 }

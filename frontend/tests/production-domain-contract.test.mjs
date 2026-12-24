@@ -165,13 +165,29 @@ test("the host runner fails closed before Docker when any OAuth credential is bl
   }
 });
 
-test("Spring uses the existing auth database settings and signing keys", () => {
-  const moduleDir = "${AUTH_SERVICE_DIR:-../../modules/auth-service}";
+test("auth builds from bundled Spring source and keeps its credentials out of both images", async () => {
   assert.match(authCompose, /^    image: annodock-auth-spring$/m);
-  assert.match(authCompose, /^      context: \.\.\/\.\.\/modules\/auth-service-spring$/m);
-  assert.ok(authCompose.includes(`- ${moduleDir}/.env`));
-  assert.ok(authCompose.includes(`- ${moduleDir}/keys:/app/keys:ro`));
-  assert.doesNotMatch(authCompose, /auth-service-spring\/(?:\.env|keys)|^\s+DATABASE_URL:/m);
+  assert.match(authCompose, /^      context: \.\/auth$/m);
+  assert.match(authCompose, /^      - \.\/auth\/\.env$/m);
+  assert.match(authCompose, /^      - \.\/auth\/keys:\/app\/keys:ro$/m);
+  assert.doesNotMatch(authCompose, /modules\/|AUTH_SERVICE_DIR|^\s+DATABASE_URL:/m);
+  assert.match(await readProjectFile(".dockerignore"), /^auth\/$/m);
+  for (const path of ["auth/.dockerignore", "auth/.gitignore"]) {
+    const rules = await readProjectFile(path);
+    assert.match(rules, /^\.env$/m);
+    assert.match(rules, /^keys\/$/m);
+  }
+});
+
+test("a shared auth client never starts or stops the app's auth service", () => {
+  for (const name of ["pre_up", "post_down"]) {
+    const fn = devRunner.match(new RegExp("^" + name + "\\(\\)\\s*\\{.*?^}", "ms"))[0];
+    const script = ["docker() { exit 97; }", "require_oauth_credentials() { exit 98; }", fn, name].join("\n");
+    const result = spawnSync("bash", ["-ec", script], {
+      env: { AUTH_SHARED: "true", AUTH_BASE_URL: "https://example.test" },
+    });
+    assert.equal(result.status, 0, name);
+  }
 });
 
 test("non-OAuth auth deployment inputs stay mandatory at compose interpolation", () => {

@@ -19,3 +19,6 @@ backend/storage
 backend/weights
 backend/webgpu_models
 *.pt
+
+# Auth has its own Docker build context and runtime secrets.
+auth/

@@ -1,0 +1,76 @@
+# 배포마다 달라지는 값은 환경변수로 받음 (AuthSettings)
+server:
+  address: 0.0.0.0
+  port: 8000
+  # 클라이언트 IP는 ForwardedHeaderValve가 처리
+  forward-headers-strategy: none
+  max-http-request-header-size: 64KB
+  tomcat:
+    # 헤더와 본문을 상한까지 채운 연결 하나가 약 240KB를 사용(실측). 비밀번호 계산 256MB와 함께 힙 512MB에 들어가야 함
+    max-connections: 500
+    # 위 상한을 넘는 연결이 대기할 자리. v1.4.0(uvicorn)과 같음. 기본값 100이면 요청이 몰릴 때 nginx가 502를 응답
+    accept-count: 2048
+    # 413으로 응답한 뒤 읽고 버릴 본문의 크기. 넘으면 연결을 끊으므로 annodock nginx의 본문 제한(8MB)보다 크게 지정
+    max-swallow-size: 9MB
+    # v1.4.0은 허용하는 문자. 기본값은 400으로 거부
+    relaxed-query-chars: ['"', '<', '>', '[', '\', ']', '^', '`', '{', '|', '}']
+    relaxed-path-chars: ['"', '<', '>', '[', '\', ']', '^', '`', '{', '|', '}']
+
+spring:
+  main:
+    banner-mode: "off"
+  threads:
+    virtual:
+      enabled: true
+  lifecycle:
+    # 종료할 때 진행 중인 요청을 기다리는 시간. 메일 대기 3초와 합하여 Docker의 종료 제한 10초를 넘지 않아야 함
+    timeout-per-shutdown-phase: 3s
+  web:
+    resources:
+      add-mappings: false
+  # 사용하지 않는 form과 파일 업로드의 해석. 켜면 POST가 아닌 요청의 본문을 크기 제한 없이 읽음
+  mvc:
+    formcontent:
+      filter:
+        enabled: false
+  servlet:
+    multipart:
+      enabled: false
+  jackson:
+    property-naming-strategy: SNAKE_CASE
+  jpa:
+    # 켜면 한 요청의 여러 트랜잭션이 영속성 컨텍스트를 공유하여 이전 값을 읽음
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+
+logging:
+  level:
+    # 해석할 수 없는 요청의 주소와 쿠키를 INFO로 기록함
+    org.apache.coyote.http11: WARN
+    org.apache.tomcat.util.http: WARN
+    # 없는 경로마다 WARN을 기록함. 접속 로그와 중복
+    org.springframework.web.servlet.PageNotFound: "OFF"
+    # DB 오류 메시지를 ERROR로 기록함. 종류와 제약 이름은 ApiExceptionHandler가 기록
+    org.hibernate.orm.jdbc.error: "OFF"
+
+auth:
+  # 테스트에서 대역 서버로 바꾸는 외부 주소
+  breached-password-url: https://api.pwnedpasswords.com/range/
+  providers:
+    naver:
+      authorize-url: https://nid.naver.com/oauth2.0/authorize
+      token-url: https://nid.naver.com/oauth2.0/token
+      user-url: https://openapi.naver.com/v1/nid/me
+    kakao:
+      authorize-url: https://kauth.kakao.com/oauth/authorize
+      token-url: https://kauth.kakao.com/oauth/token
+      user-url: https://kapi.kakao.com/v2/user/me
+    google:
+      authorize-url: https://accounts.google.com/o/oauth2/v2/auth
+      token-url: https://oauth2.googleapis.com/token
+      user-url: https://openidconnect.googleapis.com/v1/userinfo
+    github:
+      authorize-url: https://github.com/login/oauth/authorize
+      token-url: https://github.com/login/oauth/access_token
+      user-url: https://api.github.com/user

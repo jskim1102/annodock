@@ -4,14 +4,11 @@ services:
     image: annodock-auth-spring
     pull_policy: never
     build:
-      context: ../../modules/auth-service-spring
+      context: ./auth
       dockerfile: Dockerfile
-    # Keep Annodock's existing accounts and signing keys separate from the Spring demo.
     env_file:
-      - ${AUTH_SERVICE_DIR:-../../modules/auth-service}/.env
+      - ./auth/.env
     environment:
-      # Provider credentials are deployment-specific. These project-level
-      # values intentionally override the reusable auth module's dev app.
       NAVER_CLIENT_ID: ${NAVER_CLIENT_ID:-}
       NAVER_CLIENT_SECRET: ${NAVER_CLIENT_SECRET:-}
       KAKAO_CLIENT_ID: ${KAKAO_CLIENT_ID:-}
@@ -38,7 +35,7 @@ services:
     ports:
       - "${AUTH_PORT:?set AUTH_PORT in .env}:8000"
     volumes:
-      - ${AUTH_SERVICE_DIR:-../../modules/auth-service}/keys:/app/keys:ro
+      - ./auth/keys:/app/keys:ro
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8000 && printf 'GET /auth/health HTTP/1.0\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200'"]
       interval: 10s

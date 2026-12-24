@@ -1,0 +1,93 @@
+column alembic_version.version_num character varying(32) not null
+column auth_identities.email character varying
+column auth_identities.id integer not null default nextval('auth_identities_id_seq'::regclass)
+column auth_identities.provider character varying not null
+column auth_identities.provider_uid character varying not null
+column auth_identities.user_id integer not null
+column email_verifications.expires_at timestamp with time zone not null
+column email_verifications.id integer not null default nextval('email_verifications_id_seq'::regclass)
+column email_verifications.token_hash character varying not null
+column email_verifications.used boolean not null default false
+column email_verifications.user_id integer not null
+column oauth_codes.code_hash character varying not null
+column oauth_codes.expires_at timestamp with time zone not null
+column oauth_codes.id integer not null default nextval('oauth_codes_id_seq'::regclass)
+column oauth_codes.used boolean not null
+column oauth_codes.user_id integer not null
+column oauth_states.browser_hash character varying
+column oauth_states.code_verifier character varying not null
+column oauth_states.expires_at timestamp with time zone not null
+column oauth_states.id integer not null default nextval('oauth_states_id_seq'::regclass)
+column oauth_states.provider character varying not null
+column oauth_states.state_hash character varying not null
+column oauth_states.used boolean not null
+column password_resets.expires_at timestamp with time zone not null
+column password_resets.id integer not null default nextval('password_resets_id_seq'::regclass)
+column password_resets.token_hash character varying not null
+column password_resets.used boolean not null
+column password_resets.user_id integer not null
+column refresh_tokens.chain_id uuid not null
+column refresh_tokens.created_at timestamp with time zone not null default now()
+column refresh_tokens.expires_at timestamp with time zone not null
+column refresh_tokens.id integer not null default nextval('refresh_tokens_id_seq'::regclass)
+column refresh_tokens.revoked boolean not null
+column refresh_tokens.token_hash character varying not null
+column refresh_tokens.user_id integer not null
+column users.created_at timestamp with time zone not null default now()
+column users.email character varying
+column users.email_verification_required boolean not null default false
+column users.email_verified_at timestamp with time zone
+column users.id integer not null default nextval('users_id_seq'::regclass)
+column users.password_hash character varying
+column users.username character varying
+constraint alembic_version alembic_version_pkc PRIMARY KEY (version_num)
+constraint auth_identities auth_identities_pkey PRIMARY KEY (id)
+constraint auth_identities auth_identities_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id)
+constraint auth_identities uq_provider_uid UNIQUE (provider, provider_uid)
+constraint email_verifications email_verifications_pkey PRIMARY KEY (id)
+constraint email_verifications email_verifications_token_hash_key UNIQUE (token_hash)
+constraint email_verifications email_verifications_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id)
+constraint oauth_codes oauth_codes_code_hash_key UNIQUE (code_hash)
+constraint oauth_codes oauth_codes_pkey PRIMARY KEY (id)
+constraint oauth_codes oauth_codes_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id)
+constraint oauth_states oauth_states_pkey PRIMARY KEY (id)
+constraint oauth_states oauth_states_state_hash_key UNIQUE (state_hash)
+constraint password_resets password_resets_pkey PRIMARY KEY (id)
+constraint password_resets password_resets_token_hash_key UNIQUE (token_hash)
+constraint password_resets password_resets_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id)
+constraint refresh_tokens refresh_tokens_pkey PRIMARY KEY (id)
+constraint refresh_tokens refresh_tokens_token_hash_key UNIQUE (token_hash)
+constraint refresh_tokens refresh_tokens_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id)
+constraint users users_email_key UNIQUE (email)
+constraint users users_pkey PRIMARY KEY (id)
+constraint users users_username_key UNIQUE (username)
+index alembic_version_pkc CREATE UNIQUE INDEX alembic_version_pkc ON public.alembic_version USING btree (version_num)
+index auth_identities_pkey CREATE UNIQUE INDEX auth_identities_pkey ON public.auth_identities USING btree (id)
+index email_verifications_pkey CREATE UNIQUE INDEX email_verifications_pkey ON public.email_verifications USING btree (id)
+index email_verifications_token_hash_key CREATE UNIQUE INDEX email_verifications_token_hash_key ON public.email_verifications USING btree (token_hash)
+index ix_email_verifications_expires_at CREATE INDEX ix_email_verifications_expires_at ON public.email_verifications USING btree (expires_at)
+index ix_oauth_codes_expires_at CREATE INDEX ix_oauth_codes_expires_at ON public.oauth_codes USING btree (expires_at)
+index ix_oauth_states_expires_at CREATE INDEX ix_oauth_states_expires_at ON public.oauth_states USING btree (expires_at)
+index ix_password_resets_expires_at CREATE INDEX ix_password_resets_expires_at ON public.password_resets USING btree (expires_at)
+index ix_refresh_tokens_chain_id CREATE INDEX ix_refresh_tokens_chain_id ON public.refresh_tokens USING btree (chain_id)
+index ix_refresh_tokens_expires_at CREATE INDEX ix_refresh_tokens_expires_at ON public.refresh_tokens USING btree (expires_at)
+index ix_refresh_tokens_user_id CREATE INDEX ix_refresh_tokens_user_id ON public.refresh_tokens USING btree (user_id)
+index oauth_codes_code_hash_key CREATE UNIQUE INDEX oauth_codes_code_hash_key ON public.oauth_codes USING btree (code_hash)
+index oauth_codes_pkey CREATE UNIQUE INDEX oauth_codes_pkey ON public.oauth_codes USING btree (id)
+index oauth_states_pkey CREATE UNIQUE INDEX oauth_states_pkey ON public.oauth_states USING btree (id)
+index oauth_states_state_hash_key CREATE UNIQUE INDEX oauth_states_state_hash_key ON public.oauth_states USING btree (state_hash)
+index password_resets_pkey CREATE UNIQUE INDEX password_resets_pkey ON public.password_resets USING btree (id)
+index password_resets_token_hash_key CREATE UNIQUE INDEX password_resets_token_hash_key ON public.password_resets USING btree (token_hash)
+index refresh_tokens_pkey CREATE UNIQUE INDEX refresh_tokens_pkey ON public.refresh_tokens USING btree (id)
+index refresh_tokens_token_hash_key CREATE UNIQUE INDEX refresh_tokens_token_hash_key ON public.refresh_tokens USING btree (token_hash)
+index uq_provider_uid CREATE UNIQUE INDEX uq_provider_uid ON public.auth_identities USING btree (provider, provider_uid)
+index users_email_key CREATE UNIQUE INDEX users_email_key ON public.users USING btree (email)
+index users_pkey CREATE UNIQUE INDEX users_pkey ON public.users USING btree (id)
+index users_username_key CREATE UNIQUE INDEX users_username_key ON public.users USING btree (username)
+sequence auth_identities_id_seq owned by auth_identities.id
+sequence email_verifications_id_seq owned by email_verifications.id
+sequence oauth_codes_id_seq owned by oauth_codes.id
+sequence oauth_states_id_seq owned by oauth_states.id
+sequence password_resets_id_seq owned by password_resets.id
+sequence refresh_tokens_id_seq owned by refresh_tokens.id
+sequence users_id_seq owned by users.id

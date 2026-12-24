@@ -1,0 +1,7 @@
+.env
+.env.*
+!.env.example
+keys/
+*.pem
+/.gradle/
+/build/
