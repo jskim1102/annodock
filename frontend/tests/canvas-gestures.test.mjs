@@ -4,7 +4,7 @@ import test from "node:test";
 import { BOX, harness, textOf } from "./helpers/canvas-harness.mjs";
 
 function startCorner(h, x = 80, y = 70) {
-  h.click(h.labeled("박스 생성"));
+  h.click(h.labeled("경계상자 생성"));
   h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: x, clientY: y });
   h.pointer(h.stage(), "Up", { clientX: x + 1, clientY: y + 2 });
   h.stage().props.onLostPointerCapture({ pointerId: 7 });
@@ -16,12 +16,25 @@ test("the box shortcut list stays the same when switching between select and dra
   const h = await harness(t);
   const shortcuts = () => textOf(h.find(node => node.props.className === "shortcut-list"));
   const initial = shortcuts();
-  assert.match(initial, /박스 생성N.*박스 그리기.*그리기 취소Esc/);
-  h.click(h.labeled("박스 생성"));
+  assert.doesNotMatch(initial, /팬|Space|그리기 취소|Esc|50단계|박스 그리기|두 모서리 클릭 또는 드래그/);
+  assert.match(initial, /^이전 이미지←다음 이미지→줌휠경계상자 생성N경계상자 이동Tab/);
+  assert.match(initial, /삭제Del Backspace실행취소Ctrl \+ Z/);
+  h.click(h.labeled("경계상자 생성"));
   assert.equal(shortcuts(), initial);
-  h.keydown("Escape");
+  h.click(h.labeled("선택"));
   assert.equal(shortcuts(), initial);
+  h.setProps({ onNavigate: undefined });
+  assert.doesNotMatch(shortcuts(), /이전 이미지|다음 이미지/);
 });
+
+for (const key of ["Delete", "Backspace"]) {
+  test(`${key} deletes the selected box`, async t => {
+    const h = await harness(t);
+    h.keydown("Tab");
+    h.keydown(key);
+    assert.deepEqual(h.calls.changes, [[]]);
+  });
+}
 
 test("a click anchors a box, hover previews it, and a second click over another box commits once", async t => {
   const h = await harness(t);
@@ -37,7 +50,7 @@ test("a click anchors a box, hover previews it, and a second click over another 
   h.pointer(h.stage(), "Up", { clientX: 32, clientY: 27 });
   assert.equal(h.calls.changes.length, 1);
   assert.equal(draft(h), undefined);
-  assert.equal(h.labeled("선택·팬").props["aria-pressed"], true);
+  assert.equal(h.labeled("선택").props["aria-pressed"], true);
 });
 
 test("slipping horizontally during the first click still anchors the box", async t => {
@@ -68,13 +81,21 @@ test("a tiny or off-image second click keeps the anchor and the next valid click
   assert.deepEqual(h.calls.changes, [[{ ...BOX, classId: 1, x: 400, y: 800, width: 1200, height: 1600 }]]);
 });
 
-for (const reason of ["Escape", "select", "image", "read-only", "undo"]) {
+test("Escape leaves the first corner and drawing tool active", async t => {
+  const h = await harness(t);
+  startCorner(h);
+  h.keydown("Escape");
+  assert.equal(h.labeled("경계상자 생성").props["aria-pressed"], true);
+  h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 55, clientY: 60 });
+  assert.deepEqual(h.props.boxes[1], { ...BOX, id: 2, x: 55, y: 60, width: 25, height: 10 });
+});
+
+for (const reason of ["select", "image", "read-only", "undo"]) {
   test(`discard an unfinished two-click box on ${reason}`, async t => {
     const h = await harness(t);
     startCorner(h);
     h.pointer(h.stage(), "Move", { buttons: 0, clientX: 90, clientY: 95 }, false);
-    if (reason === "Escape") h.keydown("Escape");
-    if (reason === "select") h.click(h.labeled("선택·팬"));
+    if (reason === "select") h.click(h.labeled("선택"));
     if (reason === "image") h.setProps({ imageSrc: "another.jpg" });
     if (reason === "read-only") h.setProps({ readOnly: true });
     if (reason === "undo") h.setProps({ boxes: [] });
@@ -108,7 +129,7 @@ test("fit and zoom scale box geometry without scaling the stroke or changing ima
 
 test("drawing on a downscaled image previews screen pixels and saves image pixels", async (t) => {
   const h = await harness(t, { imageWidth: 4000, imageHeight: 4000, boxes: [] });
-  h.click(h.labeled("박스 생성"));
+  h.click(h.labeled("경계상자 생성"));
   h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 10, clientY: 20 });
   h.pointer(h.stage(), "Move", { clientX: 40, clientY: 60 });
   const { left, top, width, height } = h.find(node => node.props.className === "editor-box draft-box").props.style;
@@ -145,13 +166,22 @@ test("a second pointer cannot end or replace the active edit", async (t) => {
   assert.deepEqual(h.calls.changes, [[{ ...BOX, x: 35 }]]);
 });
 
-for (const reason of ["Escape", "new boxes", "read-only", "lost capture"]) {
+test("Escape leaves an active drag intact until pointerup", async t => {
+  const h = await harness(t);
+  h.pointer(h.box(), "Down");
+  h.pointer(h.stage(), "Move", { clientX: 40 });
+  h.keydown("Escape");
+  h.pointer(h.stage(), "Up");
+  assert.deepEqual(h.calls.changes, [[{ ...BOX, x: 35 }]]);
+});
+
+for (const reason of ["pointer cancel", "new boxes", "read-only", "lost capture"]) {
   test(`cancel a queued preview on ${reason} without saving the old snapshot`, async (t) => {
     const h = await harness(t);
     h.pointer(h.box(), "Down");
     h.pointer(h.stage(), "Move", { clientX: 40 });
     h.pointer(h.stage(), "Move", { clientX: 52 }, false);
-    if (reason === "Escape") h.keydown("Escape");
+    if (reason === "pointer cancel") h.pointer(h.stage(), "Cancel");
     if (reason === "new boxes") h.setProps({ boxes: [{ ...BOX, x: 3 }] });
     if (reason === "read-only") { h.setProps({ readOnly: true }); h.setProps({ readOnly: false }); }
     if (reason === "lost capture") h.stage().props.onLostPointerCapture({ pointerId: 7 });

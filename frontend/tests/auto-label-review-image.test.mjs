@@ -48,10 +48,12 @@ test("review uses the full list's next ID and accepts a class key between corner
   h.pointer(h.stage(), "Up");
   assert.deepEqual(h.calls.changes, [[BOX, { id: 5, classId: 2, x: 30, y: 25, width: 60, height: 55 }]]);
   assert.equal(h.props.drawingClassId, 2);
-  assert.equal(h.labeled("선택·팬").props["aria-pressed"], true);
+  assert.equal(h.labeled("선택").props["aria-pressed"], true);
   assert.equal(h.labeled("박스 삭제").props.disabled, false);
   assert.equal(h.editing.at(-1), true);
   h.keydown("Escape");
+  assert.equal(h.labeled("박스 삭제").props.disabled, false);
+  h.pointer(h.stage(), "Down");
   assert.equal(h.labeled("박스 삭제").props.disabled, true);
   assert.deepEqual(h.editing, [false, true, false]);
 });
@@ -62,7 +64,7 @@ test("the next review frame keeps the chosen drawing class while inspecting othe
   h.keydown("Tab");
   assert.match(h.activeClass(), /person/);
   assert.equal(h.props.drawingClassId, 2);
-  h.keydown("Escape");
+  h.pointer(h.stage(), "Down");
   h.pointer(h.box(), "Down");
   h.pointer(h.stage(), "Up");
   assert.match(h.activeClass(), /person/);
@@ -107,7 +109,7 @@ test("review reserves 1, 2 and Backspace for votes until a box is selected", asy
 
 test("hiding boxes cancels a pending corner and drawing again reveals boxes before a drag", async t => {
   const h = await reviewCanvas(t);
-  h.click(h.labeled("박스 생성"));
+  h.click(h.labeled("경계상자 생성"));
   h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 10, clientY: 10 });
   h.pointer(h.stage(), "Up");
   h.setProps({ review: { ...h.props.review, hidden: true } });
@@ -125,7 +127,7 @@ test("hiding boxes cancels a pending corner and drawing again reveals boxes befo
 
 test("the review box limit includes hidden predictions and leaves existing boxes editable", async t => {
   const h = await reviewCanvas(t, { nextBoxId: 1001 });
-  assert.equal(h.labeled("박스 생성").props.disabled, true);
+  assert.equal(h.labeled("경계상자 생성").props.disabled, true);
   h.keydown("n", "KeyN");
   assert.deepEqual(h.editing, [false]);
   h.pointer(h.box(), "Down");

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
-import { harness } from "./helpers/canvas-harness.mjs";
+import { harness, textOf } from "./helpers/canvas-harness.mjs";
 
 const triangle = { id: 1, classId: 0, x: 10, y: 20, width: 70, height: 60, points: [10, 20, 80, 20, 40, 80] };
 const polygonHarness = (t, options = {}) => harness(t, { labelType: "polygon", boxes: [], ...options });
@@ -74,22 +74,22 @@ test("viewer DTO conversion preserves polygon points through save and reopen", a
 
 test("project type determines the only creation tool", async (t) => {
   const h = await polygonHarness(t);
-  assert.ok(h.labeled("다각형 생성")); assert.equal(h.labeled("박스 생성"), undefined);
+  assert.ok(h.labeled("다각형 생성")); assert.equal(h.labeled("경계상자 생성"), undefined);
   h.setProps({ labelType: "bbox" });
-  assert.ok(h.labeled("박스 생성")); assert.equal(h.labeled("다각형 생성"), undefined);
+  assert.ok(h.labeled("경계상자 생성")); assert.equal(h.labeled("다각형 생성"), undefined);
 });
 
 test("unknown project type hides creation controls and ignores the drawing shortcut", async t => {
   const h = await polygonHarness(t, { labelType: null });
-  assert.ok(h.labeled("선택·팬"));
-  assert.equal(h.labeled("박스 생성"), undefined);
+  assert.ok(h.labeled("선택"));
+  assert.equal(h.labeled("경계상자 생성"), undefined);
   assert.equal(h.labeled("다각형 생성"), undefined);
   h.keydown("n", "KeyN");
   h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 10, clientY: 20 });
   h.pointer(h.stage(), "Move", { clientX: 80, clientY: 80 }); h.pointer(h.stage(), "Up");
   assert.deepEqual(h.calls.changes, []);
   h.setProps({ labelType: "polygon" });
-  assert.ok(h.labeled("다각형 생성")); assert.equal(h.labeled("박스 생성"), undefined);
+  assert.ok(h.labeled("다각형 생성")); assert.equal(h.labeled("경계상자 생성"), undefined);
   const viewer = await readFile(new URL("../src/pages/Viewer.tsx", import.meta.url), "utf8");
   assert.match(viewer, /<BboxCanvas\s+labelType=\{labelType\}/, "Viewer must preserve the unresolved type");
 });
@@ -145,14 +145,17 @@ for (const close of ["Enter", "first point"]) {
   });
 }
 
-test("draft backspace removes a vertex, premature close is ignored, Escape cancels", async (t) => {
+test("Backspace removes a vertex and switching to select cancels the polygon, Escape leaves it intact", async (t) => {
   const h = await polygonHarness(t); draw(h);
+  assert.doesNotMatch(textOf(h.find(node => node.props.className === "shortcut-list")), /그리기 취소|Esc/);
   h.keydown("Backspace"); h.keydown("Enter");
   assert.deepEqual(h.calls.changes, []);
   point(h, 40, 80); h.keydown("Enter");
   assert.deepEqual(h.props.boxes, [triangle]);
   h.click(h.labeled("다각형 생성")); point(h, 15, 20); point(h, 30, 70);
-  h.keydown("Escape"); h.keydown("Enter");
+  h.keydown("Escape");
+  assert.equal(h.find(node => node.type === "polyline").props.points, "15 20 30 70");
+  h.click(h.labeled("선택"));
   assert.equal(h.calls.changes.length, 1);
   assert.equal(h.find(node => node.props.className === "polygon-draft"), undefined);
 });
@@ -207,15 +210,17 @@ test("edge insertion works when pointer capture retargets the double-click to th
   assert.equal(h.calls.changes.length, 1, "outside-image clicks cannot clamp onto a polygon edge");
 });
 
-test("Tab, class key and Delete operate on polygons; Space pans without editing", async (t) => {
+test("Tab, class key and Delete operate on polygons; Space leaves drawing active", async (t) => {
   const h = await polygonHarness(t, { boxes: [triangle] });
   h.keydown("Tab"); h.keydown("1");
   assert.equal(h.props.boxes[0].classId, 1);
   h.keydown("Delete"); assert.deepEqual(h.props.boxes, []);
   h.click(h.labeled("다각형 생성")); h.keydown(" ", "Space");
+  const initial = h.frame().props.style.transform;
   h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 20, clientY: 20 });
   h.pointer(h.stage(), "Move", { clientX: 40, clientY: 50 }); h.pointer(h.stage(), "Up");
-  assert.match(h.frame().props.style.transform, /^translate3d\(20px, 30px, 0\)/);
+  assert.equal(h.frame().props.style.transform, initial);
+  assert.equal(h.find(node => node.type === "polyline").props.points, "20 20");
   assert.equal(h.calls.changes.length, 2);
 });
 

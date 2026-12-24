@@ -99,6 +99,7 @@ async function harness(t, {
         classes: h.catalog.map(({ class_id, name: label }) => ({ class_id, name: label })) };
     },
     updateProjectClass: async () => {},
+    requestJson: async (_, init) => init.body ? JSON.parse(init.body) : {},
   };
   h.defaults = defaults;
   h.invoke = async (name, args) => {
@@ -164,6 +165,7 @@ async function harness(t, {
     export class AuthApiError extends ApiError {}
     export const captureWorkspaceId = () => h.workspaceId;
     export const useAuthSession = () => ({ user: h.user });
+    export const jsonInit = (method, body) => ({ method, body: JSON.stringify(body) });
     export const imageResourceUrl = (id) => "/api/images/"+id+"/file";
     ${Object.keys(defaults).map((name) => `export const ${name} = (...args) => h.invoke(${JSON.stringify(name)}, args);`).join("\n")}
   `);
@@ -174,6 +176,7 @@ async function harness(t, {
       module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
     } }).outputText.replace(/from "([^"]+)"/g, (_match, name) => `from "${dependencies(name)}"`));
   };
+  const shortcutsModule = await compile("../src/hooks/useBboxShortcuts.ts", name => name === "react" ? reactModule : apiModule);
   const actualHookModule = await compile("../src/hooks/useAnnotationEdit.ts", (name) => name === "react" ? reactModule : apiModule);
   const hookModule = moduleUrl(`
     import { useAnnotationEdit as actualHook } from ${JSON.stringify(actualHookModule)};
@@ -198,6 +201,7 @@ async function harness(t, {
   const viewerModule = await compile("../src/pages/Viewer.tsx", (name) => {
     if (name === "react") return reactModule;
     if (name === "../hooks/useAnnotationEdit") return hookModule;
+    if (name === "../hooks/useBboxShortcuts") return shortcutsModule;
     if (name.startsWith("../api/") || name === "../store/auth") return apiModule;
     return components;
   });
@@ -1360,4 +1364,41 @@ test("expired neighbor snapshots refresh completion metadata in both editor and 
   assert.equal(h.requests("getImageAnnotations").filter(({ args }) => args[0] === 102).length, 2);
   assert.equal(content(h.canvas().props.completionAction), "✓ 완료됨");
   assert.equal(h.strip().props.items.get(1).labeled_by, h.user.id);
+});
+
+test("bbox bindings follow the account across images and stale writes never cross accounts", async t => {
+  const h = await harness(t);
+  const controls = () => h.canvas().props.shortcuts;
+  const requests = () => h.requests("requestJson");
+  assert.deepEqual(controls().keys, {});
+  await controls().save({ previous: "KeyA", undo: "KeyU" });
+  await selectImage(h, 1);
+  assert.deepEqual(controls().keys, { previous: "KeyA", undo: "KeyU" });
+  assert.deepEqual(requests().map(({args: [path, init]}) => [path, init.workspaceId, init.method ?? "GET"]), [
+    ["/api/me/bbox-shortcuts", null, "GET"], ["/api/me/bbox-shortcuts", null, "PUT"],
+  ]);
+  h.canvas().props.onChange(editedBoxes);
+  await h.drain();
+  h.keyboardUndo();
+  assert.deepEqual(h.canvas().props.boxes, editedBoxes, "only the configurable canvas handles undo in bbox mode");
+  const saving = deferred();
+  h.handlers.requestJson = (_, init) => init.method === "PUT" ? saving.promise : { next: "KeyD" };
+  const pending = controls().save({ previous: "KeyB" });
+  h.user = { id: 999 };
+  await h.drain();
+  saving.resolve({ previous: "KeyB" });
+  await pending;
+  assert.deepEqual(controls().keys, { next: "KeyD" });
+  h.handlers.requestJson = async () => { throw new Error("offline"); };
+  await controls().save({});
+  assert.deepEqual(controls().keys, { next: "KeyD" });
+  assert.equal(controls().status, "save-error");
+});
+
+test("polygon datasets do not fetch or display account shortcuts", async t => {
+  const h = await harness(t, { beforeMount(current) {
+    current.handlers.getProject = async () => ({ name: "shapes", label_type: "polygon", classes: [] });
+  } });
+  assert.equal(h.canvas().props.shortcuts, undefined);
+  assert.equal(h.requests("requestJson").length, 0);
 });

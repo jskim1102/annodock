@@ -4195,18 +4195,6 @@ body:has(.viewer-screen) { min-width: 0; }
   pointer-events: none;
 }
 
-.viewer-stage.is-pan-ready,
-.viewer-stage.is-pan-ready .image-frame,
-.viewer-stage.is-pan-ready .editor-box {
-  cursor: grab;
-}
-
-.viewer-stage.is-panning,
-.viewer-stage.is-panning .image-frame,
-.viewer-stage.is-panning .editor-box {
-  cursor: grabbing;
-}
-
 .image-frame {
   --box-stroke: 2px;
   position: relative;
@@ -4665,6 +4653,44 @@ button.editor-box {
   font-size: 14px;
 }
 .shortcut-list dd { margin: 0; }
+.shortcut-section:has(.shortcut-key) .shortcut-list > div { gap: 8px; }
+.shortcut-list dt { min-width: max-content; }
+.shortcut-list dd:has(.shortcut-key) {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 0;
+}
+.shortcut-key, .shortcut-reset {
+  padding: 0;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.shortcut-key { display: inline-flex; max-width: 100%; }
+.shortcut-key kbd { gap: 3px; min-height: 24px; height: auto; padding-block: 4px; overflow-wrap: anywhere; }
+.shortcut-key:is(:hover, :focus-visible, [aria-expanded="true"]) kbd {
+  color: var(--color-accent);
+  border-color: var(--color-accent);
+}
+.shortcut-key[aria-pressed="true"] kbd {
+  color: var(--color-accent);
+  background: var(--color-pale);
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 2px var(--color-pale);
+}
+.shortcut-key:disabled, .shortcut-reset:disabled { cursor: default; opacity: .65; }
+.shortcut-reset { font: 600 13px/1.5 var(--font-body); color: var(--color-accent); }
+.shortcut-reset:hover { text-decoration: underline; }
+.shortcut-notice { margin: 0 0 10px; color: var(--color-danger); font-size: 13px; }
+.shortcut-list .shortcut-sub {
+  padding-left: 12px;
+  border-left: 2px solid var(--color-line);
+  font-size: 13px;
+}
+.shortcut-sub dt { min-width: 1ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shortcut-sub dd { flex: none; max-width: 75%; }
 
 .inspector-footer {
   display: flex;

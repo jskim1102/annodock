@@ -31,6 +31,7 @@ import { BboxCanvas, type EditorClass } from "../components/BboxCanvas";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { ThumbStrip } from "../components/ThumbStrip";
 import { type EditorBox, useAnnotationEdit } from "../hooks/useAnnotationEdit";
+import { useBboxShortcuts } from "../hooks/useBboxShortcuts";
 import { appHref, isAppLinkClick, navigateWithinApp } from "../navigation";
 import { getAccountPresentation } from "../utils/accountPresentation";
 import { CLASS_COLOR_PRESETS } from "../utils/classColors";
@@ -158,6 +159,7 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
   classRowsRef.current = classRows;
   const [projectName, setProjectName] = useState<string | null>(null);
   const [labelType, setLabelType] = useState<"bbox" | "polygon" | null>(null);
+  const shortcuts = useBboxShortcuts(labelType === "bbox" ? user?.id : undefined);
   const [colors, setColors] = useState<Record<string, string>>({});
   const [items, setItems] = useState<Map<number, ImageRow>>(new Map());
   const [total, setTotal] = useState(0);
@@ -325,7 +327,7 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
   }, [invalidateImageAnnotations, loadedImage, rememberAnnotations, updateImage]);
 
   const annotation = useAnnotationEdit([], saveAnnotations, {
-    readOnly, editBlocked: switching || busy || reloadPending, onAssignmentConflict: () => setForcedReadOnly(true),
+    keyboardUndo: !shortcuts, readOnly, editBlocked: switching || busy || reloadPending, onAssignmentConflict: () => setForcedReadOnly(true),
   });
   const { flush, reset, setCatalogVersion } = annotation;
   const actionBlocked = busy || switching || reloadPending || labelType === null || !!annotation.conflict
@@ -625,6 +627,7 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
   };
 
   useEffect(() => {
+    if (shortcuts && loadedImage) return; // The mounted bbox canvas handles navigation.
     const onKeyDown = (event: KeyboardEvent) => {
       if (isTypingTarget(event.target) || event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
@@ -634,7 +637,7 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [navigateOffset]);
+  }, [loadedImage, navigateOffset, shortcuts]);
 
   const changeSplit = async (nextSplit: string | null) => {
     if (busyRef.current || !dataset || nextSplit === split) return;
@@ -920,6 +923,7 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
       {loadedImage ? (
         <BboxCanvas
           labelType={labelType}
+          shortcuts={shortcuts}
           key={loadedImage.id}
           readOnly={switching || readOnly || labelType === null || busy || reloadPending || !!annotation.conflict}
           catalogVersion={appliedCatalogVersionRef.current}

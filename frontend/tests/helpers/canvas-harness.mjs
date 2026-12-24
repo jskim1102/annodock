@@ -118,17 +118,22 @@ export async function harness(t, overrides = {}) {
   });
   const reactModule = moduleUrl(`export const {useState,useRef,useCallback,useEffect,useMemo} = globalThis[${JSON.stringify(key)}]; export const useLayoutEffect = useEffect;`);
   const jsxModule = moduleUrl(`
-    export const jsx = (type, props) => ({type,props}), jsxs = jsx, Fragment = "fragment";
+    export const jsx = (type, props) => type.name === "CanvasShortcuts" ? type(props) : {type,props}, jsxs = jsx, Fragment = "fragment";
     export const Icon = () => null, ClassColorPicker = () => null;
   `);
-  const source = await readFile(new URL("../../src/components/BboxCanvas.tsx", import.meta.url), "utf8");
-  const compiled = ts.transpileModule(source, { compilerOptions: {
-    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX,
-  } }).outputText.replace(/from "([^"]+)"/g, (_match, path) => {
-    assert.ok(["react", "react/jsx-runtime", "./Icon", "./ClassColorPicker"].includes(path), `unmapped dependency ${path}`);
-    return `from "${path === "react" ? reactModule : jsxModule}"`;
-  });
-  const { BboxCanvas } = await import(moduleUrl(compiled));
+  const modules = new Map([["react", reactModule], ["react/jsx-runtime", jsxModule], ["./Icon", jsxModule], ["./ClassColorPicker", jsxModule]]);
+  const compile = async path => {
+    const source = await readFile(new URL("../../src/" + path, import.meta.url), "utf8");
+    return moduleUrl(ts.transpileModule(source, { compilerOptions: {
+      target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX,
+    } }).outputText.replace(/from "([^"]+)"/g, (_match, dependency) => {
+      assert.ok(modules.has(dependency), `unmapped dependency ${dependency}`);
+      return `from "${modules.get(dependency)}"`;
+    }));
+  };
+  modules.set("../utils/bboxShortcuts", await compile("utils/bboxShortcuts.ts"));
+  modules.set("./CanvasShortcuts", await compile("components/CanvasShortcuts.tsx"));
+  const { BboxCanvas } = await import(await compile("components/BboxCanvas.tsx"));
   const calls = { changes: [], undos: 0, retries: 0, renames: [], colors: [], navigations: [] };
   const props = {
     imageSrc: "fixture.jpg", imageWidth: 100, imageHeight: 100,
@@ -193,10 +198,14 @@ export async function harness(t, overrides = {}) {
     if (autoPaint) paint();
     else render();
   };
-  const keydown = (key, code = key) => {
-    const target = labeled("라벨 편집 캔버스").host;
-    const value = event(target, { key, code, ctrlKey: false, metaKey: false, altKey: false });
-    [...(windowHost.listeners.get("keydown") ?? [])].forEach((listener) => listener(value)); render();
+  const keydown = (key, code = key, overrides = {}) => {
+    const target = labeled(props.inspection ? "이미지와 라벨" : "라벨 편집 캔버스").host;
+    const value = event(target, { key, code, ctrlKey: false, metaKey: false, altKey: false, ...overrides });
+    value.nativeEvent = value;
+    value.target?.props.onKeyDown?.(value);
+    if (!value.stopped) [...(windowHost.listeners.get("keydown") ?? [])].forEach((listener) => listener(value));
+    render();
+    return value;
   };
   render();
   return { calls, props, render, find, labeled, button, click, pointer, keydown, paint, frames,

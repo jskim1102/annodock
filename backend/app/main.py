@@ -21,6 +21,7 @@ from app.services.admin import dispose_auth_engine
 from app.routers.annotations import router as annotations_router
 from app.routers.assignments import router as assignments_router
 from app.routers.auto_labeling import router as auto_labeling_router
+from app.routers.bbox_shortcuts import router as bbox_shortcuts_router
 from app.routers.datasets import router as datasets_router
 from app.routers.images import router as images_router
 from app.routers.invites import router as invites_router
@@ -179,6 +180,7 @@ def create_app(
     application.include_router(projects_router)
     application.include_router(images_router)
     application.include_router(annotations_router)
+    application.include_router(bbox_shortcuts_router)
     application.include_router(assignments_router)
     application.include_router(auto_labeling_router)
     application.include_router(uploads_router)

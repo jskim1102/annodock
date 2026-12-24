@@ -268,6 +268,7 @@ test("Viewer's captured save callback keeps the original image, workspace, and c
   const componentModule = moduleUrl(`
     const context = globalThis[${JSON.stringify(key)}];
     const flush = async () => true, reset = () => {};
+    export const useBboxShortcuts = () => undefined;
     export const useAnnotationEdit = (_boxes, save) => {
       context.save = save;
       return { boxes: [], flush, reset, undoDepth: 0, saveState: "saved", saveError: null };

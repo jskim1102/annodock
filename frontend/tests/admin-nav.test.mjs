@@ -205,6 +205,7 @@ async function harness(t, options = {}) {
     export const getAccountPresentation = () => ({ label: "test user", initials: "TU" });
     export const formatBytes = (value) => String(value);
     export const Icon = props => jsx("icon", props), ThemeToggle = () => jsx("button", { "aria-label": "테마" }), NewWorkspaceDialog = () => null;
+    export const useBboxShortcuts = () => undefined;
     export const useAnnotationEdit = () => h.annotation;
     export const useAuthenticatedObjectUrl = () => ({ url: null });
     export const prepareAuthenticatedImage = async (src) => ({ image: { src }, release() {} });

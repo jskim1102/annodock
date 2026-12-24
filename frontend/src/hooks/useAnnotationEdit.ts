@@ -22,7 +22,7 @@ interface VersionConflict {
   code: "version_conflict" | "class_catalog_changed";
   current: { version: number; boxes: unknown[]; classes?: ClassRow[]; catalog_version?: number; label_status?: string; assignee_id?: number | null };
 }
-interface EditOptions { readOnly?: boolean; editBlocked?: boolean; onAssignmentConflict?: () => void }
+interface EditOptions { keyboardUndo?: boolean; readOnly?: boolean; editBlocked?: boolean; onAssignmentConflict?: () => void }
 
 
 interface PendingEdit {
@@ -290,7 +290,8 @@ export function useAnnotationEdit(
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (
-        (event.ctrlKey || event.metaKey)
+        optionsRef.current.keyboardUndo !== false
+        && (event.ctrlKey || event.metaKey)
         && event.key.toLowerCase() === "z"
         && !event.shiftKey
         && !isTypingTarget(event.target)

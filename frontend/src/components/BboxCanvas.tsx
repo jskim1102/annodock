@@ -12,6 +12,9 @@ import {
 } from "react";
 
 import type { AnnotationSaveState, EditorBox } from "../hooks/useAnnotationEdit";
+import type { BboxShortcuts } from "../hooks/useBboxShortcuts";
+import { shortcutForEvent } from "../utils/bboxShortcuts";
+import { CanvasShortcuts } from "./CanvasShortcuts";
 import { ClassColorPicker } from "./ClassColorPicker";
 import { Icon } from "./Icon";
 
@@ -24,6 +27,7 @@ export interface EditorClass {
 }
 
 interface CanvasContent {
+  shortcuts?: BboxShortcuts;
   labelType?: "bbox" | "polygon" | null;
   readOnly?: boolean;
   canManageClasses?: boolean;
@@ -107,14 +111,6 @@ type DragState =
       startX: number;
       startY: number;
       boxes: EditorBox[];
-    }
-  | {
-      kind: "pan";
-      pointerId: number;
-      startClientX: number;
-      startClientY: number;
-      originX: number;
-      originY: number;
     };
 
 interface DraftBox {
@@ -139,6 +135,13 @@ function isTypingTarget(target: EventTarget | null) {
     || target.tagName === "TEXTAREA"
     || target.tagName === "SELECT"
   );
+}
+
+function fixedCanvasAction(event: KeyboardEvent) {
+  if (event.key === "Delete" || event.key === "Backspace") return "delete";
+  if (event.key === "Tab" && !event.shiftKey) return "cycle";
+  if (/^[0-9]$/.test(event.key)) return "class" + event.key;
+  if (event.code === "KeyN") return "create";
 }
 
 function movedBox(
@@ -208,6 +211,7 @@ function shapeChanged(box: EditorBox, next: EditorBox) {
 
 export function BboxCanvas({
   labelType = "bbox",
+  shortcuts: accountShortcuts,
   readOnly = false, canManageClasses = true, statusBadge, imageInspector, completionAction,
   review,
   catalogVersion,
@@ -240,6 +244,7 @@ export function BboxCanvas({
   }, [decodedImage, imageAlt]);
 
   const stageRef = useRef<HTMLElement>(null);
+  const capturedKey = useRef("");
   const frameRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragState | null>(null);
   const moveFrameRef = useRef<number | null>(null);
@@ -249,7 +254,6 @@ export function BboxCanvas({
   const nextId = useMemo(() => boxes.reduce((next, box) => Math.max(next, box.id + 1), 1), [boxes]);
   const nextBoxIdRef = useRef(nextId);
   const classById = useMemo(() => new Map(classes.map((item) => [item.id, item])), [classes]);
-  const spaceDownRef = useRef(false);
   const [tool, setTool] = useState<Tool>("select");
   const [selectedId, setSelectedId] = useState(0);
   const editing = tool === "draw" || selectedId !== 0;
@@ -263,9 +267,7 @@ export function BboxCanvas({
   const [previewBox, setPreviewBox] = useState<EditorBox | null>(null);
   const [draft, setDraft] = useState<DraftBox | null>(null);
   const [zoom, setZoom] = useState(FIT_ZOOM);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
-  const [spaceDown, setSpaceDown] = useState(false);
-  const [isPanning, setIsPanning] = useState(false);
+  const [zoomOffset, setZoomOffset] = useState({ x: 0, y: 0 });
   const [rename, setRename] = useState<{ id: number; value: string } | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [renameError, setRenameError] = useState("");
@@ -290,7 +292,7 @@ export function BboxCanvas({
   const imageViewBox = `0 0 ${imageWidth} ${imageHeight}`;
   const minimumBoxSize = MIN_BOX_SIZE / Math.max(visualScale, 0.001);
   const handleSize = 8 / Math.max(visualScale, 0.001);
-  const creationLabel = labelType === "polygon" ? "다각형 생성" : "박스 생성";
+  const creationLabel = labelType === "polygon" ? "다각형 생성" : "경계상자 생성";
 
   const updatePolygonDraft = useCallback((points: number[]) => {
     polygonDraftRef.current = points;
@@ -337,7 +339,7 @@ export function BboxCanvas({
     const observer = new ResizeObserver(updateFit);
     observer.observe(stage);
     setZoom(FIT_ZOOM);
-    setPan({ x: 0, y: 0 });
+    setZoomOffset({ x: 0, y: 0 });
     return () => observer.disconnect();
   }, [imageHeight, imageWidth]);
 
@@ -387,23 +389,17 @@ export function BboxCanvas({
   }, [releasePointer, onDragging]);
 
   const cancelDrag = useCallback(() => {
-    const drag = dragRef.current;
-    if (!drag) return;
+    if (!dragRef.current) return;
     clearPointer();
-    if (drag.kind === "pan") {
-      setPan({ x: drag.originX, y: drag.originY });
-      setIsPanning(false);
-    } else {
-      setPreviewBox(null);
-      setDraft(null);
-    }
+    setPreviewBox(null);
+    setDraft(null);
   }, [clearPointer]);
 
   useLayoutEffect(() => clearPointer, [clearPointer]);
   useLayoutEffect(() => {
     // Undo, deletion or a read-only transition invalidates the drag snapshot.
     const drag = dragRef.current;
-    if (drag && drag.kind !== "pan" && (readOnly || drag.boxes !== boxes)) cancelDrag();
+    if (drag && (readOnly || drag.boxes !== boxes)) cancelDrag();
   }, [boxes, readOnly, cancelDrag]);
 
   useLayoutEffect(() => {
@@ -414,22 +410,9 @@ export function BboxCanvas({
     }
   }, [imageSrc, imageWidth, imageHeight, labelType, catalogVersion, tool, cancelDrag, review?.hidden]);
 
-  const beginPan = (event: ReactPointerEvent) => {
-    dragRef.current = {
-      kind: "pan",
-      pointerId: event.pointerId,
-      startClientX: event.clientX,
-      startClientY: event.clientY,
-      originX: pan.x,
-      originY: pan.y,
-    };
-    setIsPanning(true);
-    capturePointer(event.pointerId);
-  };
-
   const beginBoxDrag = (event: ReactPointerEvent, box: EditorBox) => {
     if (dragRef.current) return;
-    if (inspection && event.button === 0 && !spaceDownRef.current) {
+    if (inspection && event.button === 0) {
       setSelectedId(box.id);
       return;
     }
@@ -440,10 +423,6 @@ export function BboxCanvas({
     else if (tool !== "select") return;
     event.preventDefault();
     event.stopPropagation();
-    if (spaceDownRef.current) {
-      beginPan(event);
-      return;
-    }
     const point = pointInImage(event.clientX, event.clientY);
     setSelectedId(box.id);
     dragRef.current = {
@@ -462,10 +441,6 @@ export function BboxCanvas({
     if (readOnly || event.button !== 0 || tool !== "select") return;
     event.preventDefault();
     event.stopPropagation();
-    if (spaceDownRef.current) {
-      beginPan(event);
-      return;
-    }
     const point = pointInImage(event.clientX, event.clientY);
     setSelectedId(box.id);
     dragRef.current = {
@@ -485,7 +460,6 @@ export function BboxCanvas({
     if (readOnly || event.button !== 0 || tool !== "select" || !box.points) return;
     event.preventDefault();
     event.stopPropagation();
-    if (spaceDownRef.current) { beginPan(event); return; }
     if (event.altKey) {
       if (box.points.length <= 6) return;
       const points = box.points.filter((_, index) => index < vertexIndex || index >= vertexIndex + 2);
@@ -499,14 +473,14 @@ export function BboxCanvas({
   };
 
   const insertVertex = (box: EditorBox, index: number, clientX: number, clientY: number) => {
-    if (readOnly || tool !== "select" || !box.points || spaceDownRef.current) return;
+    if (readOnly || tool !== "select" || !box.points) return;
     const point = pointOnEdge(box.points, index, pointInImage(clientX, clientY));
     const points = [...box.points.slice(0, index + 2), point.x, point.y, ...box.points.slice(index + 2)];
     onChange?.(boxes.map((item) => item.id === box.id ? withPolygonPoints(box, points) : item));
   };
 
   const onStageDoubleClick = (event: ReactMouseEvent<HTMLElement>) => {
-    if (readOnly || tool !== "select" || spaceDownRef.current) return;
+    if (readOnly || tool !== "select") return;
     if (event.target instanceof Element && event.target.closest("button, a, input, select, textarea")) return;
     const box = selectedBox;
     if (!box?.points) return;
@@ -529,12 +503,6 @@ export function BboxCanvas({
     if (event.button !== 0) return;
     const drag = dragRef.current;
     if (drag && (drag.pointerId !== null || event.isPrimary === false)) return;
-    if (spaceDownRef.current) {
-      event.preventDefault();
-      if (drag) cancelDrag();
-      beginPan(event);
-      return;
-    }
     const inImage = event.target instanceof Node && frameRef.current?.contains(event.target);
     if (drag) {
       // A second corner may land on top of another box.
@@ -544,22 +512,10 @@ export function BboxCanvas({
       }
       return;
     }
-    // 버튼 등 UI 요소 위에서는 팬/선택해제를 시작하지 않는다 —
-    // 스테이지가 포인터를 캡처하면 버튼 click 이 죽는다.
     if (event.target instanceof Element && event.target.closest("button, a, input, select, textarea")) {
       return;
     }
-    // 경계상자 밖(배경) 클릭 = 선택 해제
-    const onBackground = !(event.target instanceof Element) || !event.target.closest(".editor-box");
-    if (onBackground) {
-      setSelectedId(0);
-    }
-    // 마우스(select) 모드에서 배경 드래그 = 팬
-    if (tool === "select" && onBackground) {
-      event.preventDefault();
-      beginPan(event);
-      return;
-    }
+    if (!(event.target instanceof Element) || !event.target.closest(".editor-box")) setSelectedId(0);
     if (readOnly || labelType === null || tool !== "draw" || !inImage) return;
     event.preventDefault();
     const point = pointInImage(event.clientX, event.clientY);
@@ -585,12 +541,6 @@ export function BboxCanvas({
   };
 
   const dragPosition = (drag: DragState, clientX: number, clientY: number) => {
-    if (drag.kind === "pan") {
-      return { kind: "pan" as const, pan: {
-        x: drag.originX + clientX - drag.startClientX,
-        y: drag.originY + clientY - drag.startClientY,
-      } };
-    }
     const point = pointInImage(clientX, clientY);
     const dx = point.x - drag.startX;
     const dy = point.y - drag.startY;
@@ -629,24 +579,20 @@ export function BboxCanvas({
       if (dragRef.current !== drag) return;
       const { x, y } = pointerRef.current;
       const preview = dragPosition(drag, x, y);
-      if (preview.kind === "pan") setPan(preview.pan);
-      else if (preview.kind === "draw") setDraft(preview.draft);
+      if (preview.kind === "draw") setDraft(preview.draft);
       else setPreviewBox(preview.next);
     });
   };
 
   function finishGesture(drag: DragState, event: ReactPointerEvent<HTMLElement>) {
-    if (drag.kind !== "pan" && (readOnly || drag.boxes !== boxes)) {
+    if (readOnly || drag.boxes !== boxes) {
       cancelDrag();
       return;
     }
     // The pointer may be released before the scheduled preview paints.
     clearPointer();
     const result = dragPosition(drag, event.clientX, event.clientY);
-    if (result.kind === "pan") {
-      setPan(result.pan);
-      setIsPanning(false);
-    } else if (result.kind === "draw") {
+    if (result.kind === "draw") {
       const { width, height } = result.draft;
       if (Math.min(width, height) < minimumBoxSize) {
         // Moving along just one axis while releasing a click still anchors the first corner.
@@ -700,7 +646,7 @@ export function BboxCanvas({
 
   const resetView = useCallback(() => {
     setZoom(FIT_ZOOM);
-    setPan({ x: 0, y: 0 });
+    setZoomOffset({ x: 0, y: 0 });
   }, []);
 
   const applyZoom = useCallback((nextValue: number, clientX?: number, clientY?: number) => {
@@ -710,16 +656,16 @@ export function BboxCanvas({
       const bounds = stageRef.current?.getBoundingClientRect();
       if (bounds) {
         const ratio = next / zoom;
-        const anchorX = clientX - (bounds.left + bounds.width / 2 + pan.x);
-        const anchorY = clientY - (bounds.top + bounds.height / 2 + pan.y);
-        setPan({
-          x: pan.x - anchorX * (ratio - 1),
-          y: pan.y - anchorY * (ratio - 1),
+        const anchorX = clientX - (bounds.left + bounds.width / 2 + zoomOffset.x);
+        const anchorY = clientY - (bounds.top + bounds.height / 2 + zoomOffset.y);
+        setZoomOffset({
+          x: zoomOffset.x - anchorX * (ratio - 1),
+          y: zoomOffset.y - anchorY * (ratio - 1),
         });
       }
     }
     setZoom(next);
-  }, [pan, zoom]);
+  }, [zoomOffset, zoom]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -731,8 +677,9 @@ export function BboxCanvas({
     };
     stage.addEventListener("wheel", onWheel, { passive: false });
     return () => stage.removeEventListener("wheel", onWheel);
-  }, [applyZoom, onNavigate, zoom]);
+  }, [applyZoom, zoom]);
 
+  const shortcuts = labelType === "bbox" && !review && !inspection && onNavigate ? accountShortcuts : undefined;
   const createDisabled = readOnly || labelType === null || (review?.nextBoxId ?? 0) > 1000;
   const startDrawing = () => {
     if (createDisabled) return;
@@ -743,20 +690,18 @@ export function BboxCanvas({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (review && (event.defaultPrevented || event.isComposing || readOnly ||
-        stageRef.current?.closest(".viewer-screen")?.querySelector("[role=listbox],dialog[open]"))) return;
-      if (isTypingTarget(event.target)) return;
-      if (inspection && event.code === "Space" && event.target instanceof Element && event.target.closest("button, a, [role=button]")) return;
-      if (event.code === "Space") {
+      if (event.defaultPrevented || event.isComposing || isTypingTarget(event.target)) return;
+      if (!shortcuts && (event.ctrlKey || event.metaKey || event.altKey)) return;
+      if (shortcuts?.status === "loading") return;
+      // Focus returns to the canvas on keydown. A held key still belongs to the recorder.
+      if (!event.repeat) capturedKey.current = "";
+      else if (capturedKey.current && event.code === capturedKey.current) {
         event.preventDefault();
-        if (!spaceDownRef.current) {
-          spaceDownRef.current = true;
-          setSpaceDown(true);
-        }
         return;
       }
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
-      if (event.key === "Escape") cancelDrag();
+      const stage = stageRef.current;
+      const screen = stage?.closest(".viewer-screen");
+      if (review && (readOnly || screen?.querySelector("[role=listbox],dialog[open]"))) return;
       if (tool === "draw" && labelType === "polygon") {
         if (event.key === "Enter") {
           event.preventDefault(); finishPolygon(); return;
@@ -764,54 +709,52 @@ export function BboxCanvas({
         if (event.key === "Backspace") {
           event.preventDefault(); updatePolygonDraft(polygonDraftRef.current.slice(0, -2)); return;
         }
-        if (event.key === "Escape") {
-          event.preventDefault(); updatePolygonDraft([]); setTool("select"); return;
-        }
       }
       // Idle review reserves 1/2 for voting and Backspace for undoing a vote.
       if (review && !editing && ["1", "2", "Backspace"].includes(event.key)) return;
-      if (event.key === "Delete" || event.key === "Backspace") {
-        event.preventDefault();
-        deleteSelected();
-      } else if (event.key === "Tab" && !event.shiftKey && !inspection && event.target === stageRef.current && boxes.length > 0) {
-        if (dragRef.current?.kind === "draw") cancelDrag();
+      const action = shortcuts ? shortcutForEvent(shortcuts.keys, event) : fixedCanvasAction(event);
+      if (!action) return;
+      if (shortcuts || (action === "cycle" && labelType === "bbox")) {
+        if (screen?.querySelector('[role="dialog"], dialog[open], [role="listbox"]')) return;
+        if (event.target instanceof Element && (event.target.closest("form") ||
+          (screen && event.target !== document.body && !screen.contains(event.target)))) return;
+        if ((event.key === "Enter" || event.key === " ") && event.target instanceof Element &&
+          event.target.closest('button, a, [role="button"]')) return;
+      }
+      if (action === "cycle") {
+        if (!stage || inspection) return;
         const index = boxes.findIndex((box) => box.id === selectedId);
-        // 마지막 라벨 다음부터는 브라우저의 기본 Tab 순서를 따른다 (키보드를 캔버스에 가두지 않는다).
-        // 그때 초점이 가는 박스 단추는 onFocus 에서 고른 박스가 된다 — Delete 가 초점 박스를 지운다.
-        const next = boxes[index + 1];
-        if (!next) return;
+        if (labelType !== "bbox") {
+          if (event.target !== stage || !boxes[index + 1]) return;
+          event.preventDefault();
+          setSelectedId(boxes[index + 1].id);
+          return;
+        }
         event.preventDefault();
-        setSelectedId(next.id);
-      } else if (/^[0-9]$/.test(event.key)) {
-        const classId = Number(event.key);
-        if (classById.has(classId)) chooseClass(classId);
-      } else if (event.code === "KeyN") {
-        startDrawing();
-      } else if (event.key === "Escape") {
-        if (review) setSelectedId(0);
+        if (!boxes.length) return;
+        stage.focus({ preventScroll: true });
         setTool("select");
+        setSelectedId(boxes[(index + 1) % boxes.length].id);
+        return;
       }
-    };
-    const onKeyUp = (event: KeyboardEvent) => {
-      if (event.code === "Space") {
-        spaceDownRef.current = false;
-        setSpaceDown(false);
+      if (shortcuts || action === "delete") event.preventDefault();
+      if (action === "previous" || action === "next") onNavigate?.(action === "previous" ? -1 : 1);
+      else if (action === "zoomIn" || action === "zoomOut") applyZoom(zoom + (action === "zoomIn" ? 8 : -8));
+      else if (action === "undo" && !readOnly) onUndo?.();
+      else if (action === "delete" || action === "backspace") deleteSelected();
+      else if (action === "create") startDrawing();
+      else if (action.startsWith("class")) {
+        const classId = Number(action.slice(5));
+        if (classById.has(classId)) chooseClass(classId);
       }
-    };
-    const onBlur = () => {
-      cancelDrag();
-      spaceDownRef.current = false;
-      setSpaceDown(false);
     };
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", onBlur);
+    window.addEventListener("blur", cancelDrag);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("blur", cancelDrag);
     };
-  }, [boxes, cancelDrag, chooseClass, classById, deleteSelected, finishPolygon, inspection, labelType, readOnly, resetView, selectedId, tool, updatePolygonDraft, review]);
+  }, [applyZoom, boxes, cancelDrag, chooseClass, classById, deleteSelected, finishPolygon, inspection, labelType, onNavigate, onUndo, readOnly, selectedId, shortcuts, tool, updatePolygonDraft, review, zoom]);
 
   const submitRename = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -848,13 +791,13 @@ export function BboxCanvas({
   return (
     <div className="viewer-body">
       <aside className="tool-rail" aria-label="라벨링 도구">
-        <button className="rail-button" type="button" disabled={readOnly && !inspection} aria-label="선택·팬" title="선택·팬" aria-pressed={tool === "select"} onClick={() => { updatePolygonDraft([]); setTool("select"); }}>
+        <button className="rail-button" type="button" disabled={readOnly && !inspection} aria-label="선택" title="선택" aria-pressed={tool === "select"} onClick={() => { updatePolygonDraft([]); setTool("select"); }}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinejoin="round" aria-hidden="true">
             <path d="m4 3 16 9-7 1 4 7-3 1-4-7-5 5Z" />
           </svg>
         </button>
         {labelType !== null ? <button className="rail-button" type="button" disabled={createDisabled} aria-label={creationLabel} title={creationLabel} aria-pressed={tool === "draw"} onClick={startDrawing}><Icon name={labelType === "polygon" ? "polygon" : "box"} size={17} /></button> : null}
-        {review && <button className="rail-button" type="button" aria-label="박스 삭제" title="박스 삭제 (Delete)"
+        {review && <button className="rail-button" type="button" aria-label="박스 삭제" title="박스 삭제 (Del 또는 Backspace)"
           disabled={readOnly || !selectedId} onClick={deleteSelected}><Icon name="trash" size={17} /></button>}
       </aside>
 
@@ -880,7 +823,7 @@ export function BboxCanvas({
 
       <section
         ref={stageRef}
-        className={`viewer-stage${tool === "draw" ? " is-drawing" : ""}${draft ? " is-placing-box" : ""}${spaceDown ? " is-pan-ready" : ""}${isPanning ? " is-panning" : ""}`}
+        className={`viewer-stage${tool === "draw" ? " is-drawing" : ""}${draft ? " is-placing-box" : ""}`}
         aria-label={inspection ? "이미지와 라벨" : "라벨 편집 캔버스"}
         tabIndex={0}
         onPointerDownCapture={event => event.currentTarget.focus({ preventScroll: true })}
@@ -897,7 +840,7 @@ export function BboxCanvas({
           style={{
             width: imageWidth * visualScale,
             height: imageHeight * visualScale,
-            transform: `translate3d(${pan.x}px, ${pan.y}px, 0)`,
+            transform: `translate3d(${zoomOffset.x}px, ${zoomOffset.y}px, 0)`,
           }}
         >
           {decodedImage
@@ -1049,31 +992,12 @@ export function BboxCanvas({
           {inspection || statusBadge ? <h2>이 이미지 {!inspection && statusBadge}</h2> : null}
           {imageInspector}
         </section>}
-        <section className="shortcut-section">
-          <h2>단축키</h2>
-          <dl className="shortcut-list">
-            <div><dt>팬</dt><dd><kbd>Space</kbd></dd></div>
-            <div><dt>줌</dt><dd><kbd>휠</kbd></dd></div>
-            {labelType !== null ? <div><dt>{creationLabel}</dt><dd><kbd>N</kbd></dd></div> : null}
-            {labelType === "bbox" ? <>
-              <div><dt>박스 그리기</dt><dd>두 모서리 클릭 또는 드래그</dd></div>
-              <div><dt>그리기 취소</dt><dd><kbd>Esc</kbd></dd></div>
-            </> : null}
-            {labelType === "polygon" ? <>
-              <div><dt>다각형 닫기</dt><dd>첫 점 · <kbd>Enter</kbd></dd></div>
-              <div><dt>마지막 점 삭제</dt><dd><kbd>Backspace</kbd></dd></div>
-              <div><dt>그리기 취소</dt><dd><kbd>Esc</kbd></dd></div>
-              <div><dt>꼭짓점 추가</dt><dd>변 더블클릭</dd></div>
-              <div><dt>꼭짓점 삭제</dt><dd><kbd>Alt</kbd>+클릭</dd></div>
-            </> : null}
-            {onNavigate ? <div><dt>이전·다음 이미지</dt><dd><kbd>← →</kbd></dd></div> : null}
-            {!inspection && <><div><dt>{labelType === "polygon" ? "다음 다각형" : "다음 박스"}</dt><dd><kbd>Tab</kbd></dd></div>
-            <div><dt>{review ? "편집 중 클래스" : "클래스"}</dt><dd><kbd>0–9</kbd></dd></div>
-            {review && <div><dt>PASS · FAIL</dt><dd><kbd>P</kbd> <kbd>F</kbd></dd></div>}
-            <div><dt>삭제</dt><dd><kbd>Del</kbd></dd></div>
-            <div><dt>실행취소 50단계</dt><dd><kbd>Ctrl + Z</kbd></dd></div></>}
-          </dl>
-        </section>
+        <CanvasShortcuts shortcuts={shortcuts} classes={classes} labelType={labelType}
+          canNavigate={!!onNavigate} review={!!review} inspection={inspection}
+          finishCapture={code => {
+            capturedKey.current = code;
+            stageRef.current?.focus({ preventScroll: true });
+          }} />
         {!inspection && <footer className="inspector-footer">
           <button
             className={`${saveState === "saved" ? "save-ok" : "save-pending"}${saveState === "error" || saveState === "rejected" ? " save-error" : ""}`}

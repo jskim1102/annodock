@@ -47,6 +47,13 @@ class Workspace(Base):
     )
 
 
+class BboxShortcuts(Base):
+    __tablename__ = "bbox_shortcuts"
+
+    personal_workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True)
+    bindings: Mapped[dict[str, str]] = mapped_column(JSONB)
+
+
 class WorkspaceMember(Base):
     __tablename__ = "workspace_members"
     __table_args__ = (

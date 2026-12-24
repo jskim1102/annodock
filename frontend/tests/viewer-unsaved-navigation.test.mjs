@@ -152,6 +152,7 @@ async function harness(t, save) {
     export const WorkspaceDialog = () => {};
     export const assignImage = () => {}, claimDatasetImage = () => {}, completeImage = () => {},
       uncompleteImage = () => {}, getImage = () => {};
+    export const useBboxShortcuts = () => undefined;
     export const useAnnotationEdit = () => h.getEdit();
     export const jsx = (type, props) => ({ type, props });
     export const jsxs = jsx;
@@ -166,7 +167,8 @@ async function harness(t, save) {
       imageResourceUrl = () => {}, renameDatasetClass = () => {}, updateProjectClass = () => {},
       saveImageAnnotations = () => {}, prefetchAuthenticatedResource = () => {},
       Brand = () => {}, BboxCanvas = () => {}, ThemeToggle = () => {}, ThumbStrip = () => {},
-      ClassColorPicker = () => {}, Icon = () => {};
+      ClassColorPicker = () => {}, Icon = () => {}, CanvasShortcuts = () => {};
+    export const shortcutForEvent = () => {};
   `);
   const viewerCompiled = ts.transpileModule(viewerSource, {
     compilerOptions: {

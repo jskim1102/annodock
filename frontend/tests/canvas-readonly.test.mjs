@@ -5,7 +5,7 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 test("readonly disables both labeling tools and undo even when undo history exists", async (t) => {
   const h = await harness(t, { readOnly: true, canManageClasses: false });
-  for (const control of [h.labeled("선택·팬"), h.labeled("박스 생성"), h.button("실행취소")]) {
+  for (const control of [h.labeled("선택"), h.labeled("경계상자 생성"), h.button("실행취소")]) {
     assert.equal(control.props.disabled, true); h.click(control);
   }
   assert.equal(h.calls.undos, 0);
@@ -104,7 +104,7 @@ test("readonly blocks pointer edits, selected-box deletion, and class clicks or 
 
 test("writable canvas gesture harness creates a real box and dispatches undo", async (t) => {
   const h = await harness(t);
-  h.click(h.labeled("박스 생성"));
+  h.click(h.labeled("경계상자 생성"));
   h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 60, clientY: 60 });
   h.pointer(h.stage(), "Move", { clientX: 90, clientY: 90 });
   const draft = h.find((node) => node.props.className === "editor-box draft-box");
@@ -120,54 +120,43 @@ test("writable canvas gesture harness creates a real box and dispatches undo", a
 
 test("box tool: pressing an existing box selects it (select tool) so Delete removes it", async (t) => {
   const h = await harness(t);
-  h.click(h.labeled("박스 생성"));
+  h.click(h.labeled("경계상자 생성"));
   // 상자는 <button> 이라 스테이지가 무시했다 — 상자 도구에서 누르면 고르지도 그리지도 않아 Delete 가 아무것도 지우지 않았다
   h.pointer(h.box(), "Down", { clientX: 30, clientY: 30 });
   h.pointer(h.stage(), "Up");
   assert.match(h.box().props.className, /is-selected/);
-  assert.equal(h.labeled("선택·팬").props["aria-pressed"], true);
+  assert.equal(h.labeled("선택").props["aria-pressed"], true);
   assert.equal(h.calls.changes.length, 0, "pressing without moving changes nothing");
   h.keydown("Delete");
   assert.deepEqual(h.calls.changes, [[]]);
 });
 
-test("readonly background pan keeps its position on pointerup without changing boxes", async (t) => {
-  const h = await harness(t, { readOnly: true, canManageClasses: false });
-  const initial = h.frame().props.style.transform;
-  h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 60, clientY: 60 });
-  assert.equal(h.stage().host.hasPointerCapture(7), true);
-  h.pointer(h.stage(), "Move", { clientX: 90, clientY: 80 });
-  const moved = h.frame().props.style.transform;
-  assert.notEqual(moved, initial);
-  assert.match(moved, /^translate3d\(30px, 20px, 0\)/);
-  h.pointer(h.stage(), "Up");
-  assert.equal(h.frame().props.style.transform, moved, "view-only movement remains committed");
-  assert.equal(h.stage().host.hasPointerCapture(7), false);
-  assert.doesNotMatch(h.stage().props.className, /is-panning/);
-  assert.deepEqual(h.calls.changes, []);
-  assert.deepEqual(h.props.boxes, [BOX]);
-});
-
-test("readonly background pan cancellation restores its starting position without changing boxes", async (t) => {
-  const h = await harness(t, { readOnly: true, canManageClasses: false });
-  const initial = h.frame().props.style.transform;
-  h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 60, clientY: 60 });
-  h.pointer(h.stage(), "Move", { clientX: 90, clientY: 80 });
-  assert.notEqual(h.frame().props.style.transform, initial);
-  assert.equal(h.stage().host.hasPointerCapture(7), true);
-  h.pointer(h.stage(), "Cancel");
-  assert.equal(h.frame().props.style.transform, initial);
-  assert.equal(h.stage().host.hasPointerCapture(7), false);
-  assert.doesNotMatch(h.stage().props.className, /is-panning/);
-  assert.deepEqual(h.calls.changes, []);
-  assert.deepEqual(h.props.boxes, [BOX]);
-});
+for (const readOnly of [false, true]) {
+  test(`background drags only clear selection, with or without Space (readOnly=${readOnly})`, async t => {
+    const h = await harness(t, { readOnly });
+    h.click(h.labeled("확대"));
+    const initial = h.frame().props.style;
+    for (const space of [false, true]) {
+      h.keydown("Tab");
+      assert.match(h.box().props.className, /is-selected/);
+      if (space) h.keydown(" ", "Space");
+      h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 60, clientY: 60 });
+      assert.equal(h.stage().host.hasPointerCapture(7), false);
+      h.pointer(h.stage(), "Move", { clientX: 90, clientY: 80 });
+      assert.deepEqual(h.frame().props.style, initial);
+      h.pointer(h.stage(), "Up");
+      assert.deepEqual(h.frame().props.style, initial);
+      assert.doesNotMatch(h.box().props.className, /is-selected/);
+    }
+    assert.deepEqual(h.calls.changes, []);
+  });
+}
 
 for (const kind of ["move", "resize", "draw"]) {
   test(`switching to readonly during ${kind} discards the pending edit on pointerup`, async (t) => {
     const h = await harness(t);
     if (kind === "draw") {
-      h.click(h.labeled("박스 생성"));
+      h.click(h.labeled("경계상자 생성"));
       h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 60, clientY: 60 });
       h.pointer(h.stage(), "Move", { clientX: 90, clientY: 90 });
       assert.ok(h.find((node) => node.props.className === "editor-box draft-box"));
@@ -220,16 +209,37 @@ test("rejected save cannot retry while transient error exposes an actionable ret
   assert.equal(h.calls.retries, 1);
 });
 
-test("after the last box Tab leaves the canvas, and the box the browser then focuses is the one Delete removes (annodock-10)", async (t) => {
-  const second = { ...BOX, id: 2, x: 60, y: 60 };
+test("Tab cycles through boxes from the toolbar and wraps to the first box for Delete", async (t) => {
+  const second = { ...BOX, id: 2, classId: 1, x: 60, y: 60 };
   const h = await harness(t, { boxes: [{ ...BOX }, second] });
-  // 박스 둘: Tab 두 번이면 첫 박스 → 둘째 박스. 셋째 Tab 은 키보드를 가두지 않고 브라우저에 넘긴다 —
-  // 브라우저는 초점을 첫 박스 단추로 옮긴다. 전에는 고른 박스가 둘째 그대로라 Delete 가 초점 없는 박스를 지웠다.
-  h.keydown("Tab"); h.keydown("Tab"); h.keydown("Tab");
-  h.labeled("person 바운딩 박스").props.onFocus?.({});
-  h.render();
+  assert.equal(h.keydown("Tab", "Tab", { target: h.labeled("확대").host }).prevented, true);
+  assert.match(h.box().props.className, /is-selected/);
+  assert.equal(h.keydown("Tab", "Tab", { target: h.box().host }).prevented, true);
+  assert.match(h.labeled("vehicle 바운딩 박스").props.className, /is-selected/);
+  assert.equal(h.keydown("Tab").prevented, true);
+  assert.match(h.box().props.className, /is-selected/);
+  assert.deepEqual(h.calls.changes, []);
   h.keydown("Delete");
   assert.deepEqual(h.calls.changes.at(-1).map((box) => box.id), [2]);
+});
+
+test("Tab never advances browser focus with one box or none", async t => {
+  const h = await harness(t);
+  h.keydown("Tab");
+  assert.equal(h.keydown("Tab").prevented, true);
+  assert.match(h.box().props.className, /is-selected/);
+  h.setProps({ boxes: [] });
+  assert.equal(h.keydown("Tab").prevented, true);
+  assert.deepEqual(h.calls.changes, []);
+  assert.deepEqual(h.calls.navigations, []);
+});
+
+test("modified Tab and class name input keep native focus navigation", async t => {
+  const h = await harness(t);
+  assert.equal(h.keydown("Tab", "Tab", { shiftKey: true }).prevented, false);
+  h.click(h.labeled("person 이름 변경"));
+  assert.equal(h.keydown("Tab", "Tab", { target: h.labeled("person 클래스 이름").host }).prevented, false);
+  assert.doesNotMatch(h.box().props.className, /is-selected/);
 });
 
 test("a box that receives keyboard focus becomes the selected box, so Delete removes the focused box (annodock-10)", async (t) => {
