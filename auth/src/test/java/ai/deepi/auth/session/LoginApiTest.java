@@ -2,7 +2,12 @@ package ai.deepi.auth.session;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.startsWith;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.only;
+import static org.mockito.Mockito.verify;
 
 import ai.deepi.auth.support.ApiClient.Response;
 import ai.deepi.auth.support.DatabaseFault;
@@ -124,6 +129,17 @@ class LoginApiTest extends IntegrationTest {
                 "login_failed null", "login_failed null", "login_failed " + userId);
         assertThat(output).doesNotContain("nobody", "Sample@example.com", "wrong-pass-123");
         assertThat(count("refresh_tokens")).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"nobody", "sns@example.com", "sample"})
+    void 로그인_실패는_계정과_비밀번호_유무에_관계없이_같은_강도로_한_번만_검증(String identifier) {
+        createUser("sns@example.com");
+        clearInvocations(passwordHasher);
+
+        // 대체 해시와 일치해도 비밀번호가 없는 계정에는 로그인할 수 없음
+        assertThat(login(identifier, "dummy-password").status()).isEqualTo(401);
+        verify(passwordHasher, only()).matches(eq("dummy-password"), startsWith("$argon2id$v=19$m=65536,t=3,p=4$"));
     }
 
     @Test

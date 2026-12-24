@@ -12,7 +12,9 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 /** SNS 로그인의 시작, 완료, 토큰 교환 */
 @Service
@@ -88,8 +90,11 @@ class OAuthService {
     }
 
     /** 일회용 code를 토큰으로 교환. code를 사용할 수 없으면 빈 값 */
-    Optional<Tokens> exchange(String code) {
-        String codeHash = SecureTokens.sha256Hex(code);
+    Optional<Tokens> exchange(String code, @Nullable String exchangeNonce) {
+        if (!StringUtils.hasLength(exchangeNonce)) {
+            return Optional.empty();
+        }
+        String codeHash = OAuthCode.hash(code, exchangeNonce);
         return transactions.runRetryingDeadlock(() -> store.consumeCode(codeHash)).map(owner -> new Tokens(
                 accessTokens.issue(owner.userId(), owner.email(),
                         Optional.ofNullable(owner.emailVerifiedAt()).map(OffsetDateTime::toInstant).orElse(null)),

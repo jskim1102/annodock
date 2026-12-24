@@ -29,7 +29,7 @@ class OAuthFlowTest extends OAuthApiTest {
         login(email, PASSWORD, 401);
         String refreshToken = match("^refresh_token=([^;]+);", previous.cookies().get(1));
         assertThat(api.post("/auth/token/refresh", Map.of("refresh_token", refreshToken)).status()).isEqualTo(401);
-        Response exchanged = exchange(codeIn(login("google", "c")));
+        Response exchanged = exchange(login("google", "c"));
         assertThat(claims(exchanged).get("sub").stringValue())
                 .isEqualTo(claims(login(email, "BrandNew1!", 200)).get("sub").stringValue());
         Response me = api.get("/auth/me", "Authorization", "Bearer " + exchanged.json().get("access_token").stringValue());

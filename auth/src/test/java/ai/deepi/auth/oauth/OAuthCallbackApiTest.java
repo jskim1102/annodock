@@ -55,24 +55,28 @@ class OAuthCallbackApiTest extends OAuthApiTest {
                 .query(Boolean.class).single()).isTrue();
         Code row = db.sql("SELECT user_id, code_hash, expires_at, used FROM oauth_codes").query(Code.class).single();
         assertThat(row.userId()).isEqualTo(account.userId());
-        assertThat(row.codeHash()).isEqualTo(SecureTokens.sha256Hex(code));
+        assertThat(row.codeHash()).isEqualTo(SecureTokens.sha256Hex(code + "." + nonceIn(response)));
         assertThat(row.used()).isFalse();
         assertThat(row.expiresAt().toInstant())
                 .isCloseTo(Instant.now().plus(Duration.ofMinutes(2)), within(10, ChronoUnit.SECONDS));
         assertThat(count("refresh_tokens")).isZero();
         assertThat(SecurityEvents.in(output)).isEmpty();
-        assertThat(output).doesNotContain(code, "sns@e.com", "google-secret");
+        assertThat(output).doesNotContain(code, nonceIn(response), "sns@e.com", "google-secret");
     }
 
     @Test
-    void 로그인이_끝나면_nonce_쿠키만_삭제() {
+    void 콜백은_교환에만_쓸_새_nonce를_code_수명만큼_설정() {
         googleProfile("c", "g-1", null, false);
+        Attempt attempt = start("google");
 
-        List<String> cookies = login("google", "c").cookies();
+        Response response = callback(attempt, "c");
+        String nonce = nonceIn(response);
 
-        assertThat(cookies).hasSize(1);
-        assertThat(cookies.getFirst().split("; "))
-                .contains("oauth_browser_nonce=", "Max-Age=0", "Path=/auth/oauth", "HttpOnly", "SameSite=lax", "Secure");
+        assertThat(nonce).isNotEqualTo(attempt.nonce());
+        assertThat(response.header("Location")).doesNotContain(nonce);
+        assertThat(response.cookies()).hasSize(1);
+        assertThat(response.cookies().getFirst().split("; "))
+                .contains("oauth_browser_nonce=" + nonce, "Max-Age=120", "Path=/auth/oauth", "HttpOnly", "SameSite=lax", "Secure");
     }
 
     @Test
@@ -443,7 +447,7 @@ class OAuthCallbackApiTest extends OAuthApiTest {
 
             int userId = account(provider, provider.equals("google") ? "g-1" : "1").userId();
             assertThat(responses).allSatisfy(response -> assertThat(
-                    claims(exchange(codeIn(response))).get("sub").stringValue()).isEqualTo(String.valueOf(userId)));
+                    claims(exchange(response)).get("sub").stringValue()).isEqualTo(String.valueOf(userId)));
         }
         assertThat(count("users")).isEqualTo(2);
         assertThat(count("auth_identities")).isEqualTo(2);

@@ -1,5 +1,6 @@
 package ai.deepi.auth.oauth;
 
+import ai.deepi.auth.common.security.SecureTokens;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
@@ -26,6 +27,11 @@ class OAuthCode {
     private boolean used;
 
     protected OAuthCode() {}
+
+    // URL의 code와 HttpOnly 쿠키가 함께 있어야 같은 행을 찾는다. 두 난수 모두 Base64url이다.
+    static String hash(String code, String nonce) {
+        return SecureTokens.sha256Hex(code + "." + nonce);
+    }
 
     OAuthCode(String codeHash, int userId, Instant expiresAt) {
         this.codeHash = codeHash;

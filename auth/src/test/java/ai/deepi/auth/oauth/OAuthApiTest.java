@@ -96,8 +96,16 @@ abstract class OAuthApiTest extends IntegrationTest {
         return match("^" + Pattern.quote(SUCCESS) + "\\?code=([A-Za-z0-9_-]{43})$", response.header("Location"));
     }
 
-    protected Response exchange(String code) {
-        return api.post("/auth/oauth/exchange", Map.of("code", code));
+    protected static String nonceIn(Response response) {
+        return match("^oauth_browser_nonce=([A-Za-z0-9_-]{43});", response.cookies().getFirst());
+    }
+
+    protected Response exchange(Response callback) {
+        return exchange(codeIn(callback), nonceIn(callback));
+    }
+
+    protected Response exchange(String code, String nonce) {
+        return api.post("/auth/oauth/exchange", Map.of("code", code), "Cookie", "oauth_browser_nonce=" + nonce);
     }
 
     protected static JsonNode claims(Response response) {

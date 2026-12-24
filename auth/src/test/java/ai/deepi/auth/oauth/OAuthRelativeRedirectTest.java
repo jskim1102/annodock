@@ -22,6 +22,7 @@ import org.springframework.test.context.TestPropertySource;
     "env.KAKAO_SCOPE=account_email ~*'()",
     "env.GOOGLE_SCOPE=",
     "env.OAUTH_STATE_TTL=123",
+    "env.OAUTH_CODE_TTL=75",
     "env.COOKIE_SECURE=False",
 })
 class OAuthRelativeRedirectTest extends OAuthApiTest {
@@ -43,6 +44,7 @@ class OAuthRelativeRedirectTest extends OAuthApiTest {
         Response response = login("google", "c");
 
         assertThat(response.status()).isEqualTo(302);
+        assertThat(response.cookies().getFirst().split("; ")).contains("Max-Age=75").doesNotContain("Secure");
         assertThat(response.header("Location")).matches("/auth/callback\\?code=[A-Za-z0-9_-]{43}");
         assertThat(TestServices.PROVIDERS.requests().getFirst().body())
                 .contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A" + api.port() + "%2Fauth%2Foauth%2Fgoogle%2Fcallback");

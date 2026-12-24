@@ -90,11 +90,11 @@ class OAuthController {
             throw providerError(e.getMessage());
         }
         return switch (login) {
-            case SnsLogin.Success(String oneTimeCode, Integer linkedUserId) -> {
+            case SnsLogin.Success(String oneTimeCode, String exchangeNonce, Integer linkedUserId) -> {
                 if (linkedUserId != null) {
                     events.log("sns_auto_link", request, linkedUserId);
                 }
-                yield redirect(withParameter(successUrl, "code", oneTimeCode), "", Duration.ZERO);
+                yield redirect(withParameter(successUrl, "code", oneTimeCode), exchangeNonce, settings.oauthCodeTtl());
             }
             case SnsLogin.UnverifiedAccount() ->
                 redirect(withParameter(successUrl, "error", "account_exists_unverified"), "", Duration.ZERO);
@@ -102,10 +102,12 @@ class OAuthController {
     }
 
     @PostMapping(PATH + "/exchange")
-    AccessTokenResponse exchange(@Valid @RequestBody ExchangeRequest body, HttpServletResponse response) {
-        OAuthService.Tokens tokens =
-                service.exchange(body.code()).orElseThrow(() -> badRequest("invalid or expired code"));
+    AccessTokenResponse exchange(
+            @Valid @RequestBody ExchangeRequest body, HttpServletRequest request, HttpServletResponse response) {
+        OAuthService.Tokens tokens = service.exchange(body.code(), CookieReader.read(request, NONCE_COOKIE))
+                .orElseThrow(() -> badRequest("invalid or expired code"));
         refreshCookie.issue(response, tokens.refreshToken());
+        response.addHeader(HttpHeaders.SET_COOKIE, nonceCookie("", Duration.ZERO).toString());
         return new AccessTokenResponse(tokens.accessToken());
     }
 
@@ -125,14 +127,16 @@ class OAuthController {
     }
 
     private ResponseEntity<Void> redirect(String url, String nonce, Duration nonceMaxAge) {
-        // 음수를 그대로 전달하면 Max-Age가 생략되어 브라우저를 닫을 때까지 남음
-        // 제공자에서 돌아오는 이동은 다른 사이트에서 시작된 GET이므로 SameSite=strict면 쿠키가 전송되지 않음
-        ResponseCookie cookie = ResponseCookie.from(NONCE_COOKIE, nonce).path(PATH).maxAge(nonceMaxAge.isNegative() ? Duration.ZERO : nonceMaxAge)
-                .httpOnly(true).secure(settings.cookieSecure()).sameSite("lax").build();
         return ResponseEntity.status(HttpStatus.FOUND)
                 .header(HttpHeaders.LOCATION, UrlParameters.encodeUrl(url))
-                .header(HttpHeaders.SET_COOKIE, cookie.toString())
+                .header(HttpHeaders.SET_COOKIE, nonceCookie(nonce, nonceMaxAge).toString())
                 .build();
+    }
+
+    private ResponseCookie nonceCookie(String nonce, Duration maxAge) {
+        // 제공자에서 돌아오는 GET에는 SameSite=Lax가 필요하다. 음수 수명은 즉시 만료시킨다.
+        return ResponseCookie.from(NONCE_COOKIE, nonce).path(PATH).maxAge(maxAge.isNegative() ? Duration.ZERO : maxAge)
+                .httpOnly(true).secure(settings.cookieSecure()).sameSite("lax").build();
     }
 
     private static Provider findProvider(String name) {

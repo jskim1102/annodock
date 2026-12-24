@@ -91,8 +91,9 @@ class SnsAccountService {
             fillUsername(userId, profile.usernameHint(), profile.providerUid());
         }
         String code = SecureTokens.random(32);
-        codes.save(new OAuthCode(SecureTokens.sha256Hex(code), userId, Instant.now().plus(codeTtl)));
-        return new SnsLogin.Success(code, linkedUserId);
+        String exchangeNonce = SecureTokens.random(32);
+        codes.save(new OAuthCode(OAuthCode.hash(code, exchangeNonce), userId, Instant.now().plus(codeTtl)));
+        return new SnsLogin.Success(code, exchangeNonce, linkedUserId);
     }
 
     /** 이름이 같은 사용자가 있으면 사용자 번호의 끝자리를 붙이고, 그것도 사용 중이면 비워 둠 */

@@ -36,6 +36,7 @@ class LoginService {
 
     private final UserRepository users;
     private final PasswordHasher passwordHasher;
+    private final String dummyPasswordHash;
     private final EmailVerificationService verifications;
     private final AccessTokenService accessTokens;
     private final RefreshTokenService refreshTokens;
@@ -52,6 +53,8 @@ class LoginService {
             JdbcClient db) {
         this.users = users;
         this.passwordHasher = passwordHasher;
+        // 계정이 없거나 SNS 전용이어도 같은 비용으로 검증하도록 시작할 때 한 번만 생성
+        this.dummyPasswordHash = passwordHasher.hash("dummy-password");
         this.verifications = verifications;
         this.accessTokens = accessTokens;
         this.refreshTokens = refreshTokens;
@@ -63,8 +66,9 @@ class LoginService {
     Result login(String identifier, String password, @Nullable String verificationToken) {
         // 비밀번호를 계산하는 동안 DB 연결과 락을 점유하지 않도록 해시만 먼저 조회
         Credentials account = users.findByIdentifier(identifier, Credentials.class).orElse(null);
-        if (account == null || account.passwordHash() == null
-                || !passwordHasher.matches(password, account.passwordHash())) {
+        String storedHash = account == null ? null : account.passwordHash();
+        boolean matches = passwordHasher.matches(password, storedHash == null ? dummyPasswordHash : storedHash);
+        if (storedHash == null || !matches) {
             return new Result.WrongCredentials(account == null ? null : account.id());
         }
         boolean verifying = StringUtils.hasLength(verificationToken);
