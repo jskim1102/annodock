@@ -165,11 +165,13 @@ test("the host runner fails closed before Docker when any OAuth credential is bl
   }
 });
 
-test("auth-service build, environment and keys share the configurable module directory", () => {
+test("Spring uses the existing auth database settings and signing keys", () => {
   const moduleDir = "${AUTH_SERVICE_DIR:-../../modules/auth-service}";
-  assert.ok(authCompose.includes(`context: ${moduleDir}`));
+  assert.match(authCompose, /^    image: annodock-auth-spring$/m);
+  assert.match(authCompose, /^      context: \.\.\/\.\.\/modules\/auth-service-spring$/m);
   assert.ok(authCompose.includes(`- ${moduleDir}/.env`));
   assert.ok(authCompose.includes(`- ${moduleDir}/keys:/app/keys:ro`));
+  assert.doesNotMatch(authCompose, /auth-service-spring\/(?:\.env|keys)|^\s+DATABASE_URL:/m);
 });
 
 test("non-OAuth auth deployment inputs stay mandatory at compose interpolation", () => {

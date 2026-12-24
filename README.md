@@ -5,12 +5,13 @@
 # 설치 · 실행
 
 * setup 스크립트 없음 — 지금은 하네스 서버 안에서만 실행.
-* 다른 PC 에서 clone 해서 띄우는 방법은 아직 없음 (공용 postgres 망 · 하네스 안의 auth-service 모듈에 연결).
+* 하네스의 공용 PostgreSQL 망과 `auth-service-spring` 소스가 필요함.
 
 준비
 
 * 하네스 공용 postgres 기동 (`harness-shared-pg` 망, DB `annodock` · `auth`).
-* auth-service 모듈 디렉터리(기본 `../../modules/auth-service`)에 키와 `.env`가 있어야 함.
+* 인증 서버는 `../../modules/auth-service-spring`에서 빌드. 기존 `AUTH_SERVICE_DIR`의 `.env`(DB `auth` · SMTP)와 `keys/`(JWT 서명 키)를 계속 사용. Spring 독립 시험용 DB와 키는 연결하지 않음.
+* Python 인증 DB를 처음 전환할 때는 백업 후 `../../modules/auth-service-spring/README.md`의 전환 절차에 따라 Python v1.4.0의 Alembic 버전 `d5a83f6c17e4`와 DB 구조를 먼저 확인. 회원 번호로 워크스페이스를 연결하므로 기존 DB와 네 곳의 OAuth 앱을 유지함.
 * `.env.example` 을 `.env` 로 복사 후 값 입력 (아래 "환경변수" 참고).
 
 | 방법 | 실행 | 학습 |
@@ -20,7 +21,7 @@
 
 접속 : `http://localhost:<FRONTEND_PORT>`
 
-* 개발 서버는 auth 만 docker 로, backend · frontend 는 호스트에서 실행 (메일은 auth-service `.env` 의 SMTP 로 보냄).
+* 개발 서버는 auth 만 docker 로, backend · frontend 는 호스트에서 실행. 인증 서버만 다시 빌드할 때는 `docker compose -f docker-compose.auth.yml up -d --build --wait auth`를 사용.
 * docker 는 두 compose 를 같은 폴더에서 실행 (같은 compose 프로젝트여야 frontend 가 `auth` 에 연결).
 * docker backend 는 GPU 전용 이미지 (NVIDIA GPU · nvidia container toolkit 필요).
 * 컨테이너 안에서는 학습 시작이 막혀 있음 (503) — 학습은 개발 서버에서.
@@ -121,12 +122,12 @@ python -m scripts.export_world --clip ~/.cache/clip/ViT-B-32.pt
 |---|---|---|
 | `BACKEND_PORT` | 필수 | 백엔드 API 포트 |
 | `FRONTEND_PORT` | 필수 | 웹 화면 포트 (브라우저 접속 주소) |
-| `AUTH_SERVICE_DIR` | 선택 | auth-service 모듈 경로 (기본 `../../modules/auth-service`) |
-| `AUTH_PORT` | 필수 | auth-service 포트 |
+| `AUTH_SERVICE_DIR` | 선택 | 기존 인증 `.env`와 `keys/`가 있는 경로 (기본 `../../modules/auth-service`) |
+| `AUTH_PORT` | 필수 | auth-service-spring 포트 |
 | `DATABASE_URL` | 필수 | 앱 DB 주소 (공용 postgres 의 `annodock`) |
 | `TEST_DATABASE_URL` | 선택 | 시험용 DB 주소 (`annodock_test`) |
 | `STORAGE_DIR` | 필수 | 업로드 · 학습 결과 저장 폴더 (상대 경로면 `backend/` 기준) |
-| `AUTH_BASE_URL` | 필수 | 개발 서버의 auth-service 주소 (`http://localhost:<AUTH_PORT>`) |
+| `AUTH_BASE_URL` | 필수 | 개발 서버의 auth-service-spring 주소 (`http://localhost:<AUTH_PORT>`) |
 | `CORS_ORIGINS` | 필수 | 허용 출처 (보통 `http://localhost:<FRONTEND_PORT>`) |
 | `PUBLIC_APP_URL` | 필수 | 서비스 공개 주소 (OAuth 콜백 · 메일 링크 기준) |
 | `NAVER_*` · `KAKAO_*` · `GOOGLE_*` | 개발&nbsp;서버&nbsp;필수 | OAuth 앱 키 6개 |
@@ -147,7 +148,7 @@ python -m scripts.export_world --clip ~/.cache/clip/ViT-B-32.pt
 |---|---|---|---|
 | Frontend | `FRONTEND_PORT` (tcp) | 웹 화면 · `/api` · `/auth` | 필요 |
 | Backend | `BACKEND_PORT` (tcp) | API | 불필요 |
-| auth-service | `AUTH_PORT` (tcp) | 로그인 · 토큰 | 불필요 |
+| auth-service-spring | `AUTH_PORT` (tcp) | 로그인 · 토큰 | 불필요 |
 
 * 화면이 `/api` · `/auth` 를 같은 주소로 부르고, 개발 서버는 Vite · docker 는 nginx 가 넘김.
 * 외부 공개(도메인 · HTTPS)는 이 저장소에 없음 — 서버별 리버스 프록시 · 터널로 따로 구성.
