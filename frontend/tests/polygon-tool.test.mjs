@@ -145,16 +145,22 @@ for (const close of ["Enter", "first point"]) {
   });
 }
 
-test("Backspace removes a vertex and switching to select cancels the polygon, Escape leaves it intact", async (t) => {
+test("Backspace removes a vertex and switching to select cancels the polygon, Escape discards only the draft", async (t) => {
   const h = await polygonHarness(t); draw(h);
-  assert.doesNotMatch(textOf(h.find(node => node.props.className === "shortcut-list")), /그리기 취소|Esc/);
+  assert.match(textOf(h.find(node => node.props.className === "shortcut-list")), /그리기 취소Esc/);
   h.keydown("Backspace"); h.keydown("Enter");
   assert.deepEqual(h.calls.changes, []);
   point(h, 40, 80); h.keydown("Enter");
   assert.deepEqual(h.props.boxes, [triangle]);
   h.click(h.labeled("다각형 생성")); point(h, 15, 20); point(h, 30, 70);
-  h.keydown("Escape");
-  assert.equal(h.find(node => node.type === "polyline").props.points, "15 20 30 70");
+  assert.equal(h.find(node => node.props.className === "polygon-handle").type, "circle");
+  assert.equal(h.find(node => node.type === "polyline").host.points.toString(), "15 20 30 70");
+  assert.equal(h.keydown("Escape").prevented, true);
+  assert.equal(h.labeled("선택").props["aria-pressed"], true);
+  assert.equal(h.find(node => node.props.className === "polygon-draft"), undefined);
+  assert.deepEqual(h.props.boxes, [triangle]);
+  assert.equal(h.calls.undos, 0);
+  h.click(h.labeled("다각형 생성")); point(h, 15, 20);
   h.click(h.labeled("선택"));
   assert.equal(h.calls.changes.length, 1);
   assert.equal(h.find(node => node.props.className === "polygon-draft"), undefined);
@@ -170,6 +176,8 @@ test("Backspace in an empty polygon draft never deletes the previously selected 
 test("vertex drag updates interior vertex even when its bounding box does not change", async (t) => {
   const box = { ...triangle, points: [10, 20, 80, 20, 40, 80, 30, 40] };
   const h = await polygonHarness(t, { boxes: [box] }); h.keydown("Tab");
+  assert.equal(vertex(h, 3).type, "circle");
+  assert.equal(vertex(h, 3).props.r, 2.5);
   h.pointer(vertex(h, 3), "Down", { clientX: 30, clientY: 40 });
   h.pointer(h.stage(), "Move", { clientX: 45, clientY: 45 }); h.pointer(h.stage(), "Up");
   assert.deepEqual(h.props.boxes[0].points, [10, 20, 80, 20, 40, 80, 45, 45]);
@@ -185,42 +193,63 @@ test("whole polygon drag clamps as a unit to the image bounds", async (t) => {
   assert.deepEqual(triangle.points, [10, 20, 80, 20, 40, 80]);
 });
 
-test("edge double click inserts a vertex; Alt click removes it but retains at least three", async (t) => {
+test("Ctrl+Shift click inserts a vertex; Shift click removes it but retains at least three", async (t) => {
   const h = await polygonHarness(t, { boxes: [triangle] }); h.keydown("Tab");
-  h.doubleClick(h.labeled("변 1"), { clientX: 45, clientY: 20 });
+  h.keydown("Control", "ControlLeft", { ctrlKey: true });
+  h.keydown("Shift", "ShiftLeft", { ctrlKey: true, shiftKey: true });
+  assert.match(h.labeled("변 1").props.className, /can-add/);
+  h.pointer(h.labeled("변 1"), "Down", { ctrlKey: true, shiftKey: true, clientX: 45, clientY: 22 });
+  h.pointer(vertex(h, 1), "Down", { ctrlKey: true, shiftKey: true });
+  assert.equal(h.calls.changes.length, 1);
+  h.keyup("Control", "ControlLeft");
+  h.keyup("Shift", "ShiftLeft");
   assert.deepEqual(h.props.boxes[0].points, [10, 20, 45, 20, 80, 20, 40, 80]);
-  h.pointer(vertex(h, 1), "Down", { altKey: true });
+  h.pointer(vertex(h, 1), "Down", { altKey: true, clientX: 45, clientY: 20 });
+  h.pointer(h.stage(), "Up");
+  assert.deepEqual(h.props.boxes[0].points, [10, 20, 45, 20, 80, 20, 40, 80]);
+  h.keydown("Shift", "ShiftLeft", { shiftKey: true });
+  assert.match(vertex(h, 1).props.className, /can-delete/);
+  h.pointer(vertex(h, 1), "Down", { shiftKey: true });
   assert.deepEqual(h.props.boxes[0].points, triangle.points);
-  h.pointer(vertex(h, 0), "Down", { altKey: true });
+  assert.match(vertex(h, 0).props.className, /delete-blocked/);
+  h.pointer(vertex(h, 0), "Down", { shiftKey: true });
+  h.keyup("Shift", "ShiftLeft");
+  assert.equal(vertex(h, 0).props.className, "polygon-handle");
   assert.deepEqual(h.props.boxes[0].points, triangle.points);
 });
 
-test("edge insertion works when pointer capture retargets the double-click to the stage", async t => {
+test("only a modified edge click inserts a point, including on the closing edge", async t => {
   const h = await polygonHarness(t, { boxes: [triangle] });
-  for (let click = 0; click < 2; click++) {
-    h.pointer(shape(h), "Down", { clientX: 45, clientY: 20 });
-    h.pointer(h.stage(), "Up", { clientX: 45, clientY: 20 });
-  }
+  h.keydown("Tab");
+  h.doubleClick(h.labeled("변 1"));
   h.doubleClick(h.stage(), { clientX: 45, clientY: 20 });
-  assert.deepEqual(h.props.boxes[0].points, [10, 20, 45, 20, 80, 20, 40, 80]);
-  h.doubleClick(h.stage(), { clientX: 95, clientY: 95 });
-  assert.equal(h.calls.changes.length, 1, "background double-click cannot add an off-edge vertex");
-  h.setProps({ boxes: [{ ...triangle, width: 90, points: [10, 20, 100, 20, 100, 80] }] });
-  h.doubleClick(h.stage(), { clientX: 140, clientY: 50 });
-  assert.equal(h.calls.changes.length, 1, "outside-image clicks cannot clamp onto a polygon edge");
+  assert.equal(h.calls.changes.length, 0);
+  h.keydown("Shift", "ShiftLeft", { shiftKey: true });
+  h.keydown("Control", "ControlLeft", { ctrlKey: true, shiftKey: true });
+  assert.match(h.labeled("변 3").props.className, /can-add/);
+  h.pointer(h.labeled("변 3"), "Down", { ctrlKey: true, shiftKey: true, clientX: 25, clientY: 50 });
+  assert.deepEqual(h.props.boxes[0].points, [...triangle.points, 25, 50]);
+  h.keyup("Control", "ControlLeft");
+  assert.doesNotMatch(h.labeled("변 3").props.className, /can-add/);
+  assert.match(vertex(h, 0).props.className, /can-delete/);
 });
 
-test("Tab, class key and Delete operate on polygons; Space leaves drawing active", async (t) => {
+test("Tab, class key and Delete operate on polygons; holding Space pans and resumes the polygon draft", async (t) => {
   const h = await polygonHarness(t, { boxes: [triangle] });
   h.keydown("Tab"); h.keydown("1");
   assert.equal(h.props.boxes[0].classId, 1);
   h.keydown("Delete"); assert.deepEqual(h.props.boxes, []);
-  h.click(h.labeled("다각형 생성")); h.keydown(" ", "Space");
-  const initial = h.frame().props.style.transform;
+  h.click(h.labeled("다각형 생성"));
+  point(h, 10, 10);
+  assert.equal(h.keydown(" ", "Space").prevented, true);
+  point(h, 15, 20);
   h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 20, clientY: 20 });
   h.pointer(h.stage(), "Move", { clientX: 40, clientY: 50 }); h.pointer(h.stage(), "Up");
-  assert.equal(h.frame().props.style.transform, initial);
-  assert.equal(h.find(node => node.type === "polyline").props.points, "20 20");
+  assert.equal(h.frame().props.style.transform, "translate3d(20px, 30px, 0)");
+  assert.equal(h.find(node => node.type === "polyline").host.points.toString(), "10 10");
+  h.keyup(" ", "Space");
+  point(h, 55, 60);
+  assert.equal(h.find(node => node.type === "polyline").host.points.toString(), "10 10 55 60");
   assert.equal(h.calls.changes.length, 2);
 });
 
@@ -232,4 +261,140 @@ test("read-only polygons render but cannot be edited, including an interrupted d
   assert.equal(vertex(h, 0), undefined); assert.deepEqual(h.calls.changes, []);
   h.setProps({ readOnly: false, boxes: [] }); draw(h); h.setProps({ readOnly: true }); h.keydown("Enter");
   assert.deepEqual(h.calls.changes, []);
+});
+
+test("zoomed polygon drafts distinguish clicks from background drags", async t => {
+  const h = await polygonHarness(t);
+  h.click(h.labeled("확대"));
+  h.click(h.labeled("다각형 생성"));
+  point(h, 10, 20);
+  const points = () => h.find(node => node.type === "polyline").host.points.toString();
+  const before = points();
+  h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 40, clientY: 40 });
+  h.pointer(h.stage(), "Move", { clientX: 54, clientY: 32 });
+  h.pointer(h.stage(), "Up");
+  assert.equal(h.frame().props.style.transform, "translate3d(14px, -8px, 0)");
+  assert.equal(points(), before);
+  point(h, 60, 60);
+  assert.notEqual(points(), before);
+  assert.deepEqual(h.calls.changes, []);
+});
+
+test("Ctrl+Z and the undo button remove draft vertices before saved edits", async t => {
+  const h = await polygonHarness(t, { undoDepth: 0 });
+  draw(h);
+  assert.equal(h.keydown("z", "KeyZ", { ctrlKey: true }).prevented, true);
+  assert.equal(h.find(node => node.type === "polyline").host.points.toString(), "10 20 80 20");
+  h.click(h.button("실행취소"));
+  assert.equal(h.find(node => node.type === "polyline").host.points.toString(), "10 20");
+  h.keydown("ㅋ", "KeyZ", { metaKey: true });
+  assert.equal(h.find(node => node.type === "polyline"), undefined);
+  assert.equal(h.calls.undos, 0);
+  assert.deepEqual(h.calls.changes, []);
+  point(h, 10, 20); point(h, 80, 20); point(h, 40, 80); h.keydown("Enter");
+  h.keydown("z", "KeyZ", { ctrlKey: true });
+  assert.equal(h.calls.undos, 1);
+});
+
+for (const zoom of [false, true]) {
+  test(`Alt-click includes the last vertex and closes once (zoom=${zoom})`, async t => {
+    const h = await polygonHarness(t);
+    if (zoom) h.click(h.labeled("확대"));
+    h.click(h.labeled("다각형 생성"));
+    point(h, 10, 20); point(h, 80, 20);
+    h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 40, clientY: 80, altKey: true });
+    h.pointer(h.stage(), "Up");
+    assert.deepEqual(h.props.boxes, [triangle]);
+    assert.equal(h.calls.changes.length, 1);
+  });
+}
+
+test("first vertex grows only in the closing area and closes without a duplicate", async t => {
+  const h = await polygonHarness(t);
+  draw(h);
+  const radius = () => h.find(node => node.props.className === "polygon-handle").props.r;
+  const hover = clientX => h.pointer(h.stage(), "Move", { target: h.frame().host, clientX, clientY: 20 });
+  const initial = radius();
+  hover(16);
+  assert.ok(radius() > initial);
+  hover(40);
+  assert.equal(radius(), initial);
+  hover(16);
+  point(h, 16, 20);
+  assert.deepEqual(h.props.boxes, [triangle]);
+});
+
+test("polygon shortcuts distinguish completing a draft from deleting a vertex", async t => {
+  const h = await polygonHarness(t);
+  const help = textOf(h.find(node => node.props.className === "shortcut-list"));
+  assert.match(help, /시점 이동Space\+드래그/);
+  assert.match(help, /다각형 삭제/);
+  assert.match(help, /최근 점 삭제Backspace/);
+  assert.match(help, /다각형 완성Alt\+마지막 점 클릭/);
+  assert.match(help, /꼭짓점 추가Ctrl\+Shift\+변 클릭/);
+  assert.match(help, /꼭짓점 삭제Shift\+점 클릭/);
+  assert.doesNotMatch(help, /다각형 닫기/);
+});
+
+test("Tab cycles polygons from the toolbar, wraps, and stays on the canvas", async t => {
+  const second = { ...triangle, id: 2 };
+  const h = await polygonHarness(t, { boxes: [triangle, second] });
+  assert.equal(h.keydown("Tab", "Tab", { target: h.labeled("확대").host }).prevented, true);
+  assert.match(shape(h).props.className, /is-selected/);
+  assert.equal(h.keydown("Tab").prevented, true);
+  assert.doesNotMatch(shape(h).props.className, /is-selected/);
+  assert.equal(h.keydown("Tab").prevented, true);
+  h.keydown("Delete");
+  assert.deepEqual(h.props.boxes, [second]);
+  assert.equal(h.keydown("Tab").prevented, true);
+  assert.equal(h.keydown("Tab").prevented, true);
+  h.keydown("Delete");
+  assert.equal(h.keydown("Tab").prevented, true);
+  assert.equal(h.keydown("Tab", "Tab", { shiftKey: true }).prevented, false);
+});
+
+test("Tab keeps an unfinished polygon intact until completion or Escape", async t => {
+  const h = await polygonHarness(t, { boxes: [triangle] });
+  h.click(h.labeled("다각형 생성"));
+  point(h, 12, 20);
+  assert.equal(h.keydown("Tab").prevented, true);
+  assert.equal(h.find(node => node.type === "polyline").host.points.toString(), "12 20");
+  assert.equal(h.labeled("다각형 생성").props["aria-pressed"], true);
+});
+
+test("long drafts keep a bounded number of SVG elements and preserve every point", async t => {
+  const h = await polygonHarness(t);
+  h.click(h.labeled("다각형 생성"));
+  const points = [];
+  for (let i = 0; i < 120; i++) {
+    const x = i === 0 ? 0 : 10 + i % 30 * 2, y = 10 + Math.floor(i / 30) * 20;
+    point(h, x, y);
+    points.push(x, y);
+  }
+  const draft = h.find(node => node.props.className === "polygon-draft");
+  assert.ok(elements(draft).length < 10);
+  h.keydown("Backspace");
+  h.keydown("Enter");
+  assert.deepEqual(h.props.boxes[0].points, points.slice(0, -2));
+});
+
+test("zoomed rapid clicks show on press and tolerate small pointer drift", async t => {
+  const h = await polygonHarness(t);
+  h.click(h.labeled("확대"));
+  h.click(h.labeled("다각형 생성"));
+  const before = h.frame().props.style.transform;
+  for (let i = 0; i < 40; i++) {
+    const angle = i * Math.PI / 24;
+    const clientX = 50 + 38 * Math.cos(angle), clientY = 50 + 38 * Math.sin(angle);
+    h.pointer(h.stage(), "Down", { target: h.frame().host, clientX, clientY });
+    assert.equal(h.find(node => node.type === "polyline")?.host.points.numberOfItems, i + 1);
+    if (i % 2) h.pointer(h.stage(), "Move", { clientX: clientX + 6, clientY });
+    h.pointer(h.stage(), "Up");
+  }
+  assert.equal(h.frame().props.style.transform, before);
+  h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 90, clientY: 80 });
+  h.pointer(h.stage(), "Cancel");
+  assert.equal(h.find(node => node.type === "polyline").host.points.numberOfItems, 40);
+  h.keydown("Enter");
+  assert.equal(h.props.boxes[0].points.length, 80);
 });

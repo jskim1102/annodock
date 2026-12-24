@@ -8,19 +8,21 @@ import { Icon } from "./Icon";
 interface EditProjectClassesDialogProps {
   project: Pick<ProjectRow, "id" | "updated_at" | "classes">;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (result: Awaited<ReturnType<typeof updateProjectClasses>>) => void;
+  addFirst?: boolean;
 }
 
 export function EditProjectClassesDialog({
   project,
   onClose,
   onSaved,
+  addFirst = false,
 }: EditProjectClassesDialogProps) {
   const [rows, setRows] = useState(
-    project.classes.map((item) => ({ ...item })),
+    addFirst ? [{ class_id: -1, name: "", color: CLASS_COLOR_PRESETS[0].value }] : project.classes.map((item) => ({ ...item })),
   );
   // Negative IDs identify unsaved rows locally; only null is sent for additions.
-  const nextDraftClassId = useRef(-1);
+  const nextDraftClassId = useRef(addFirst ? -2 : -1);
   const [colorClassId, setColorClassId] = useState<number | null>(null);
   const [draggedClassId, setDraggedClassId] = useState<number | null>(null);
   const [dragOverClassId, setDragOverClassId] = useState<number | null>(null);
@@ -66,12 +68,12 @@ export function EditProjectClassesDialog({
     setBusy(true);
     setError(null);
     try {
-      await updateProjectClasses(project.id, project.updated_at, rows.map((row) => ({
+      const result = await updateProjectClasses(project.id, project.updated_at, rows.map((row) => ({
         class_id: row.class_id < 0 ? null : row.class_id,
         name: row.name.trim(),
         color: row.color,
       })));
-      onSaved();
+      onSaved(result);
     } catch (reason: unknown) {
       setError(reason instanceof Error ? reason.message : "클래스를 저장하지 못했습니다.");
     } finally {
@@ -100,7 +102,7 @@ export function EditProjectClassesDialog({
           disabled={busy}
           onClick={onClose}
         ><Icon name="x" size={16} /></button>
-        <h2 className="dialog-title" id="edit-project-classes-title">클래스 수정</h2>
+        <h2 className="dialog-title" id="edit-project-classes-title">{addFirst ? "클래스 추가" : "클래스 수정"}</h2>
         <p className="project-delete-copy">
           드래그하거나 이동 버튼에서 위아래 방향키를 눌러 순서를 바꿀 수 있습니다.
           저장하면 새 순서대로 인덱스가 바뀌고 모든 데이터셋에 함께 적용됩니다.
@@ -166,6 +168,7 @@ export function EditProjectClassesDialog({
               </div>
               <input
                 className="input"
+                autoFocus={addFirst && index === 0}
                 value={row.name}
                 maxLength={255}
                 disabled={busy}

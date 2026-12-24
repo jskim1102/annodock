@@ -11,6 +11,8 @@ import { Icon } from "../components/Icon";
 import { ThemeToggle } from "../components/ThemeToggle";
 import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { type EditorBox, useAnnotationEdit } from "../hooks/useAnnotationEdit";
+import { useBboxShortcuts } from "../hooks/useBboxShortcuts";
+import { useAuthSession } from "../store/auth";
 import { appHref, followAppLink } from "../navigation";
 import { CLASS_COLOR_PRESETS } from "../utils/classColors";
 import { toBoxDto, toEditorBox } from "./Viewer";
@@ -54,6 +56,8 @@ function editorBoxes(boxes: WorkBox[], { width, height }: WorkTask["image"]): Ed
 /** 라벨링 스튜디오 항목에서 그림 한 장을 받아 지금 편집기로 그리고 낸다. 저장은 그 사람의 임시 저장본에만 한다. */
 export function LabelingWorkPage({ listingId, taskId = null }: { listingId: number; taskId?: number | null }) {
   const [task, setTask] = useState<WorkTask | null>(null);
+  const { user } = useAuthSession();
+  const shortcuts = useBboxShortcuts(task ? user?.id : undefined, task?.label_type);
   const [empty, setEmpty] = useState<Empty | null>(null);
   const [loading, setLoading] = useState(true);
   const [image, setImage] = useState<{ taskId: number; src?: string; error?: string }>();
@@ -106,7 +110,7 @@ export function LabelingWorkPage({ listingId, taskId = null }: { listingId: numb
     }
   }, []);
   // 묻는 동안(asking)에는 편집을 막는다 — 대화상자 뒤에서 Delete · 숫자 키 · Ctrl+Z 가 라벨을 바꾸지 않게
-  const annotation = useAnnotationEdit([], save, { readOnly: !!stopped, editBlocked: busy !== null || !task || !!conflict || asking !== null });
+  const annotation = useAnnotationEdit([], save, { keyboardUndo: !shortcuts && task?.label_type !== "polygon", readOnly: !!stopped, editBlocked: busy !== null || !task || !!conflict || asking !== null });
   const { reset, applyChange } = annotation;
 
   // 저장이 거부돼 화면에만 남은 라벨이 있으면 떠나기 전에 묻는다 — 편집기 훅은 다시 보낼 것이 없으면 묻지 않는다.
@@ -385,6 +389,7 @@ export function LabelingWorkPage({ listingId, taskId = null }: { listingId: numb
       {editing ? <BboxCanvas
         key={task.task_id}
         labelType={task.label_type}
+        shortcuts={shortcuts}
         readOnly={!!stopped || busy !== null || !!annotation.conflict || !!conflict || asking !== null}
         canManageClasses={false}
         imageSrc={ready.src!}

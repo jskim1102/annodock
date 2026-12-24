@@ -1,7 +1,7 @@
 export const DEFAULT_KEYS = {
   previous: "ArrowLeft", next: "ArrowRight", create: "KeyN", cycle: "Tab",
   delete: "Delete", backspace: "Backspace", undo: "Ctrl+KeyZ",
-  zoomIn: "", zoomOut: "",
+  cancel: "Escape",
   class0: "Digit0", class1: "Digit1", class2: "Digit2", class3: "Digit3", class4: "Digit4",
   class5: "Digit5", class6: "Digit6", class7: "Digit7", class8: "Digit8", class9: "Digit9",
 };
@@ -9,10 +9,37 @@ export const DEFAULT_KEYS = {
 export type ShortcutAction = keyof typeof DEFAULT_KEYS;
 export type ShortcutOverrides = Partial<typeof DEFAULT_KEYS>;
 const actions = Object.keys(DEFAULT_KEYS) as ShortcutAction[];
-export const CLASS_KEYS = actions.filter(action => action.startsWith("class"));
+const CLASS_KEYS = actions.filter(action => action.startsWith("class"));
+
+const bboxActions: ShortcutAction[] = ["previous", "next", "create", "cycle"];
+const polygonActions: ShortcutAction[] = [...bboxActions, "cancel", "backspace"];
+
+export function editableShortcut(action: ShortcutAction, polygon: boolean) {
+  return (polygon ? polygonActions : bboxActions).includes(action);
+}
+
+// A previously free key may now belong to a fixed action. Restore any dependent defaults too.
+export function bboxBindings(saved: ShortcutOverrides): ShortcutOverrides {
+  const keys: ShortcutOverrides = {};
+  for (const action of bboxActions) {
+    const key = saved[action];
+    if (key && !/^Numpad[0-9]$/.test(key)) keys[action] = key;
+  }
+  let changed;
+  do {
+    changed = false;
+    for (const action of bboxActions) {
+      if (keys[action] && actions.some(other => !keys[other] && DEFAULT_KEYS[other] === keys[action])) {
+        delete keys[action];
+        changed = true;
+      }
+    }
+  } while (changed);
+  return keys;
+}
 
 const keyNames: Record<string, string> = {
-  ArrowLeft: "←", ArrowRight: "→", ArrowUp: "↑", ArrowDown: "↓", Delete: "Del",
+  Escape: "Esc", ArrowLeft: "←", ArrowRight: "→", ArrowUp: "↑", ArrowDown: "↓", Delete: "Del",
   Minus: "-", Equal: "=", Comma: ",", Period: ".", Slash: "/", Backslash: "\\",
   BracketLeft: "[", BracketRight: "]", Quote: "'", Semicolon: ";", Backquote: "`",
   NumpadAdd: "Num +", NumpadSubtract: "Num -", NumpadMultiply: "Num *", NumpadDivide: "Num /",

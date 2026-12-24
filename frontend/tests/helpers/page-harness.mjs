@@ -156,6 +156,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}, moduleO
       else if (dependency.includes("/api/")) {
         const names = bindings.replace(/[{}]/g, "").split(",").map((name) => name.trim()).filter(Boolean);
         url = moduleUrl(`const c = globalThis[${JSON.stringify(key)}];\n${names.map((name) => {
+          if (name === "jsonInit") return "export const jsonInit = (method, body) => ({ method, body: JSON.stringify(body) });";
           if (name === "ApiError") return "export const ApiError = c.ApiError;";
           if (name === "webgpuSupportError") return "export const webgpuSupportError = () => c.webgpuError ?? null;";
           if (name === "sourcePreviewUrl") return "export const sourcePreviewUrl = (_, key, index, part) => key + '/' + index + '/' + part;";

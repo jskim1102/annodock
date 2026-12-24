@@ -116,7 +116,7 @@ export async function harness(t, overrides = {}) {
     }
     delete globalThis[key];
   });
-  const reactModule = moduleUrl(`export const {useState,useRef,useCallback,useEffect,useMemo} = globalThis[${JSON.stringify(key)}]; export const useLayoutEffect = useEffect;`);
+  const reactModule = moduleUrl(`export const {useState,useRef,useCallback,useEffect,useMemo} = globalThis[${JSON.stringify(key)}]; export const useId = () => "test-marker"; export const useLayoutEffect = useEffect;`);
   const jsxModule = moduleUrl(`
     export const jsx = (type, props) => type.name === "CanvasShortcuts" ? type(props) : {type,props}, jsxs = jsx, Fragment = "fragment";
     export const Icon = () => null, ClassColorPicker = () => null;
@@ -153,6 +153,17 @@ export async function harness(t, overrides = {}) {
       if (!hosts.has(path)) hosts.set(path, new HostElement());
       host = hosts.get(path);
       host.parentElement = parent; host.tagName = element.type.toUpperCase(); host.props = element.props;
+      if (element.type === "polyline" && !host.points) {
+        const items = [];
+        host.ownerSVGElement = { createSVGPoint: () => ({ x: 0, y: 0 }) };
+        host.points = {
+          get numberOfItems() { return items.length; },
+          appendItem(point) { items.push(point); },
+          removeItem(index) { items.splice(index, 1); },
+          clear() { items.length = 0; },
+          toString() { return items.flatMap(({ x, y }) => [x, y]).join(" "); },
+        };
+      }
       element.host = host;
       if (typeof element.props.ref === "function") element.props.ref(host);
       else if (element.props.ref) element.props.ref.current = host;
@@ -209,6 +220,10 @@ export async function harness(t, overrides = {}) {
   };
   render();
   return { calls, props, render, find, labeled, button, click, pointer, keydown, paint, frames,
+    keyup(key, code = key) {
+      for (const listener of windowHost.listeners.get("keyup") ?? []) listener({ key, code });
+      render();
+    },
     doubleClick(node, overrides = {}) { node.props.onDoubleClick?.(event(node.host, overrides)); render(); },
     setProps(next) { Object.assign(props, next); render(); },
     stage: () => labeled("라벨 편집 캔버스"),

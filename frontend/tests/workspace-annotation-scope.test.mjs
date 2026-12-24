@@ -276,7 +276,7 @@ test("Viewer's captured save callback keeps the original image, workspace, and c
     export class ApiError extends Error { constructor(status, message, detail) { super(message); this.status = status; this.detail = detail; } }
     export const useAuthSession = () => ({ user: { id: 1 } });
     export const getWorkspaceMembers = async () => ({ items: [] });
-    export const WorkspaceDialog = () => {};
+    export const EditProjectClassesDialog = () => {}, WorkspaceDialog = () => {};
     export const assignImage = () => {}, claimDatasetImage = () => {}, completeImage = () => {},
       uncompleteImage = () => {}, getImage = () => {};
     export const getDataset = async (id) => ({ id, project_id: 1, workspace_id: id + 1,

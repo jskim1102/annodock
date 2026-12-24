@@ -132,20 +132,23 @@ test("box tool: pressing an existing box selects it (select tool) so Delete remo
 });
 
 for (const readOnly of [false, true]) {
-  test(`background drags only clear selection, with or without Space (readOnly=${readOnly})`, async t => {
+  test(`zoomed background drags pan without editing, with or without Space (readOnly=${readOnly})`, async t => {
     const h = await harness(t, { readOnly });
     h.click(h.labeled("확대"));
-    const initial = h.frame().props.style;
     for (const space of [false, true]) {
+      const initial = h.frame().props.style;
       h.keydown("Tab");
       assert.match(h.box().props.className, /is-selected/);
       if (space) h.keydown(" ", "Space");
       h.pointer(h.stage(), "Down", { target: h.frame().host, clientX: 60, clientY: 60 });
-      assert.equal(h.stage().host.hasPointerCapture(7), false);
-      h.pointer(h.stage(), "Move", { clientX: 90, clientY: 80 });
-      assert.deepEqual(h.frame().props.style, initial);
+      assert.equal(h.stage().host.hasPointerCapture(7), true);
+      h.pointer(h.stage(), "Move", { clientX: 80, clientY: 70 });
+      assert.notEqual(h.frame().props.style.transform, initial.transform);
       h.pointer(h.stage(), "Up");
-      assert.deepEqual(h.frame().props.style, initial);
+      assert.equal(h.stage().host.hasPointerCapture(7), false);
+      h.click(h.labeled("축소"));
+      assert.equal(h.frame().props.style.transform, initial.transform);
+      h.click(h.labeled("확대"));
       assert.doesNotMatch(h.box().props.className, /is-selected/);
     }
     assert.deepEqual(h.calls.changes, []);

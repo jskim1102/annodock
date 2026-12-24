@@ -4,7 +4,7 @@ import { BOX, harness, textOf } from "./helpers/canvas-harness.mjs";
 
 async function editor(t, keys = {}) {
   const saves = [];
-  const shortcuts = { keys, status: "ready", save(next) { saves.push(next); this.keys = next; } };
+  const shortcuts = { keys, status: "ready", save(next) { saves.push(next); h.setProps({ shortcuts: { ...shortcuts, keys: next } }); } };
   const h = await harness(t, { shortcuts });
   const control = name => h.labeled(name + " 단축키 변경");
   const capture = (name, key, code, modifiers = {}) => h.keydown(key, code, { target: control(name).host, ...modifiers });
@@ -37,7 +37,7 @@ test("recording consumes the key, explains conflicts, supports cancel and switch
   assert.deepEqual(h.calls.navigations, [[-1], [1]]);
 });
 
-test("only reassigned creation, cycle, class, delete and undo keys dispatch", async t => {
+test("bbox keeps creation and cycle overrides but ignores old class, delete and undo overrides", async t => {
   const h = await editor(t, { create: "KeyB", cycle: "KeyF", class1: "KeyQ", delete: "KeyX", backspace: "KeyV", undo: "Ctrl+Shift+KeyU" });
   h.keydown("n", "KeyN");
   assert.equal(h.labeled("선택").props["aria-pressed"], true);
@@ -46,45 +46,45 @@ test("only reassigned creation, cycle, class, delete and undo keys dispatch", as
   assert.equal(h.keydown("Tab").prevented, false);
   h.keydown("f", "KeyF");
   assert.match(h.box().props.className, /is-selected/);
-  h.keydown("1", "Digit1"); h.keydown("Backspace"); h.keydown("Delete");
+  h.keydown("q", "KeyQ"); h.keydown("x", "KeyX"); h.keydown("v", "KeyV");
   assert.deepEqual(h.calls.changes, []);
-  h.keydown("q", "KeyQ");
+  h.keydown("1", "Digit1");
   assert.equal(h.props.boxes[0].classId, 1);
-  h.keydown("x", "KeyX"); assert.deepEqual(h.props.boxes, []);
+  h.keydown("Backspace"); assert.deepEqual(h.props.boxes, []);
   h.setProps({ boxes: [BOX] });
-  h.keydown("f", "KeyF"); h.keydown("v", "KeyV");
+  h.keydown("f", "KeyF"); h.keydown("Delete");
   assert.deepEqual(h.props.boxes, []);
-  h.keydown("z", "KeyZ", { ctrlKey: true }); h.keydown("u", "KeyU", { ctrlKey: true });
-  assert.equal(h.calls.undos, 0);
   h.keydown("U", "KeyU", { metaKey: true, shiftKey: true });
+  assert.equal(h.calls.undos, 0);
+  h.keydown("z", "KeyZ", { ctrlKey: true });
   assert.equal(h.calls.undos, 1);
 });
 
 test("modifier-only keys, composition, typing, blocked edits and cancellation do not trigger actions", async t => {
   const h = await editor(t);
-  h.click(h.control("실행취소"));
-  h.capture("실행취소", "Control", "ControlLeft", { ctrlKey: true });
-  h.capture("실행취소", "u", "KeyU", { isComposing: true });
+  h.click(h.control("경계상자 생성"));
+  h.capture("경계상자 생성", "Control", "ControlLeft", { ctrlKey: true });
+  h.capture("경계상자 생성", "u", "KeyU", { isComposing: true });
   assert.deepEqual(h.saves, []);
-  h.capture("실행취소", "u", "KeyU", { ctrlKey: true });
-  assert.deepEqual(h.saves, [{ undo: "Ctrl+KeyU" }]);
-  h.click(h.control("삭제"));
-  h.control("삭제").props.onBlur();
-  assert.equal(textOf(h.control("삭제")), "Del");
+  h.capture("경계상자 생성", "u", "KeyU", { ctrlKey: true });
+  assert.deepEqual(h.saves, [{ create: "Ctrl+KeyU" }]);
+  h.click(h.control("이전 이미지"));
+  h.control("이전 이미지").props.onBlur();
+  assert.equal(textOf(h.control("이전 이미지")), "←");
   h.click(h.labeled("person 이름 변경"));
-  h.keydown("u", "KeyU", { ctrlKey: true, target: h.labeled("person 클래스 이름").host });
-  h.keydown("u", "KeyU", { ctrlKey: true, isComposing: true });
-  h.keydown("u", "KeyU", { ctrlKey: true, defaultPrevented: true });
+  h.keydown("z", "KeyZ", { ctrlKey: true, target: h.labeled("person 클래스 이름").host });
+  h.keydown("z", "KeyZ", { ctrlKey: true, isComposing: true });
+  h.keydown("z", "KeyZ", { ctrlKey: true, defaultPrevented: true });
   h.setProps({ readOnly: true });
-  h.keydown("u", "KeyU", { ctrlKey: true });
+  h.keydown("z", "KeyZ", { ctrlKey: true });
   assert.equal(h.calls.undos, 0);
 });
 
-test("market, inspection, review, unresolved type and polygon never expose or run account bindings", async t => {
+test("inspection, review, unresolved type never expose or run account bindings", async t => {
   const h = await editor(t, { previous: "KeyA", create: "KeyB" });
   const navigate = h.props.onNavigate;
   for (const overrides of [
-    { onNavigate: undefined }, { inspection: true }, { labelType: "polygon" }, { labelType: null },
+    { inspection: true }, { labelType: null },
     { review: { nextBoxId: 2, hidden: false, onEditing() {}, onDragging() {} } },
   ]) {
     h.setProps({ onNavigate: navigate, labelType: "bbox", review: undefined, inspection: false, ...overrides });
@@ -96,15 +96,8 @@ test("market, inspection, review, unresolved type and polygon never expose or ru
 });
 
 
-test("holding the captured key cannot delete a selection or advance an image", async t => {
+test("holding a captured navigation key does not advance an image", async t => {
   const h = await editor(t);
-  h.keydown("Tab");
-  h.click(h.control("삭제"));
-  h.capture("삭제", "x", "KeyX");
-  h.keydown("x", "KeyX", { repeat: true });
-  assert.equal(h.props.boxes.length, 1);
-  h.keydown("x", "KeyX");
-  assert.equal(h.props.boxes.length, 0);
   h.click(h.control("다음 이미지"));
   h.capture("다음 이미지", "j", "KeyJ");
   h.keydown("j", "KeyJ", { repeat: true });
@@ -114,31 +107,86 @@ test("holding the captured key cannot delete a selection or advance an image", a
   assert.deepEqual(h.calls.navigations, [[1], [1]]);
 });
 
-test("keypad retains the default class shortcut and follows an explicit reassignment", async t => {
-  const h = await editor(t);
-  h.keydown("1", "Numpad1");
-  assert.equal(h.props.drawingClassId, 1);
-  h.click(h.labeled("클래스 단축키 설정"));
-  h.click(h.control("클래스 1"));
-  h.capture("클래스 1", "q", "KeyQ");
-  h.keydown("0", "Numpad0");
-  h.keydown("1", "Numpad1");
-  assert.equal(h.props.drawingClassId, 0);
-  h.click(h.control("이전 이미지"));
-  h.capture("이전 이미지", "1", "Numpad1");
-  h.keydown("1", "Numpad1");
-  assert.deepEqual(h.calls.navigations, [[-1]]);
-});
-
-test("zoom keys can be set and released without changing other settings", async t => {
-  const h = await editor(t, { previous: "KeyA" });
-  h.click(h.labeled("줌 단축키 설정"));
-  h.click(h.control("확대"));
-  h.capture("확대", "=", "Equal");
+test("bbox fixed controls cannot be changed or shadowed by old settings", async t => {
+  const h = await editor(t, { previous: "Digit1", next: "ArrowLeft", zoomIn: "Equal", class1: "KeyQ" });
+  for (const name of ["클래스 1", "삭제", "삭제 보조", "실행취소", "확대", "축소"]) assert.equal(h.control(name), undefined);
+  assert.equal(h.labeled("클래스 단축키 설정"), undefined);
+  assert.equal(h.labeled("줌 단축키 설정"), undefined);
   const before = h.frame().props.style.width;
   h.keydown("=", "Equal");
-  assert.ok(h.frame().props.style.width > before);
-  h.click(h.labeled("확대 단축키 해제"));
-  assert.deepEqual(h.saves.at(-1), { previous: "KeyA" });
-  assert.equal(h.keydown("=", "Equal").prevented, false);
+  assert.equal(h.frame().props.style.width, before);
+  h.keydown("ArrowLeft"); h.keydown("ArrowRight");
+  assert.deepEqual(h.calls.navigations, [[-1], [1]]);
+  h.keydown("1", "Numpad1");
+  assert.equal(h.props.drawingClassId, 1);
+  h.click(h.control("이전 이미지"));
+  h.capture("이전 이미지", "1", "Numpad1");
+  assert.deepEqual(h.saves, []);
+  h.capture("이전 이미지", "a", "KeyA");
+  assert.deepEqual(h.saves, [{ previous: "KeyA" }]);
+});
+
+test("polygon editor rebinds only navigation, creation, cancel and last point", async t => {
+  const h = await editor(t);
+  h.setProps({ labelType: "polygon", boxes: [] });
+  for (const name of ["실행취소", "삭제", "경계상자 이동"]) assert.equal(h.control(name), undefined);
+  assert.equal(h.labeled("클래스 단축키 설정"), undefined);
+  for (const [name, key] of [["이전 이미지","A"], ["다음 이미지","D"], ["다각형 생성","P"], ["그리기 취소","Q"], ["최근 점 삭제","X"]]) {
+    h.click(h.control(name));
+    h.capture(name, key.toLowerCase(), "Key" + key);
+  }
+  assert.deepEqual(h.saves.at(-1), { previous: "KeyA", next: "KeyD", create: "KeyP", cancel: "KeyQ", backspace: "KeyX" });
+  h.keydown("ArrowLeft"); h.keydown("ArrowRight"); h.keydown("n", "KeyN");
+  assert.equal(h.labeled("선택").props["aria-pressed"], true);
+  assert.deepEqual(h.calls.navigations, []);
+  h.keydown("a", "KeyA"); h.keydown("d", "KeyD");
+  assert.deepEqual(h.calls.navigations, [[-1], [1]]);
+  h.keydown("p", "KeyP");
+  h.pointer(h.stage(), "Down", { target: h.frame().host });
+  h.keydown("Escape"); h.keydown("Backspace");
+  assert.ok(h.find(n => n.type === "polyline"));
+  h.keydown("x", "KeyX");
+  assert.equal(h.find(n => n.type === "polyline"), undefined);
+  h.keydown("q", "KeyQ");
+  assert.equal(h.labeled("선택").props["aria-pressed"], true);
+  h.click(h.control("그리기 취소"));
+  for (const key of ["Space", "Enter", "Tab"]) h.capture("그리기 취소", key);
+  assert.equal(h.saves.length, 5);
+  h.capture("그리기 취소", "Escape");
+  assert.equal(h.saves.at(-1).cancel, undefined);
+  assert.equal(h.saves.at(-1).create, "KeyP");
+});
+
+for (const labelType of ["bbox", "polygon"]) {
+  test(`market ${labelType} shares creation and cycle bindings without navigating tasks`, async t => {
+    const h = await editor(t, { previous: "KeyA", next: "KeyD", create: "KeyP", cycle: "KeyF" });
+    const polygon = labelType === "polygon";
+    h.setProps({ labelType, onNavigate: undefined, boxes: polygon
+      ? [{ ...BOX, points: [10, 10, 20, 10, 15, 20] }] : [BOX] });
+    assert.equal(h.keydown("a", "KeyA").prevented, false);
+    assert.equal(h.keydown("d", "KeyD").prevented, false);
+    assert.equal(h.keydown("Tab").prevented, false);
+    assert.equal(h.keydown("f", "KeyF").prevented, true);
+    assert.match(h.labeled(polygon ? "person 다각형" : "person 바운딩 박스").props.className, /is-selected/);
+    const cycle = polygon ? "다음 다각형" : "경계상자 이동";
+    h.click(h.control(cycle));
+    h.capture(cycle, "j", "KeyJ");
+    assert.deepEqual(h.saves.at(-1), { previous: "KeyA", next: "KeyD", create: "KeyP", cycle: "KeyJ" });
+    h.keydown("p", "KeyP");
+    assert.equal(h.labeled(polygon ? "다각형 생성" : "경계상자 생성").props["aria-pressed"], true);
+    assert.deepEqual(h.calls.navigations, []);
+  });
+}
+
+test("polygon cycle defaults to Tab and can be rebound and restored", async t => {
+  const h = await editor(t);
+  h.setProps({ labelType: "polygon" });
+  h.click(h.control("다음 다각형"));
+  h.capture("다음 다각형", "r", "KeyR");
+  assert.equal(h.keydown("Tab").prevented, false);
+  assert.equal(h.keydown("r", "KeyR").prevented, true);
+  h.click(h.control("다음 다각형"));
+  h.capture("다음 다각형", "Tab");
+  assert.deepEqual(h.saves.at(-1), {});
+  assert.equal(h.keydown("Tab").prevented, true);
 });

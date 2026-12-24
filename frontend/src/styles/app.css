@@ -4087,6 +4087,17 @@ body:has(.viewer-screen) { min-width: 0; }
 }
 
 .viewer-header { flex: 0 0 66px; }
+.viewer-class-reminder {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  background: var(--color-warn-weak);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+.viewer-class-reminder strong { color: var(--color-warn); }
 .viewer-header > :not(.breadcrumbs) { flex-shrink: 0; }
 .viewer-brand { display: flex; padding-right: 27px; margin-right: 10px; border-right: 1px solid var(--color-line); }
 .viewer-brand:hover { text-decoration: none; }
@@ -4185,11 +4196,19 @@ body:has(.viewer-screen) { min-width: 0; }
 }
 
 .viewer-stage:focus-visible { outline-offset: -3px; }
+.viewer-stage.can-pan { cursor: grab; }
+.viewer-stage.can-pan:active { cursor: grabbing; }
 
 .viewer-stage.is-drawing,
 .viewer-stage.is-drawing .image-frame {
   cursor: crosshair;
 }
+
+.viewer-stage.is-space-panning,
+.viewer-stage.is-space-panning .image-frame { cursor: grab; }
+.viewer-stage.is-space-panning:active,
+.viewer-stage.is-space-panning:active .image-frame { cursor: grabbing; }
+.viewer-stage.is-space-panning .editor-polygon * { pointer-events: none; }
 
 .viewer-stage.is-placing-box button.editor-box {
   pointer-events: none;
@@ -4303,9 +4322,14 @@ button.editor-box {
 .polygon-shape { color: inherit; pointer-events: all; }
 .polygon-shape:hover,
 .polygon-shape.is-selected { fill: color-mix(in srgb, currentColor 30%, transparent); }
-.polygon-draft polyline { fill: none; stroke-dasharray: 5 3; }
+.polygon-draft { transform: translateZ(0); }
+.polygon-draft polyline { fill: none; stroke-linejoin: round; }
 .polygon-edge { stroke: transparent; pointer-events: stroke; cursor: move; touch-action: none; }
-.polygon-handle { fill: #fff; stroke: currentColor; stroke-width: 1px; vector-effect: non-scaling-stroke; pointer-events: all; cursor: move; touch-action: none; }
+.polygon-edge.can-add { cursor: url("./add-vertex.svg") 2 2, crosshair; }
+.polygon-handle { fill: currentColor; stroke: transparent; stroke-width: 3px; vector-effect: non-scaling-stroke; pointer-events: all; cursor: move; touch-action: none; }
+.polygon-handle.can-delete { cursor: url("./delete-vertex.svg") 2 2, pointer; }
+.polygon-handle.can-delete:hover { fill: #d52b36; stroke: #d52b36; }
+.polygon-handle.delete-blocked { cursor: not-allowed; }
 .polygon-draft .polygon-handle,
 .viewer-stage.is-drawing .editor-polygon * { pointer-events: none; }
 
@@ -4670,6 +4694,7 @@ button.editor-box {
 }
 .shortcut-key { display: inline-flex; max-width: 100%; }
 .shortcut-key kbd { gap: 3px; min-height: 24px; height: auto; padding-block: 4px; overflow-wrap: anywhere; }
+.shortcut-section .shortcut-key kbd { color: var(--color-accent); }
 .shortcut-key:is(:hover, :focus-visible, [aria-expanded="true"]) kbd {
   color: var(--color-accent);
   border-color: var(--color-accent);
@@ -4683,15 +4708,8 @@ button.editor-box {
 .shortcut-key:disabled, .shortcut-reset:disabled { cursor: default; opacity: .65; }
 .shortcut-reset { font: 600 13px/1.5 var(--font-body); color: var(--color-accent); }
 .shortcut-reset:hover { text-decoration: underline; }
+.shortcut-storage { margin: 0 0 10px; color: var(--color-secondary); font-size: 13px; }
 .shortcut-notice { margin: 0 0 10px; color: var(--color-danger); font-size: 13px; }
-.shortcut-list .shortcut-sub {
-  padding-left: 12px;
-  border-left: 2px solid var(--color-line);
-  font-size: 13px;
-}
-.shortcut-sub dt { min-width: 1ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.shortcut-sub dd { flex: none; max-width: 75%; }
-
 .inspector-footer {
   display: flex;
   flex-wrap: wrap;

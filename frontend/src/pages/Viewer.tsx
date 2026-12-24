@@ -11,6 +11,7 @@ import {
   renameDatasetClass,
   updateProjectClass,
   saveImageAnnotations,
+  type UploadProject,
   type AnnotationResponse,
   type BoxDto,
   type ClassRow,
@@ -20,6 +21,7 @@ import {
 } from "../api/client";
 import { getWorkspaceMembers, type WorkspaceMemberRow } from "../api/workspaces";
 import { useAuthSession } from "../store/auth";
+import { EditProjectClassesDialog } from "../components/EditProjectClassesDialog";
 import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { Brand } from "../components/AppShell";
 import {
@@ -153,13 +155,15 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
   const [datasetAttempt, setDatasetAttempt] = useState(0);
   const [projectAttempt, setProjectAttempt] = useState(0);
   const [projectError, setProjectError] = useState<string | null>(null);
+  const [projectEmpty, setProjectEmpty] = useState(false);
+  const [classProject, setClassProject] = useState<UploadProject | null>(null);
   const [classRows, setClassRows] = useState<ClassRow[]>([]);
   const [drawingClassId, setDrawingClassId] = useState<number>();
   const classRowsRef = useRef(classRows);
   classRowsRef.current = classRows;
   const [projectName, setProjectName] = useState<string | null>(null);
   const [labelType, setLabelType] = useState<"bbox" | "polygon" | null>(null);
-  const shortcuts = useBboxShortcuts(labelType === "bbox" ? user?.id : undefined);
+  const shortcuts = useBboxShortcuts(labelType ? user?.id : undefined, labelType ?? "bbox");
   const [colors, setColors] = useState<Record<string, string>>({});
   const [items, setItems] = useState<Map<number, ImageRow>>(new Map());
   const [total, setTotal] = useState(0);
@@ -327,7 +331,7 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
   }, [invalidateImageAnnotations, loadedImage, rememberAnnotations, updateImage]);
 
   const annotation = useAnnotationEdit([], saveAnnotations, {
-    keyboardUndo: !shortcuts, readOnly, editBlocked: switching || busy || reloadPending, onAssignmentConflict: () => setForcedReadOnly(true),
+    keyboardUndo: labelType !== "polygon" && !shortcuts, readOnly, editBlocked: switching || busy || reloadPending, onAssignmentConflict: () => setForcedReadOnly(true),
   });
   const { flush, reset, setCatalogVersion } = annotation;
   const actionBlocked = busy || switching || reloadPending || labelType === null || !!annotation.conflict
@@ -361,6 +365,8 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
     setProjectName(null);
     setProjectError(null);
     setLabelType(null);
+    setProjectEmpty(false);
+    setClassProject(null);
     setError(null);
     reset([]);
     void Promise.all([getDataset(datasetId, undefined, signal), getDatasetClasses(datasetId, undefined, signal)])
@@ -398,6 +404,7 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
     setProjectError(null);
     void getProject(dataset.project_id, "summary", signal).then((project) => {
       if (signal.aborted) return;
+      setProjectEmpty(project.classes.length === 0);
       setProjectName(project.name);
       setLabelType(project.label_type ?? "bbox");
       const colorByClass = new Map(project.classes.map((row) => [row.class_id, row.color]));
@@ -627,7 +634,7 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
   };
 
   useEffect(() => {
-    if (shortcuts && loadedImage) return; // The mounted bbox canvas handles navigation.
+    if (classProject || (shortcuts && loadedImage)) return; // The mounted canvas handles navigation.
     const onKeyDown = (event: KeyboardEvent) => {
       if (isTypingTarget(event.target) || event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
@@ -637,7 +644,7 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [loadedImage, navigateOffset, shortcuts]);
+  }, [classProject, loadedImage, navigateOffset, shortcuts]);
 
   const changeSplit = async (nextSplit: string | null) => {
     if (busyRef.current || !dataset || nextSplit === split) return;
@@ -879,6 +886,38 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
       }
     }
   };
+  const showClassReminder = loadedImage && !readOnly && !switching && projectEmpty && classes.length === 0;
+  const openFirstClasses = async () => {
+    if (!showClassReminder || !canManage || !dataset || actionBlocked || busyRef.current) return;
+    const context = datasetContextRef.current;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      if (!await flush({ requireSaved: true }) || context !== datasetContextRef.current) return;
+      const project = await getProject(dataset.project_id, "upload-summary");
+      if (context !== datasetContextRef.current) return;
+      if (project.classes.length) {
+        // Another owner already set up this project. Refresh instead of opening an editor.
+        const catalog = await getDatasetClasses(datasetId, dataset.workspace_id);
+        if (context !== datasetContextRef.current) return;
+        applyClassCatalog(catalog);
+        setCatalogVersion(appliedCatalogVersionRef.current);
+        setProjectEmpty(false);
+        setColors(Object.fromEntries(project.classes.map(row => [row.class_id, row.color])));
+        return;
+      }
+      setClassProject(project);
+    } catch (reason) {
+      if (context === datasetContextRef.current) setError(reason instanceof Error ? reason.message : "프로젝트를 불러오지 못했어요.");
+    } finally {
+      if (context === datasetContextRef.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    }
+  };
+
   const status = loadedImage?.label_status;
   const completedName = memberName(loadedImage?.labeled_by);
   const completedAt = loadedImage?.labeled_at ? new Date(loadedImage.labeled_at) : null;
@@ -918,6 +957,35 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
         {canEdit ? <button className="btn btn-primary" disabled={actionBlocked} onClick={() => void claimNext()}>다음 이미지 →</button> : null}
       </header>
 
+      {showClassReminder ? (
+        <div className="viewer-class-reminder" role="status">
+          <strong>등록된 클래스가 없어요.</strong>
+          {canManage ? (
+            <button type="button" className="btn btn-secondary btn-sm" disabled={actionBlocked || !!classProject}
+              onClick={() => void openFirstClasses()}>클래스 추가</button>
+          ) : "라벨링을 시작하려면 프로젝트 관리자에게 클래스 추가를 요청해 주세요."}
+        </div>
+      ) : null}
+      {classProject ? (
+        <EditProjectClassesDialog
+          addFirst
+          project={classProject}
+          onClose={() => setClassProject(null)}
+          onSaved={({ classes: saved, catalog_versions }) => {
+            setClassProject(null);
+            setProjectEmpty(false);
+            const version = catalog_versions.find(row => row.dataset_id === datasetId);
+            if (!version || version.catalog_version <= appliedCatalogVersionRef.current) {
+              setDatasetAttempt(n => n + 1);
+              return;
+            }
+            applyClassCatalog({ classes: saved, catalog_version: version.catalog_version });
+            setCatalogVersion(appliedCatalogVersionRef.current);
+            setColors(Object.fromEntries(saved.map(row => [row.class_id, row.color])));
+            setDrawingClassId(saved[0]?.class_id);
+          }}
+        />
+      ) : null}
       {claimEmpty ? <div className="banner-info" role="status">지금 가져올 이미지가 없어요 <button className="btn btn-ghost" disabled={actionBlocked} onClick={() => void claimNext()}>다시 시도</button></div> : null}
       {loadedImage && canEdit && readOnly ? <div className="banner-info">{`${memberName(loadedImage.assignee_id) || "다른 작업자"} 님이 작업 중인 이미지예요 — 보기만 할 수 있어요`}</div> : null}
       {loadedImage ? (

@@ -105,7 +105,7 @@ async function harness(t, save) {
   const reactModule = moduleUrl(`
     const hooks = globalThis[${JSON.stringify(key)}].react;
     export const { useState, useRef, useCallback, useMemo, useEffect } = hooks;
-    export const useLayoutEffect = useEffect;
+    export const useId = () => "test-marker"; export const useLayoutEffect = useEffect;
   `);
   const source = await readFile(new URL("../src/hooks/useAnnotationEdit.ts", import.meta.url), "utf8");
   const compiled = ts.transpileModule(source, {
@@ -149,7 +149,7 @@ async function harness(t, save) {
     export { ApiError } from "${api.clientModule}";
     export const useAuthSession = () => ({ user: { id: 1 } });
     export const getWorkspaceMembers = async () => ({ items: [] });
-    export const WorkspaceDialog = () => {};
+    export const EditProjectClassesDialog = () => {}, WorkspaceDialog = () => {};
     export const assignImage = () => {}, claimDatasetImage = () => {}, completeImage = () => {},
       uncompleteImage = () => {}, getImage = () => {};
     export const useBboxShortcuts = () => undefined;
@@ -168,7 +168,7 @@ async function harness(t, save) {
       saveImageAnnotations = () => {}, prefetchAuthenticatedResource = () => {},
       Brand = () => {}, BboxCanvas = () => {}, ThemeToggle = () => {}, ThumbStrip = () => {},
       ClassColorPicker = () => {}, Icon = () => {}, CanvasShortcuts = () => {};
-    export const shortcutForEvent = () => {};
+    export const shortcutForEvent = () => {}, bboxBindings = keys => keys;
   `);
   const viewerCompiled = ts.transpileModule(viewerSource, {
     compilerOptions: {

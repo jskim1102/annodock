@@ -25,7 +25,7 @@ function deferred() {
 }
 
 // The dialog's handlers and the real color picker run unchanged; API calls form the seam.
-async function harness(t, { classes = originalClasses, save } = {}) {
+async function harness(t, { classes = originalClasses, addFirst = false, save } = {}) {
   const key = `__projectClassEdit${Math.random().toString(16).slice(2)}`;
   const context = { calls: [], closed: 0, saved: 0 };
   context.call = async (name, args) => {
@@ -128,7 +128,7 @@ async function harness(t, { classes = originalClasses, save } = {}) {
   const render = () => {
     seen = new Set();
     const tree = evaluate(EditProjectClassesDialog, {
-      project, onClose: () => { context.closed++; }, onSaved: () => { context.saved++; },
+      project, addFirst, onClose: () => { context.closed++; }, onSaved: () => { context.saved++; },
     }, "root");
     for (const [path, frame] of frames) if (!seen.has(path)) {
       frame.cleanups.forEach(cleanup => cleanup?.()); frames.delete(path);
@@ -309,4 +309,16 @@ test("the catalog API sends a new null class ID with the existing revision and I
   assert.equal(calls[0].init.method, "PUT");
   assert.equal(calls[0].init.headers.get("X-Workspace-Id"), "71");
   assert.deepEqual(JSON.parse(calls[0].init.body), { expected_updated_at: revision, classes });
+});
+
+test("the viewer opens with a focused draft and can add several classes", async t => {
+  const h = await harness(t, { classes: [], addFirst: true });
+  assert.equal(h.inputs()[0].props.autoFocus, true);
+  assert.equal(h.button("저장").props.disabled, true);
+  h.name(0, "car");
+  h.add();
+  h.name(1, "truck");
+  h.button("저장").props.onClick();
+  await h.flush();
+  assert.deepEqual(h.context.calls[0][2].map(row => row.name), ["car", "truck"]);
 });

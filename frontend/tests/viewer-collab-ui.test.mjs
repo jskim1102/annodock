@@ -188,7 +188,7 @@ async function harness(t, {
   `);
   const components = moduleUrl(`
     export const jsx = (type,props) => ({type,props}), jsxs = jsx, Fragment = "fragment";
-    export function BboxCanvas() {} export function ThumbStrip() {} export function WorkspaceDialog() {}
+    export function BboxCanvas() {} export function ThumbStrip() {} export function WorkspaceDialog() {} export function EditProjectClassesDialog() {}
     export const getAccountPresentation = () => ({ initials: "TU" });
     export function Brand() {} export function ThemeToggle() {}
     const fixture = globalThis[${JSON.stringify(key)}];
@@ -1371,9 +1371,9 @@ test("bbox bindings follow the account across images and stale writes never cros
   const controls = () => h.canvas().props.shortcuts;
   const requests = () => h.requests("requestJson");
   assert.deepEqual(controls().keys, {});
-  await controls().save({ previous: "KeyA", undo: "KeyU" });
+  await controls().save({ previous: "KeyA", cycle: "KeyU" });
   await selectImage(h, 1);
-  assert.deepEqual(controls().keys, { previous: "KeyA", undo: "KeyU" });
+  assert.deepEqual(controls().keys, { previous: "KeyA", cycle: "KeyU" });
   assert.deepEqual(requests().map(({args: [path, init]}) => [path, init.workspaceId, init.method ?? "GET"]), [
     ["/api/me/bbox-shortcuts", null, "GET"], ["/api/me/bbox-shortcuts", null, "PUT"],
   ]);
@@ -1395,10 +1395,90 @@ test("bbox bindings follow the account across images and stale writes never cros
   assert.equal(controls().status, "save-error");
 });
 
-test("polygon datasets do not fetch or display account shortcuts", async t => {
+test("polygon shortcuts load and save independently of bbox shortcuts", async t => {
   const h = await harness(t, { beforeMount(current) {
     current.handlers.getProject = async () => ({ name: "shapes", label_type: "polygon", classes: [] });
   } });
-  assert.equal(h.canvas().props.shortcuts, undefined);
-  assert.equal(h.requests("requestJson").length, 0);
+  await h.canvas().props.shortcuts.save({ cancel: "KeyQ" });
+  await h.drain();
+  assert.deepEqual(h.canvas().props.shortcuts.keys, { cancel: "KeyQ" });
+  assert.deepEqual(h.requests("requestJson").map(call => call.args[0]), [
+    "/api/me/polygon-shortcuts", "/api/me/polygon-shortcuts",
+  ]);
+});
+
+for (const [role, expected] of [["owner", /클래스 추가/], ["editor", /관리자에게/], ["viewer", null]]) {
+  test(`empty catalog reminder for ${role}`, async t => {
+    const h = await harness(t, { role, classes: [] });
+    const reminder = elements(h.render(), node => node.props?.className === "viewer-class-reminder")[0];
+    if (expected) assert.match(content(reminder), expected);
+    else assert.equal(reminder, undefined);
+  });
+}
+
+test("configured classes need no reminder", async t => {
+  const h = await harness(t, { role: "owner" });
+  assert.doesNotMatch(content(h.render()), /등록된 클래스가 없어요/);
+});
+
+test("owner adds the first project classes without leaving the current image", async t => {
+  const h = await harness(t, { role: "owner", classes: [], beforeMount: h => h.boxes.set(101, []) });
+  h.handlers.getProject = async () => ({ id: 1, updated_at: "fresh", classes: [] });
+  h.button("클래스 추가").props.onClick();
+  await h.drain();
+  const dialog = elements(h.render(), node => node.type?.name === "EditProjectClassesDialog")[0];
+  assert.equal(dialog.props.project.updated_at, "fresh");
+  dialog.props.onSaved({ classes: [{ class_id: 0, name: "car", color: "#abcdef" }],
+    catalog_versions: [{ dataset_id: 10, catalog_version: 6 }] });
+  await h.drain();
+  assert.equal(h.button("클래스 추가"), undefined);
+  assert.equal(h.canvas().props.classes[0].name, "car");
+  assert.equal(h.canvas().props.classes[0].color, "#abcdef");
+  assert.equal(h.canvas().props.catalogVersion, 6);
+  assert.equal(h.strip().props.currentIndex, 0);
+});
+
+test("an empty dataset cannot expose class creation for a configured project", async t => {
+  const h = await harness(t, { role: "owner", classes: [], beforeMount: h => {
+    h.handlers.getProject = async () => ({ name: "Project", classes: [{ class_id: 0, name: "car" }] });
+  } });
+  assert.equal(h.button("클래스 추가"), undefined);
+  assert.doesNotMatch(content(h.render()), /등록된 클래스가 없어요/);
+});
+
+test("an owner who finds a newly configured project gets the new catalog instead of a dialog", async t => {
+  const h = await harness(t, { role: "owner", classes: [], beforeMount: h => h.boxes.set(101, []) });
+  h.catalog = [{ class_id: 0, name: "car", color: "#abcdef" }];
+  h.catalogVersion++;
+  h.button("클래스 추가").props.onClick();
+  await h.drain();
+  assert.equal(elements(h.render(), node => node.type?.name === "EditProjectClassesDialog").length, 0);
+  assert.equal(h.canvas().props.classes[0].name, "car");
+  assert.equal(h.button("클래스 추가"), undefined);
+});
+
+test("only a missing polygon API falls back to per-account browser settings", async t => {
+  const store = new Map();
+  const h = await harness(t, { beforeMount(current) {
+    window.localStorage = { getItem: key => store.get(key), setItem: (key, value) => store.set(key, value), removeItem: key => store.delete(key) };
+    current.handlers.getProject = async () => ({ name: "shapes", label_type: "polygon", classes: [] });
+    current.handlers.requestJson = async () => { throw new current.ApiError(404, "missing"); };
+  } });
+  const controls = () => h.canvas().props.shortcuts;
+  assert.equal(controls().storage, "browser");
+  await controls().save({ create: "KeyP", cycle: "KeyR" });
+  const user = h.user;
+  h.user = { id: 999 }; await h.drain();
+  assert.deepEqual(controls().keys, {});
+  h.user = user; await h.drain();
+  assert.deepEqual(controls().keys, { create: "KeyP", cycle: "KeyR" });
+  h.handlers.requestJson = async (_, init) => init.body ? JSON.parse(init.body) : {};
+  controls().retry(); await h.drain();
+  assert.equal(controls().storage, "pending");
+  await controls().save(controls().keys); await h.drain();
+  assert.deepEqual([...store.keys()], ["annodock:polygon-shortcuts:" + user.id + ":updated"]);
+  assert.deepEqual(controls().keys, { create: "KeyP", cycle: "KeyR" });
+  h.handlers.requestJson = async () => { throw new h.ApiError(403, "denied"); };
+  controls().retry(); await h.drain();
+  assert.equal(controls().status, "load-error");
 });

@@ -213,7 +213,7 @@ async function harness(t, options = {}) {
     export const getWorkspaceMembers = async () => ({ items: [] });
     export const assignImage = async () => {}, claimDatasetImage = async () => {},
       completeImage = async () => {}, uncompleteImage = async () => {}, getImage = async () => {};
-    export const WorkspaceDialog = () => null;
+    export const EditProjectClassesDialog = () => null, WorkspaceDialog = () => null;
     export const getDatasetClasses = async () => ({ classes: [] });
     export const getProject = async () => ({ name: "project", classes: [] });
     export const getDatasetImages = async () => ({ items: [], total: 0 });

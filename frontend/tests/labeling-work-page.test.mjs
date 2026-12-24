@@ -19,7 +19,7 @@ function within(node, predicate) {
   return [...(predicate(node) ? [node] : []), ...within(node.props?.children, predicate)];
 }
 const open = (t, api, props = { listingId: 3 }) => harness(t, "LabelingWorkPage", "viewer", props,
-  { getLabelingTaskImage: () => new Blob(["png"], { type: "image/png" }), ...api });
+  { requestJson: {}, getLabelingTaskImage: () => new Blob(["png"], { type: "image/png" }), ...api });
 const canvas = view => view.find(node => node.type === "BboxCanvas");
 const calls = (view, name) => view.context.calls.filter(([called]) => called === name).map(([, ...args]) => args);
 const dialog = view => view.find(node => node.type === "WorkspaceDialog");
@@ -797,3 +797,35 @@ for (const [stop, answer, shown] of [
     assert.equal(canvas(view).props.readOnly, true);
   });
 }
+
+for (const label_type of ["bbox", "polygon"]) {
+  test(`market uses the project account endpoint for ${label_type} shortcuts`, async t => {
+    const view = await open(t, {
+      startLabelingTask: task(9, { label_type }),
+      requestJson: (_, init) => init.body ? JSON.parse(init.body) : { cycle: "KeyR" },
+    });
+    assert.deepEqual(canvas(view).props.shortcuts.keys, { cycle: "KeyR" });
+    await canvas(view).props.shortcuts.save({ cycle: "KeyG" });
+    await view.flush();
+    assert.deepEqual(canvas(view).props.shortcuts.keys, { cycle: "KeyG" });
+    const path = "/api/me/" + label_type + "-shortcuts";
+    assert.deepEqual(calls(view, "requestJson").map(([url, init]) => [url, init.workspaceId]), [[path, null], [path, null]]);
+    assert.deepEqual(calls(view, "submitLabelingTask"), []);
+    assert.deepEqual(calls(view, "skipLabelingTask"), []);
+  });
+}
+
+test("market refreshes only the current editor and account after another tab saves", async t => {
+  let keys = { cycle: "KeyG" };
+  const view = await open(t, { startLabelingTask: task(1, { label_type: "polygon" }), requestJson: () => keys });
+  keys = { cycle: "KeyP" };
+  for (const key of ["annodock:bbox-shortcuts:1:updated", "annodock:polygon-shortcuts:2:updated"]) {
+    window.dispatchEvent({ type: "storage", key });
+  }
+  await view.flush();
+  assert.equal(calls(view, "requestJson").length, 1);
+  window.dispatchEvent({ type: "storage", key: "annodock:polygon-shortcuts:1:updated" });
+  await view.flush();
+  assert.deepEqual(canvas(view).props.shortcuts.keys, keys);
+  assert.equal(calls(view, "startLabelingTask").length, 1);
+});
