@@ -2,6 +2,7 @@ import type { DatasetProgressSummary } from "../api/client";
 
 export interface ProjectSummary {
   total: number;
+  empty: number;
   incomplete: number;
   done: number;
 }
@@ -35,7 +36,8 @@ export function getProjectProgress(row: SummaryRow): DatasetProgressSummary {
 }
 
 export function getProjectLabelState({ datasets }: SummaryRow): ProjectLabelState {
-  return datasets.length > 0 && datasets.every(isDatasetLabelingDone) ? "done" : "incomplete";
+  if (!datasets.length) return "empty";
+  return datasets.every(isDatasetLabelingDone) ? "done" : "incomplete";
 }
 
 export function matchesProjectStatus(row: SummaryRow, status: ProjectStatus): boolean {
@@ -43,7 +45,7 @@ export function matchesProjectStatus(row: SummaryRow, status: ProjectStatus): bo
 }
 
 export function getProjectSummary(rows: readonly SummaryRow[]): ProjectSummary {
-  const summary = { total: rows.length, incomplete: 0, done: 0 };
+  const summary = { total: rows.length, empty: 0, incomplete: 0, done: 0 };
   for (const row of rows) {
     summary[getProjectLabelState(row)] += 1;
   }

@@ -56,6 +56,7 @@ function dateLabel(value: string) {
 
 const STATUS_LABELS: Record<ProjectStatus, string> = {
   total: "전체",
+  empty: "시작 전",
   incomplete: "진행 중",
   done: "완료",
 };
@@ -556,7 +557,8 @@ export function ProjectsPage({ initialDialogOpen = false }: { initialDialogOpen?
                     <Icon name="info" size={16} />
                   </button>
                   <span id="project-status-help-tip" role="tooltip">
-                    <span><b>{STATUS_LABELS.incomplete}</b>데이터셋이 없거나 아직 완료하지 않은 데이터셋이 있습니다.</span>
+                    <span><b>{STATUS_LABELS.empty}</b>데이터셋이 없습니다.</span>
+                    <span><b>{STATUS_LABELS.incomplete}</b>아직 완료하지 않은 데이터셋이 있습니다.</span>
                     <span><b>{STATUS_LABELS.done}</b>모든 데이터셋이 완료 상태입니다.</span>
                     이미지별 진행률은 참고용입니다.
                   </span>

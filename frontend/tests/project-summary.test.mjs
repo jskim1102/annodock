@@ -29,7 +29,6 @@ test("only explicit confirmations determine status, independently of image progr
   const empty = { datasets: [] };
   const partial = { datasets: [progress(0, 0, 5, true), progress(1, 3, 6, true)] };
   const incomplete = [
-    empty,
     { datasets: [progress(0, 0, 0)] },
     { datasets: [progress(10, 0, 0)] },
     { datasets: [progress(0, 4, 6)] },
@@ -46,13 +45,14 @@ test("only explicit confirmations determine status, independently of image progr
   assert.deepEqual(getProjectProgress(partial), { total: 15, unlabeled: 1, in_progress: 3, labeled: 11 });
   assert.equal(isDatasetLabelingDone(progress(0, 0, 7)), false);
   assert.equal(isDatasetLabelingDone(progress(1, 3, 6, true)), true);
-  for (const [state, rows] of Object.entries({ incomplete, done })) {
+  for (const [state, rows] of Object.entries({ empty: [empty], incomplete, done })) {
     for (const row of rows) {
       assert.equal(getProjectLabelState(row), state);
       assert.equal(matchesProjectStatus(row, "total"), true);
+      assert.equal(matchesProjectStatus(row, "empty"), state === "empty");
       assert.equal(matchesProjectStatus(row, "incomplete"), state === "incomplete");
       assert.equal(matchesProjectStatus(row, "done"), state === "done");
     }
   }
-  assert.deepEqual(getProjectSummary([...incomplete, ...done]), { total: 10, incomplete: 6, done: 4 });
+  assert.deepEqual(getProjectSummary([empty, ...incomplete, ...done]), { total: 10, empty: 1, incomplete: 5, done: 4 });
 });
