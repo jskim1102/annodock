@@ -3,8 +3,8 @@ import { Fragment, useEffect, useLayoutEffect, useState, useSyncExternalStore, t
 import { AppShell, useAdminNavigation } from "./components/AppShell";
 import { AuthCard, LoginPage, OAuthCallbackPage, PasswordResetPage, SignupPage, VerifyEmailPage } from "./pages/AuthPages";
 import {
-  AdminMarketPage, AdminPage, AutoLabelPage, AutoLabelReview, InviteAcceptPage, LabelingMarketPage, MarketPage,
-  MembersPage, ProjectsPage, RunDetailPage, RunsPage, TrainPage, UploadPage, ViewerPage,
+  AdminMarketPage, AdminPage, AutoLabelPage, AutoLabelReview, InviteAcceptPage, LabelingMarketPage, LabelingReviewPage,
+  LabelingWorkPage, MarketPage, MembersPage, MyWorkPage, ProjectsPage, RunDetailPage, RunsPage, TrainPage, UploadPage, ViewerPage,
 } from "./pages/lazyPages";
 import { appHref, followAppLink, getLocationSnapshot, navigateWithinApp, subscribeNavigation } from "./navigation";
 import { AuthApiError, getCurrentUser, refreshAuthSession } from "./api/auth";
@@ -177,6 +177,16 @@ function matchRoute(path: string, search: URLSearchParams): AppRoute {
   if (path === "/upload") return { section: "projects", page: <UploadPage key={search.get("project_id")} /> };
   if (path === "/admin") return { section: "admin", page: <AdminPage /> };
   if (path === "/admin/market") return { section: "admin-market", page: <AdminMarketPage inspectPath={search.get("inspect")} /> };
+  // 라벨링 검수 — 마켓 관리 옆 화면 (막대에서는 마켓 관리가 켜진다)
+  if (path === "/admin/labeling-review") return { section: "admin-market", page: <LabelingReviewPage /> };
+  if (path === "/labeling-work") return { section: "labeling-work", page: <MyWorkPage /> };
+  const workMatch = path.match(/^\/labeling-work\/([1-9]\d{0,8})$/);
+  // 라벨링 화면은 편집기와 같은 전용 화면이다. ?task= 는 내 작업에서 고른 그림을 연다
+  if (workMatch) {
+    const task = Number(search.get("task"));
+    const taskId = Number.isSafeInteger(task) && task > 0 ? task : null;
+    return { section: "viewer", page: <LabelingWorkPage key={`${workMatch[1]}:${taskId}`} listingId={Number(workMatch[1])} taskId={taskId} /> };
+  }
   if (path === "/members") return { section: "members", page: <MembersPage /> };
   if (path === "/market") return { section: "market", page: <MarketPage /> };
   if (path === "/labeling-market") return { section: "labeling-market", page: <LabelingMarketPage /> };

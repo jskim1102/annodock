@@ -29,10 +29,12 @@ import {
   getAdminLabelingListings,
   startAdminLabelingImport,
   updateAdminLabelingListing,
+  addAdminLabelingClass,
   type AdminLabelingCard,
   type AdminLabelingListing,
   type NasLabelingSource,
   type MarketImportJob,
+  type LabelingListingUpdate,
 } from "../api/client";
 import { AppShell } from "../components/AppShell";
 import { MarketSourceViewer } from "./MarketSourceViewer";
@@ -875,6 +877,9 @@ interface MarketEdit {
   field: string;
   price: string;
   description: string;
+  /** 라벨링 항목의 크레딧 단가 (객체 1개 · 더 그릴 것 없음) */
+  priceObject: string;
+  priceEmpty: string;
 }
 const MARKET_TABS: { id: MarketTab; title: string }[] = [
   { id: "sources", title: "원본 폴더" }, { id: "dataset", title: "데이터셋 마켓" }, { id: "labeling", title: "라벨링 스튜디오" },
@@ -890,9 +895,12 @@ function marketDate(value?: string) {
   return `${date.getMonth() + 1}월 ${date.getDate()}일`;
 }
 function marketEdit(kind: ListingKind, listing: MarketEntry): MarketEdit {
+  const unit = (value?: number) => value == null ? "" : String(value);
   return { kind, listing, title: listing.title, description: listing.description,
     field: "field" in listing ? listing.field ?? "" : "",
-    price: "price" in listing && listing.price != null ? String(listing.price) : "" };
+    price: "price" in listing && listing.price != null ? String(listing.price) : "",
+    priceObject: "price_object" in listing ? unit(listing.price_object) : "",
+    priceEmpty: "price_empty" in listing ? unit(listing.price_empty) : "" };
 }
 function MarketTag({ status }: { status: "draft" | "published" | "unlisted" }) {
   if (status === "unlisted") return <span className="tag tag-neutral">미등록</span>;
@@ -1022,7 +1030,13 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   const returnFocus = useRef<HTMLElement | null>(null), dialogFocus = useRef<HTMLElement | null>(null);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const initial = editor ? marketEdit(editor.kind, editor.listing) : null;
-  const dirty = !!editor && !!initial && (["title", "description", "price", "field"] as const).some(key => editor[key] !== initial[key]);
+  const dirty = !!editor && !!initial && (["title", "description", "price", "field", "priceObject", "priceEmpty"] as const).some(key => editor[key] !== initial[key]);
+  // 클래스를 주지 않는 서버(옛 응답)면 모른다 — 그때는 막지 않고 서버의 422 를 보인다.
+  const listingClasses = editor?.kind === "labeling" && "classes" in editor.listing ? editor.listing.classes : undefined;
+  const noClasses = Array.isArray(listingClasses) && listingClasses.length === 0;
+  const [className, setClassName] = useState("");
+  const [addingClass, setAddingClass] = useState(false);
+  const [classError, setClassError] = useState("");
   const closeSheet = () => { setEditor(null); setPending(null); setDeleteId(null); returnFocus.current?.focus(); };
   const guard = (next: () => void) => { if (savingRef.current) return; if (dirty) setPending(() => next); else next(); };
   const closeDialog = () => { setDialogName(null); dialogFocus.current?.focus(); };
@@ -1201,6 +1215,17 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
     if (status === "published" && (!editor.title.trim() || editor.kind === "dataset" && amount === null)) {
       setSaveError(editor.kind === "dataset" ? "제목과 가격을 입력한 뒤 공개해 주세요." : "제목을 입력한 뒤 공개해 주세요."); return;
     }
+    // 단가는 바꾼 것만 보낸다 — 0 이상의 정수
+    const unitPrices: Pick<LabelingListingUpdate, "price_object" | "price_empty"> = {};
+    if (editor.kind === "labeling") {
+      for (const [key, field] of [["priceObject", "price_object"], ["priceEmpty", "price_empty"]] as const) {
+        if (editor[key] === initial?.[key]) continue;
+        const value = Number(editor[key].trim());
+        if (!editor[key].trim() || !Number.isSafeInteger(value) || value < 0) { setSaveError("단가는 0 이상의 정수로 입력해 주세요."); return; }
+        unitPrices[field] = value;
+      }
+      if (status === "published" && noClasses) { setSaveError("클래스가 없는 항목은 공개할 수 없습니다."); return; }
+    }
     savingRef.current = true; setSaving(true); setSaveError("");
     const body = { title: editor.title.trim(), description: editor.description, status };
     try {
@@ -1211,7 +1236,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
         saved = result;
         if (mounted.current) setListings(current => current.map(item => item.id === result.id ? result : item));
       } else {
-        const result = await updateAdminLabelingListing(editor.listing.id, body);
+        const result = await updateAdminLabelingListing(editor.listing.id, { ...body, ...unitPrices });
         saved = result;
         if (mounted.current) setLabelings(current => current.map(item => item.id === result.id ? result : item));
       }
@@ -1233,12 +1258,28 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
     } catch (error) { if (mounted.current) { setDeleteId(null); setSaveError(actionErrorMessage(error, "상품을 삭제하지 못했습니다.")); } }
     finally { savingRef.current = false; if (mounted.current) setSaving(false); }
   };
-  const edit = (key: "title" | "description" | "price" | "field", value: string) => {
+  const addClass = async () => {
+    const name = className.trim();
+    if (!editor || editor.kind !== "labeling" || !name || addingClass) return;
+    const id = editor.listing.id;
+    setAddingClass(true); setClassError("");
+    try {
+      const { classes } = await addAdminLabelingClass(id, name);
+      if (!mounted.current) return;
+      setClassName("");
+      setEditor(current => current?.kind === "labeling" && current.listing.id === id ? { ...current, listing: { ...current.listing, classes } } : current);
+      setLabelings(current => current.map(item => item.status !== "unlisted" && item.id === id ? { ...item, classes } : item));
+    } catch (error) {
+      if (mounted.current) setClassError(error instanceof ApiError && error.status === 409 ? "같은 이름의 클래스가 이미 있습니다." : actionErrorMessage(error, "클래스를 더하지 못했습니다."));
+    } finally { if (mounted.current) setAddingClass(false); }
+  };
+  const edit = (key: "title" | "description" | "price" | "field" | "priceObject" | "priceEmpty", value: string) => {
     setEditor(current => current ? { ...current, [key]: value } : current); setSaveMessage(""); setSaveError("");
   };
   const openListing = (kind: ListingKind, listing: MarketEntry) => guard(() => {
     returnFocus.current = document.activeElement as HTMLElement | null;
     setEditor(marketEdit(kind, listing)); setTab(kind); setSaveError(""); setSaveMessage("");
+    setClassName(""); setClassError("");
   });
   const openRow = (kind: ListingKind, item: MarketEntry | NasLabelingSource) => {
     if (item.status !== "unlisted") return openListing(kind, item);
@@ -1271,6 +1312,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
       <header className="page-head">
         {marketTitle}
         <div className="page-head-actions">
+          <a className="btn btn-secondary" href={appHref("/admin/labeling-review")} onClick={followAppLink}><Icon name="check-circle" size={17} />라벨링 검수</a>
           <button className="btn btn-secondary" type="button" onClick={() => setReload(value => value + 1)}><Icon name="refresh" size={17} />새로고침</button>
         </div>
       </header>
@@ -1380,19 +1422,36 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
             </select>
           </div>
             <div className="field"><label htmlFor="amk-price">가격 (원)</label><input className="input mono" id="amk-price" inputMode="numeric" placeholder="공개하려면 필요" value={editor.price} disabled={saving} onChange={event => edit("price", event.currentTarget.value)} /></div></> : null}
+          {editor.kind === "labeling" ? <>
+            <div className="field"><label htmlFor="amk-price-object">객체 1개 단가 (크레딧)</label><input className="input mono" id="amk-price-object" inputMode="numeric" aria-describedby="amk-price-hint" value={editor.priceObject} disabled={saving} onChange={event => edit("priceObject", event.currentTarget.value)} /></div>
+            <div className="field"><label htmlFor="amk-price-empty">더 그릴 것 없음 단가 (크레딧)</label><input className="input mono" id="amk-price-empty" inputMode="numeric" aria-describedby="amk-price-hint" value={editor.priceEmpty} disabled={saving} onChange={event => edit("priceEmpty", event.currentTarget.value)} /></div>
+            <p className="hint is-wide" id="amk-price-hint">0 이상의 정수예요. 바꿔도 이미 나눠 준 그림은 받을 때의 단가 그대로예요.</p>
+          </> : null}
           {editor.kind === "labeling" ? <div className="field is-wide"><label htmlFor="amk-description">설명</label><textarea className="input" id="amk-description" maxLength={20000} placeholder="손님이 카드 아래에서 읽는 소개 글" value={editor.description} disabled={saving} onChange={event => edit("description", event.currentTarget.value)} /></div> : null}
         </form></section>
+        {editor.kind === "labeling" ? <section className="admin-market-section" aria-labelledby="amk-classes-title">
+          <h3 id="amk-classes-title">참여자가 고를 클래스{listingClasses ? ` ${marketNumber(listingClasses.length)}개` : ""}</h3>
+          {listingClasses?.length ? <ul className="amk-classes">{listingClasses.map(row => <li key={row.class_id}><span className="code-text">{row.class_id}</span>{row.name}</li>)}</ul> : null}
+          {noClasses ? <p className="amk-class-reason" id="amk-class-reason">클래스가 하나도 없어 공개할 수 없습니다. 참여자가 고를 클래스를 하나 이상 더해 주세요.</p> : null}
+          <form className="amk-class-add" noValidate onSubmit={event => { event.preventDefault(); void addClass(); }}>
+            <input className="input" id="amk-class-name" aria-label="더할 클래스 이름" maxLength={100} value={className} disabled={addingClass || saving}
+              onChange={event => { setClassName(event.currentTarget.value); setClassError(""); }} />
+            <button className="btn btn-secondary" type="submit" disabled={addingClass || saving || !className.trim()}><Icon name="plus" size={16} />{addingClass ? "더하는 중…" : "클래스 더하기"}</button>
+          </form>
+          {classError ? <p className="error-text" role="alert">{classError}</p> : <p className="hint">더한 클래스는 지우거나 이름을 바꿀 수 없습니다.</p>}
+        </section> : null}
         <section className="admin-market-section"><h3>손님에게 이렇게 보입니다 · {editor.kind === "dataset" ? "데이터셋 마켓" : "라벨링 스튜디오"}</h3><div className="admin-market-customer"><article className="card market-item">
           {editor.listing.preview_count ? <MarketPreview key={`${editor.kind}:${editor.listing.id}`} kind={editor.kind} id={editor.listing.id} className="market-thumb" /> : <div className="market-thumb" aria-hidden="true" />}
           <div className="market-item-body"><h3>{editor.title || "제목 없음"}</h3><p className="market-item-meta"><span>{marketNumber(editor.listing.image_count)}장 · {marketKind(editor.listing.label_type)}</span>{editor.kind === "dataset" ? <b className="mono">{marketPrice(editor.price.trim() === "" ? null : Number(editor.price))}</b> : null}</p>
-            {editor.kind === "labeling" && editor.description ? <p className="labeling-market-description">{editor.description}</p> : null}</div>
+            {editor.kind === "labeling" && editor.description ? <p className="labeling-market-description">{editor.description}</p> : null}
+            {editor.kind === "labeling" && editor.priceObject && editor.priceEmpty ? <p className="studio-prices">객체 1개 <strong>{editor.priceObject}</strong>크레딧 · 더 그릴 것 없음 <strong>{editor.priceEmpty}</strong>크레딧</p> : null}</div>
         </article></div></section>
       </div>
       <footer className="admin-market-sheet-foot" hidden={!!pending || deleteId === editor.listing.id}>
         <p className={saveError ? "error-text" : `hint ${dirty ? "save-pending" : saveMessage ? "save-ok" : ""}`} role={saveError ? "alert" : undefined}>{saveError || (dirty ? "저장하지 않은 변경이 있습니다" : saveMessage || (editor.listing.status === "published" ? "공개 중 — 저장하면 손님 화면에 바로 반영됩니다." : "초안 — 저장해도 손님에게는 보이지 않습니다."))}</p>
         {editor.kind === "dataset" ? <button className="btn btn-ghost btn-sm" type="button" disabled={saving} onClick={() => setDeleteId(editor.listing.id)}>삭제</button> : null}
         {editor.listing.status === "published" ? <><button className="btn btn-ghost btn-sm" type="button" disabled={saving} onClick={() => void save("draft")}>비공개로 전환</button><button className="btn btn-primary btn-sm" type="button" disabled={saving || !dirty} onClick={() => void save("published")}>저장</button></>
-          : <><button className="btn btn-secondary btn-sm" type="button" disabled={saving || !dirty} onClick={() => void save("draft")}>저장</button><button className="btn btn-primary btn-sm" type="button" disabled={saving} onClick={() => void save("published")}>저장하고 공개</button></>}
+          : <><button className="btn btn-secondary btn-sm" type="button" disabled={saving || !dirty} onClick={() => void save("draft")}>저장</button><button className="btn btn-primary btn-sm" type="button" disabled={saving || noClasses} aria-describedby={noClasses ? "amk-class-reason" : undefined} onClick={() => void save("published")}>저장하고 공개</button></>}
       </footer>
       {editor.kind === "dataset" && deleteId === editor.listing.id ? <div className="admin-market-discard" role="alert"><span>이 상품과 불러온 이미지 {marketNumber(editor.listing.image_count)}장을 삭제합니다. NAS 원본 폴더는 그대로예요.</span>
         <button className="btn btn-ghost btn-sm" type="button" disabled={saving} onClick={() => setDeleteId(null)}>취소</button>

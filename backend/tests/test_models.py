@@ -271,7 +271,10 @@ EXPECTED_COLUMNS = {
 
 
 def test_metadata_contains_exactly_the_expected_tables() -> None:
-    assert set(Base.metadata.tables) == EXPECTED_TABLES | TRAINER_TABLES | {"market_listings", "market_import_jobs", "labeling_listings", "labeling_imports"}
+    assert set(Base.metadata.tables) == EXPECTED_TABLES | TRAINER_TABLES | {
+        "market_listings", "market_import_jobs", "labeling_listings", "labeling_imports",
+        "labeling_tasks", "labeling_submissions", "labeling_credits",
+    }
 
 
 def test_initial_tables_contain_the_contract_columns() -> None:

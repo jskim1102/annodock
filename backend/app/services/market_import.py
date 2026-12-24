@@ -549,8 +549,7 @@ async def _mosaic_faces(rows, temporary, done):
                 logger.warning("Faces could not be checked in %s: %s", path, row["error"])
                 continue
             entry = rows[path]
-            result[path] = replace(entry, source=replace(
-                entry.source, abs_path=targets[row["source"]])) if row["faces"] else entry
+            result[path] = replace(entry, source=replace(entry.source, abs_path=targets[row["source"]]))
         if await process.wait():
             raise RuntimeError(f"Face mosaic stopped with code {process.returncode}")
     finally:

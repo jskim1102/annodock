@@ -28,6 +28,7 @@ from app.routers.jobs import router as jobs_router
 from app.routers.models import router as models_router
 from app.routers.market import router as market_router
 from app.routers.labeling_market import router as labeling_market_router
+from app.routers.labeling_work import review as labeling_review_router, router as labeling_work_router
 from app.routers.projects import router as projects_router
 from app.routers.runs import router as runs_router
 from app.routers.storage import router as storage_router
@@ -102,6 +103,7 @@ def create_app(
             if owns_verifier:
                 await verifier.aclose()
             await asyncio.to_thread(application.state.inference_executor.shutdown, cancel_futures=True)
+            await asyncio.to_thread(application.state.labeling_executor.shutdown, cancel_futures=True)
             await shutdown_preparation()
             await dispose_auth_engine()
 
@@ -124,6 +126,8 @@ def create_app(
     application.state.inference_executor = ThreadPoolExecutor(
         max_workers=1, thread_name_prefix="run-inference",
     )
+    application.state.labeling_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="labeling-diff")
+    application.state.comparing_users = set()
     application.state.jwks_verifier = verifier
 
     @application.exception_handler(DBAPIError)
@@ -163,6 +167,8 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    application.include_router(labeling_review_router)  # Before the admin catch-all.
+    application.include_router(labeling_work_router)
     application.include_router(admin_router)
     application.include_router(market_router)
     application.include_router(labeling_market_router)

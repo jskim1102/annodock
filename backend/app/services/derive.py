@@ -55,6 +55,11 @@ def _safe_relative(rel_path: str) -> PurePosixPath:
     return relative
 
 
+def _is_png(source: Path) -> bool:
+    with open(source, "rb") as file:
+        return file.read(8) == b"\x89PNG\r\n\x1a\n"
+
+
 def _decoded_rgb(source: Path, extension: str) -> PillowImage.Image:
     try:
         with warnings.catch_warnings():
@@ -62,7 +67,8 @@ def _decoded_rgb(source: Path, extension: str) -> PillowImage.Image:
                 "error",
                 PillowImage.DecompressionBombWarning,
             )
-            if extension == "dng":
+            # The face mosaic stores a PNG under the name of a raw file.
+            if extension == "dng" and not _is_png(source):
                 with rawpy.imread(str(source)) as raw:
                     return PillowImage.fromarray(raw.postprocess()).convert(
                         "RGB"

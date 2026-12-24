@@ -73,6 +73,7 @@ async function harness(t, { shell = false, admin = false, kind = "team", role = 
     export const AppShell = () => {}, Icon = () => {}, ThemeToggle = () => {}, WorkspaceSwitcher = () => {};
     export const useAuthSession = () => h.session, useWorkspace = () => h.workspace, getActiveWorkspaceId = () => h.workspace.active?.id ?? null;
     export const appHref = path => path + "?ws=" + h.workspace.active.id;
+    export const appSiteUrl = () => h.appUrl ?? "";
     export const canLeave = () => true, followAppLink = () => {}, getCachedStorageQuota = () => null, cachedAdminAccess = () => ${admin};
     export const probeAdminAccess = async () => ${admin}, resetAdminProbe = () => {};
     export const getStorageQuota = async () => ({ used_bytes: 0, limit_bytes: 1024 }), resetStorageQuotaCache = () => {};
@@ -170,7 +171,48 @@ for (const [kind, role] of [["personal", "owner"], ["team", "viewer"], ["team", 
   test(`${kind} ${role} has no market links in the app sidebar`, async t => {
     const h = await harness(t, { shell: true, kind, role });
     const links = h.find(node => node.props?.className === "sidebar-link");
-    assert.deepEqual(links.map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71"]);
-    assert.deepEqual(links.map(textOf), ["프로젝트", "AI 학습", "팀 스페이스"]);
+    assert.deepEqual(links.map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71", "/labeling-work?ws=71"]);
+    assert.deepEqual(links.map(textOf), ["프로젝트", "AI 학습", "팀 스페이스", "내 작업"]);
   });
 }
+
+const startLinks = h => h.find(node => node.type === "a" && node.props.className?.includes("studio-start"));
+
+test("published studio items show unit prices and pictures left, with a start link that always goes to the app", async t => {
+  const rows = [
+    { ...fixtureRows[0], price_object: 10, price_empty: 2, remaining: 812 },
+    { ...fixtureRows[1], price_object: 1200, price_empty: 3, remaining: 0 },
+  ];
+  const h = await harness(t, { rows });
+  const [first, second] = h.cards();
+  assert.match(textOf(first), /객체 1개 10크레딧 · 더 그릴 것 없음 2크레딧/);
+  assert.match(textOf(first), /남은 그림 812장/);
+  assert.match(textOf(second), /객체 1개 1,200크레딧/);
+  assert.match(textOf(second), /남은 그림 없음/);
+  // 라벨링 시작은 단추가 아니라 링크 — 카드에는 여전히 단추 · <b> 가 없다
+  assert.equal(h.find(node => node.type === "button" || node.type === "b").length, 0);
+  // 나누지 않은 주소(dev): 이 주소 안의 라벨링 화면으로
+  assert.deepEqual(startLinks(h).map(link => [link.props.href, typeof link.props.onClick]),
+    [["/labeling-work/1?ws=71", "function"], ["/labeling-work/2?ws=71", "function"]]);
+  assert.equal(startLinks(h)[0].props["aria-label"], `${fixtureRows[0].title} 라벨링 시작`);
+  // market 주소: app 주소로 통째로 옮긴다 (로그인 전이면 app 이 로그인으로 보낸다)
+  h.context.appUrl = "https://app.example.com/";
+  assert.deepEqual(startLinks(h).map(link => [link.props.href, link.props.onClick]),
+    [["https://app.example.com/labeling-work/1", undefined], ["https://app.example.com/labeling-work/2", undefined]]);
+});
+
+test("admin previews of drafts and unregistered NAS folders get no start link", async t => {
+  const raw = {id:"[5]_사람·행동/실내", title:"실내", status:"unlisted", media_type:"image",
+    description:"", seller_name:"", label_type:null, image_count:null, preview_count:0};
+  const h = await harness(t, { studioRows: [
+    {...fixtureRows[0], status:"published", price_object:10, price_empty:2, remaining:5},
+    {...fixtureRows[1], status:"draft", price_object:10, price_empty:2, remaining:5}, raw] });
+  assert.deepEqual(h.cards().map(card => elements(card, node => node.props?.className?.includes?.("studio-start")).length), [1, 0, 0]);
+  assert.deepEqual(h.cards().map(card => /크레딧/.test(textOf(card))), [true, false, false]);
+});
+
+test("a list from a server without prices still offers the start link", async t => {
+  const h = await harness(t, { rows: [fixtureRows[0]] });
+  assert.doesNotMatch(textOf(h.cards()[0]), /크레딧|남은 그림/);
+  assert.equal(startLinks(h).length, 1);
+});

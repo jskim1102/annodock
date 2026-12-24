@@ -560,7 +560,15 @@ async def test_scope_misses_stay_404_before_insufficient_role(client, app, auth_
     assert image.status_code == 404, image.text
 
 
-ROLE_FREE_MUTATIONS = {("POST", "/api/workspaces"), ("POST", "/api/invites/{token}/accept")}
+ROLE_FREE_MUTATIONS = {
+    ("POST", "/api/workspaces"),
+    ("POST", "/api/invites/{token}/accept"),
+    # Studio participants are authenticated task owners outside the seller workspace.
+    ("POST", "/api/labeling-work/listings/{listing_id}/start"),
+    ("PUT", "/api/labeling-work/tasks/{task_id}/draft"),
+    ("POST", "/api/labeling-work/tasks/{task_id}/submit"),
+    ("POST", "/api/labeling-work/tasks/{task_id}/skip"),
+}
 
 
 def _declared_roles(dependant):

@@ -27,7 +27,7 @@ import { ThemeToggle } from "./ThemeToggle";
 import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 
 interface AppShellProps extends PropsWithChildren {
-  active?: "projects" | "runs" | "members" | "market" | "labeling-market" | "admin" | "admin-market";
+  active?: "projects" | "runs" | "members" | "labeling-work" | "market" | "labeling-market" | "admin" | "admin-market";
   trainingActive?: boolean | null;
   workspacePlaceholder?: "loading" | "error";
   breadcrumb?: ReactNode;
@@ -244,6 +244,15 @@ export function AppShell({
             >
               <Icon name="users" size={15} />
               팀 스페이스
+            </a>
+            {/* 라벨링 스튜디오 참여 — 크레딧 · 제출 (모든 로그인 사용자) */}
+            <a
+              className="sidebar-link"
+              onClick={followAppLink} href={appHref("/labeling-work")}
+              aria-current={active === "labeling-work" ? "page" : undefined}
+            >
+              <Icon name="polygon" size={15} />
+              내 작업
             </a>
           </>
         )}

@@ -1,5 +1,6 @@
 import { lazy } from "react";
 import "../styles/autoLabel.css";
+import "../styles/labelingWork.css";
 
 // Keep the main sidebar routes available without falling back to the full-screen loader.
 export { ProjectsPage } from "./ProjectsPage";
@@ -16,3 +17,6 @@ export const AdminPage = lazy(() => import("./AdminPage").then(m => ({ default: 
 export const AdminMarketPage = lazy(() => import("./AdminPage").then(m => ({ default: m.AdminMarketPage })));
 export const MarketPage = lazy(() => import("./MarketPage").then(m => ({ default: m.MarketPage })));
 export const LabelingMarketPage = lazy(() => import("./LabelingMarketPage").then(m => ({ default: m.LabelingMarketPage })));
+export const LabelingWorkPage = lazy(() => import("./LabelingWorkPage").then(m => ({ default: m.LabelingWorkPage })));
+export const MyWorkPage = lazy(() => import("./MyWorkPage").then(m => ({ default: m.MyWorkPage })));
+export const LabelingReviewPage = lazy(() => import("./LabelingReviewPage").then(m => ({ default: m.LabelingReviewPage })));

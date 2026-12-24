@@ -4,12 +4,15 @@ import { getLabelingMarketListings, getLabelingMarketPreview, getLabelingStudioC
 
 import { AppShell } from "../components/AppShell";
 import { Icon } from "../components/Icon";
+import { appHref, appSiteUrl, followAppLink } from "../navigation";
 import { useMarketCatalog } from "../utils/useMarketCatalog";
 
 function kindLabel(item: LabelingCard) {
   if (item.status === "unlisted") return item.media_type === "video" ? "영상" : "이미지";
   return item.label_type === "bbox" ? "박스" : "다각형";
 }
+
+const count = (value: number) => value.toLocaleString("ko-KR");
 
 export function LabelingMarketPage({ Shell = AppShell, loadStudio = getLabelingStudioCatalog }: {
   Shell?: typeof AppShell;
@@ -25,12 +28,15 @@ export function LabelingMarketPage({ Shell = AppShell, loadStudio = getLabelingS
     `${dataset.title} ${dataset.description} ${kindLabel(dataset)}`.toLowerCase()), [catalog]);
   const datasets = useMemo(() => catalog.filter((_, index) => searchText[index].includes(normalizedQuery)),
     [catalog, normalizedQuery, searchText]);
+  // 라벨링은 늘 app 주소에서 한다 — market 주소는 공개 읽기만 통과시킨다. 로그인 전이면 app 이 로그인으로 보낸다.
+  const app = appSiteUrl();
+  const workHref = (id: number) => app ? new URL(`/labeling-work/${id}`, app).href : appHref(`/labeling-work/${id}`);
   const summary = query
     ? `‘${query}’ 검색 결과 ${datasets.length}개`
     : `${catalog.some(item => item.status === "draft" || item.status === "unlisted") ? "라벨링 항목" : "공개된 라벨링 항목"} ${datasets.length}개`;
 
   return (
-    <Shell active="labeling-market" mainClassName="workspace-list market-page">
+    <Shell active="labeling-market" mainClassName="workspace-list market-page studio-page fluid-shell">
       <header className="page-head">
         <div>
           <p className="kicker" aria-hidden="true">Labeling studio</p>
@@ -80,6 +86,18 @@ export function LabelingMarketPage({ Shell = AppShell, loadStudio = getLabelingS
                 <span>{unlisted ? `NAS ${kindLabel(dataset)} 원본 · 미등록` : `${dataset.image_count.toLocaleString("ko-KR")}장 · ${kindLabel(dataset)}`}</span>
               </p>
               {dataset.description ? <p className="labeling-market-description">{dataset.description}</p> : null}
+              {/* 손님이 참여하는 공개 항목만 — 관리자 미리보기의 초안 · NAS 미등록 카드에는 없다 */}
+              {dataset.status === "unlisted" || dataset.status === "draft" ? null : <div className="studio-work">
+                {dataset.price_object === undefined || dataset.price_empty === undefined ? null : <p className="studio-prices">
+                  객체 1개 <strong>{count(dataset.price_object)}</strong>크레딧 · 더 그릴 것 없음 <strong>{count(dataset.price_empty)}</strong>크레딧
+                </p>}
+                <div className="studio-work-row">
+                  {dataset.remaining === undefined ? null : <span className="studio-remaining">
+                    {dataset.remaining > 0 ? `남은 그림 ${count(dataset.remaining)}장` : "남은 그림 없음"}</span>}
+                  <a className="btn btn-primary studio-start" href={workHref(dataset.id)} onClick={app ? undefined : followAppLink}
+                    aria-label={`${dataset.title} 라벨링 시작`}>라벨링 시작<Icon name="arrow-right" size={16} /></a>
+                </div>
+              </div>}
             </div>
           </article>;
         }) : null}

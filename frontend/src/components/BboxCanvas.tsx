@@ -46,7 +46,8 @@ interface CanvasContent {
   imageHeight: number;
   boxes: EditorBox[];
   classes: EditorClass[];
-  onNavigate: (offset: -1 | 1) => void;
+  /** 없으면 넘길 이웃 그림이 없는 화면 (라벨링 참여) — 단축키 안내에서 이전·다음 줄을 뺀다 */
+  onNavigate?: (offset: -1 | 1) => void;
 }
 
 interface CanvasEditing {
@@ -1065,7 +1066,7 @@ export function BboxCanvas({
               <div><dt>꼭짓점 추가</dt><dd>변 더블클릭</dd></div>
               <div><dt>꼭짓점 삭제</dt><dd><kbd>Alt</kbd>+클릭</dd></div>
             </> : null}
-            <div><dt>이전·다음 이미지</dt><dd><kbd>← →</kbd></dd></div>
+            {onNavigate ? <div><dt>이전·다음 이미지</dt><dd><kbd>← →</kbd></dd></div> : null}
             {!inspection && <><div><dt>{labelType === "polygon" ? "다음 다각형" : "다음 박스"}</dt><dd><kbd>Tab</kbd></dd></div>
             <div><dt>{review ? "편집 중 클래스" : "클래스"}</dt><dd><kbd>0–9</kbd></dd></div>
             {review && <div><dt>PASS · FAIL</dt><dd><kbd>P</kbd> <kbd>F</kbd></dd></div>}

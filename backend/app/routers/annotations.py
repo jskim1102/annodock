@@ -221,6 +221,71 @@ async def _replace_boxes(
     return rows
 
 
+async def lock_annotation_image(
+    session: AsyncSession, dataset_id: int, image_id: int,
+) -> tuple[Image, str]:
+    locked = (await session.execute(
+        select(Image, Project.label_type)
+        .join(Dataset, Dataset.id == Image.dataset_id)
+        .join(Project, Project.id == Dataset.project_id)
+        .options(load_only(
+            Image.id, Image.version, Image.label_status, Image.assignee_id,
+            Image.box_count, Image.is_modified, Image.labeled_by, Image.labeled_at,
+        ))
+        .where(Image.id == image_id, Image.dataset_id == dataset_id)
+        .with_for_update(of=Image)
+    )).one_or_none()
+    if locked is None:
+        raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")
+    return locked[0], locked[1]
+
+
+def validate_annotation_boxes(
+    boxes: list[BoxInput], label_type: str, classes: list[AnnotationClass],
+) -> None:
+    if any((box.points is not None) != (label_type == "polygon") for box in boxes):
+        raise HTTPException(status_code=422, detail={
+            "code": "label_type_mismatch",
+            "message": "프로젝트 라벨 유형과 다른 도형은 저장할 수 없습니다.",
+            "label_type": label_type,
+        })
+
+    requested_class_ids = {box.class_id for box in boxes}
+    if requested_class_ids:
+        known_class_ids = {row.class_id for row in classes}
+        unknown_class_ids = requested_class_ids - known_class_ids
+        if unknown_class_ids:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "unknown_annotation_class",
+                    "message": "데이터셋에 없는 클래스는 저장할 수 없습니다.",
+                    "class_ids": sorted(unknown_class_ids),
+                },
+            )
+
+
+async def save_annotation_boxes(
+    session: AsyncSession, dataset_id: int, image: Image, boxes: list[BoxInput],
+) -> list[Annotation]:
+    """Caller holds the dataset and image locks and commits the entire operation."""
+    old_count = image.box_count
+    rows = await _replace_boxes(session, image.id, boxes)
+    image.box_count = len(rows)
+    image.is_modified = True
+    image.version += 1
+    await session.flush()
+    delta = image.box_count - old_count
+    if delta:
+        await session.execute(
+            update(Dataset)
+            .where(Dataset.id == dataset_id)
+            .values(annotation_count=Dataset.annotation_count + delta)
+            .execution_options(synchronize_session=False)
+        )
+    return rows
+
+
 @router.put("/{image_id}/annotations", response_model=AnnotationSaved)
 async def replace_annotations(
     image_id: int,
@@ -245,20 +310,7 @@ async def replace_annotations(
     )
     if dataset_id is None:
         raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")
-    locked = (await session.execute(
-        select(Image, Project.label_type)
-        .join(Dataset, Dataset.id == Image.dataset_id)
-        .join(Project, Project.id == Dataset.project_id)
-        .options(load_only(
-            Image.id, Image.version, Image.label_status, Image.assignee_id,
-            Image.box_count, Image.is_modified, Image.labeled_by, Image.labeled_at,
-        ))
-        .where(Image.id == image_id, Image.dataset_id == dataset_id)
-        .with_for_update(of=Image)
-    )).one_or_none()
-    if locked is None:
-        raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")
-    image, label_type = locked
+    image, label_type = await lock_annotation_image(session, dataset_id, image_id)
     if body.expected_version is None:
         raise HTTPException(status_code=422, detail={"code": "expected_version_required"})
     catalog_version, classes = await _catalog(session, dataset_id)
@@ -287,46 +339,12 @@ async def replace_annotations(
         raise HTTPException(status_code=409, detail={
             "code": "image_assigned_to_other", "assignee_id": image.assignee_id,
         })
-    old_count = image.box_count
-
-    if any((box.points is not None) != (label_type == "polygon") for box in body.boxes):
-        raise HTTPException(status_code=422, detail={
-            "code": "label_type_mismatch",
-            "message": "프로젝트 라벨 유형과 다른 도형은 저장할 수 없습니다.",
-            "label_type": label_type,
-        })
-
-    requested_class_ids = {box.class_id for box in body.boxes}
-    if requested_class_ids:
-        known_class_ids = {row.class_id for row in classes}
-        unknown_class_ids = requested_class_ids - known_class_ids
-        if unknown_class_ids:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "code": "unknown_annotation_class",
-                    "message": "데이터셋에 없는 클래스는 저장할 수 없습니다.",
-                    "class_ids": sorted(unknown_class_ids),
-                },
-            )
-
-    rows = await _replace_boxes(session, image_id, body.boxes)
-    image.box_count = len(rows)
-    image.is_modified = True
+    validate_annotation_boxes(body.boxes, label_type, classes)
     if image.label_status == "unlabeled" and image.assignee_id is None:
         image.label_status = "in_progress"
         image.assignee_id = current_user.id
         image.assigned_at = datetime.now(timezone.utc)
-    image.version += 1
-    await session.flush()
-    delta = image.box_count - old_count
-    if delta:
-        await session.execute(
-            update(Dataset)
-            .where(Dataset.id == dataset_id)
-            .values(annotation_count=Dataset.annotation_count + delta)
-            .execution_options(synchronize_session=False)
-        )
+    rows = await save_annotation_boxes(session, dataset_id, image, body.boxes)
     await session.commit()
     return AnnotationSaved(
         image_id=image.id,

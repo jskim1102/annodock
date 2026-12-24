@@ -443,3 +443,51 @@ test("one failed import read leaves the other job's latest progress visible", as
   assert.match(h.text(), /작업 상태 조회 오류/);
   assert.match(h.text(), /6 \/ 11/);
 });
+
+const priced = { ...labeling, price_object: 10, price_empty: 2, remaining: 812, classes: [{ class_id: 0, name: 'fire' }, { class_id: 1, name: 'smoke' }] };
+const classForm = h => h.find(n => n.type === 'form' && n.props.className === 'amk-class-add');
+
+test('labeling items edit the two unit prices and send only the ones that changed', async t => {
+  const calls = [];
+  const h = await market(t, { getAdminLabelingListings: () => ({ listings: [priced] }),
+    updateAdminLabelingListing: (id, body) => { calls.push(body); return { ...priced, ...body }; } });
+  open(h, 'labeling'); await h.flush();
+  assert.equal(h.find(n => n.props?.id === 'amk-price-object').props.value, '10');
+  assert.equal(h.find(n => n.props?.id === 'amk-price-empty').props.value, '2');
+  assert.match(textOf(sheet(h)), /객체 1개 10크레딧 · 더 그릴 것 없음 2크레딧/);
+  input(h, 'amk-price-object', '15');
+  h.button('저장').props.onClick(); await h.flush();
+  assert.deepEqual(calls, [{ title: labeling.title, description: labeling.description, status: 'draft', price_object: 15 }]);
+  for (const value of ['', '-1', '1.5', '열']) {
+    input(h, 'amk-price-empty', value);
+    h.button('저장').props.onClick(); await h.flush();
+    assert.match(h.text(), /단가는 0 이상의 정수로 입력해 주세요/, value);
+  }
+  assert.equal(calls.length, 1);
+});
+
+test('a labeling item without classes cannot be published until a class is added', async t => {
+  const h = await market(t, { getAdminLabelingListings: () => ({ listings: [{ ...priced, classes: [] }] }),
+    addAdminLabelingClass: (id, name, c) => { if (name === 'fire') throw new c.ApiError(409, '이미 있는 이름'); return { classes: [{ class_id: 0, name }] }; } });
+  open(h, 'labeling'); await h.flush();
+  const publish = () => h.button('저장하고 공개');
+  assert.equal(publish().props.disabled, true);
+  assert.equal(publish().props['aria-describedby'], 'amk-class-reason');
+  assert.match(textOf(sheet(h)), /클래스가 하나도 없어 공개할 수 없습니다/);
+  assert.equal(h.button('클래스 더하기').props.disabled, true);
+  input(h, 'amk-class-name', 'fire');
+  classForm(h).props.onSubmit({ preventDefault() {} }); await h.flush();
+  assert.match(h.text(), /같은 이름의 클래스가 이미 있습니다/);
+  input(h, 'amk-class-name', ' helmet ');
+  classForm(h).props.onSubmit({ preventDefault() {} }); await h.flush();
+  assert.deepEqual(h.context.calls.filter(c => c[0] === 'addAdminLabelingClass').map(c => c.slice(1)), [[1, 'fire'], [1, 'helmet']]);
+  assert.equal(publish().props.disabled, false);
+  assert.doesNotMatch(textOf(sheet(h)), /공개할 수 없습니다/);
+  assert.match(textOf(sheet(h)), /참여자가 고를 클래스 1개/);
+  assert.equal(h.find(n => n.props?.id === 'amk-class-name').props.value, '');
+});
+
+test('market management opens the labeling review screen next to it', async t => {
+  const h = await market(t);
+  assert.equal(h.find(n => n.type === 'a' && textOf(n) === '라벨링 검수').props.href, '/admin/labeling-review');
+});

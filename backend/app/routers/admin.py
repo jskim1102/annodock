@@ -36,6 +36,7 @@ from app.models import (
     MarketListing,
     UploadJob,
     Dataset,
+    DatasetClass,
     Project,
     TrainingRun,
     UploadSession,
@@ -734,6 +735,10 @@ async def admin_labeling_listing_update(listing_id: int, body: LabelingListingUp
         setattr(listing, key, value)
     if listing.status == "published" and not listing.title.strip():
         raise HTTPException(422, "제목을 입력한 뒤 공개해 주세요.")
+    if listing.status == "published" and not await session.scalar(
+        select(select(DatasetClass).where(DatasetClass.dataset_id == listing.dataset_id).exists())
+    ):
+        raise HTTPException(422, "클래스가 없는 항목은 공개할 수 없습니다.")
     await session.commit()
     return (await labeling_listing_rows(session, admin=True, listing_id=listing_id))[0]
 

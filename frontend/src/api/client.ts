@@ -1104,9 +1104,18 @@ export interface MarketSource {
   last_labeling_import: MarketImportJob | null;
   labeling_label_type: "bbox" | "polygon" | null;
 }
-export type LabelingListing = Pick<MarketListing, "id" | "title" | "label_type" | "seller_name" | "description" | "image_count" | "preview_count">;
-export type AdminLabelingListing = LabelingListing & Pick<AdminMarketListing, "dataset_id" | "source_folder" | "status" | "updated_at">;
-export type NasLabelingSource = Omit<LabelingListing, "id" | "label_type" | "image_count"> & {
+// 단가 · 남은 장수는 공개 목록을 받는 운영 서비스가 아직 주지 않을 수 있어 없을 수도 있다.
+export type LabelingListing = Pick<MarketListing, "id" | "title" | "label_type" | "seller_name" | "description" | "image_count" | "preview_count"> & {
+  /** 크레딧 단가 — 객체 1개 · 더 그릴 것이 없는 그림 1장 */
+  price_object?: number;
+  price_empty?: number;
+  /** 지금 새로 받을 수 있는 그림 수 */
+  remaining?: number;
+};
+export type AdminLabelingListing = LabelingListing & Pick<AdminMarketListing, "dataset_id" | "source_folder" | "status" | "updated_at"> & {
+  classes: { class_id: number; name: string }[];
+};
+export type NasLabelingSource = Omit<LabelingListing, "id" | "label_type" | "image_count" | "price_object" | "price_empty" | "remaining"> & {
   id: string;
   status: "unlisted";
   label_type: null;
@@ -1117,7 +1126,8 @@ export type NasLabelingSource = Omit<LabelingListing, "id" | "label_type" | "ima
 export type LabelingCard = (LabelingListing & {status?: AdminLabelingListing["status"]; thumbnail?: string | null}) | NasLabelingSource;
 export type AdminLabelingCard = (AdminLabelingListing & {thumbnail?: string | null}) | NasLabelingSource;
 export interface AdminLabelingCatalog { listings: AdminLabelingCard[]; nas_error?: string }
-export type LabelingListingUpdate = Pick<AdminLabelingListing, "title" | "description" | "status">;
+export type LabelingListingUpdate = Pick<AdminLabelingListing, "title" | "description" | "status">
+  & Partial<Pick<AdminLabelingListing, "price_object" | "price_empty">>;
 
 export function getLabelingMarketListings(signal?: AbortSignal): Promise<{ listings: LabelingListing[] }> {
   return requestJson("/api/labeling-market/listings", { workspaceId: null, signal });
@@ -1138,6 +1148,10 @@ export function getAdminLabelingListings(signal?: AbortSignal): Promise<AdminLab
 }
 export function updateAdminLabelingListing(id: number, body: LabelingListingUpdate): Promise<AdminLabelingListing> {
   return requestJson(`/api/admin/labeling-market/listings/${id}`, { ...jsonInit("PATCH", body), workspaceId: null });
+}
+/** 항목에 참여자가 고를 클래스 하나를 더한다 (지우기 · 이름 바꾸기 없음). 같은 이름이면 409. */
+export function addAdminLabelingClass(id: number, name: string): Promise<{ classes: AdminLabelingListing["classes"] }> {
+  return requestJson(`/api/admin/labeling-work/listings/${id}/classes`, { ...jsonInit("POST", { name }), workspaceId: null });
 }
 export type MarketListingUpdate = Pick<AdminMarketListing, "title" | "price" | "description" | "status"> & { field?: string | null };
 

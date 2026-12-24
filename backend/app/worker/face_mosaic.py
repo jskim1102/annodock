@@ -1,7 +1,9 @@
 """Mosaic faces in images; run as its own process so the GPU is released afterwards.
 
-Reads a JSON list of [source, target] paths and prints one JSON line per image. A target
-is written only when a face was found; the source file is never changed.
+Reads a JSON list of [source, target] paths and prints one JSON line per image. Every target
+is a new single image without metadata, also when no face was found: further frames and
+embedded previews of the source are never checked, so they must not be stored. The source
+file is never changed.
 Model: Meta EgoBlur Gen2 face (Apache 2.0, https://www.projectaria.com/tools/egoblur/).
 """
 from __future__ import annotations
@@ -22,10 +24,19 @@ THRESHOLD = 0.1
 LONG_SIDES = (1200, 1920)
 MARGIN = 0.25
 BLOCKS = 5
+SAVE_OPTIONS = {
+    **dict.fromkeys((".jpg", ".jpeg", ".mpo", ".webp", ".avif", ".heic", ".heif"), {"quality": 95}),
+    ".tif": {"compression": "tiff_lzw"}, ".tiff": {"compression": "tiff_lzw"},
+    ".jpeg2000": {"format": "JPEG2000"},
+    # Raw files cannot be written; _decoded_rgb accepts a PNG under this name.
+    ".dng": {"format": "PNG"},
+}
 
 
 def mosaic(image: Image.Image, boxes) -> Image.Image:
-    result = image.copy()
+    # A new image, not a copy: some formats write a copied image's metadata again.
+    result = Image.new("RGB", image.size)
+    result.paste(image)
     for x1, y1, x2, y2 in boxes:
         dx, dy = (x2 - x1) * MARGIN, (y2 - y1) * MARGIN
         area = (max(0, int(x1 - dx)), max(0, int(y1 - dy)),
@@ -98,11 +109,9 @@ def main(jobs: Path) -> None:
         try:
             with _decoded_rgb(Path(source), Path(source).suffix.removeprefix(".").lower()) as image:
                 boxes = detect(image)
-                if boxes:
-                    options = {"quality": 95} if Path(target).suffix.lower() in {".jpg", ".jpeg", ".webp", ".avif", ".heic", ".heif"} else {}
-                    with mosaic(image, boxes) as result:
-                        result.save(target, **options)
-                    row["faces"] = len(boxes)
+                with mosaic(image, boxes) as result:
+                    result.save(target, **SAVE_OPTIONS.get(Path(target).suffix.lower(), {}))
+                row["faces"] = len(boxes)
         except Exception as error:  # One unreadable image must not stop the others.
             row["error"] = str(error)
         print(json.dumps(row), flush=True)

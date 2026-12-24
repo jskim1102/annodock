@@ -999,4 +999,4 @@ export function ViewerPage({ datasetId }: ViewerPageProps) {
   );
 }
 
-export { fromDto as toEditorBox };
+export { fromDto as toEditorBox, toDto as toBoxDto };

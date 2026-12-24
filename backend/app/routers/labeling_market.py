@@ -3,12 +3,13 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
-from app.models import Dataset, Image, LabelingListing
+from app.models import Dataset, DatasetClass, Image, LabelingListing
 from app.routers.market import thumb_response
+from app.services.labeling_work import available_image
 
 router = APIRouter(prefix="/api/labeling-market", tags=["labeling-market"])
 Session = Annotated[AsyncSession, Depends(get_session)]
@@ -19,6 +20,8 @@ class LabelingListingUpdate(BaseModel):
     title: str = Field(default="", max_length=255)
     description: str = Field(default="", max_length=20000)
     status: Literal["draft", "published"] = "draft"
+    price_object: int = Field(default=10, ge=0, le=2**31 - 1, strict=True)
+    price_empty: int = Field(default=2, ge=0, le=2**31 - 1, strict=True)
 
     @field_validator("title")
     @classmethod
@@ -27,8 +30,11 @@ class LabelingListingUpdate(BaseModel):
 
 
 async def labeling_listing_rows(session: AsyncSession, *, admin=False, listing_id=None):
+    remaining = select(func.count(Image.id)).where(
+        Image.dataset_id == Dataset.id, available_image(),
+    ).correlate(Dataset).scalar_subquery()
     query = (
-        select(LabelingListing, Dataset.image_count)
+        select(LabelingListing, Dataset.image_count, remaining)
         .join_from(LabelingListing, Dataset, LabelingListing.dataset_id == Dataset.id)
         .where(Dataset.is_placeholder.is_(False)).order_by(LabelingListing.id.desc())
     )
@@ -36,14 +42,22 @@ async def labeling_listing_rows(session: AsyncSession, *, admin=False, listing_i
         query = query.where(LabelingListing.status == "published")
     if listing_id is not None:
         query = query.where(LabelingListing.id == listing_id)
+    listings = (await session.execute(query)).all()
+    classes = {}
+    if admin and listings:
+        for item in await session.scalars(select(DatasetClass).where(
+            DatasetClass.dataset_id.in_([row.dataset_id for row, _, _ in listings]),
+        ).order_by(DatasetClass.class_id)):
+            classes.setdefault(item.dataset_id, []).append({"class_id": item.class_id, "name": item.name})
     result = []
-    for row, count in await session.execute(query):
+    for row, count, remaining_count in listings:
         payload = {"id": row.id, "title": row.title, "description": row.description,
                    "label_type": row.label_type, "seller_name": row.seller_name,
+                   "price_object": row.price_object, "price_empty": row.price_empty, "remaining": remaining_count,
                    "image_count": count, "preview_count": min(6, count)}
         if admin:
             payload.update(dataset_id=row.dataset_id, source_folder=row.source_folder, status=row.status,
-                           updated_at=row.updated_at.isoformat())
+                           classes=classes.get(row.dataset_id, []), updated_at=row.updated_at.isoformat())
         result.append(payload)
     return result
 

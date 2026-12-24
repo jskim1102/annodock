@@ -290,7 +290,7 @@ for (const [kind, role] of [["personal", "owner"], ["team", "viewer"], ["team", 
   test(`${kind} ${role} has no market link in the app sidebar`, async t => {
     const h = await harness(t, { shell: true, kind, role });
     const links = h.find(node => node.props?.className === "sidebar-link");
-    assert.deepEqual(links.map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71"]);
+    assert.deepEqual(links.map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71", "/labeling-work?ws=71"]);
     const nav = h.find(node => node.type === "nav")[0];
     assert.equal(elements(nav, node => node.type === "hr" || node.props?.role === "separator").length, 0);
   });
@@ -298,7 +298,7 @@ for (const [kind, role] of [["personal", "owner"], ["team", "viewer"], ["team", 
 
 test("site admin shell adds management links and sends the brand to projects", async t => {
   const h = await harness(t, { shell: true, admin: true });
-  assert.deepEqual(h.find(node => node.props?.className === "sidebar-link").map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71", "/admin?ws=71", "/admin/market?ws=71"]);
+  assert.deepEqual(h.find(node => node.props?.className === "sidebar-link").map(node => node.props.href), ["/projects?ws=71", "/runs?ws=71", "/members?ws=71", "/labeling-work?ws=71", "/admin?ws=71", "/admin/market?ws=71"]);
   assert.equal(h.find(node => node.props?.className === "sidebar-brand")[0].props.href, "/projects?ws=71");
 });
 

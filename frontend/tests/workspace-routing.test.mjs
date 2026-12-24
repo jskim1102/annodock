@@ -64,7 +64,7 @@ async function harness(t, { path = "/projects", authUser = user, bootstrap, hydr
   };
   const key = `__workspaceRouting${Math.random().toString(16).slice(2)}`;
   globalThis[key] = { h, hooks };
-  const pageNames = ["LoginPage", "OAuthCallbackPage", "PasswordResetPage", "SignupPage", "VerifyEmailPage", "ProjectsPage", "AutoLabelPage", "AutoLabelReview", "RunDetailPage", "RunsPage", "TrainPage", "UploadPage", "ViewerPage", "InviteAcceptPage", "MembersPage", "MarketPage", "LabelingMarketPage", "MarketImportPage", "AdminPage", "AdminMarketPage"];
+  const pageNames = ["LoginPage", "OAuthCallbackPage", "PasswordResetPage", "SignupPage", "VerifyEmailPage", "ProjectsPage", "AutoLabelPage", "AutoLabelReview", "RunDetailPage", "RunsPage", "TrainPage", "UploadPage", "ViewerPage", "InviteAcceptPage", "MembersPage", "MarketPage", "LabelingMarketPage", "MarketImportPage", "AdminPage", "AdminMarketPage", "LabelingWorkPage", "MyWorkPage", "LabelingReviewPage"];
   const stub = url(`
     const { h, hooks } = globalThis[${JSON.stringify(key)}];
     export const {useEffect,useState,useRef,useSyncExternalStore} = hooks;

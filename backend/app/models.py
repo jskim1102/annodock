@@ -306,6 +306,7 @@ class LabelingListing(Base):
         CheckConstraint("label_type IN ('bbox','polygon')", name="ck_labeling_listings_label_type"),
         CheckConstraint("status IN ('draft','published')", name="ck_labeling_listings_status"),
         CheckConstraint("status != 'published' OR length(trim(title)) > 0", name="ck_labeling_listings_publishable"),
+        CheckConstraint("price_object >= 0 AND price_empty >= 0", name="ck_labeling_listings_prices"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -314,10 +315,72 @@ class LabelingListing(Base):
     label_type: Mapped[str] = mapped_column(String(16), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft", server_default="draft")
     title: Mapped[str] = mapped_column(String(255), nullable=False)
+    price_object: Mapped[int] = mapped_column(Integer, server_default="10")
+    price_empty: Mapped[int] = mapped_column(Integer, server_default="2")
     description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
     seller_name: Mapped[str] = mapped_column(String(255), nullable=False, default="AnnoDock", server_default="AnnoDock")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class LabelingTask(Base):
+    __tablename__ = "labeling_tasks"
+    __table_args__ = (
+        CheckConstraint("status IN ('active','waiting','pending','approved','skipped','expired')",
+                        name="ck_labeling_tasks_status"),
+        Index("uq_labeling_tasks_image", "image_id", unique=True,
+              postgresql_where=text("status IN ('active','waiting','pending','approved')")),
+        Index("uq_labeling_tasks_active_user", "listing_id", "user_id", unique=True,
+              postgresql_where=text("status = 'active'")),
+        Index("ix_labeling_tasks_user_listing", "user_id", "listing_id"),
+        Index("ix_labeling_tasks_listing_status", "listing_id", "status", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # Catalog removal must not cascade into submission history or the ledger.
+    listing_id: Mapped[int | None] = mapped_column(ForeignKey("labeling_listings.id", ondelete="SET NULL"))
+    image_id: Mapped[int | None] = mapped_column(ForeignKey("images.id", ondelete="SET NULL"))
+    listing_title: Mapped[str] = mapped_column(String(255))
+    user_id: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16), server_default="active")
+    base_boxes: Mapped[list[dict]] = mapped_column(JSONB)
+    image_version: Mapped[int | None] = mapped_column(Integer)
+    boxes: Mapped[list[dict]] = mapped_column(JSONB)
+    version: Mapped[int] = mapped_column(Integer, server_default="0")
+    reject_reason: Mapped[str | None] = mapped_column(Text)
+    price_object: Mapped[int] = mapped_column(Integer)
+    price_empty: Mapped[int] = mapped_column(Integer)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now() + interval '24 hours'"))
+
+
+class LabelingSubmission(Base):
+    __tablename__ = "labeling_submissions"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending','approved','rejected')", name="ck_labeling_submissions_status"),
+        CheckConstraint("counted_objects >= 0 AND credits >= 0", name="ck_labeling_submissions_rewards"),
+        Index("ix_labeling_submissions_review", "status", "submitted_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("labeling_tasks.id"), index=True)
+    base_boxes: Mapped[list[dict]] = mapped_column(JSONB)
+    boxes: Mapped[list[dict]] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(String(16), server_default="pending")
+    counted_objects: Mapped[int] = mapped_column(Integer)
+    credits: Mapped[int] = mapped_column(BigInteger)
+    reject_reason: Mapped[str | None] = mapped_column(Text)
+    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LabelingCredit(Base):
+    __tablename__ = "labeling_credits"
+    __table_args__ = (CheckConstraint("credits >= 0", name="ck_labeling_credits_nonnegative"),)
+
+    submission_id: Mapped[int] = mapped_column(ForeignKey("labeling_submissions.id"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    credits: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class LabelingImport(Base):

@@ -35,6 +35,7 @@ from app.models import (
 from app.services.assignments import image_order
 from app.services.cleanup import contained_training_run_path
 from app.services.dataset_deletion import dataset_deletion_path, ensure_no_auto_labels
+from app.services.labeling_work import ensure_class_ids_can_change
 from app.services.quota import (
     apply_dataset_storage_release,
     decrease_bytes_used,
@@ -1212,6 +1213,9 @@ async def replace_project_classes(
             old_class_id != new_class_id
             for old_class_id, new_class_id in class_id_remap.items()
         ):
+            await ensure_class_ids_can_change(session, {
+                row.dataset_id for row in dataset_classes if class_id_remap[row.class_id] != row.class_id
+            })
             # Versions guard the catalog generation even for images without
             # boxes. Match reclaim's stable image lock order for bulk changes.
             await session.execute(select(Image.id).where(

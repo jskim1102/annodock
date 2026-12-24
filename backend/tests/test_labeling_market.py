@@ -119,11 +119,13 @@ async def test_public_catalog_is_thumbnail_only_and_preserves_private_dataset_bo
     assert (await client.get(PUBLIC, headers=auth_headers(2))).json() == {"listings": []}
     assert (await client.get(f"{preview}/0")).status_code == 404
     assert (await client.patch(edit, json={"title": " ", "status": "published"})).status_code == 422
+    assert (await client.post(f"/api/admin/labeling-work/listings/{row['id']}/classes", json={"name": "box"})).status_code == 200
     response = await client.patch(edit, json={"title": "  라벨링 요청  ", "description": "사진 설명", "status": "published"})
     assert response.status_code == 200
     public = (await client.get(PUBLIC, headers=auth_headers(2))).json()["listings"]
     assert public == [{"id": row["id"], "title": "라벨링 요청", "description": "사진 설명", "label_type": "bbox",
-                       "seller_name": "AnnoDock", "image_count": 8, "preview_count": 6}]
+                       "seller_name": "AnnoDock", "image_count": 8, "preview_count": 6,
+                       "price_object": 10, "price_empty": 2, "remaining": 8}]
     for n in range(6):
         response = await client.get(f"{preview}/{n}", headers=auth_headers(2))
         assert response.status_code == 200 and response.headers["content-type"].startswith("image/")
@@ -187,6 +189,7 @@ async def test_admin_labeling_nas_images_and_videos_are_visible_without_registra
     async with httpx.AsyncClient(transport=client._transport, base_url="http://test") as guest:
         assert (await guest.get(url)).status_code == 401
         assert (await guest.get(PUBLIC + "?include_nas=true")).json()["listings"] == []
+    assert (await client.post(f"/api/admin/labeling-work/listings/{registered['id']}/classes", json={"name": "phone"})).status_code == 200
     assert (await client.patch(f"{ADMIN}/{registered['id']}", json={"status": "published"})).status_code == 200
     assert [r["id"] for r in (await client.get(PUBLIC)).json()["listings"]] == [registered["id"]]
     assert len((await client.get(url)).json()["listings"]) == 3
@@ -284,6 +287,7 @@ async def test_admin_labeling_previews_include_drafts_but_keep_guest_boundary(cl
     unlabeled_source(folder, 7)
     await labeling_import(client, app, folder.name)
     row = (await client.get(ADMIN)).json()['listings'][0]
+    assert (await client.post(f"/api/admin/labeling-work/listings/{row['id']}/classes", json={"name": "box"})).status_code == 200
     await assert_admin_preview_boundary(client, app, auth_headers, row, labeling=True)
 
 

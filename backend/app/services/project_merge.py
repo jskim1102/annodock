@@ -22,6 +22,7 @@ from app.models import (
     UploadJob,
     UploadSession,
 )
+from app.services.labeling_work import ensure_class_ids_can_change
 
 
 class ProjectMergeConflict(ValueError):
@@ -280,6 +281,10 @@ async def _merge_projects(
                 "어노테이션 클래스 정보가 데이터셋과 일치하지 않습니다."
             )
 
+    await ensure_class_ids_can_change(session, {
+        dataset_id for dataset_id, class_id in dataset_class_rows
+        if class_remap[dataset_by_id[dataset_id].project_id, class_id] != class_id
+    })
     target = Project(
         workspace_id=workspace_id,
         label_type=projects[0].label_type,
