@@ -264,7 +264,7 @@ export function getRuns(group: RunGroup, offset: number, limit: number, signal: 
   return requestJson<PageResponse<RunSummary> & { other_total: number }>(`/api/runs?${query}`, { signal });
 }
 
-export type RunStatus = RunSummary & Pick<RunDetail, "split_mode" | "error" | "class_map">;
+export type RunStatus = RunSummary & { market_trial?: boolean } & Pick<RunDetail, "split_mode" | "error" | "class_map">;
 
 export const getRunStatus = (runId: number, signal: AbortSignal) =>
   requestJson<RunStatus>(`/api/runs/${runId}/status`, { signal });
@@ -313,16 +313,19 @@ export function getRunInferenceImages(
   offset = 0,
   limit = 12,
   signal?: AbortSignal,
+  trial?: string,
 ): Promise<InferenceImagePage> {
   const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (trial) return requestJson(`/api/market/listings/${runId}/trial/images?${trial}&${query}`, { signal });
   return requestJson(`/api/runs/${runId}/inference-images?${query}`, { signal });
 }
 
 export async function inferRunBatch(
-  runId: number, ids: number[], selected: number | null, signal: AbortSignal,
+  runId: number, ids: number[], selected: number | null, signal: AbortSignal, trial?: string,
 ): Promise<Map<number, Blob>> {
   const response = await responseOrThrow(await apiFetch(
-    `/api/runs/${runId}/inference-batch`, { ...jsonPost({ ids, selected }), signal },
+    trial ? `/api/market/listings/${runId}/trial/predict?${trial}` : `/api/runs/${runId}/inference-batch`,
+    { ...jsonPost({ ids, selected }), signal },
   ));
   const parts = await response.formData();
   const images = new Map<number, Blob>();

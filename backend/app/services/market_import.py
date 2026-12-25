@@ -652,6 +652,14 @@ async def _import_locked(application, job_id):
                                        factory, upload_id, items, source_rel_paths=origins)
             async with factory() as session:
                 stored = (await session.execute(stored_query)).all()
+                if labeling is None and len(stored) > len(existing):
+                    listing = await session.scalar(select(MarketListing).where(
+                        MarketListing.dataset_id == dataset_id, MarketListing.status == "published",
+                    ).with_for_update())
+                    if listing:
+                        listing.test_run_id = None
+                        listing.test_state = "queued"
+                        await session.commit()
         paths = {row.rel_path for row in stored} if pending else existing
         for path in pending.keys() - paths:
             classified.excluded[path] = "broken_image"

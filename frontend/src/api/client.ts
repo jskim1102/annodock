@@ -1070,6 +1070,7 @@ export type MarketCard = Omit<MarketListing, "id" | "label_type" | "image_count"
 };
 export interface MarketCatalog { fields: string[]; listings: MarketCard[] }
 export interface AdminMarketListing extends MarketListing {
+  test_state?: "unprepared" | "queued" | "running" | "ready" | "failed";
   field_from_source: boolean;
   dataset_id: number;
   source_folder: string;
@@ -1256,7 +1257,7 @@ export function getAdminMarketPreviewLabels(id: number, signal?: AbortSignal): P
 export function getAdminLabelingPreview(id: number, n: number, signal?: AbortSignal): Promise<Blob> {
   return downloadResponse(`/api/admin/labeling-market/listings/${id}/preview/${n}`, { workspaceId: null, signal });
 }
-export function updateAdminMarketListing(id: number, body: MarketListingUpdate): Promise<AdminMarketListing> {
+export function updateAdminMarketListing(id: number, body: MarketListingUpdate | { prepare_model: true }): Promise<AdminMarketListing> {
   return requestJson(`/api/admin/market/listings/${id}`, { ...jsonInit("PATCH", body), workspaceId: null });
 }
 export function deleteAdminMarketListing(id: number): Promise<void> {

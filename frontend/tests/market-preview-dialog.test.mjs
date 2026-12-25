@@ -93,7 +93,10 @@ test("a published listing opens on its first folder with labeled photos and fold
   const overlay = elements(photos[0], node => node.type?.name === "PreviewLabels")[0];
   assert.equal(overlay.props.image.id, 100);
   assert.equal(overlay.props.classes, classes);
-  assert.equal(textOf(h.find(node => node.props?.className === "market-preview-note")[0]), "14장 중 12장 미리보기");
+  assert.equal(textOf(h.find(node => node.props?.className === "market-preview-foot")[0]), "테스트구매하기");
+  assert.equal(h.button("테스트").props.disabled, false);
+  h.button("테스트").props.onClick();
+  assert.deepEqual(h.context.opened, ["/market/test/7"]);
   assert.equal(h.button("다음"), undefined, "the preview never pages");
 });
 
@@ -102,7 +105,7 @@ test("a tab switches to the first twelve of another folder", async t => {
   h.button("밀림").props.onClick(); await h.settle();
   assert.deepEqual(h.context.calls.filter(([name]) => name === "getMarketBrowse").at(-1), ["getMarketBrowse", 7, "[4]_밀림"]);
   assert.equal(h.find(node => node.props?.className === "preview-labeled").length, 3);
-  assert.equal(h.find(node => node.props?.className === "market-preview-note").length, 0, "a folder shown in full needs no note");
+  assert.equal(textOf(h.find(node => node.props?.className === "market-preview-foot")[0]), "테스트구매하기");
 });
 
 test("a draft opened by an admin reads the admin preview; a single folder shows no tabs", async t => {

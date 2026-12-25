@@ -120,6 +120,7 @@ def safe_extract_zip(
     limits: ZipLimits,
     *,
     issues: list[ZipIssue] | None = None,
+    allowed_suffixes: frozenset[str] | None = None,
 ) -> list[Path]:
     """Extract into a sibling staging directory, then publish atomically."""
 
@@ -142,6 +143,8 @@ def safe_extract_zip(
         with zipfile.ZipFile(archive) as zipped:
             members = _validated_members(zipped, limits, rejected)
             for info, relative in members:
+                if allowed_suffixes is not None and relative.suffix.lower() not in allowed_suffixes:
+                    continue
                 current_path = info.filename
                 target = staging.joinpath(*relative.parts)
                 target.parent.mkdir(parents=True, exist_ok=True)

@@ -261,6 +261,7 @@ class Dataset(Base):
 class MarketListing(Base):
     __tablename__ = "market_listings"
     __table_args__ = (
+        Index("ix_market_test_run", "test_run_id"),
         UniqueConstraint("dataset_id", name="uq_market_listings_dataset"),
         UniqueConstraint("source_folder", "label_type", name="uq_market_listings_source_type"),
         CheckConstraint("label_type IN ('bbox','polygon')", name="ck_market_listings_label_type"),
@@ -272,6 +273,8 @@ class MarketListing(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     dataset_id: Mapped[int] = mapped_column(ForeignKey("datasets.id", ondelete="CASCADE"), nullable=False)
+    test_state: Mapped[str | None] = mapped_column(String(16))
+    test_run_id: Mapped[int | None] = mapped_column(ForeignKey("training_runs.id", ondelete="SET NULL"))
     source_folder: Mapped[str] = mapped_column(String(255), nullable=False)
     label_type: Mapped[str] = mapped_column(String(16), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="draft", server_default="draft")

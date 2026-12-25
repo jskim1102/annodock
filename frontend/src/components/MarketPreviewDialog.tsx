@@ -85,7 +85,6 @@ export function MarketPreviewDialog({ target, onClose }: { target: MarketPreview
     const edge = event.shiftKey ? buttons[0] : buttons.at(-1);
     if (document.activeElement === edge) { event.preventDefault(); (event.shiftKey ? buttons.at(-1) : buttons[0])?.focus(); }
   };
-  const size = page?.images.length ?? 0;
   return <div className="dialog-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
     <section className="dialog market-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="market-preview-title" onKeyDown={trapTab}>
       <button ref={close} className="btn btn-ghost btn-sm dialog-close" type="button" aria-label="닫기" onClick={onClose}><Icon name="x" size={16} /></button>
@@ -108,7 +107,7 @@ export function MarketPreviewDialog({ target, onClose }: { target: MarketPreview
             <PreviewLabels image={image} classes={page.classes} />
           </div> : <div key={image.id} aria-hidden="true" />)}</div>}
       <div className="market-preview-foot">
-        {page && page.total > size ? <p className="market-preview-note">{page.total.toLocaleString("ko-KR")}장 중 {size}장 미리보기</p> : null}
+        <button className="btn btn-secondary" type="button" disabled={!published} onClick={() => openAppPage(`/market/test/${id}`)}>테스트</button>
         <button ref={buy} className="btn btn-primary" type="button" aria-haspopup="dialog" disabled={price == null || !published} onClick={() => setPaying(true)}>구매하기</button>
       </div>
     </section>

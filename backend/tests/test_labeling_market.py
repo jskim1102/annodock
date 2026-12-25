@@ -15,21 +15,9 @@ from sqlalchemy.engine import make_url
 from app.models import Annotation, Dataset, Image, MarketImportJob, Project, Workspace
 from app.services import market_import
 from app.services.market_import import run_market_import
-from tests.test_market_import import market_admin, mixed_source, picture, label, start_import
+from tests.test_market_import import market_admin, mixed_source, no_faces, picture, label, start_import
 
-pytestmark = pytest.mark.asyncio
-
-
-@pytest.fixture(autouse=True)
-def no_faces(monkeypatch, tmp_path):
-    model = tmp_path / "face.jit"
-    model.touch()
-
-    async def unchanged(rows, temporary, done):
-        return rows
-
-    monkeypatch.setattr(market_import, "FACE_MODEL", model)
-    monkeypatch.setattr(market_import, "_mosaic_faces", unchanged)
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("no_faces")]
 
 
 PUBLIC = "/api/labeling-market/listings"
@@ -268,9 +256,13 @@ async def test_0026_roundtrip_preserves_existing_market_rows(client, app, market
             return {table: list(await session.scalars(text(f"SELECT row_to_json(t)::text FROM {table} t ORDER BY id")))
                     for table in ("market_listings", "market_import_jobs")}
 
-    before = await snapshot()
-    assert all(before.values())
+    at_head = await snapshot()
+    assert all(at_head.values())
     try:
+        # Compare 0026 against 0025 with the same market columns. 0042 adds
+        # model metadata, which is checked separately after returning to head.
+        await asyncio.to_thread(command.downgrade, config, "0026_labeling_listings")
+        before = await snapshot()
         await asyncio.to_thread(command.downgrade, config, "0025_market_listings")
         assert await snapshot() == before
         await asyncio.to_thread(command.upgrade, config, "0026_labeling_listings")
@@ -279,6 +271,7 @@ async def test_0026_roundtrip_preserves_existing_market_rows(client, app, market
         assert await snapshot() == before
     finally:
         await asyncio.to_thread(command.upgrade, config, "head")
+    assert await snapshot() == at_head
 
 
 async def test_admin_labeling_previews_include_drafts_but_keep_guest_boundary(client, app, market_admin, auth_headers):

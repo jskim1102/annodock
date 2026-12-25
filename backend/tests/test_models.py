@@ -11,6 +11,7 @@ from app.models import (
     ExportArtifact,
     Image,
     ImportIssue,
+    MarketListing,
     WorkspaceMember,
     MediaObject,
     Workspace,
@@ -28,6 +29,7 @@ from app.models import (
 
 
 EXPECTED_TABLES = {
+    "bbox_shortcuts",
     "projects",
     "project_classes",
     "datasets",
@@ -275,6 +277,15 @@ def test_metadata_contains_exactly_the_expected_tables() -> None:
         "market_listings", "market_import_jobs", "labeling_listings", "labeling_imports",
         "labeling_tasks", "labeling_submissions", "labeling_credits",
     }
+
+
+def test_market_test_model_is_an_optional_internal_run() -> None:
+    columns = MarketListing.__table__.columns
+    assert columns.test_state.nullable and columns.test_state.server_default is None
+    assert columns.test_run_id.nullable
+    reference, = columns.test_run_id.foreign_keys
+    assert reference.column is TrainingRun.__table__.columns.id
+    assert reference.ondelete == "SET NULL"
 
 
 def test_initial_tables_contain_the_contract_columns() -> None:

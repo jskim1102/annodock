@@ -167,7 +167,7 @@ export async function harness(t, page, role, props = {}, apiValues = {}, moduleO
         }).join("\n")}`);
       } else if (dependency === "./Viewer") {
         url = moduleUrl("export const toEditorBox = shape => shape, toBoxDto = box => box;");
-      } else if (["../components/ClassConflictResolutionPanel", "../components/RunCreatorTag", "../hooks/useRunNotice"].includes(dependency)) {
+      } else if (["./RunDetailPage", "../components/ClassConflictResolutionPanel", "../components/RunCreatorTag", "../hooks/useRunNotice"].includes(dependency)) {
         url = await compile(new URL(`${dependency}.tsx`, file));
       } else if (dependency.includes("/components/") || ["./SelectMenu", "./Icon", "./AuthenticatedImage"].includes(dependency)) {
         const names = bindings.replace(/[{}]/g, "").split(",").map((name) => name.trim()).filter(Boolean);

@@ -569,6 +569,17 @@ async def admin_market_listing_update(listing_id: int, body: ListingUpdate, _adm
     if listing is None:
         raise HTTPException(404, "상품을 찾을 수 없습니다.")
     changes = body.model_dump(exclude_unset=True)
+    if changes.pop("prepare_model", False):
+        if listing.status != "published" or changes:
+            raise HTTPException(422, "공개된 상품을 선택한 뒤 학습을 요청해 주세요.")
+        if listing.test_state == "queued":
+            raise HTTPException(409, "이미 모델 학습 대기열에 추가된 상품입니다.")
+        if listing.test_run_id:
+            run = await session.get(TrainingRun, listing.test_run_id)
+            if run and run.artifacts_deleted_at is None and run.state in ("running", "done", "queued"):
+                raise HTTPException(409, "이미 모델을 학습 중이거나 학습을 완료했습니다.")
+        listing.test_run_id = None
+        listing.test_state = "queued"
     if "field" in changes:
         source_field = categories.for_source(listing.source_folder)
         if source_field:
@@ -578,6 +589,9 @@ async def admin_market_listing_update(listing_id: int, body: ListingUpdate, _adm
         elif body.field is not None and body.field != listing.field:
             if body.field not in categories.fields or len(body.field) > 32:
                 raise HTTPException(422, "NAS 분류 목록에서 분야를 선택해 주세요.")
+    if listing.status != "published" and changes.get("status") == "published":
+        listing.test_state = "queued"
+        listing.test_run_id = None
     for key, value in changes.items():
         setattr(listing, key, value)
     if listing.status == "published" and (not listing.title.strip() or listing.price is None):

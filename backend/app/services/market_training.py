@@ -1,0 +1,129 @@
+"""Published-listing checkpoints and buyer-only holdouts for market trials."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+from dataclasses import dataclass, replace
+
+from sqlalchemy import select, text
+
+from app.models import Dataset, MarketListing, TrainingRun, WorkspaceMember
+from app.services.split import ImageSnapshot, SplitResult, prepare_splits
+from app.services.training import ACTIVE_RUN_DETAIL, TrainingConfig, TrainingRequestError, start_training
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Trial:
+    listing_id: int
+    seller_id: int
+    test_percent: int
+    uploads: tuple[ImageSnapshot, ...] = ()
+    classes: dict[int, str] | None = None
+
+
+def config_for(kind: str, title: str, *, epochs: int = 30, combined: bool = False):
+    from app.routers.training import TrainRequest
+
+    body = TrainRequest(
+        run_name=" ".join(title.split())[:255], weights="yolo26n-seg.pt" if kind == "polygon" else "yolo26n.pt",
+        epochs=epochs, imgsz=640, batch=-1, split_mode="3way" if combined else "2way",
+        cache="none", compile=False, exclude_unlabeled_images=True,
+    )
+    return TrainingConfig(
+        weights=body.weights, epochs=body.epochs, imgsz=body.imgsz, batch=body.batch,
+        split_mode=body.split_mode, ratios=body.ratios, seed=None,
+        exclude_unlabeled_images=True, include_unlabeled_images_in_test=False,
+        training_args=body.training_args(),
+    )
+
+
+def _fit_sources(buyer, seller, held):
+    # A purchased copy may have a different image ID and filename.
+    def digest(path):
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").digest()
+
+    sizes = {row.file_path.stat().st_size for row in held}
+    hashes = {digest(row.file_path) for row in held}
+
+    def available(row):
+        return row.file_path.stat().st_size not in sizes or digest(row.file_path) not in hashes
+
+    # Trainer warnings may include workdir names. Preserve grouping metadata
+    # for splitting, but keep the seller's file stems out of the buyer's log.
+    own = [row for row in buyer if available(row)]
+    store = [replace(row, stem=f"market-{i}") for i, row in enumerate(seller, 1) if available(row)]
+    return own, store
+
+
+async def trial_splits(images, seller_project, percent, seed):
+    buyer = [row for row in images if row.project_id != seller_project]
+    seller = [row for row in images if row.project_id == seller_project]
+    if len(buyer) < 2:
+        raise TrainingRequestError(422, "테스트와 학습에 사용할 내 라벨 이미지가 2장 이상 필요합니다.")
+
+    async def partition(rows, fraction):
+        # Bound each side independently. 1 - 0.9 is slightly below 0.1,
+        # which would trip the split validator for exactly ten images.
+        minimum = 1 / len(rows)
+        ratio = max(minimum, min(1 - minimum, fraction))
+        return await prepare_splits(rows, {"train": max(minimum, 1 - ratio), "valid": ratio}, seed=seed)
+
+    # Reserve the buyer holdout BEFORE constructing either training partition.
+    first = await partition(buyer, percent / 100)
+    held = first.assignments["valid"]
+    own, store = await asyncio.to_thread(_fit_sources, first.assignments["train"], seller, held)
+    if not held or not any(r.annotations for r in own) or not any(r.annotations for r in store):
+        raise TrainingRequestError(422, "테스트 이미지와 중복되지 않는 라벨 이미지가 양쪽에 필요합니다.")
+    train, valid = [], []
+    warnings = list(first.warnings)
+    for group in (own, store):
+        if len(group) == 1:
+            train.extend(group)
+            continue
+        part = await partition(group, 0.2)
+        train.extend(part.assignments["train"])
+        valid.extend(part.assignments["valid"])
+        warnings.extend(part.warnings)
+    if not valid:
+        raise TrainingRequestError(422, "검증용으로 분리할 라벨 이미지가 부족합니다.")
+    return SplitResult({"train": tuple(train), "valid": tuple(valid), "test": held}, tuple(warnings))
+
+
+async def train_next_listing(app):
+    """Claim one pending publication across API workers without blocking normal training."""
+    factory = app.state.session_factory
+    async with factory() as guard:
+        if not await guard.scalar(text("SELECT pg_try_advisory_xact_lock(194281, 2)")):
+            return
+        row = (await guard.execute(
+            select(MarketListing, Dataset.workspace_id, WorkspaceMember.user_id)
+            .join(Dataset, Dataset.id == MarketListing.dataset_id)
+            .join(WorkspaceMember, (WorkspaceMember.workspace_id == Dataset.workspace_id)
+                  & (WorkspaceMember.role == "owner"))
+            .where(MarketListing.status == "published", MarketListing.test_state == "queued",
+                   Dataset.status == "ready")
+            .order_by(MarketListing.updated_at, MarketListing.id).limit(1)
+        )).first()
+        if not row or await guard.scalar(select(TrainingRun.id).where(
+            TrainingRun.state.in_(("running", "canceling"))).limit(1)):
+            return
+        listing, workspace_id, owner = row
+        try:
+            async with factory() as session:
+                await start_training(
+                    session, app.state.settings, listing.dataset_id, workspace_id,
+                    config_for(listing.label_type, f"마켓 모델 · {listing.title}"),
+                    created_by=owner, publication=listing.id,
+                )
+        except Exception as exc:
+            if isinstance(exc, TrainingRequestError) and exc.detail == ACTIVE_RUN_DETAIL:
+                return
+            logger.exception("Could not prepare market model %s", listing.id)
+            await guard.refresh(listing, with_for_update=True)
+            if listing.test_state == "queued":
+                listing.test_state = "failed"
+                await guard.commit()

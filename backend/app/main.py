@@ -28,6 +28,8 @@ from app.routers.invites import router as invites_router
 from app.routers.jobs import router as jobs_router
 from app.routers.models import router as models_router
 from app.routers.market import router as market_router
+from app.routers.market_trials import router as market_trials_router
+from app.services.market_training import train_next_listing
 from app.routers.labeling_market import router as labeling_market_router
 from app.routers.labeling_work import review as labeling_review_router, router as labeling_work_router
 from app.routers.projects import router as projects_router
@@ -39,7 +41,7 @@ from app.routers.uploads import router as uploads_router
 from app.routers.workspaces import router as workspaces_router
 from app.services.storage import recover_dataset_deletions, recover_merge_staging
 from app.services.preparation import shutdown_preparation
-from app.services.reaper import run_reaper_loop
+from app.services.reaper import _periodic, run_reaper_loop
 from app.services.jobs import recover_upload_jobs
 from app.services.market_import import recover_market_imports
 
@@ -75,6 +77,9 @@ def create_app(
             await asyncio.to_thread(recover_merge_staging, runtime.storage_dir)
             await recover_upload_jobs(application)
             await recover_market_imports(application)
+            application.state.job_tasks.add(asyncio.create_task(
+                _periodic(lambda: train_next_listing(application), 15), name="market-model-queue",
+            ))
             reaper_task = asyncio.create_task(
                 run_reaper_loop(
                     application.state.session_factory,
@@ -172,6 +177,7 @@ def create_app(
     application.include_router(labeling_work_router)
     application.include_router(admin_router)
     application.include_router(market_router)
+    application.include_router(market_trials_router)
     application.include_router(labeling_market_router)
     application.include_router(workspaces_router)
     application.include_router(invites_router)

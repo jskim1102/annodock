@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import load_only
 
 from app.db import set_local_lock_timeout
-from app.models import Dataset, TrainingRun, UploadBatch, UploadJob, UploadSession
+from app.models import Dataset, MarketListing, RunImage, TrainingRun, UploadBatch, UploadJob, UploadSession
 from app.services.jobs import LOCK_RETRY_EXHAUSTED
 from app.services.quota import decrease_bytes_used, run_accounted_bytes
 from app.services.uploads import upload_ids_match
@@ -493,6 +493,18 @@ def finalize_pending_deletions(root: Path) -> RetentionResult:
     return RetentionResult(finalized_pending=finalized)
 
 
+async def mark_artifacts_deleted(
+    session: AsyncSession, run: TrainingRun, observed_at: datetime,
+) -> None:
+    run.artifacts_deleted_at = observed_at
+    run.artifact_bytes = 0
+    if (run.training_args or {}).get("_market_trial") and run.dataset_id is None:
+        # Preserve split counts for the metrics page, without retaining upload paths.
+        await session.execute(update(RunImage).where(RunImage.run_id == run.id).values(
+            filename="expired", rel_path="expired", stem="expired",
+        ))
+
+
 async def retain_run_artifacts(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -506,22 +518,28 @@ async def retain_run_artifacts(
     if keep_count < 0 or keep_days < 0:
         raise ValueError("retention limits must be non-negative")
     observed_at = now or datetime.now(timezone.utc)
+    unpinned = ~select(MarketListing.id).where(
+        MarketListing.test_run_id == TrainingRun.id, MarketListing.status == "published",
+    ).exists()
     ranked = (
         select(
             TrainingRun.id, TrainingRun.finished_at,
+            TrainingRun.training_args["_market_trial"].as_integer().label("trial"),
             func.row_number().over(
-                partition_by=TrainingRun.workspace_id,
+                partition_by=(TrainingRun.workspace_id,
+                              TrainingRun.training_args["_market_trial"].as_integer().is_not(None)),
                 order_by=(func.coalesce(TrainingRun.finished_at, TrainingRun.created_at).desc(),
                           TrainingRun.id.desc()),
             ).label("position"),
         )
-        .where(TrainingRun.state.in_(TERMINAL_RUN_STATES), TrainingRun.artifacts_deleted_at.is_(None))
+        .where(unpinned, TrainingRun.state.in_(TERMINAL_RUN_STATES), TrainingRun.artifacts_deleted_at.is_(None))
         .subquery()
     )
     async with session_factory() as session:
         candidate_ids = (await session.scalars(
             select(ranked.c.id).where(
                 (ranked.c.position > keep_count)
+                | (ranked.c.trial.is_not(None) & (ranked.c.finished_at < observed_at - timedelta(hours=24)))
                 | (ranked.c.finished_at < observed_at - timedelta(days=keep_days))
             )
         )).all()
@@ -533,7 +551,7 @@ async def retain_run_artifacts(
             run = await session.scalar(
                 select(TrainingRun)
                 .where(
-                    TrainingRun.id == run_id,
+                    TrainingRun.id == run_id, unpinned,
                     TrainingRun.state.in_(TERMINAL_RUN_STATES),
                     TrainingRun.artifacts_deleted_at.is_(None),
                 )
@@ -544,8 +562,7 @@ async def retain_run_artifacts(
             artifact_bytes = await run_accounted_bytes(storage_dir, run)
             staged = await stage_run_artifacts_async(storage_dir, run.out_dir, session)
             async with commit_deletions(session, [staged]):
-                run.artifacts_deleted_at = observed_at
-                run.artifact_bytes = 0
+                await mark_artifacts_deleted(session, run, observed_at)
                 if artifact_bytes:
                     await decrease_bytes_used(session, run.workspace_id, artifact_bytes)
         removed_runs += 1

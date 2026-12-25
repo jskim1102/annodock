@@ -238,7 +238,7 @@ async function harness(t, options = {}) {
       AutoLabelPage = page("AutoLabelPage"), AutoLabelReview = page("AutoLabelReview"),
       RunsPage = page("RunsPage"), TrainPage = page("TrainPage"), UploadPage = page("UploadPage"),
       ViewerPage = page("ViewerPage"), AdminPage = page("AdminPage"), AdminMarketPage = page("AdminMarketPage"),
-      InviteAcceptPage = page("InviteAcceptPage"), MembersPage = page("MembersPage"), MarketPage = page("MarketPage"), LabelingMarketPage = page("LabelingMarketPage"), MarketImportPage = page("MarketImportPage"),
+      InviteAcceptPage = page("InviteAcceptPage"), MembersPage = page("MembersPage"), MarketPage = page("MarketPage"), LabelingMarketPage = page("LabelingMarketPage"), MarketImportPage = page("MarketImportPage"), MarketTestPage = page("MarketTestPage"),
       LabelingWorkPage = page("LabelingWorkPage"), MyWorkPage = page("MyWorkPage"), LabelingReviewPage = page("LabelingReviewPage");
   `);
   let navModule, workspaceModule, switcherModule;
@@ -1039,4 +1039,10 @@ test("the labeling screen keeps its listing and task through login", async t => 
   const h = await harness(t, { path: "/labeling-work/5?task=9", session: anonymous });
   await h.settle();
   assert.deepEqual(h.destinations, ["/login?next=%2Flabeling-work%2F5%3Ftask%3D9"]);
+});
+
+test("a published listing's test button leads to its own app page", async t => {
+  const h = await harness(t, { path: "/market/test/17", granted: false });
+  await h.settle();
+  assert.equal(pageName(h), "MarketTestPage");
 });

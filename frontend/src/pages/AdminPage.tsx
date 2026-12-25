@@ -1248,6 +1248,24 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
     } catch (error) { if (mounted.current) setSaveError(actionErrorMessage(error, "상품을 저장하지 못했습니다.")); }
     finally { savingRef.current = false; if (mounted.current) setSaving(false); }
   };
+  const prepareModel = async () => {
+    if (!editor || editor.kind !== "dataset" || dirty || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError("");
+    try {
+      const updated = await updateAdminMarketListing(editor.listing.id, { prepare_model: true });
+      if (!mounted.current) return;
+      setListings(current => current.map(item => item.id === updated.id ? updated : item));
+      setEditor(marketEdit("dataset", updated));
+      setSaveMessage("테스트 모델을 학습 대기열에 추가했습니다.");
+    } catch (error) {
+      if (mounted.current) setSaveError(actionErrorMessage(error, "학습을 요청하지 못했습니다."));
+    } finally {
+      savingRef.current = false;
+      if (mounted.current) setSaving(false);
+    }
+  };
   const remove = async () => {
     if (!editor || editor.kind !== "dataset" || savingRef.current) return;
     const id = editor.listing.id;
@@ -1410,6 +1428,15 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
           labels={labels?.images[n] && { image: labels.images[n], classes: labels.classes }} />) : <div className="admin-market-previews-none">미리볼 그림이 없습니다</div>}
       </div></section><section className="admin-market-section"><h3>{editor.kind === "dataset" ? "상품 정보" : "항목 정보"}</h3>
         <form className="admin-market-form" noValidate onSubmit={event => { event.preventDefault(); if (dirty) void save(editor.listing.status); }}>
+          {editor.kind === "dataset" && "test_state" in editor.listing && editor.listing.test_state &&
+            <div className="field is-wide">
+              <span>구매 전 테스트 모델 · {editor.listing.status === "draft" ? "공개 시 자동 학습" : ({
+                unprepared: "미준비", queued: "학습 대기 중", running: "학습 중", ready: "준비 완료", failed: "학습 실패",
+              })[editor.listing.test_state]}</span>
+              {editor.listing.status === "published" && ["unprepared", "failed"].includes(editor.listing.test_state) &&
+                <button className="btn btn-secondary btn-sm" type="button" disabled={dirty || saving}
+                  onClick={() => void prepareModel()}>모델 학습 요청</button>}
+            </div>}
           <div className="field is-wide"><label htmlFor="amk-title">제목</label><input id="amk-title" className="input" maxLength={255} value={editor.title} disabled={saving} onChange={event => edit("title", event.currentTarget.value)} /></div>
           {editor.kind === "dataset" ? <><div className="field">
             <label htmlFor="amk-field">분야</label>

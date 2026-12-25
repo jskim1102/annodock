@@ -37,7 +37,7 @@ test("app address: only the two market paths leave for the market address", t =>
   assert.equal(nav.onMarketSite(), false);
   assert.equal(nav.marketSiteUrl("/market?ws=3"), "https://market.example.com/market");
   assert.equal(nav.marketSiteUrl("/labeling-market/"), "https://market.example.com/labeling-market");
-  for (const path of ["/", "/admin/market", "/projects", "/marketx", "/market/1", "/login?next=%2Fmarket"]) assert.equal(nav.marketSiteUrl(path), null, path);
+  for (const path of ["/", "/admin/market", "/projects", "/marketx", "/market/1", "/market/test/17", "/login?next=%2Fmarket"]) assert.equal(nav.marketSiteUrl(path), null, path);
   assert.equal(nav.navigateWithinApp("/labeling-market?ws=3"), true);
   assert.equal(nav.navigateWithinApp("/admin/market?ws=3"), true);
   assert.deepEqual(calls, [["assign", "https://market.example.com/labeling-market"], ["push", "/admin/market?ws=3"]]);
@@ -63,16 +63,19 @@ for (const host of ["market.example.com", ""]) {
   });
 }
 
-for (const [from, expected] of [
-  ["https://market.example.com/market", ["assign", "https://app.example.com/market/import/17"]],
-  ["https://app.example.com/projects?ws=3", ["push", "/market/import/17?ws=3"]],
-]) test(`openAppPage from ${new URL(from).hostname}: the market address leaves for the app address, the app stays inside`, t => {
-  globalThis.__APP_URL__ = "https://app.example.com";
-  t.after(() => { delete globalThis.__APP_URL__; });
-  const calls = at(t, from, "market.example.com");
-  nav.openAppPage("/market/import/17");
-  assert.deepEqual(calls, [expected]);
-});
+for (const action of ["import", "test"]) {
+  const path = `/market/${action}/17`;
+  for (const [from, expected] of [
+    ["https://market.example.com/market", ["assign", `https://app.example.com${path}`]],
+    ["https://app.example.com/projects?ws=3", ["push", `${path}?ws=3`]],
+  ]) test(`openAppPage from ${new URL(from).hostname} opens the listing's ${action} page in the app`, t => {
+    globalThis.__APP_URL__ = "https://app.example.com";
+    t.after(() => { delete globalThis.__APP_URL__; });
+    const calls = at(t, from, "market.example.com");
+    nav.openAppPage(path);
+    assert.deepEqual(calls, [expected]);
+  });
+}
 
 // --- market address screens: rendered with stubbed dependencies, as in market-page.test.mjs ---
 const moduleUrl = text => `data:text/javascript;base64,${Buffer.from(text).toString("base64")}`;

@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
 from app.deps import EditorWorkspaceDep
-from app.models import Annotation, Dataset, DatasetClass, Image, MarketListing, ProjectClass
+from app.models import Annotation, Dataset, DatasetClass, Image, MarketListing, ProjectClass, TrainingRun
 from app.services.market_categories import MarketCategories, market_categories
 from app.services.market_copy import copy_listing_to_project
 from app.services.storage import StorageBoundaryError, contained_storage_path
@@ -24,6 +24,7 @@ Categories = Annotated[MarketCategories, Depends(market_categories)]
 
 class ListingUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    prepare_model: bool = False
     title: str = Field(default="", max_length=255)
     field: str | None = Field(default=None, max_length=255)
     price: int | None = Field(default=None, ge=0, le=2**53 - 1, strict=True)
@@ -72,6 +73,15 @@ async def listing_rows(session: AsyncSession, categories: MarketCategories, *, a
             .where(DatasetClass.dataset_id.in_(ids)).order_by(DatasetClass.class_id)
         ):
             classes.setdefault(row.dataset_id, []).append(row.name)
+    model_states = {}
+    if admin:
+        run_ids = [item.test_run_id for item, _ in listings if item.test_run_id]
+        if run_ids:
+            for run_id, state, deleted in await session.execute(select(
+                TrainingRun.id, TrainingRun.state, TrainingRun.artifacts_deleted_at,
+            ).where(TrainingRun.id.in_(run_ids))):
+                model_states[run_id] = ("failed" if deleted else
+                    {"done": "ready", "running": "running", "queued": "queued"}.get(state, "failed"))
     covers = set()
     if storage_dir is not None:
         published = {row.id for row, _ in listings if row.status == "published"}
@@ -87,6 +97,8 @@ async def listing_rows(session: AsyncSession, categories: MarketCategories, *, a
         if storage_dir is not None:
             payload["has_cover"] = row.id in covers
         if admin:
+            payload["test_state"] = model_states.get(row.test_run_id,
+                "failed" if row.test_state == "submitted" else row.test_state or "unprepared")
             payload.update(field_from_source=source_field is not None, dataset_id=row.dataset_id, source_folder=row.source_folder, status=row.status,
                            updated_at=row.updated_at.isoformat())
         result.append(payload)

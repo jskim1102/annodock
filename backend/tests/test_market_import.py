@@ -92,6 +92,20 @@ async def start_import(client, app, name):
     return response.json()
 
 
+@pytest.fixture
+def no_faces(monkeypatch, tmp_path):
+    """NAS identity and label import tests use solid-color images and no external face model."""
+    from app.services import market_import
+    model = tmp_path / "face.jit"
+    model.touch()
+
+    async def unchanged(rows, temporary, done):
+        return rows
+
+    monkeypatch.setattr(market_import, "FACE_MODEL", model)
+    monkeypatch.setattr(market_import, "_mosaic_faces", unchanged)
+
+
 async def test_import_copies_and_repeats_without_duplicates(client, app, market_admin):
     same_name = (await client.post("/api/workspaces", json={"name": "AnnoDock"})).json()["id"]
     app.state.settings = app.state.settings.model_copy(update={"quota_bytes_per_user": 1})
@@ -147,7 +161,7 @@ async def test_admin_disabled_path_and_concurrency(client, app, market_admin, au
     assert (await client.get(path)).status_code == 503
 
 
-async def test_nas_columns_and_nested_import_identity(client, app, market_admin, auth_headers, tmp_path):
+async def test_nas_columns_and_nested_import_identity(client, app, market_admin, auth_headers, tmp_path, no_faces):
     root = market_admin / "annodock"
     legacy = root / "[2]_도로·교통"
     name = "[1]_test-휴대폰매장(실내)"

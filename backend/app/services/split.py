@@ -837,6 +837,7 @@ async def persist_run_images(
     *,
     inference_split: str,
     reserved_ids: dict[int, int] | None = None,
+    private_project: int | None = None,
 ) -> dict[int, int]:
     """Insert memberships in batches and retain only the archive ID mapping."""
     archive_ids: dict[int, int] = {}
@@ -855,6 +856,12 @@ async def persist_run_images(
             if split == inference_split and reserved_ids is not None:
                 for row in rows:
                     row["id"] = reserved_ids[row["image_id"]]
+            if private_project is not None:
+                for row, image in zip(rows, images[start:start + SNAPSHOT_BATCH_SIZE], strict=True):
+                    if image.project_id == private_project:
+                        row.update(image_id=None, stem="market", filename="market", rel_path="market")
+                    elif image.id < 0:
+                        row["image_id"] = None
             result = await session.execute(statement, rows)
             if split == inference_split and reserved_ids is None:
                 archive_ids.update(result.all())

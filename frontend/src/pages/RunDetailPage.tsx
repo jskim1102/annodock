@@ -273,21 +273,6 @@ export function RunDetailPage({ runId }: { runId: number }) {
   const requestMetrics = useRef<((epoch: number) => void) | null>(null);
   const observedRunStateRef = useRef<RunState | null>(null);
 
-  const [inferencePage, setInferencePage] = useState<InferenceImagePage | null>(null);
-  const [inferenceTotal, setInferenceTotal] = useState<number | null>(null);
-  const [imageIndex, setImageIndex] = useState(0);
-  const [scrubIndex, setScrubIndex] = useState<number | null>(null);
-  const [inferenceLoading, setInferenceLoading] = useState(false);
-  const [inferenceError, setInferenceError] = useState<string | null>(null);
-  const [prediction, setPrediction] = useState<{ id: number; url: string } | null>(null);
-  const [pageAttempt, setPageAttempt] = useState(0);
-  const [predictionAttempt, setPredictionAttempt] = useState(0);
-  const queueRef = useRef<ReturnType<typeof createInferenceQueue> | null>(null);
-  const [predictionLoading, setPredictionLoading] = useState(false);
-  const [visibleThumbs, setVisibleThumbs] = useState([0, 1, 2, 3]);
-  const selectedThumb = useRef<HTMLButtonElement>(null);
-  const [inferenceZoom, setInferenceZoom] = useState(100);
-
   useEffect(() => {
     setRun(null);
     setMetrics([]);
@@ -437,7 +422,160 @@ export function RunDetailPage({ runId }: { runId: number }) {
     && run.state === "done"
     && run.artifacts_deleted_at === null;
 
-  const { ref: inferenceSection, ready: nearViewer } = useNearViewport<HTMLElement>(canInfer);
+  const charts = useMemo(() => (
+    <div className="chart-grid-layout">
+      <ChartCard type="loss" metrics={metrics} totalEpochs={run?.epochs ?? 0} segmentation={run?.weights.endsWith("-seg.pt")} />
+      <ChartCard type="map" metrics={metrics} totalEpochs={run?.epochs ?? 0} segmentation={run?.weights.endsWith("-seg.pt")} />
+    </div>
+  ), [metrics, run?.epochs, run?.weights]);
+
+  if (loadError === 404) {
+    return (
+      <main className="not-found">
+        <h1>학습 run을 찾을 수 없습니다.</h1>
+        <a onClick={followAppLink} href={appHref("/runs")}>AI 학습 목록으로 돌아가기</a>
+      </main>
+    );
+  }
+
+  const progress = run && run.epochs > 0
+    ? Math.min(100, Math.max(0, Math.round(run.epoch / run.epochs * 100)))
+    : 0;
+  const canCancel = canManage && run !== null && (run.state === "queued" || run.state === "running");
+  const canDownload = !run?.market_trial && run?.state === "done" && run.artifacts_deleted_at === null;
+
+  const handleCancel = async () => {
+    if (!canCancel || canceling) return;
+    setCanceling(true);
+    setActionError(null);
+    setNotice(null);
+    statusRequest.current?.abort();
+    try {
+      const result = await cancelRun(runId);
+      setRun((current) => current === null ? null : { ...current, state: result.state });
+      setNotice("학습을 취소했습니다.");
+    } catch (reason: unknown) {
+      setActionError(errorMessage(reason, "학습을 취소하지 못했습니다."));
+    } finally {
+      setCanceling(false);
+      setRefreshVersion(value => value + 1);
+    }
+  };
+
+  const handleDownload = async () => {
+    if (!canDownload || downloading) return;
+    setDownloading(true);
+    setActionError(null);
+    setNotice(null);
+    try {
+      await downloadArtifact(runId, "best.pt");
+      setNotice("best.pt 다운로드를 시작했습니다.");
+    } catch (reason: unknown) {
+      setActionError(errorMessage(reason, "best.pt를 다운로드하지 못했습니다."));
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  return (
+    <AppShell active="runs" mainClassName="run-detail" trainingActive={run && ACTIVE_STATES.has(run.state) ? true : undefined}>
+      <header className="page-head">
+        <div>
+          <p className="kicker" aria-hidden={!run?.run_name}>AI Training / {run?.run_name ? `run ${runId}` : "Run details"}</p>
+          <div className="run-title-row">
+            <h1 title={run?.run_name ?? undefined}>{run?.run_name ?? `run ${runId}`}</h1>
+            {statusTag(run?.state ?? null)}
+            {run?.created_by != null && <RunCreatorTag id={run.created_by} names={creators} />}
+          </div>
+        </div>
+        <div className="page-head-actions">
+          <a className="btn btn-ghost" href={appHref("/runs")} onClick={followAppLink}><Icon name="chevron-left" size={16} />AI 학습으로 돌아가기</a>
+          {canManage ? <button className="btn btn-danger" type="button" disabled={!canCancel || canceling} onClick={() => void handleCancel()}>{canceling ? "취소 중…" : "취소"}</button> : null}
+          {run?.market_trial ? <span className="tag tag-accent">구매 전 테스트</span> :
+          <button className="btn btn-primary" type="button" disabled={!canDownload || downloading} onClick={() => void handleDownload()}><Icon name="download" size={17} />{downloading ? "다운로드 중…" : "best.pt 다운로드"}</button>}
+        </div>
+      </header>
+      {loadError ? <div className="run-notice" role="alert">{loadError}</div> : null}
+      {metricError ? <div className="run-notice" role="alert">{metricError}</div> : null}
+      {logError ? <div className="run-notice" role="alert">{logError}</div> : null}
+      {loadError || metricError || logError ? <button className="btn btn-ghost btn-sm" type="button"
+        disabled={canceling} onClick={() => setRefreshVersion(value => value + 1)}>다시 시도</button> : null}
+      {actionError ? <div className="run-notice" role="alert">{actionError}</div> : null}
+      {run?.error ? <div className="run-notice" role="alert">{run.error}</div> : null}
+      {notice}
+      {run?.market_trial && <p className="banner banner-info">내 데이터에서 따로 남긴 이미지만 테스트합니다. 결과 이미지와 가중치는 학습 종료 후 최대 24시간 동안 유지되며 다운로드할 수 없습니다.</p>}
+
+      <section className="card card-pad run-progress-card">
+        <span className="icon-tile"><Icon name="cpu" size={27} /></span>
+        <div className="run-stat">학습 진행률<strong>{progress}%</strong></div>
+        <div className="run-progress-line">
+          <strong>{run?.epoch ?? 0} / {run?.epochs ?? 0} epoch</strong>
+          <span className="code-text">{run?.weights?.replace(".pt", "")}</span>
+          <span className="bar"><i style={{ width: `${progress}%` }} /></span>
+        </div>
+        <div className="run-stat">소요 시간<strong>{timingText(run)}</strong></div>
+        <div className="run-stat">데이터셋<strong title={run?.dataset_name}>{run?.dataset_name ?? "—"}</strong></div>
+      </section>
+
+      {canInfer ? <InferenceViewer key={runId} runId={runId} split={run.split_mode === "3way" ? "test" : "valid"}
+        segmentation={run.weights.endsWith("-seg.pt")} /> : null}
+      {charts}
+      <section className="card training-terminal" aria-labelledby="terminal-title">
+        <header className="terminal-toolbar">
+          <h2 id="terminal-title"><span aria-hidden="true">&gt;_</span>학습 터미널</h2>
+          <label className="search-field">
+            <Icon name="search" size={14} /><span className="sr-only">출력 검색</span>
+            <input type="search" placeholder="출력 검색" value={search} onChange={event => setSearch(event.target.value)} />
+          </label>
+          <button className="log-follow" type="button" aria-pressed={follow} onClick={() => setFollow(current => !current)}>
+            <span className="follow-dot" />자동 스크롤
+          </button>
+        </header>
+        <div className={`terminal-screen${live && !search.trim() ? " is-live" : ""}`}
+          role="log" aria-live="off" aria-label="학습 터미널 출력" tabIndex={0} ref={consoleRef}
+          onScroll={({ currentTarget }) => {
+            const { scrollTop, clientHeight, scrollHeight } = currentTarget;
+            setFollow(scrollTop + clientHeight >= scrollHeight - 4);
+          }}>
+          {visibleRows.map(({ text, spans }, index) => (
+            <div key={index} className={/error|traceback|failed/i.test(text) ? "line-error" : undefined}>
+              {spans.map((span, i) => span.color || span.bold
+                ? <span key={i} style={{ color: span.color, fontWeight: span.bold ? 700 : undefined }}>{span.text}</span>
+                : span.text)}
+            </div>
+          ))}
+          {!visibleRows.length && <div>{search.trim() ? "검색 결과가 없습니다."
+            : run?.artifacts_deleted_at ? "학습 산출물이 정리되었습니다."
+            : !run || live ? "학습 출력을 기다리는 중…" : "학습 출력이 없습니다."}</div>}
+        </div>
+      </section>
+    </AppShell>
+  );
+}
+
+
+export function InferenceViewer({ runId, split, segmentation, trial }: {
+  runId: number;
+  split: "valid" | "test";
+  segmentation: boolean;
+  trial?: string;
+}) {
+  const [inferencePage, setInferencePage] = useState<InferenceImagePage | null>(null);
+  const [inferenceTotal, setInferenceTotal] = useState<number | null>(null);
+  const [imageIndex, setImageIndex] = useState(0);
+  const [scrubIndex, setScrubIndex] = useState<number | null>(null);
+  const [inferenceLoading, setInferenceLoading] = useState(false);
+  const [inferenceError, setInferenceError] = useState<string | null>(null);
+  const [prediction, setPrediction] = useState<{ id: number; url: string } | null>(null);
+  const [pageAttempt, setPageAttempt] = useState(0);
+  const [predictionAttempt, setPredictionAttempt] = useState(0);
+  const queueRef = useRef<ReturnType<typeof createInferenceQueue> | null>(null);
+  const [predictionLoading, setPredictionLoading] = useState(false);
+  const [visibleThumbs, setVisibleThumbs] = useState([0, 1, 2, 3]);
+  const selectedThumb = useRef<HTMLButtonElement>(null);
+  const [inferenceZoom, setInferenceZoom] = useState(100);
+
+  const { ref: inferenceSection, ready: nearViewer } = useNearViewport<HTMLElement>(true);
   useEffect(() => {
     setInferencePage(null);
     setInferenceTotal(null);
@@ -445,29 +583,28 @@ export function RunDetailPage({ runId }: { runId: number }) {
     setScrubIndex(null);
     setInferenceError(null);
     setInferenceZoom(100);
-    if (!canInfer) return;
     const queue = createInferenceQueue(
       (id, signal) => inferRunImage(runId, id, signal),
-      (ids, selected, signal) => inferRunBatch(runId, ids, selected, signal),
+      (ids, selected, signal) => inferRunBatch(runId, ids, selected, signal, trial),
     );
     queueRef.current = queue;
     return () => {
       queue.close();
       queueRef.current = null;
     };
-  }, [canInfer, runId]);
+  }, [runId, trial]);
 
   const selectedImage = imageIndex % INFERENCE_PAGE_SIZE;
   const pageOffset = imageIndex - selectedImage;
 
   useEffect(() => {
-    if (!canInfer || !nearViewer) return;
+    if (!nearViewer) return;
     const controller = new AbortController();
     const { signal } = controller;
     setInferenceLoading(true);
     setInferenceError(null);
     setInferencePage(null);
-    void getRunInferenceImages(runId, pageOffset, INFERENCE_PAGE_SIZE, signal)
+    void getRunInferenceImages(runId, pageOffset, INFERENCE_PAGE_SIZE, signal, trial)
       .then((page) => {
         if (signal.aborted) return;
         setInferencePage(page);
@@ -484,7 +621,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
         if (!signal.aborted) setInferenceLoading(false);
       });
     return () => controller.abort();
-  }, [canInfer, nearViewer, pageOffset, runId, pageAttempt]);
+  }, [nearViewer, pageOffset, runId, pageAttempt, trial]);
 
   const selectedInferenceImage = inferencePage?.items[selectedImage];
   const imageId = selectedInferenceImage?.id;
@@ -530,7 +667,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
     setInferenceZoom(100);
     setPrediction(null);
     const queue = queueRef.current;
-    if (!canInfer || imageId === undefined || !queue) {
+    if (imageId === undefined || !queue) {
       setPredictionLoading(false);
       return;
     }
@@ -566,62 +703,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
       if (timer !== undefined) window.clearTimeout(timer);
       if (url) URL.revokeObjectURL(url);
     };
-  }, [canInfer, runId, imageId, predictionAttempt, inferencePage?.supports_batch]);
-
-  const charts = useMemo(() => (
-    <div className="chart-grid-layout">
-      <ChartCard type="loss" metrics={metrics} totalEpochs={run?.epochs ?? 0} segmentation={run?.weights.endsWith("-seg.pt")} />
-      <ChartCard type="map" metrics={metrics} totalEpochs={run?.epochs ?? 0} segmentation={run?.weights.endsWith("-seg.pt")} />
-    </div>
-  ), [metrics, run?.epochs, run?.weights]);
-
-  if (loadError === 404) {
-    return (
-      <main className="not-found">
-        <h1>학습 run을 찾을 수 없습니다.</h1>
-        <a onClick={followAppLink} href={appHref("/runs")}>AI 학습 목록으로 돌아가기</a>
-      </main>
-    );
-  }
-
-  const progress = run && run.epochs > 0
-    ? Math.min(100, Math.max(0, Math.round(run.epoch / run.epochs * 100)))
-    : 0;
-  const canCancel = canManage && run !== null && (run.state === "queued" || run.state === "running");
-  const canDownload = run?.state === "done" && run.artifacts_deleted_at === null;
-
-  const handleCancel = async () => {
-    if (!canCancel || canceling) return;
-    setCanceling(true);
-    setActionError(null);
-    setNotice(null);
-    statusRequest.current?.abort();
-    try {
-      const result = await cancelRun(runId);
-      setRun((current) => current === null ? null : { ...current, state: result.state });
-      setNotice("학습을 취소했습니다.");
-    } catch (reason: unknown) {
-      setActionError(errorMessage(reason, "학습을 취소하지 못했습니다."));
-    } finally {
-      setCanceling(false);
-      setRefreshVersion(value => value + 1);
-    }
-  };
-
-  const handleDownload = async () => {
-    if (!canDownload || downloading) return;
-    setDownloading(true);
-    setActionError(null);
-    setNotice(null);
-    try {
-      await downloadArtifact(runId, "best.pt");
-      setNotice("best.pt 다운로드를 시작했습니다.");
-    } catch (reason: unknown) {
-      setActionError(errorMessage(reason, "best.pt를 다운로드하지 못했습니다."));
-    } finally {
-      setDownloading(false);
-    }
-  };
+  }, [runId, imageId, predictionAttempt, inferencePage?.supports_batch]);
 
   const imageCount = inferenceTotal ?? 0;
   const position = scrubIndex ?? imageIndex;
@@ -638,49 +720,12 @@ export function RunDetailPage({ runId }: { runId: number }) {
   };
 
   return (
-    <AppShell active="runs" mainClassName="run-detail" trainingActive={run && ACTIVE_STATES.has(run.state) ? true : undefined}>
-      <header className="page-head">
-        <div>
-          <p className="kicker" aria-hidden={!run?.run_name}>AI Training / {run?.run_name ? `run ${runId}` : "Run details"}</p>
-          <div className="run-title-row">
-            <h1 title={run?.run_name ?? undefined}>{run?.run_name ?? `run ${runId}`}</h1>
-            {statusTag(run?.state ?? null)}
-            {run?.created_by != null && <RunCreatorTag id={run.created_by} names={creators} />}
-          </div>
-        </div>
-        <div className="page-head-actions">
-          <a className="btn btn-ghost" href={appHref("/runs")} onClick={followAppLink}><Icon name="chevron-left" size={16} />AI 학습으로 돌아가기</a>
-          {canManage ? <button className="btn btn-danger" type="button" disabled={!canCancel || canceling} onClick={() => void handleCancel()}>{canceling ? "취소 중…" : "취소"}</button> : null}
-          <button className="btn btn-primary" type="button" disabled={!canDownload || downloading} onClick={() => void handleDownload()}><Icon name="download" size={17} />{downloading ? "다운로드 중…" : "best.pt 다운로드"}</button>
-        </div>
-      </header>
-      {loadError ? <div className="run-notice" role="alert">{loadError}</div> : null}
-      {metricError ? <div className="run-notice" role="alert">{metricError}</div> : null}
-      {logError ? <div className="run-notice" role="alert">{logError}</div> : null}
-      {loadError || metricError || logError ? <button className="btn btn-ghost btn-sm" type="button"
-        disabled={canceling} onClick={() => setRefreshVersion(value => value + 1)}>다시 시도</button> : null}
-      {actionError ? <div className="run-notice" role="alert">{actionError}</div> : null}
-      {run?.error ? <div className="run-notice" role="alert">{run.error}</div> : null}
-      {notice}
-
-      <section className="card card-pad run-progress-card">
-        <span className="icon-tile"><Icon name="cpu" size={27} /></span>
-        <div className="run-stat">학습 진행률<strong>{progress}%</strong></div>
-        <div className="run-progress-line">
-          <strong>{run?.epoch ?? 0} / {run?.epochs ?? 0} epoch</strong>
-          <span className="code-text">{run?.weights?.replace(".pt", "")}</span>
-          <span className="bar"><i style={{ width: `${progress}%` }} /></span>
-        </div>
-        <div className="run-stat">소요 시간<strong>{timingText(run)}</strong></div>
-        <div className="run-stat">데이터셋<strong title={run?.dataset_name}>{run?.dataset_name ?? "—"}</strong></div>
-      </section>
-
-      {canInfer ? <section ref={inferenceSection} className="card card-pad inference-section" aria-labelledby="inference-title">
+    <section ref={inferenceSection} className="card card-pad inference-section" aria-labelledby="inference-title">
         <header className="sec inference-heading">
           <h2 id="inference-title">테스트 결과</h2>
-          <span className="tag tag-accent">{inferencePage?.split ?? (run?.split_mode === "3way" ? "test" : "valid")} · {inferenceTotal?.toLocaleString() ?? "—"}장</span>
+          <span className="tag tag-accent">{inferencePage?.split ?? split} · {inferenceTotal?.toLocaleString() ?? "—"}장</span>
         </header>
-        <p className="sr-only">{inferencePage?.split ?? (run?.split_mode === "3way" ? "test" : "valid")} 분할 이미지를 선택하면 실제 {run?.weights.endsWith("-seg.pt") ? "세그멘테이션" : "bbox"} 추론 결과를 표시합니다</p>
+        <p className="sr-only">{inferencePage?.split ?? split} 분할 이미지를 선택하면 실제 {segmentation ? "세그멘테이션" : "bbox"} 추론 결과를 표시합니다</p>
         {inferenceError ? <div className="run-notice" role="alert">{inferenceError}
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => {
             if (selectedInferenceImage) setPredictionAttempt(value => value + 1);
@@ -728,7 +773,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
                 try {
                   if (document.fullscreenElement) await document.exitFullscreen();
                   else await event.currentTarget.closest(".inference-section")?.requestFullscreen();
-                } catch { setActionError("전체 화면으로 전환할 수 없습니다."); }
+                } catch { setInferenceError("전체 화면으로 전환할 수 없습니다."); }
               }}><Icon name="expand" size={17} /></button>
               <button className="inference-arrow left" type="button" aria-label="이전 이미지" disabled={imageIndex === 0} onClick={() => selectInferenceImage(imageIndex - 1)}><Icon name="chevron-left" size={18} /></button>
               <button className="inference-arrow right" type="button" aria-label="다음 이미지" disabled={imageIndex + 1 >= imageCount} onClick={() => selectInferenceImage(imageIndex + 1)}><Icon name="chevron-right" size={18} /></button>
@@ -754,37 +799,6 @@ export function RunDetailPage({ runId }: { runId: number }) {
             </div>
           </div>
         </article>
-      </section> : null}
-      {charts}
-      <section className="card training-terminal" aria-labelledby="terminal-title">
-        <header className="terminal-toolbar">
-          <h2 id="terminal-title"><span aria-hidden="true">&gt;_</span>학습 터미널</h2>
-          <label className="search-field">
-            <Icon name="search" size={14} /><span className="sr-only">출력 검색</span>
-            <input type="search" placeholder="출력 검색" value={search} onChange={event => setSearch(event.target.value)} />
-          </label>
-          <button className="log-follow" type="button" aria-pressed={follow} onClick={() => setFollow(current => !current)}>
-            <span className="follow-dot" />자동 스크롤
-          </button>
-        </header>
-        <div className={`terminal-screen${live && !search.trim() ? " is-live" : ""}`}
-          role="log" aria-live="off" aria-label="학습 터미널 출력" tabIndex={0} ref={consoleRef}
-          onScroll={({ currentTarget }) => {
-            const { scrollTop, clientHeight, scrollHeight } = currentTarget;
-            setFollow(scrollTop + clientHeight >= scrollHeight - 4);
-          }}>
-          {visibleRows.map(({ text, spans }, index) => (
-            <div key={index} className={/error|traceback|failed/i.test(text) ? "line-error" : undefined}>
-              {spans.map((span, i) => span.color || span.bold
-                ? <span key={i} style={{ color: span.color, fontWeight: span.bold ? 700 : undefined }}>{span.text}</span>
-                : span.text)}
-            </div>
-          ))}
-          {!visibleRows.length && <div>{search.trim() ? "검색 결과가 없습니다."
-            : run?.artifacts_deleted_at ? "학습 산출물이 정리되었습니다."
-            : !run || live ? "학습 출력을 기다리는 중…" : "학습 출력이 없습니다."}</div>}
-        </div>
-      </section>
-    </AppShell>
+    </section>
   );
 }

@@ -16,6 +16,7 @@ export const InviteAcceptPage = lazy(() => import("./InviteAcceptPage").then(m =
 export const AdminPage = lazy(() => import("./AdminPage").then(m => ({ default: m.AdminPage })));
 export const AdminMarketPage = lazy(() => import("./AdminPage").then(m => ({ default: m.AdminMarketPage })));
 export const MarketPage = lazy(() => import("./MarketPage").then(m => ({ default: m.MarketPage })));
+export const MarketTestPage = lazy(() => import("./MarketTestPage").then(m => ({ default: m.MarketTestPage })));
 export const LabelingMarketPage = lazy(() => import("./LabelingMarketPage").then(m => ({ default: m.LabelingMarketPage })));
 export const LabelingWorkPage = lazy(() => import("./LabelingWorkPage").then(m => ({ default: m.LabelingWorkPage })));
 export const MyWorkPage = lazy(() => import("./MyWorkPage").then(m => ({ default: m.MyWorkPage })));

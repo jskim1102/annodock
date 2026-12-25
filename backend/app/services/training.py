@@ -11,7 +11,7 @@ import sys
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 import torch
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,7 +25,7 @@ from ultralytics.utils import is_online
 from app.config import Settings
 from app.db import set_local_lock_timeout
 from app.deps import lock_actor_workspace
-from app.models import Dataset, DatasetClass, Image, Project, TrainingRun, Workspace
+from app.models import Dataset, DatasetClass, Image, MarketListing, Project, TrainingRun, Workspace
 from app.training_params import AUTOBATCH_FLOOR
 from app.inference.models_dir import is_preset
 from app.services.cleanup import stage_run_workdir_async
@@ -53,6 +53,10 @@ from app.services.split import (
     persist_run_images,
     validate_split_size,
 )
+
+
+if TYPE_CHECKING:
+    from app.services.market_training import Trial
 
 
 ACTIVE_RUN_DETAIL = (
@@ -425,6 +429,8 @@ async def start_training(
     *,
     created_by: int,
     extra_dataset_ids: Sequence[int] = (),
+    trial: Trial | None = None,
+    publication: int | None = None,
 ) -> StartTrainingResult:
     """Prepare a consistent snapshot, then atomically publish it and claim the GPU.
 
@@ -432,6 +438,15 @@ async def start_training(
     row is created for the combination: it only exists as the run's workdir.
     """
     dataset_ids = [dataset_id, *extra_dataset_ids]
+    access = training_project_scope(workspace_id, created_by)
+    if trial:
+        if not trial.uploads:
+            dataset_ids.append(trial.seller_id)
+        published = select(MarketListing.dataset_id).where(
+            MarketListing.id == trial.listing_id, MarketListing.status == "published",
+            MarketListing.dataset_id == trial.seller_id,
+        )
+        access = ((Dataset.id != trial.seller_id) & (Dataset.workspace_id == workspace_id)) | Dataset.id.in_(published)
     scope = (
         select(Dataset)
         .join(Dataset.project)
@@ -439,7 +454,7 @@ async def start_training(
         .where(
             Dataset.id.in_(dataset_ids),
             Dataset.workspace_id == Project.workspace_id,
-            training_project_scope(workspace_id, created_by),
+            access,
             Dataset.is_placeholder.is_(False),
         )
         .order_by(Dataset.id)
@@ -448,6 +463,9 @@ async def start_training(
     datasets = (await session.scalars(scope)).all()
     if len(datasets) != len(set(dataset_ids)):
         raise TrainingRequestError(404, DATASET_NOT_FOUND_DETAIL)
+    if trial and (any(row.status != "ready" for row in datasets)
+                  or (not trial.uploads and len({row.project_id for row in datasets}) != 2)):
+        raise TrainingRequestError(422, "내 프로젝트의 준비된 데이터셋을 선택해 주세요.")
     if config.class_map is not None or config.catalog_versions is not None:
         check_catalog_versions(datasets, config.catalog_versions)
     label_type = datasets[0].project.label_type
@@ -464,7 +482,7 @@ async def start_training(
     )
     await _check_run_quota(session, settings, workspace_id, expected_artifact_bytes)
     snapshot_state = _dataset_state(datasets)
-    workspaces = {workspace_id} | {row.workspace_id for row in datasets}
+    workspaces = {workspace_id} if trial else {workspace_id} | {row.workspace_id for row in datasets}
     # End the request's read-only preflight (including workspace resolution).
     await session.rollback()
     if not await asyncio.to_thread(torch.cuda.is_available):
@@ -491,13 +509,22 @@ async def start_training(
     for key, project_id in dataset_projects.items():
         project_datasets.setdefault(str(project_id), []).append(key)
     catalog = await training_catalog(session, dataset_projects)
+    project_names = {row.project_id: row.project.name for row in datasets}
+    if trial:
+        seller_project = dataset_projects[trial.seller_id]
+        project_datasets.pop(str(seller_project), None)
+        if trial.uploads:
+            # An in-memory class namespace only. Never persist a synthetic project ID.
+            upload_project = max(catalog) + 1
+            catalog[upload_project] = trial.classes or {}
+            project_names[upload_project] = "임시 업로드"
     # 분리 기능은 2026-12-07 없앰 — 이미 있는 분리 데이터셋은 번호가 비어도 학습한다.
     if len(catalog) == 1 and not any(row.is_extracted for row in datasets):
         classes = next(iter(catalog.values()))
         if list(classes) != list(range(len(classes))):
             raise TrainingRequestError(400, GAPPED_CLASS_DETAIL)
     class_map, remap = run_classes(
-        catalog, {row.project_id: row.project.name for row in datasets}, config.class_map,
+        catalog, project_names, config.class_map,
     )
     class_names = {index: row["name"] for index, row in enumerate(class_map)}
 
@@ -514,6 +541,11 @@ async def start_training(
     )
     await session.rollback()
     await asyncio.to_thread(resolve_snapshot_paths, settings.storage_dir, all_images)
+    if trial:
+        if trial.uploads:
+            all_images.extend(replace(row, project_id=upload_project) for row in trial.uploads)
+        for item in class_map:
+            item["sources"] = [src for src in item["sources"] if not trial.uploads and src["project_id"] != seller_project]
     images = all_images
     missing_label_images = []
     if config.include_unlabeled_images_in_test:
@@ -524,8 +556,11 @@ async def start_training(
             else:
                 images.append(image)
     await asyncio.to_thread(_map_run_labels, images, catalog, remap, label_type)
+    if publication and 2 <= len(images) < 5:
+        config = replace(config, ratios={"train": (len(images) - 1) / len(images), "valid": 1 / len(images)})
     try:
-        validate_split_size(len(images), config.ratios)
+        if not trial:
+            validate_split_size(len(images), config.ratios)
     except ValueError as error:
         raise TrainingRequestError(400, SMALL_DATASET_DETAIL) from error
     weights_available = await asyncio.to_thread(_weight_is_available, config.weights)
@@ -534,12 +569,13 @@ async def start_training(
 
     seed = config.seed if config.seed is not None else secrets.randbits(31)
     try:
-        split_result = await prepare_splits(
-            images,
-            config.ratios,
-            seed=seed,
-            test_only_images=missing_label_images,
-        )
+        if trial:
+            from app.services.market_training import trial_splits
+            split_result = await trial_splits(images, seller_project, trial.test_percent, seed)
+        else:
+            split_result = await prepare_splits(
+                images, config.ratios, seed=seed, test_only_images=missing_label_images,
+            )
     except ValueError as error:
         raise TrainingRequestError(400, GROUPED_SPLIT_DETAIL) from error
     warnings = await asyncio.to_thread(_vram_warnings)
@@ -566,7 +602,9 @@ async def start_training(
         try:
             await finish_file_write(asyncio.to_thread(
                 build_run_directory, out_dir, split_result.assignments, class_names,
-                split_mode=config.split_mode, archive_ids=archive_ids,
+                # A listing model only runs inference on buyers' images. Do not
+                # retain the market validation set with the pinned checkpoint.
+                split_mode=config.split_mode, archive_ids=None if publication else archive_ids,
             ))
         except FileNotFoundError as error:
             raise TrainingRequestError(409, SNAPSHOT_CHANGED_DETAIL) from error
@@ -586,12 +624,22 @@ async def start_training(
         kind, name = (await session.execute(
             select(Workspace.kind, Workspace.name).where(Workspace.id == workspace_id)
         )).one()
+        if trial:
+            if not await session.scalar(published.with_for_update(read=True)):
+                raise TrainingRequestError(409, SNAPSHOT_CHANGED_DETAIL)
+        if publication:
+            listing = await session.scalar(select(MarketListing).where(
+                MarketListing.id == publication, MarketListing.dataset_id == dataset_id,
+                MarketListing.status == "published", MarketListing.test_state == "queued",
+            ).with_for_update())
+            if not listing:
+                raise TrainingRequestError(409, SNAPSHOT_CHANGED_DETAIL)
         run = TrainingRun(
             id=run_id,
             workspace_id=workspace_id,
             created_by=created_by,
-            dataset_id=dataset.id,
-            dataset_name=(
+            dataset_id=None if trial and trial.uploads else dataset.id,
+            dataset_name=("임시 업로드" if trial.uploads else dataset.name) if trial else (
                 f"{dataset.name[:240]} 외 {len(datasets) - 1}개"
                 if len(datasets) > 1 else dataset.name
             ),
@@ -600,11 +648,13 @@ async def start_training(
             imgsz=config.imgsz,
             batch=batch,
             split_mode=config.split_mode,
-            ratios=dict(config.ratios),
+            ratios=({key: len(rows) / sum(map(len, split_result.assignments.values()))
+                     for key, rows in split_result.assignments.items()} if trial else dict(config.ratios)),
             seed=seed,
             # Internal metadata is filtered out by normalize_training_args before API display and YOLO.
             training_args={
                 **config.training_args, "_data_version": data_version,
+                **({"_market_trial": trial.listing_id} if trial else {}),
                 "_origin_workspace": {"kind": kind, "name": name if kind == "team" else "개인"},
             },
             class_map=class_map,
@@ -618,11 +668,15 @@ async def start_training(
             await session.flush()
         except IntegrityError as error:
             raise TrainingRequestError(409, ACTIVE_RUN_DETAIL) from error
+        if publication:
+            listing.test_run_id = run_id
+            listing.test_state = "submitted"
         await persist_run_images(
             session, run_id, split_result.assignments,
             inference_split=inference_split, reserved_ids=archive_ids,
+            private_project=seller_project if trial else None,
         )
-        if dataset.workspace_id == workspace_id and dataset.is_merged and len(catalog) == 1:
+        if not trial and dataset.workspace_id == workspace_id and dataset.is_merged and len(catalog) == 1:
             classes = catalog[dataset.project_id]
             if list(class_names.values()) == list(classes.values()) and all(
                 remap.get((dataset.project_id, cid)) == index for index, cid in enumerate(classes)

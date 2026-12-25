@@ -193,6 +193,8 @@ async def run_reaper_loop(
         )
 
     async def clean_storage():
+        from app.services.trial_uploads import sweep_trials
+        await asyncio.to_thread(sweep_trials, storage_dir)
         await asyncio.to_thread(recover_merge_staging, storage_dir)
         await retain_run_artifacts(
             session_factory, storage_dir=storage_dir, keep_count=keep_count, keep_days=keep_days,

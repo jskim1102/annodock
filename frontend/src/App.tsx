@@ -4,7 +4,7 @@ import { AppShell, useAdminNavigation } from "./components/AppShell";
 import { AuthCard, LoginPage, OAuthCallbackPage, PasswordResetPage, SignupPage, VerifyEmailPage } from "./pages/AuthPages";
 import {
   AdminMarketPage, AdminPage, AutoLabelPage, AutoLabelReview, InviteAcceptPage, LabelingMarketPage, LabelingReviewPage,
-  LabelingWorkPage, MarketPage, MembersPage, MyWorkPage, ProjectsPage, RunDetailPage, RunsPage, TrainPage, UploadPage, ViewerPage,
+  LabelingWorkPage, MarketPage, MarketTestPage, MembersPage, MyWorkPage, ProjectsPage, RunDetailPage, RunsPage, TrainPage, UploadPage, ViewerPage,
 } from "./pages/lazyPages";
 import { appHref, followAppLink, getLocationSnapshot, navigateWithinApp, subscribeNavigation } from "./navigation";
 import { AuthApiError, getCurrentUser, refreshAuthSession } from "./api/auth";
@@ -189,6 +189,8 @@ function matchRoute(path: string, search: URLSearchParams): AppRoute {
   }
   if (path === "/members") return { section: "members", page: <MembersPage /> };
   if (path === "/market") return { section: "market", page: <MarketPage /> };
+  const trialMatch = path.match(/^\/market\/test\/(\d{1,9})$/);
+  if (trialMatch) return { section: "projects", page: <MarketTestPage key={trialMatch[1]} listingId={Number(trialMatch[1])} /> };
   if (path === "/labeling-market") return { section: "labeling-market", page: <LabelingMarketPage /> };
   const importMatch = path.match(/^\/market\/import\/(\d{1,9})$/);
   // 산 데이터셋을 내 프로젝트로 가져오는 화면 — 막대에서는 프로젝트 탭이 켜진다 (v3 19)

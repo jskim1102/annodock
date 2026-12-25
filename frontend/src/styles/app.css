@@ -5560,8 +5560,7 @@ body:has(.fluid-shell), .app-shell:has(.fluid-shell) { min-width: 0; }
 .market-preview-meta { margin: calc(-1 * var(--space-4)) 0 var(--space-6); color: var(--color-muted); font-size: var(--text-sm); }
 .market-preview-folders { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-5); }
 .market-preview-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); }
-.market-preview-note { margin: 0; color: var(--color-muted); font-size: var(--text-sm); }
-.market-preview-foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-5); margin-top: var(--space-5); }
+.market-preview-foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-4); margin-top: var(--space-5); }
 /* 임시 결제창 — 결제 기능 전, 화면만 본다 (모든 입력 disabled). 미리보기 창 위에 뜬다. */
 .market-pay-backdrop { z-index: 101; }
 .market-pay-dialog { position: relative; width: 440px; }
@@ -5949,4 +5948,16 @@ body:has(.projects-page, .market-page, .market-import-page) .btn-primary:not(:di
 
 .selection-bar :focus-visible {
   outline-color: currentColor;
+}
+
+.market-test-page .trial-actions { display: flex; flex-wrap: wrap; gap: var(--space-4); }
+.market-test-page .trial-actions:last-child { justify-content: flex-end; }
+.market-test-page .trial-settings { display: grid; grid-template-columns: 1.5fr 1fr; gap: var(--space-6); }
+.market-test-page .field, .market-test-page .market-import-form { min-width: 0; overflow-wrap: anywhere; }
+.market-test-page .hint { line-height: 1.6; }
+.market-test-page .run-notice { margin: 0 0 16px; }
+@media (max-width: 850px) {
+  .market-test-page .market-import, .market-test-page .inference-viewer { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+  .market-test-page .inference-timeline { height: 390px; }
+  .market-test-page .seg-opt { height: auto; min-height: 38px; white-space: normal; }
 }

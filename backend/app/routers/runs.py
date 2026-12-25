@@ -36,6 +36,7 @@ from app.inference.models_dir import PRESET_MODELS
 from app.models import Dataset, Image, Project, RunImage, RunMetric, TrainingRun
 from app.routers.images import THUMB_CACHE_CONTROL
 from app.services.cleanup import (
+    mark_artifacts_deleted,
     stage_run_artifacts_async,
     stage_training_run_deletion_async,
 )
@@ -116,6 +117,7 @@ class RunClass(BaseModel):
 
 
 class RunStatus(RunSummary):
+    market_trial: bool = Field(default=False, exclude_if=lambda value: not value)
     split_mode: Literal["2way", "3way"]
     error: str | None
     class_map: list[RunClass] | None
@@ -449,7 +451,8 @@ def _ensure_run_can_infer(run: TrainingRun) -> None:
 
 def auto_label_run_filter(user_id: int):
     return (
-        (TrainingRun.created_by == user_id) & (TrainingRun.state == "done")
+        TrainingRun.training_args["_market_trial"].as_integer().is_(None)
+        & (TrainingRun.created_by == user_id) & (TrainingRun.state == "done")
         & TrainingRun.artifacts_deleted_at.is_(None) & TrainingRun.weights.in_(PRESET_MODELS)
     )
 
@@ -542,6 +545,7 @@ async def get_run(
         ratios=run.ratios,
         seed=run.seed,
         training_args=normalize_training_args(run.training_args),
+        market_trial=bool((run.training_args or {}).get("_market_trial")),
         class_map=run.class_map,
         error=run.error,
         image_counts=image_counts,
@@ -566,6 +570,7 @@ async def get_run_status(
     run, epoch = row
     return RunStatus(
         **_summary(run, int(epoch), current_workspace.kind).model_dump(),
+        market_trial=bool((run.training_args or {}).get("_market_trial")),
         class_map=run.class_map,
         split_mode=run.split_mode,
         error=run.error,
@@ -655,8 +660,7 @@ async def delete_run_artifacts(
     artifact_bytes = await run_accounted_bytes(request.app.state.settings.storage_dir, run)
     staged = await stage_run_artifacts_async(request.app.state.settings.storage_dir, run.out_dir, session)
     async with commit_deletions(session, [staged]):
-        run.artifacts_deleted_at = datetime.now(timezone.utc)
-        run.artifact_bytes = 0
+        await mark_artifacts_deleted(session, run, datetime.now(timezone.utc))
         if artifact_bytes:
             await decrease_bytes_used(session, run.workspace_id, artifact_bytes)
     return Response(status_code=204)
@@ -810,6 +814,10 @@ def _render_batch(
         raise HTTPException(status_code=410, detail="원본 데이터셋 이미지가 삭제되었습니다.")
     best = _artifact_file_or_404(storage_dir, run, "best.pt")
     images = render_prediction_batch(best, paths, run.imgsz, selected, allow_gpu)
+    return image_parts(images, selected)
+
+
+def image_parts(images: dict[int, bytes], selected: int | None) -> Response:
     # Native Response.formData() keeps the binary images out of JSON/base64.
     boundary = secrets.token_hex(24)
     parts = []
@@ -908,6 +916,9 @@ async def download_run_artifact(
     if name not in ARTIFACT_NAMES:
         raise HTTPException(status_code=404, detail="산출물을 찾을 수 없습니다.")
     run = await _owned_run_or_404(session, run_id, current_workspace.id)
+
+    if (run.training_args or {}).get("_market_trial"):
+        raise HTTPException(403, "구매 전 테스트의 산출물은 다운로드할 수 없습니다.")
     if run.artifacts_deleted_at is not None:
         raise HTTPException(status_code=410, detail="산출물이 삭제되었습니다.")
 

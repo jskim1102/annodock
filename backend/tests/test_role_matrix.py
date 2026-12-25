@@ -12,6 +12,7 @@ from fastapi import APIRouter
 from fastapi.routing import APIRoute
 from sqlalchemy import select
 
+from app.deps import get_current_user
 from app.models import (
     Annotation, Dataset, DatasetClass, Project, ProjectClass, RunImage,
     TrainingRun, UploadJob, UploadSession, Workspace, WorkspaceMember,
@@ -587,6 +588,10 @@ def _unguarded_mutations(routes):
         if route.path.startswith("/api/admin/") or route.path == "/api/health":
             continue
         for method in route.methods - {"GET", "HEAD", "OPTIONS"}:
+            # Personal editor settings are scoped by authenticated account.
+            if method == "PUT" and route.path in {"/api/me/bbox-shortcuts", "/api/me/polygon-shortcuts"}:
+                if any(dep.call is get_current_user for dep in route.dependant.dependencies):
+                    continue
             if (method, route.path) not in ROLE_FREE_MUTATIONS and not _declared_roles(route.dependant):
                 missing.add((method, route.path))
     return missing
@@ -594,6 +599,14 @@ def _unguarded_mutations(routes):
 
 async def test_mutation_route_registry_requires_explicit_role_dependency(app):
     assert not _unguarded_mutations(app.routes)
+
+
+async def test_trial_inputs_and_predictions_require_an_editor_even_for_reads(app):
+    prefix = "/api/market/listings/{listing_id}/trial"
+    routes = [route for route in app.routes if isinstance(route, APIRoute)
+              and (route.path.startswith(prefix) or route.path == "/api/runs/{run_id}/inference-batch")]
+    assert len(routes) == 8
+    assert all(_declared_roles(route.dependant) == {"editor"} for route in routes)
 
 
 async def test_registry_detects_new_unguarded_mutation_even_when_other_routes_are_guarded(app):

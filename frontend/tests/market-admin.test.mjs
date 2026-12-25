@@ -216,6 +216,24 @@ function open(h,kind='dataset'){tab(h,kind==='dataset'?'데이터셋 마켓':'�
 function input(h,id,value){const n=h.find(n=>n.props?.id===id);assert.ok(n,id);n.props.onChange({currentTarget:{value}});h.render();}
 function sheet(h){return h.find(n=>n.type==='aside'&&n.props.className==='admin-market-sheet');}
 
+test("only a manual request queues an already published dataset with no model", async t => {
+  const existing = { ...listing, status: "published", price: 500, test_state: "unprepared" };
+  const h = await market(t, {
+    getAdminMarketListings: () => ({ fields: [], listings: [existing] }),
+    updateAdminMarketListing: (id, body) => {
+      assert.equal(id, existing.id);
+      assert.deepEqual(body, { prepare_model: true });
+      return { ...existing, test_state: "queued" };
+    },
+  });
+  open(h);
+  assert.equal(h.context.calls.some(([name]) => name === "updateAdminMarketListing"), false);
+  h.button("모델 학습 요청").props.onClick();
+  await h.flush();
+  assert.match(h.text(), /학습 대기 중/);
+  assert.doesNotMatch(h.text(), /모델 학습 요청/);
+});
+
 test('labeling tab lists only registered items with the same filters as the dataset tab', async t => {
   const h = await market(t);
   const chips = () => elements(h.find(n => n.props?.['aria-label'] === '상태')).filter(n => n.type === 'button').map(textOf);
