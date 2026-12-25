@@ -44,3 +44,9 @@ test("market headings and values use the same weight steps as the project list",
     assert.match(appCss, new RegExp(`${selector} \\{[^}]*font-weight: ${weight};`), selector);
   }
 });
+
+test("the trial preview and controls fill the same grid row in both modes", () => {
+  assert.match(appCss, /\.market-test-page \.market-import\s*\{[^}]*align-items:\s*stretch;/);
+  assert.match(appCss, /\.market-test-page \.market-import-item-body\s*\{[^}]*flex-grow:\s*1;/);
+  assert.match(appCss, /\.market-test-page \.trial-choices\s*\{[^}]*flex-grow:\s*1;/);
+});

@@ -5950,14 +5950,55 @@ body:has(.projects-page, .market-page, .market-import-page) .btn-primary:not(:di
   outline-color: currentColor;
 }
 
+/* 구매 전 테스트는 두 카드의 높이를 맞추고, 사진 크기를 유지한 채 아래 여백을 나눈다. */
+.market-test-page .market-import { align-items: stretch; }
+.market-test-page .market-import-item,
+.market-test-page .market-import-form { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
+.market-test-page .market-import-item-body { flex-grow: 1; justify-content: space-evenly; }
+.market-test-page .trial-choices { display: grid; flex-grow: 1; grid-auto-rows: 1fr; gap: var(--space-5); }
+.market-test-page .trial-choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-6);
+  padding: var(--space-7);
+  color: var(--color-secondary);
+  background: transparent;
+  border: 1px solid var(--color-btn-line);
+  border-radius: var(--radius-xl);
+  text-align: left;
+  word-break: keep-all;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.market-test-page .trial-choice:is(:hover, :focus-visible) {
+  background: var(--color-accent-weak);
+  border-color: var(--color-accent);
+}
+.market-test-page .trial-choice-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  color: var(--color-accent);
+  background: var(--color-accent-weak);
+  border-radius: var(--radius-xl);
+}
+.market-test-page .trial-choice-copy { display: grid; gap: var(--space-2); }
+.market-test-page .trial-choice-title { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-4); min-height: 26px; }
+.market-test-page .trial-choice-copy strong { color: var(--color-text); font-size: 17px; letter-spacing: -.03em; }
+.market-test-page .trial-method { padding-bottom: var(--space-7); border-bottom: 1px solid var(--color-line); }
+.market-test-page .trial-method .sec > svg { color: var(--color-accent); }
+.market-test-page .trial-method p { margin: var(--space-4) 0 0; color: var(--color-secondary); word-break: keep-all; }
 .market-test-page .trial-actions { display: flex; flex-wrap: wrap; gap: var(--space-4); }
-.market-test-page .trial-actions:last-child { justify-content: flex-end; }
+.market-test-page .market-import-form > .trial-actions { justify-content: flex-end; margin-top: auto; }
 .market-test-page .trial-settings { display: grid; grid-template-columns: 1.5fr 1fr; gap: var(--space-6); }
-.market-test-page .field, .market-test-page .market-import-form { min-width: 0; overflow-wrap: anywhere; }
+.market-test-page .field { min-width: 0; }
 .market-test-page .hint { line-height: 1.6; }
 .market-test-page .run-notice { margin: 0 0 16px; }
 @media (max-width: 850px) {
   .market-test-page .market-import, .market-test-page .inference-viewer { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+  .market-test-page .market-import-item { order: 1; }
   .market-test-page .inference-timeline { height: 390px; }
   .market-test-page .seg-opt { height: auto; min-height: 38px; white-space: normal; }
 }
