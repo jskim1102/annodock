@@ -168,6 +168,7 @@ export interface InferenceImageRow {
 }
 
 export interface InferenceImagePage {
+  supports_batch?: boolean;
   split: "valid" | "test";
   items: InferenceImageRow[];
   next_cursor: number | null;
@@ -315,6 +316,21 @@ export function getRunInferenceImages(
 ): Promise<InferenceImagePage> {
   const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   return requestJson(`/api/runs/${runId}/inference-images?${query}`, { signal });
+}
+
+export async function inferRunBatch(
+  runId: number, ids: number[], selected: number | null, signal: AbortSignal,
+): Promise<Map<number, Blob>> {
+  const response = await responseOrThrow(await apiFetch(
+    `/api/runs/${runId}/inference-batch`, { ...jsonPost({ ids, selected }), signal },
+  ));
+  const parts = await response.formData();
+  const images = new Map<number, Blob>();
+  for (const id of ids) {
+    const part = parts.get(String(id));
+    if (part instanceof Blob) images.set(id, part);
+  }
+  return images;
 }
 
 export async function inferRunImage(

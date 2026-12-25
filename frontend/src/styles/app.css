@@ -5245,7 +5245,8 @@ button.editor-box {
   background: var(--color-stage);
   cursor: pointer;
 }
-.inference-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.inference-thumb img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.inference-thumb span { color: white; font-size: 12px; }
 .inference-thumb.is-selected { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 .inference-thumb:focus-visible { outline-color: var(--color-text); }
 .inference-controls { gap: 8px; }

@@ -65,3 +65,24 @@ test("closing a viewer cancels its outstanding fetch and ignores a late response
   assert.equal(await request, null);
   assert.equal(queue.cached(1), undefined);
 });
+
+test("batch requests only visible misses, and thumbnails never replace full results", async () => {
+  const calls = [];
+  const queue = createInferenceQueue(() => assert.fail("legacy request"), async (ids, selected) => {
+    calls.push([ids, selected]);
+    return new Map(ids.map(id => [id, new Blob([id === selected ? "full" : "thumb"])]));
+  });
+  const { signal } = new AbortController();
+  queue.setVisible([1, 2, 3, 4]);
+  await queue.request(1, signal);
+  assert.equal(await queue.cached(1).text(), "full");
+  assert.equal(queue.cached(2), undefined);
+  assert.equal(await (await queue.request(2, signal, true)).text(), "thumb");
+  await queue.request(2, signal);
+  queue.setVisible([3, 4, 5, 6]);
+  await Promise.all([5, 6].map(id => queue.request(id, signal, true)));
+  assert.deepEqual(calls, [[[1, 2, 3, 4], 1], [[2], 2], [[5, 6], null]]);
+  queue.close();
+  assert.equal(queue.cached(2), undefined);
+  assert.equal(queue.cached(5, true), undefined);
+});

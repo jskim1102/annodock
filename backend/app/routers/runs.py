@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import secrets
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,7 +39,7 @@ from app.services.cleanup import (
     stage_run_artifacts_async,
     stage_training_run_deletion_async,
 )
-from app.services.inference import render_prediction_file
+from app.services.inference import render_prediction_batch, render_prediction_file
 from app.services.project_transfer import training_project_scope
 from app.services.quota import decrease_bytes_used, run_accounted_bytes
 from app.services.rundir import INFERENCE_ARCHIVE
@@ -148,7 +149,13 @@ class InferenceImageRow(BaseModel):
     filename: str
 
 
+class InferenceBatch(BaseModel):
+    ids: list[Annotated[int, Field(gt=0, le=2**31 - 1)]] = Field(min_length=1, max_length=4)
+    selected: int | None = None
+
+
 class InferenceImagePage(BaseModel):
+    supports_batch: bool = True
     split: Literal["valid", "test"]
     items: list[InferenceImageRow]
     next_cursor: int | None
@@ -380,27 +387,33 @@ def _dataset_file(storage_dir: Path, stored_path: str | None) -> Path | None:
     return path if path.is_file() else None
 
 
-async def _inference_source(
-    session: AsyncSession, run: TrainingRun, run_image_id: int, *, thumbnail: bool,
-) -> str | None:
+async def _inference_sources(
+    session: AsyncSession, run: TrainingRun, ids: list[int], *, thumbnail: bool,
+) -> dict[int, str | None]:
     split = _inference_split(run)
     # Linked team images can only be read from the run's archive, never from the live dataset.
     source = Image.thumb_path if thumbnail else func.coalesce(func.nullif(Image.display_path, ""), Image.file_path)
     local_datasets = select(Dataset.id).where(Dataset.workspace_id == run.workspace_id)
-    row = (await session.execute(
+    rows = (await session.execute(
         select(RunImage.id, source).select_from(RunImage)
         .outerjoin(Image, (Image.id == RunImage.image_id) & Image.dataset_id.in_(local_datasets))
-        .where(RunImage.id == run_image_id, RunImage.run_id == run.id, RunImage.split == split)
-    )).one_or_none()
-    if row is None:
+        .where(RunImage.id.in_(ids), RunImage.run_id == run.id, RunImage.split == split)
+    )).all()
+    if len(rows) != len(ids):
         raise HTTPException(
             status_code=404,
             detail=f"이 run의 {split} 이미지를 찾을 수 없습니다.",
         )
-    # All access checks and reads are complete. No connection while queued,
-    # resolving paths, or running the model.
+    by_id = dict(rows)
+    return {key: by_id[key] for key in ids}
+
+
+async def _inference_source(
+    session: AsyncSession, run: TrainingRun, run_image_id: int, *, thumbnail: bool,
+) -> str | None:
+    sources = await _inference_sources(session, run, [run_image_id], thumbnail=thumbnail)
     await session.close()
-    return row[1]
+    return sources[run_image_id]
 
 
 def _inference_path(
@@ -782,6 +795,65 @@ async def get_run_inference_thumbnail(
         media_type="image/jpeg",
         headers={"Cache-Control": THUMB_CACHE_CONTROL},
     )
+
+
+def _render_batch(
+    storage_dir: Path, run: TrainingRun, sources: dict[int, str | None],
+    selected: int | None, allow_gpu: bool,
+) -> Response:
+    paths = {}
+    for key, fallback in sources.items():
+        path = _inference_path(storage_dir, run, str(key), fallback)
+        if path is not None:
+            paths[key] = path
+    if (selected or next(iter(sources))) not in paths:
+        raise HTTPException(status_code=410, detail="원본 데이터셋 이미지가 삭제되었습니다.")
+    best = _artifact_file_or_404(storage_dir, run, "best.pt")
+    images = render_prediction_batch(best, paths, run.imgsz, selected, allow_gpu)
+    # Native Response.formData() keeps the binary images out of JSON/base64.
+    boundary = secrets.token_hex(24)
+    parts = []
+    for key, data in images.items():
+        mime = "image/png" if key == selected else "image/jpeg"
+        parts.extend([
+            (f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"; filename="{key}"\r\n'
+             f'Content-Type: {mime}\r\n\r\n').encode(),
+            data, b"\r\n",
+        ])
+    parts.append(f"--{boundary}--\r\n".encode())
+    return Response(
+        content=b"".join(parts), media_type=f"multipart/form-data; boundary={boundary}",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.post("/{run_id}/inference-batch")
+async def infer_run_batch(
+    run_id: int, batch: InferenceBatch, request: Request,
+    session: Session, current_workspace: EditorWorkspaceDep,
+) -> Response:
+    run = await _owned_run_or_404(session, run_id, current_workspace.id)
+    _ensure_run_can_infer(run)
+    if len(set(batch.ids)) != len(batch.ids) or (
+        batch.selected is not None and batch.selected not in batch.ids
+    ):
+        raise HTTPException(status_code=422, detail="추론 이미지 선택을 확인해 주세요.")
+    sources = await _inference_sources(session, run, batch.ids, thumbnail=False)
+    # The accelerator is shared across workspaces.
+    training = await session.scalar(
+        select(TrainingRun.id).where(TrainingRun.state.in_(ACTIVE_RUN_DELETE_STATES)).limit(1)
+    )
+    await session.close()
+    try:
+        return await asyncio.get_running_loop().run_in_executor(
+            request.app.state.inference_executor, _render_batch,
+            request.app.state.settings.storage_dir, run, sources, batch.selected, training is None,
+        )
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception("run %s batch inference failed", run_id)
+        raise HTTPException(status_code=500, detail="추론 중 오류가 발생했습니다.") from error
 
 
 @router.post(

@@ -44,7 +44,7 @@ test("the inference viewer keeps image navigation and usable zoom controls", () 
 test("the slider previews a drag and fetches just the destination page on release", async t => {
   const view = await harness(t, "RunDetailPage", "owner", { runId: 51 }, {
     getRunStatus: { id: 51, state: "done", artifacts_deleted_at: null, weights: "yolo26s.pt", epoch: 5, epochs: 5 },
-    getRunMetrics: [], getRunLog: "", runInferenceThumbUrl: (_, id) => `/thumb/${id}`,
+    getRunMetrics: [], getRunLog: "",
     getRunInferenceImages: (_, offset, limit) => ({
       split: "test", total: 185,
       items: Array.from({ length: Math.min(limit, 185 - offset) }, (_, i) => ({
@@ -99,7 +99,66 @@ test("the inference stage and thumbnails match the two-column viewer layout", ()
   assert.doesNotMatch(thumbRule, /opacity:|filter:/);
 });
 
-test("inference thumbnails come from the run, not from the dataset that may be deleted", () => {
-  assert.match(runDetailPage, /<AuthenticatedImage resourcePath=\{runInferenceThumbUrl\(runId, item\.id\)\} alt="" \/>/);
-  assert.doesNotMatch(runDetailPage, /imageResourceUrl|item\.image_id/);
-});
+for (const weights of ["yolo26s.pt", "yolo26s-seg.pt"]) {
+  test(`${weights} shows server predictions in the four visible thumbnails and reuses them on selection`, async t => {
+    const view = await harness(t, "RunDetailPage", "owner", { runId: 51 }, {
+      getRunStatus: { id: 51, state: "done", artifacts_deleted_at: null, weights, epoch: 5, epochs: 5 },
+      getRunMetrics: [], getRunLog: "",
+      getRunInferenceImages: { split: "test", total: 16,
+        items: Array.from({ length: 16 }, (_, id) => ({ id: id + 1, filename: `${id + 1}.jpg` })) },
+      inferRunImage: (_, id) => new Blob([String(id)]),
+    });
+    const calls = () => view.context.calls.filter(([name]) => name === "inferRunImage").map(call => call[2]);
+    const thumb = id => view.find(node => node.props["aria-label"] === `${id}.jpg 추론`).props;
+    const main = () => view.find(node => node.props.className === "inference-result-image").props.src;
+    for (const timer of view.context.timers.values()) if (timer.delay === 150) timer.fire();
+    await view.flush();
+    assert.deepEqual(calls(), [1, 2, 3, 4]);
+    for (const id of calls()) {
+      const src = thumb(id).children.props.src;
+      assert.equal(await (await fetch(src)).text(), String(id));
+    }
+    assert.equal(main(), thumb(1).children.props.src);
+    thumb(4).onClick();
+    await view.flush();
+    assert.equal(main(), thumb(4).children.props.src);
+    assert.deepEqual(calls(), [1, 2, 3, 4]);
+  });
+}
+
+for (const gpu of [true, false]) {
+  test(`viewer uses ${gpu ? "one GPU batch" : "partial CPU responses"} and upgrades a preview on selection`, async t => {
+    const calls = [];
+    const view = await harness(t, "RunDetailPage", "owner", { runId: 51 }, {
+      getRunStatus: { id: 51, state: "done", artifacts_deleted_at: null, weights: "yolo26n-seg.pt", epoch: 5, epochs: 5 },
+      getRunMetrics: [], getRunLog: "",
+      getRunInferenceImages: { supports_batch: true, split: "test", total: 4,
+        items: [1, 2, 3, 4].map(id => ({ id, filename: `${id}.jpg` })) },
+      inferRunBatch: (_, ids, selected) => {
+        calls.push([ids, selected]);
+        return new Map((gpu ? ids : ids.slice(0, 1)).map(id =>
+          [id, new Blob([String(id)], { type: id === selected ? "image/png" : "image/jpeg" })]));
+      },
+    });
+    const fire = async () => {
+      for (const timer of view.context.timers.values()) if (timer.delay <= 150) timer.fire();
+      await view.flush();
+    };
+    const selectedType = async () => (await fetch(view.find(node =>
+      node.props.className === "inference-result-image").props.src)).headers.get("content-type");
+    await fire();
+    assert.deepEqual(calls[0], [[1, 2, 3, 4], 1]);
+    assert.equal(calls.length, gpu ? 1 : 4);
+    assert.equal(await selectedType(), "image/png");
+    const select = id => view.find(node => node.props["aria-label"] === `${id}.jpg 추론`).props.onClick();
+    select(3);
+    await view.flush();
+    assert.equal(await selectedType(), "image/jpeg");
+    await fire();
+    assert.deepEqual(calls.at(-1), [[3], 3]);
+    assert.equal(await selectedType(), "image/png");
+    select(1);
+    await fire();
+    assert.equal(calls.length, gpu ? 2 : 5);
+  });
+}

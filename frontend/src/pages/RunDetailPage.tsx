@@ -8,8 +8,8 @@ import {
   getRunInferenceImages,
   getRunLog,
   getRunMetrics,
+  inferRunBatch,
   inferRunImage,
-  runInferenceThumbUrl,
   type InferenceImagePage,
   type RunStatus,
   type RunMetric,
@@ -17,7 +17,6 @@ import {
 } from "../api/training";
 import { AppShell } from "../components/AppShell";
 import { RunCreatorTag, useRunCreators } from "../components/RunCreatorTag";
-import { AuthenticatedImage } from "../components/AuthenticatedImage";
 import { Icon } from "../components/Icon";
 import { useRunNotice } from "../hooks/useRunNotice";
 import { appHref, followAppLink } from "../navigation";
@@ -41,6 +40,37 @@ const CHART_VALUE_CONNECT_X = 522;
 const CHART_VALUE_GAP = 19;
 const CHART_TOP = 14;
 const CHART_BOTTOM = 186;
+
+function InferenceThumbnail({ id, queue, paused }: {
+  id: number;
+  queue: ReturnType<typeof createInferenceQueue> | null;
+  paused: boolean;
+}) {
+  const [result, setResult] = useState<Blob | null>(null);
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!queue || result || (paused && !queue.cached(id, true))) return;
+    setFailed(false);
+    const controller = new AbortController();
+    void queue.request(id, controller.signal, true).then(blob => {
+      if (!blob || controller.signal.aborted) return;
+      setResult(blob);
+    }).catch(() => {
+      if (!controller.signal.aborted) setFailed(true);
+    });
+    return () => controller.abort();
+  }, [id, queue, result, paused]);
+
+  useEffect(() => {
+    if (!result) return;
+    const src = URL.createObjectURL(result);
+    setUrl(src);
+    return () => URL.revokeObjectURL(src);
+  }, [result]);
+
+  return url ? <img src={url} alt="" /> : <span>{failed ? "추론 실패" : "추론 중…"}</span>;
+}
 
 type MetricKey = "box_loss" | "cls_loss" | "dfl_loss" | "seg_loss" | "map50" | "map5095" | "mask_map50" | "mask_map5095";
 
@@ -254,6 +284,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
   const [predictionAttempt, setPredictionAttempt] = useState(0);
   const queueRef = useRef<ReturnType<typeof createInferenceQueue> | null>(null);
   const [predictionLoading, setPredictionLoading] = useState(false);
+  const [visibleThumbs, setVisibleThumbs] = useState([0, 1, 2, 3]);
   const selectedThumb = useRef<HTMLButtonElement>(null);
   const [inferenceZoom, setInferenceZoom] = useState(100);
 
@@ -415,7 +446,10 @@ export function RunDetailPage({ runId }: { runId: number }) {
     setInferenceError(null);
     setInferenceZoom(100);
     if (!canInfer) return;
-    const queue = createInferenceQueue((id, signal) => inferRunImage(runId, id, signal));
+    const queue = createInferenceQueue(
+      (id, signal) => inferRunImage(runId, id, signal),
+      (ids, selected, signal) => inferRunBatch(runId, ids, selected, signal),
+    );
     queueRef.current = queue;
     return () => {
       queue.close();
@@ -463,6 +497,33 @@ export function RunDetailPage({ runId }: { runId: number }) {
       strip.scrollTop = thumb.offsetTop + thumb.offsetHeight - strip.clientHeight;
     }
   }, [imageId]);
+  useEffect(() => {
+    const strip = selectedThumb.current?.parentElement;
+    if (!strip) return;
+    const buttons = Array.from(strip.querySelectorAll("button"));
+    const updateVisible = () => {
+      const top = strip.scrollTop;
+      const bottom = top + strip.clientHeight;
+      const indices = buttons.flatMap((button, index) =>
+        button.offsetTop < bottom && button.offsetTop + button.offsetHeight > top ? [index] : []
+      );
+      setVisibleThumbs(previous => previous.length === indices.length
+        && indices.every((index, i) => previous[i] === index) ? previous : indices);
+    };
+    updateVisible();
+    strip.addEventListener("scroll", updateVisible);
+    const observer = new ResizeObserver(updateVisible);
+    observer.observe(strip);
+    return () => {
+      strip.removeEventListener("scroll", updateVisible);
+      observer.disconnect();
+    };
+  }, [inferencePage]);
+  useEffect(() => {
+    queueRef.current?.setVisible(inferencePage?.supports_batch
+      ? inferencePage.items.filter((_, index) => visibleThumbs.includes(index)).map(item => item.id)
+      : null);
+  }, [inferencePage, visibleThumbs]);
   const inferenceImageUrl = prediction && prediction.id === imageId ? prediction.url : null;
 
   useEffect(() => {
@@ -478,29 +539,34 @@ export function RunDetailPage({ runId }: { runId: number }) {
     let timer: number | undefined;
     setPredictionLoading(true);
     setInferenceError(null);
-    const show = (blob: Blob) => {
+    const show = (blob: Blob, preview = false) => {
       if (selection.signal.aborted) return;
+      if (url) URL.revokeObjectURL(url);
       url = URL.createObjectURL(blob);
       setPrediction({ id: imageId, url });
-      setPredictionLoading(false);
+      setPredictionLoading(preview);
     };
     const cached = queue.cached(imageId);
     if (cached) show(cached);
-    else timer = window.setTimeout(() => {
-      void queue.request(imageId, selection.signal)
-        .then(blob => { if (blob) show(blob); })
-        .catch(reason => {
-          if (selection.signal.aborted) return;
-          setPredictionLoading(false);
-          setInferenceError(errorMessage(reason, "이미지 추론에 실패했습니다."));
-        });
-    }, 150);
+    else {
+      const preview = queue.cached(imageId, true);
+      if (preview) show(preview, true);
+      timer = window.setTimeout(() => {
+        void queue.request(imageId, selection.signal)
+          .then(blob => { if (blob) show(blob); })
+          .catch(reason => {
+            if (selection.signal.aborted) return;
+            setPredictionLoading(false);
+            setInferenceError(errorMessage(reason, "이미지 추론에 실패했습니다."));
+          });
+      }, inferencePage?.supports_batch ? 40 : 150);
+    }
     return () => {
       selection.abort();
       if (timer !== undefined) window.clearTimeout(timer);
       if (url) URL.revokeObjectURL(url);
     };
-  }, [canInfer, runId, imageId, predictionAttempt]);
+  }, [canInfer, runId, imageId, predictionAttempt, inferencePage?.supports_batch]);
 
   const charts = useMemo(() => (
     <div className="chart-grid-layout">
@@ -639,7 +705,18 @@ export function RunDetailPage({ runId }: { runId: number }) {
                   aria-label={`${item.filename} 추론`}
                   aria-current={selectedImage === index ? "true" : undefined}
                   onClick={() => selectInferenceImage(pageOffset + index)}
-                ><AuthenticatedImage resourcePath={runInferenceThumbUrl(runId, item.id)} alt="" /></button>
+                >
+                  {selectedImage === index ? (
+                    inferenceImageUrl ? <img src={inferenceImageUrl} alt="" />
+                      : <span>{inferenceError ? "추론 실패" : "추론 중…"}</span>
+                  ) : visibleThumbs.includes(index) ? (
+                    <InferenceThumbnail
+                      id={item.id}
+                      queue={queueRef.current}
+                      paused={!inferenceError && (!inferenceImageUrl || predictionLoading)}
+                    />
+                  ) : null}
+                </button>
               ))}
             </div>
             <div className="inference-controls">

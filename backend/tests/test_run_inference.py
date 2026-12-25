@@ -7,9 +7,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image as PillowImage
+from ultralytics.engine.results import Results
 from ultralytics.utils.torch_utils import select_device
 
 from app.models import Dataset, Image, Project, RunImage, TrainingRun
@@ -171,6 +173,7 @@ async def test_inference_images_uses_run_split_and_cursor_pagination(
         f"/api/runs/{run_id}/inference-images?limit=2"
     )
     assert first.status_code == 200
+    assert first.json()["supports_batch"] is True
     assert first.json()["split"] == "valid"
     assert first.json()["total"] == 5
     assert [item["id"] for item in first.json()["items"]] == [
@@ -416,3 +419,104 @@ async def test_result_viewer_after_the_dataset_is_deleted(
         assert after.status_code == 410
         assert after.json()["detail"] == "원본 데이터셋 이미지가 삭제되었습니다."
         assert thumb.status_code == 404
+
+
+async def test_batch_validates_membership_and_preserves_selection(client, app, tmp_path, monkeypatch):
+    run_id, rows, best = await _persist_run_with_images(
+        app, tmp_path, split_mode="2way", splits=("train", "valid", "valid", "valid", "valid"),
+    )
+    ids = [row[0] for row in reversed(rows["valid"])]
+    url = f"/api/runs/{run_id}/inference-batch"
+    for bad in ([], ids + [999], [ids[0], ids[0]]):
+        assert (await client.post(url, json={"ids": bad})).status_code == 422
+    assert (await client.post(url, json={"ids": ids, "selected": 999})).status_code == 422
+    assert (await client.post(url, json={"ids": [ids[0], rows["train"][0][0]]})).status_code == 404
+    pool = app.state.engine.sync_engine.pool
+    idle = pool.checkedout()
+
+    gpu_allowed = True
+
+    def render(path, paths, imgsz, selected, allow_gpu):
+        assert pool.checkedout() == idle
+        assert threading.current_thread().name.startswith("run-inference")
+        assert path == best.resolve() and imgsz == 640
+        assert list(paths) == ids and selected == ids[0]
+        assert allow_gpu is gpu_allowed
+        return {i: b"png" if i == selected else b"jpeg" for i in paths}
+
+    monkeypatch.setattr("app.routers.runs.render_prediction_batch", render)
+    response = await client.post(url, json={"ids": ids, "selected": ids[0]})
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["content-type"].startswith("multipart/form-data")
+    assert response.content.count(b"image/jpeg") == 3
+    assert response.content.count(b"image/png") == 1
+
+    gpu_allowed = False
+    await _persist_run_with_images(
+        app, tmp_path, split_mode="2way", splits=("train", "valid"), state="running",
+    )
+    response = await client.post(url, json={"ids": ids, "selected": ids[0]})
+    assert response.status_code == 200
+
+
+async def test_batch_gpu_and_cpu_fallback(tmp_path, monkeypatch):
+    model = tmp_path / "best.pt"
+    model.touch()
+    source = tmp_path / "in.png"
+    source.write_bytes(_png_bytes((800, 600)))
+    calls = []
+
+    class FakeModel:
+        def __init__(self, path):
+            pass
+
+        def predict(self, *, source, device, **kwargs):
+            calls.append((device.type, len(source)))
+            if len(calls) == 2:
+                raise torch.cuda.OutOfMemoryError()
+            return [
+                Results(np.zeros((600, 800, 3), dtype=np.uint8), "image", {0: "object"},
+                        boxes=torch.tensor([[100., 100., 700., 500., 0.9, 0.]]))
+                for _ in source
+            ]
+
+        def cpu(self):
+            return self
+
+    monkeypatch.setattr(inference_service, "YOLO", FakeModel)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (12 << 30, 24 << 30))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    inference_service.clear_model_cache()
+    paths = dict.fromkeys(range(1, 5), source)
+    try:
+        result = inference_service.render_prediction_batch(model, paths, 640, 1, True)
+        assert calls == [("cuda", 4)]
+        for key, data in result.items():
+            with PillowImage.open(io.BytesIO(data)) as im:
+                assert (im.format, im.size) == (("PNG", (800, 600)) if key == 1 else ("JPEG", (480, 360)))
+        assert 1 in inference_service.render_prediction_batch(model, paths, 640, 1, True)
+        assert calls[-1][0] == "cpu"
+        calls.clear()
+        inference_service.render_prediction_batch(model, paths, 640, 1, False)
+        assert calls == [("cpu", 1)]
+    finally:
+        inference_service.clear_model_cache()
+
+
+async def test_batch_thumbnail_scales_both_mask_and_box_without_changing_full_result():
+    mask = torch.zeros((1, 160, 160))
+    mask[0, 50:110, 40:120] = 1
+    result = Results(
+        np.zeros((600, 800, 3), dtype=np.uint8), "source", {0: "object"},
+        boxes=torch.tensor([[200., 150., 600., 450., 0.9, 0.]]), masks=mask,
+    )
+    thumb = inference_service._thumbnail_result(result)
+    assert thumb.orig_shape == (360, 480)
+    assert thumb.boxes.xyxy[0].tolist() == pytest.approx([120, 90, 360, 270])
+    assert result.boxes.xyxy.tolist() == [[200, 150, 600, 450]]
+    for full in [False, True]:
+        with PillowImage.open(io.BytesIO(inference_service._encode_result(result, full))) as image:
+            assert max(image.getpixel((image.width // 2, image.height // 2))) > 50
+            assert max(image.getpixel((10, 10))) < 10
