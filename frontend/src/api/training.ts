@@ -266,15 +266,28 @@ export function getRuns(group: RunGroup, offset: number, limit: number, signal: 
 
 export type RunStatus = RunSummary & { market_trial?: boolean } & Pick<RunDetail, "split_mode" | "error" | "class_map">;
 
-export const getRunStatus = (runId: number, signal: AbortSignal) =>
-  requestJson<RunStatus>(`/api/runs/${runId}/status`, { signal });
+/** 마켓 상품의 구매 전 테스트 모델 run. 다시 학습이 끝나면 더 좋은 쪽만 남는다. */
+export interface MarketRun extends RunSummary {
+  listing_id: number;
+  listing_title: string;
+  workspace_id: number;
+}
 
-export const getRunMetrics = (runId: number, signal?: AbortSignal, fromEpoch?: number) =>
-  requestJson<RunMetric[]>(`/api/runs/${runId}/metrics${fromEpoch === undefined ? "" : `?from_epoch=${fromEpoch}`}`, { signal });
+export const getMarketRuns = (signal: AbortSignal) =>
+  requestJson<{ items: MarketRun[] }>("/api/admin/market-runs", { signal, workspaceId: null });
 
-export async function getRunLog(runId: number, signal: AbortSignal, onOutput: (text: string) => void): Promise<string> {
+// workspaceId: 마켓 관리가 여는 run 은 지금 워크스페이스가 아니라 run 이 든 워크스페이스로 읽는다.
+export const getRunStatus = (runId: number, signal: AbortSignal, workspaceId?: number) =>
+  requestJson<RunStatus>(`/api/runs/${runId}/status`, { signal, workspaceId });
+
+export const getRunMetrics = (runId: number, signal?: AbortSignal, fromEpoch?: number, workspaceId?: number) =>
+  requestJson<RunMetric[]>(`/api/runs/${runId}/metrics${fromEpoch === undefined ? "" : `?from_epoch=${fromEpoch}`}`, { signal, workspaceId });
+
+export async function getRunLog(
+  runId: number, signal: AbortSignal, onOutput: (text: string) => void, workspaceId?: number,
+): Promise<string> {
   const response = await responseOrThrow(
-    await apiFetch(`/api/runs/${runId}/log?terminal=true`, { signal, cache: "no-store" }),
+    await apiFetch(`/api/runs/${runId}/log?terminal=true`, { signal, cache: "no-store", workspaceId }),
   );
   if (!response.body) return "";
   const reader = response.body.pipeThrough(new TextDecoderStream(), { signal }).getReader();
@@ -288,10 +301,10 @@ export async function getRunLog(runId: number, signal: AbortSignal, onOutput: (t
   }
 }
 
-export const cancelRun = (runId: number) =>
+export const cancelRun = (runId: number, workspaceId?: number) =>
   requestJson<{ run_id: number; state: "canceled" }>(
     `/api/runs/${runId}/cancel`,
-    jsonPost(),
+    { ...jsonPost(), workspaceId },
   );
 
 export async function deleteRun(runId: number): Promise<void> {
@@ -314,18 +327,19 @@ export function getRunInferenceImages(
   limit = 12,
   signal?: AbortSignal,
   trial?: string,
+  workspaceId?: number,
 ): Promise<InferenceImagePage> {
   const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (trial) return requestJson(`/api/market/listings/${runId}/trial/images?${trial}&${query}`, { signal });
-  return requestJson(`/api/runs/${runId}/inference-images?${query}`, { signal });
+  return requestJson(`/api/runs/${runId}/inference-images?${query}`, { signal, workspaceId });
 }
 
 export async function inferRunBatch(
-  runId: number, ids: number[], selected: number | null, signal: AbortSignal, trial?: string,
+  runId: number, ids: number[], selected: number | null, signal: AbortSignal, trial?: string, workspaceId?: number,
 ): Promise<Map<number, Blob>> {
   const response = await responseOrThrow(await apiFetch(
     trial ? `/api/market/listings/${runId}/trial/predict?${trial}` : `/api/runs/${runId}/inference-batch`,
-    { ...jsonPost({ ids, selected }), signal },
+    { ...jsonPost({ ids, selected }), signal, workspaceId },
   ));
   const parts = await response.formData();
   const images = new Map<number, Blob>();
@@ -340,10 +354,11 @@ export async function inferRunImage(
   runId: number,
   runImageId: number,
   signal?: AbortSignal,
+  workspaceId?: number,
 ): Promise<Blob> {
   const response = await responseOrThrow(await apiFetch(
     `/api/runs/${runId}/inference-images/${runImageId}`,
-    { method: "POST", signal },
+    { method: "POST", signal, workspaceId },
   ));
   return response.blob();
 }

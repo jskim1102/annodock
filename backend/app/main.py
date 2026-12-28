@@ -29,7 +29,7 @@ from app.routers.jobs import router as jobs_router
 from app.routers.models import router as models_router
 from app.routers.market import router as market_router
 from app.routers.market_trials import router as market_trials_router
-from app.services.market_training import train_next_listing
+from app.services.market_training import tend_listing_models
 from app.routers.labeling_market import router as labeling_market_router
 from app.routers.labeling_work import review as labeling_review_router, router as labeling_work_router
 from app.routers.projects import router as projects_router
@@ -78,7 +78,7 @@ def create_app(
             await recover_upload_jobs(application)
             await recover_market_imports(application)
             application.state.job_tasks.add(asyncio.create_task(
-                _periodic(lambda: train_next_listing(application), 15), name="market-model-queue",
+                _periodic(lambda: tend_listing_models(application), 15), name="market-model-queue",
             ))
             reaper_task = asyncio.create_task(
                 run_reaper_loop(

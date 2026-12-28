@@ -5701,7 +5701,7 @@ body:has(.nas-browser), .app-shell:has(.nas-browser) { min-width: 0; }
 .admin-market-state { display: grid; gap: var(--space-1); white-space: normal; font-size: var(--text-sm); line-height: var(--leading-sm); }
 .admin-market-state > span { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
 
-/* 상태 표시 — .tag 재사용. 초안 = warn, 공개 = ok, 진행 = info, 실패 = danger */
+/* 상태 표시 — .tag 재사용. 비공개 = warn, 공개 = ok, 진행 = info, 실패 = danger */
 
 /* 빈 목록 · 오류 · 불러오는 중 */
 .admin-market-empty { display: grid; gap: var(--space-3); justify-items: center; color: var(--color-muted); }

@@ -234,7 +234,7 @@ async function harness(t, options = {}) {
     };
     export const LoginPage = page("LoginPage"), OAuthCallbackPage = page("OAuthCallbackPage"),
       PasswordResetPage = page("PasswordResetPage"), SignupPage = page("SignupPage"), VerifyEmailPage = page("VerifyEmailPage"),
-      ProjectsPage = page("ProjectsPage"), RunDetailPage = page("RunDetailPage"),
+      ProjectsPage = page("ProjectsPage"), RunDetailPage = page("RunDetailPage"), MarketRunPage = page("MarketRunPage"),
       AutoLabelPage = page("AutoLabelPage"), AutoLabelReview = page("AutoLabelReview"),
       RunsPage = page("RunsPage"), TrainPage = page("TrainPage"), UploadPage = page("UploadPage"),
       ViewerPage = page("ViewerPage"), AdminPage = page("AdminPage"), AdminMarketPage = page("AdminMarketPage"),
@@ -572,6 +572,19 @@ for (const [path, expected] of [["/labeling-market", "LabelingMarketPage"], ["/l
     await h.settle();
     assert.equal(pageName(h), expected);
     assert.deepEqual(h.destinations, []);
+  });
+}
+
+// A product's training result is an admin screen of its own.
+for (const [path, granted, expected] of [
+  ["/admin/market/training/15", true, "MarketRunPage"],
+  ["/admin/market/training/x", true, undefined],
+  ["/admin/market/training/15", false, undefined],
+]) {
+  test(`${path} ${expected ? "opens" : "does not open"} a product's training result${granted ? "" : " without the admin grant"}`, async t => {
+    const h = await harness(t, { path, granted });
+    await h.settle();
+    assert.equal(pageName(h), expected);
   });
 }
 

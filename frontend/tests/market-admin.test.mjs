@@ -158,7 +158,7 @@ async function harness(t, options = {}) {
   const render = () => {
     if (disposed) return null;
     seen = new Set();
-    const tree = evaluate(AdminMarketPage, { inspectPath: options.inspectPath }, "root");
+    const tree = evaluate(AdminMarketPage, { inspectPath: options.inspectPath, tab: options.tab }, "root");
     for (const [path, frame] of frames) if (!seen.has(path)) { cleanup(frame); frames.delete(path); }
     effects.splice(0).forEach(effect => effect());
     return tree;
@@ -266,9 +266,9 @@ test('labeling tab lists only registered items with the same filters as the data
   const chips = () => elements(h.find(n => n.props?.['aria-label'] === '상태')).filter(n => n.type === 'button').map(textOf);
   tab(h,'데이터셋 마켓'); const dataset = chips();
   tab(h,'라벨링 스튜디오');
-  assert.deepEqual(chips(), ['전체 1','초안 1','공개 0']);
+  assert.deepEqual(chips(), ['전체 1','비공개 1','공개 0']);
   assert.deepEqual(chips(), dataset);
-  assert.match(h.text(), /초안은 손님에게 보이지 않습니다/);
+  assert.match(h.text(), /비공개는 손님에게 보이지 않습니다/);
   assert.doesNotMatch(h.text(), /미등록/);
 });
 
@@ -535,4 +535,30 @@ test('a labeling item without classes cannot be published until a class is added
 test('market management opens the labeling review screen next to it', async t => {
   const h = await market(t);
   assert.equal(h.find(n => n.type === 'a' && textOf(n) === '라벨링 검수').props.href, '/admin/labeling-review');
+});
+
+test("a product with a model opens its training result from the row without opening the editor", async t => {
+  const trained = { ...listing, id: 2, title: "학습한 상품", status: "published", has_test_model: true, test_state: "ready" };
+  const training = { ...listing, id: 3, title: "처음 학습 중", status: "published", has_test_model: false, test_state: "running" };
+  const untrained = { ...listing, has_test_model: false, test_state: "unprepared" };
+  const h = await market(t, { getAdminMarketListings: () => ({ fields: [], listings: [trained, training, untrained] }) });
+  tab(h, "데이터셋 마켓");
+  const result = title => elements(row(h, title)).find(n => n.type === "a");
+  assert.equal(result(trained.title).props.href, "/admin/market/training/2");
+  assert.equal(result(training.title).props.href, "/admin/market/training/3");
+  assert.equal(result(untrained.title), undefined);
+  assert.deepEqual(elements(h.find(n => n.type === "thead")).filter(n => n.type === "th").map(textOf).slice(-3), ["출처 폴더", "학습 결과", "수정"]);
+  // The row itself opens the editor; the result link must not.
+  let stopped = false;
+  result(trained.title).props.onClick({ stopPropagation() { stopped = true; }, defaultPrevented: true, button: 1 });
+  assert.ok(stopped);
+  assert.equal(sheet(h), undefined);
+  tab(h, "라벨링 스튜디오");
+  assert.ok(!elements(h.find(n => n.type === "thead")).some(n => textOf(n) === "학습 결과"));
+});
+
+test("returning from a training result opens the dataset tab", async t => {
+  const h = await harness(t, { tab: "dataset" });
+  await h.flush();
+  assert.equal(h.find(n => n.props?.role === "tab" && n.props["aria-selected"]).props.id, "amk-tab-dataset");
 });

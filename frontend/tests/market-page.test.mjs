@@ -189,7 +189,7 @@ test("published store cards carry a green check, drafts an orange one, and priva
   const cards = h.cards();
   assert.equal(h.summary(), "데이터셋 3개");
   assert.deepEqual(cards.map(card => elements(card, node => node.props?.["aria-label"] === "사용자에게 공개됨").length), [1, 0, 0]);
-  assert.deepEqual(cards.map(card => elements(card, node => node.props?.["aria-label"] === "초안 · 사용자에게 보이지 않음").length), [0, 1, 0]);
+  assert.deepEqual(cards.map(card => elements(card, node => node.props?.["aria-label"] === "비공개 · 사용자에게 보이지 않음").length), [0, 1, 0]);
   assert.deepEqual(h.context.calls, [["preview", fixtureRows[0].id, 0]]);
   assert.equal(elements(cards[1], node => node.type === "img")[0].props.src, thumbnail);
   assert.match(textOf(cards[1]), /가격 미정/);

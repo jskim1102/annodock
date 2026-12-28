@@ -6,7 +6,7 @@ from PIL import Image as PILImage
 import pytest_asyncio
 from sqlalchemy import delete, select
 
-from app.models import MarketListing, RunImage, TrainingRun
+from app.models import MarketListing, RunImage, RunMetric, TrainingRun
 from app.services import training
 from app.services.rundir import INFERENCE_ARCHIVE
 from tests.test_market_import import market_admin as _market_admin
@@ -419,3 +419,68 @@ async def test_retrain_keeps_serving_until_success(client, app, market_admin, mo
     result = (await client.patch(edit, json={"title": "updated"})).json()
     assert result["test_state"] == ("ready" if outcome == "done" else "failed")
     assert result["has_test_model"]
+
+
+async def test_admin_lists_market_model_runs(client, app, market_admin, monkeypatch, auth_headers):
+    from app.services.market_training import train_next_listing
+
+    listing = await publish(client, app, market_admin)
+    fake_worker(monkeypatch)
+    await train_next_listing(app)
+    assert (await client.get("/api/admin/market-runs", headers=auth_headers(2))).status_code == 403
+    async with app.state.session_factory() as session:
+        run = await session.get(TrainingRun, (await session.get(MarketListing, listing)).test_run_id)
+    (row,) = (await client.get("/api/admin/market-runs")).json()["items"]
+    assert (row["id"], row["listing_id"], row["workspace_id"]) == (run.id, listing, run.workspace_id)
+    assert row["state"] == run.state and row["weights"] == run.weights
+    # The detail screen reads the run through that workspace.
+    scope = {"X-Workspace-Id": str(run.workspace_id)}
+    assert (await client.get(f"/api/runs/{run.id}/status", headers=scope)).status_code == 200
+
+
+@pytest.mark.parametrize("better", ["new", "old"])
+async def test_retrain_leaves_only_the_better_model(client, app, market_admin, monkeypatch, better):
+    from app.services.market_training import keep_best_models, train_next_listing
+
+    listing = await publish(client, app, market_admin)
+    edit = f"/api/admin/market/listings/{listing}"
+    root = app.state.settings.storage_dir
+    fake_worker(monkeypatch)
+    await train_next_listing(app)
+
+    async def finish(run_id, map5095):
+        async with app.state.session_factory() as session:
+            run = await session.get(TrainingRun, run_id)
+            run.state = "done"
+            (root / run.out_dir / "artifacts/best.pt").write_bytes(b"weights")
+            session.add(RunMetric(run_id=run_id, epoch=1, map50=0.9, map5095=map5095))
+            await session.commit()
+
+    async def linked():
+        async with app.state.session_factory() as session:
+            row = await session.get(MarketListing, listing)
+            return row.test_run_id, row.pending_run_id
+
+    old, _ = await linked()
+    await finish(old, 0.6)
+    await keep_best_models(app)  # A first model has nothing to be compared with.
+    assert (await client.patch(edit, json={"prepare_model": True})).status_code == 200
+    await train_next_listing(app)
+    _, new = await linked()
+    await keep_best_models(app)  # The retrain is still running.
+    assert await linked() == (old, new)
+    await finish(new, 0.7 if better == "new" else 0.5)
+
+    await keep_best_models(app)
+    kept, dropped = (new, old) if better == "new" else (old, new)
+    assert await linked() == (kept, None)
+    async with app.state.session_factory() as session:
+        assert await session.get(TrainingRun, dropped) is None
+        assert "_source_run" not in (await session.get(TrainingRun, kept)).training_args
+    assert not (root / "training-runs" / str(dropped)).exists()
+    assert (root / "training-runs" / str(kept) / "artifacts/best.pt").exists()
+    assert (await client.get(f"/api/market/listings/{listing}/trial")).json()["state"] == "ready"
+    assert [row["id"] for row in (await client.get("/api/admin/market-runs")).json()["items"]] == [kept]
+    await keep_best_models(app)
+    assert await linked() == (kept, None)
+

@@ -6,10 +6,13 @@ import hashlib
 import logging
 from dataclasses import dataclass, replace
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
-from app.models import Dataset, MarketListing, TrainingRun, WorkspaceMember
+from app.models import Dataset, MarketListing, RunMetric, TrainingRun, WorkspaceMember
+from app.services.cleanup import stage_training_run_deletion_async
+from app.services.quota import decrease_bytes_used, run_accounted_bytes
 from app.services.split import ImageSnapshot, SplitResult, prepare_splits
+from app.services.storage import commit_deletions
 from app.services.training import ACTIVE_RUN_DETAIL, TrainingConfig, TrainingRequestError, start_training
 
 logger = logging.getLogger(__name__)
@@ -139,3 +142,67 @@ async def train_next_listing(app):
             if listing.test_state == "queued":
                 listing.test_state = "failed"
                 await guard.commit()
+
+
+def _checkpoint_score(run_id: int):
+    # The trainer ranks epochs this way to pick best.pt (box, plus mask for segmentation).
+    def part(map50, map5095):
+        return 0.1 * func.coalesce(map50, 0) + 0.9 * func.coalesce(map5095, 0)
+
+    return select(func.coalesce(func.max(
+        part(RunMetric.map50, RunMetric.map5095) + part(RunMetric.mask_map50, RunMetric.mask_map5095)), 0,
+    )).where(RunMetric.run_id == run_id).scalar_subquery()
+
+
+async def delete_model_run(session, storage_dir, run: TrainingRun) -> None:
+    """Remove a run's record and files and release its storage, as deleting it in the run list does."""
+    artifact_bytes = await run_accounted_bytes(storage_dir, run)
+    workspace_id = run.workspace_id
+    staged = await stage_training_run_deletion_async(storage_dir, run.out_dir, session)
+    async with commit_deletions(session, [staged]):
+        await session.delete(run)
+        if artifact_bytes:
+            await decrease_bytes_used(session, workspace_id, artifact_bytes)
+
+
+async def keep_best_models(app):
+    """A listing keeps one model: after a retrain, the better checkpoint stays linked and the other run is deleted.
+
+    The two runs share their valid images (start_training reuses the source run's split), so the scores compare.
+    """
+    factory, storage_dir = app.state.session_factory, app.state.settings.storage_dir
+    async with factory() as session:
+        finished = (await session.scalars(
+            select(MarketListing.id).join(TrainingRun, TrainingRun.id == MarketListing.test_run_id)
+            .where(MarketListing.pending_run_id.is_(None), TrainingRun.state == "done",
+                   TrainingRun.training_args["_source_run"].as_integer().is_not(None))
+        )).all()
+    for listing_id in finished:
+        async with factory() as session:
+            listing = await session.scalar(
+                select(MarketListing).where(MarketListing.id == listing_id).with_for_update())
+            if listing is None or listing.pending_run_id or not listing.test_run_id:
+                continue
+            new = await session.get(TrainingRun, listing.test_run_id, with_for_update=True)
+            source = (new.training_args or {}).get("_source_run")
+            if new.state != "done" or source is None:
+                continue
+            old = await session.get(TrainingRun, source, with_for_update=True)
+            # The comparison is made once.
+            new.training_args = {key: value for key, value in new.training_args.items() if key != "_source_run"}
+            if (old is None or old.state != "done" or old.artifacts_deleted_at is not None
+                    or old.dataset_id != listing.dataset_id or old.workspace_id != new.workspace_id):
+                await session.commit()
+                continue
+            old_score, new_score = (await session.execute(
+                select(_checkpoint_score(old.id), _checkpoint_score(new.id)))).one()
+            keep, drop = (old, new) if old_score > new_score else (new, old)
+            listing.test_run_id = keep.id
+            logger.info("Market listing %s keeps run %s (%.4f) over run %s (%.4f)", listing.id, keep.id,
+                        max(old_score, new_score), drop.id, min(old_score, new_score))
+            await delete_model_run(session, storage_dir, drop)
+
+
+async def tend_listing_models(app):
+    await train_next_listing(app)
+    await keep_best_models(app)

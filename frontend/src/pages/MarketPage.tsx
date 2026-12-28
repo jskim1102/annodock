@@ -95,10 +95,10 @@ export function MarketPage({ Shell = AppShell, loadStore = getStoreCatalog }: {
           return <article className={clickable ? "card market-item is-clickable" : "card market-item"} key={dataset.id} ref={previewRefs?.get(dataset)}
             role={clickable ? "button" : undefined} tabIndex={clickable ? 0 : undefined} aria-haspopup={clickable ? "dialog" : undefined}
             onClick={clickable ? event => open(event.currentTarget) : undefined} onKeyDown={clickable ? openKey : undefined}>
-            {/* 공개 · 초안 표시는 상태가 오는 관리자 목록에만 — 손님 목록은 모두 공개라 뜻이 없다 (4차) */}
+            {/* 공개 · 비공개 표시는 상태가 오는 관리자 목록에만 — 손님 목록은 모두 공개라 뜻이 없다 (4차) */}
             {dataset.status === "published" ? <span className="market-published" role="img" aria-label="사용자에게 공개됨" title="사용자에게 공개됨">
               <Icon name="check" size={16} />
-            </span> : dataset.status === "draft" ? <span className="market-published is-draft" role="img" aria-label="초안 · 사용자에게 보이지 않음" title="초안 · 사용자에게 보이지 않음">
+            </span> : dataset.status === "draft" ? <span className="market-published is-draft" role="img" aria-label="비공개 · 사용자에게 보이지 않음" title="비공개 · 사용자에게 보이지 않음">
               <Icon name="check" size={16} />
             </span> : null}
             {!preview ? <div className="market-thumb" aria-hidden={true} /> : null}

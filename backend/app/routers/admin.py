@@ -82,6 +82,7 @@ from app.routers.market import (
     Categories, Folder, ListingUpdate, browse_page, image_thumb, listing_rows, preview_labels, thumb_response,
 )
 from app.routers.labeling_market import LabelingListingUpdate, labeling_listing_rows
+from app.routers.runs import RunSummary, _latest_epoch, _summary
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -755,6 +756,30 @@ async def admin_labeling_listing_update(listing_id: int, body: LabelingListingUp
         raise HTTPException(422, "클래스가 없는 항목은 공개할 수 없습니다.")
     await session.commit()
     return (await labeling_listing_rows(session, admin=True, listing_id=listing_id))[0]
+
+
+class MarketRun(RunSummary):
+    listing_id: int
+    listing_title: str
+    workspace_id: int
+
+
+# Outside /market/ so the app API, which also serves each run's detail, answers it.
+@router.get("/market-runs")
+async def admin_market_runs(_admin: MarketAdminDep,
+                            session: Annotated[AsyncSession, Depends(get_session)]) -> dict[str, list[MarketRun]]:
+    rows = await session.execute(
+        select(TrainingRun, _latest_epoch(), MarketListing.id, MarketListing.title)
+        .join(MarketListing, MarketListing.dataset_id == TrainingRun.dataset_id)
+        .join(Dataset, (Dataset.id == MarketListing.dataset_id) & (Dataset.workspace_id == TrainingRun.workspace_id))
+        # shortcut: newest 200 only, retention keeps a workspace's ended runs near ten; page it if that changes
+        .order_by(TrainingRun.created_at.desc(), TrainingRun.id.desc()).limit(200)
+    )
+    return {"items": [
+        MarketRun(**_summary(run, int(epoch), "team").model_dump(), listing_id=listing_id, listing_title=title,
+                  workspace_id=run.workspace_id)
+        for run, epoch, listing_id, title in rows
+    ]}
 
 
 @router.api_route(

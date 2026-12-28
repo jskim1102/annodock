@@ -674,6 +674,8 @@ async def start_training(
             training_args={
                 **config.training_args, "_data_version": data_version,
                 **({"_market_trial": trial.listing_id} if trial else {}),
+                # keep_best_models compares a listing retrain with the run it repeats.
+                **({"_source_run": source_run_id} if publication and source_run_id else {}),
                 "_origin_workspace": {"kind": kind, "name": name if kind == "team" else "개인"},
             },
             class_map=class_map,

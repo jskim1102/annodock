@@ -97,7 +97,7 @@ test("inference accepts an unlabeled project and opens only the shared result vi
   await h.flush();
   assert.match(h.text(), /테스트 결과/);
   assert.doesNotMatch(h.text(), /학습 진행률|학습 터미널/);
-  assert.equal(h.context.calls.find(([name]) => name === "getRunInferenceImages").at(-1), "dataset_id=72");
+  assert.equal(h.context.calls.find(([name]) => name === "getRunInferenceImages")[5], "dataset_id=72");
   assert.ok(!h.context.calls.some(([name]) => name === "trainTrial"));
 });
 

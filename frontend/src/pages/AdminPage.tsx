@@ -837,7 +837,7 @@ function DeleteUsersDialog({
 const jobActive = (job: MarketImportJob | null | undefined) => !!job && ["queued", "running"].includes(job.state);
 const importActive = (source: MarketSource) => jobActive(source.last_import) || jobActive(source.last_labeling_import);
 
-export function AdminMarketPage({ inspectPath = null }: { inspectPath?: string | null } = {}) {
+export function AdminMarketPage({ inspectPath = null, tab = "sources" }: { inspectPath?: string | null; tab?: MarketTab } = {}) {
   const [state, setState] = useState<
     { phase: "loading" | "ready" | "denied" } | { phase: "error"; message: string }
   >(() => ({ phase: cachedAdminAccess() === true ? "ready" : "loading" }));
@@ -864,7 +864,7 @@ export function AdminMarketPage({ inspectPath = null }: { inspectPath?: string |
     <header className="page-head">{marketTitle}</header>
     <p className="card-meta" role="alert">{state.message}</p>
   </AppShell>;
-  return <MarketAdminPanel inspectPath={inspectPath} />;
+  return <MarketAdminPanel inspectPath={inspectPath} initialTab={tab} />;
 }
 
 type MarketTab = "sources" | "dataset" | "labeling";
@@ -904,7 +904,7 @@ function marketEdit(kind: ListingKind, listing: MarketEntry): MarketEdit {
 }
 function MarketTag({ status }: { status: "draft" | "published" | "unlisted" }) {
   if (status === "unlisted") return <span className="tag tag-neutral">미등록</span>;
-  return <span className={`tag tag-${status === "published" ? "ok" : "warn"}`}><span className="dot" />{status === "published" ? "공개" : "초안"}</span>;
+  return <span className={`tag tag-${status === "published" ? "ok" : "warn"}`}><span className="dot" />{status === "published" ? "공개" : "비공개"}</span>;
 }
 function MarketFolder({ path }: { path: string }) {
   return <span className="admin-market-folder" title={path}>{path.split("/").join(" / ")}</span>;
@@ -967,7 +967,7 @@ function LabelingImportDialog({ source, fixed, onClose, onConfirm }: { source: M
       }}>
       <h2 className="dialog-title" id="amk-dialog-title">라벨링 스튜디오로 불러오기</h2>
       <p><b className="admin-market-folder">{source.path}</b> 폴더의 그림을 라벨링 스튜디오로 불러옵니다. <b>이미 있는 라벨도 함께</b> 가져와 이어서 그릴 수 있습니다. 사람 얼굴은 자동으로 모자이크하며 NAS 원본은 바뀌지 않습니다.
-        {" "}새 항목은 초안으로 만들어져, 공개하기 전에는 손님에게 보이지 않습니다.</p>
+        {" "}새 항목은 비공개로 만들어져, 공개하기 전에는 손님에게 보이지 않습니다.</p>
       <div className="field"><span className="field-label">라벨 종류</span>{fixed ? <><div className="admin-market-locked"><MarketLock />{marketKind(fixed)} · 이미 정해짐</div>
         <div className="hint">이 폴더의 라벨링 항목이 이미 있어 종류를 바꿀 수 없습니다. 새 그림만 더해집니다.</div></> : <>
         <div className="seg" role="group" aria-label="라벨 종류">{(["bbox", "polygon"] as const).map(value => <button className="seg-opt" type="button" key={value} aria-pressed={kind === value} onClick={() => setKind(value)}>{marketKind(value)}</button>)}</div>
@@ -997,7 +997,7 @@ function latestJob(previous: MarketImportJob | null, incoming: MarketImportJob |
   return incoming;
 }
 
-function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
+function MarketAdminPanel({ inspectPath, initialTab }: { inspectPath: string | null; initialTab: MarketTab }) {
   const [columns, setColumns] = useState<Record<string, SourceColumn>>({});
   const [selectedPath, setSelectedPath] = useState(inspectPath ?? "");
   const rail = useRef<HTMLDivElement>(null);
@@ -1015,7 +1015,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   const [errors, setErrors] = useState<Record<MarketTab, string>>({ sources: "", dataset: "", labeling: "" });
   const [actionError, setActionError] = useState("");
   const [reload, setReload] = useState(0);
-  const [tab, setTab] = useState<MarketTab>("sources");
+  const [tab, setTab] = useState<MarketTab>(initialTab);
   const [filter, setFilter] = useState<"all" | "draft" | "published" | "unlisted">("all");
   const [editor, setEditor] = useState<MarketEdit | null>(null);
   const [dialogName, setDialogName] = useState<string | null>(null);
@@ -1272,7 +1272,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
       if (mounted.current) {
         if (listRequests.current[editor.kind]) void loadListings(editor.kind);
         setEditor(marketEdit(editor.kind, saved)); setPending(null);
-        setSaveMessage(status === editor.listing.status ? "저장했습니다" : status === "published" ? "공개했습니다 — 이제 손님에게 보입니다" : "비공개로 바꿨습니다 — 초안으로 돌아갔습니다");
+        setSaveMessage(status === editor.listing.status ? "저장했습니다" : status === "published" ? "공개했습니다 — 이제 손님에게 보입니다" : "비공개로 바꿨습니다 — 이제 손님에게 보이지 않습니다");
       }
     } catch (error) { if (mounted.current) setSaveError(actionErrorMessage(error, "상품을 저장하지 못했습니다.")); }
     finally { savingRef.current = false; if (mounted.current) setSaving(false); }
@@ -1353,8 +1353,8 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   }, [rows, filter]);
   const filters: (typeof filter)[] = ["all", "draft", "published"];
   const lengths = { sources: columns[""]?.sources.length ?? 0, dataset: listings.length, labeling: labelings.length };
-  const empty = { dataset: ["아직 데이터셋 상품이 없습니다", "원본 폴더 탭에서 “데이터셋 마켓으로 불러오기”를 누르면 초안 상품이 생깁니다."],
-    labeling: ["아직 라벨링 항목이 없습니다", "원본 폴더 탭에서 “라벨링 스튜디오로 불러오기”를 누르면 초안 항목이 생깁니다."] };
+  const empty = { dataset: ["아직 데이터셋 상품이 없습니다", "원본 폴더 탭에서 “데이터셋 마켓으로 불러오기”를 누르면 비공개 상품이 생깁니다."],
+    labeling: ["아직 라벨링 항목이 없습니다", "원본 폴더 탭에서 “라벨링 스튜디오로 불러오기”를 누르면 비공개 항목이 생깁니다."] };
   if (inspectPath) return <MarketSourceViewer key={inspectPath} path={inspectPath} />;
   return <>
     <AppShell active="admin-market" mainClassName="admin-market">
@@ -1439,17 +1439,19 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
         : errors[tab] ? <div className="banner-danger" role="alert">{errors[tab]} <button className="btn btn-ghost btn-sm" type="button" onClick={() => void loadListings(tab)}>다시 시도</button></div>
         : lengths[tab] === 0 ? <div className="empty admin-market-empty"><b>{empty[tab][0]}</b><span>{empty[tab][1]}</span></div>
         : <><div className="admin-market-toolbar"><div className="seg" role="group" aria-label="상태">{filters.map(value => <button className="seg-opt" type="button" key={value} aria-pressed={filter === value} onClick={() => guard(() => { closeSheet(); setFilter(value); })}>
-          {{all: "전체", unlisted: "미등록", draft: "초안", published: "공개"}[value]} <span>{counts[value]}</span></button>)}</div><p className="hint">초안은 손님에게 보이지 않습니다. 줄을 눌러 다듬고 공개하세요.</p></div>
+          {{all: "전체", unlisted: "미등록", draft: "비공개", published: "공개"}[value]} <span>{counts[value]}</span></button>)}</div><p className="hint">비공개는 손님에게 보이지 않습니다. 줄을 눌러 다듬고 공개하세요.</p></div>
           <table className="table admin-market-table" aria-busy={loading[tab]} aria-label={`${tab === "dataset" ? "데이터셋 상품" : "라벨링 항목"} 목록`}>
-            <colgroup><col />{[90, 110, ...(tab === "dataset" ? [130] : []), 110, 230, 138].map((width, i) => <col key={i} style={{ width }} />)}</colgroup>
-            <thead><tr><th>{tab === "dataset" ? "상품" : "항목"}</th><th>종류</th><th className="num">장수</th>{tab === "dataset" ? <th className="num">가격</th> : null}<th>상태</th><th>출처 폴더</th><th className="num">수정</th></tr></thead>
+            <colgroup><col />{[90, 110, ...(tab === "dataset" ? [130] : []), 110, 230, ...(tab === "dataset" ? [104] : []), 138].map((width, i) => <col key={i} style={{ width }} />)}</colgroup>
+            <thead><tr><th>{tab === "dataset" ? "상품" : "항목"}</th><th>종류</th><th className="num">장수</th>{tab === "dataset" ? <th className="num">가격</th> : null}<th>상태</th><th>출처 폴더</th>{tab === "dataset" ? <th>학습 결과</th> : null}<th className="num">수정</th></tr></thead>
             <tbody>{filtered.map(item => <tr key={`${tab}:${item.id}`} tabIndex={0} aria-selected={editor?.kind === tab && editor.listing.id === item.id} onClick={() => openRow(tab, item)} onKeyDown={event => rowKey(event, () => openRow(tab, item))}>
               <td><div className="admin-market-item">{item.status === "unlisted" && item.thumbnail ? <img className="admin-market-thumb" src={item.thumbnail} alt="" />
                 : item.status !== "unlisted" && item.preview_count ? <MarketPreview key={item.updated_at} lazy kind={tab} id={item.id} className="admin-market-thumb" /> : <div className="admin-market-thumb" aria-hidden="true" />}
                 <div style={{ minWidth: 0 }}><strong>{item.title || "제목 없음"}</strong><span className="admin-market-sub">{item.status === "unlisted" ? "NAS 원본" : tab === "labeling" ? "라벨 없는 그림" : "field" in item ? item.field || "분야 미지정" : "분야 미지정"}</span></div></div></td>
               <td>{item.status === "unlisted" ? (item.media_type === "video" ? "영상" : "이미지") : marketKind(item.label_type)}</td><td className="num">{item.image_count === null ? "—" : `${marketNumber(item.image_count)}장`}</td>{tab === "dataset" ? <td className="num">{"price" in item && item.price !== null ? marketPrice(item.price) : <span className="is-faint">미정</span>}</td> : null}
-              <td><MarketTag status={item.status} /></td><td><MarketFolder path={item.status === "unlisted" ? item.id : item.source_folder} /></td><td className="num">{item.status === "unlisted" ? "—" : marketDate(item.updated_at)}<Icon name="chevron-right" size={15} /></td>
-            </tr>)}{!filtered.length ? <tr><td colSpan={tab === "dataset" ? 7 : 6} style={{ textAlign: "center", color: "var(--color-muted)" }}>이 상태의 {tab === "dataset" ? "상품" : "항목"}이 없습니다</td></tr> : null}</tbody></table></>}
+              <td><MarketTag status={item.status} /></td><td><MarketFolder path={item.status === "unlisted" ? item.id : item.source_folder} /></td>{tab === "dataset" ? <td>{"test_state" in item && (item.has_test_model || item.test_state === "running")
+                ? <a className="btn btn-secondary btn-sm" href={appHref(`/admin/market/training/${item.id}`)} onClick={event => { event.stopPropagation(); followAppLink(event); }}>보기</a>
+                : <span className="is-faint">—</span>}</td> : null}<td className="num">{item.status === "unlisted" ? "—" : marketDate(item.updated_at)}<Icon name="chevron-right" size={15} /></td>
+            </tr>)}{!filtered.length ? <tr><td colSpan={tab === "dataset" ? 8 : 6} style={{ textAlign: "center", color: "var(--color-muted)" }}>이 상태의 {tab === "dataset" ? "상품" : "항목"}이 없습니다</td></tr> : null}</tbody></table></>}
       </section>
     </AppShell>
     {editor ? <aside className="admin-market-sheet" aria-labelledby="amk-sheet-title">
@@ -1503,7 +1505,7 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
         </article></div></section>
       </div>
       <footer className="admin-market-sheet-foot" hidden={!!pending || deleteId === editor.listing.id}>
-        <p className={saveError ? "error-text" : `hint ${dirty ? "save-pending" : saveMessage ? "save-ok" : ""}`} role={saveError ? "alert" : undefined}>{saveError || (dirty ? "저장하지 않은 변경이 있습니다" : saveMessage || (editor.listing.status === "published" ? "공개 중 — 저장하면 손님 화면에 바로 반영됩니다." : "초안 — 저장해도 손님에게는 보이지 않습니다."))}</p>
+        <p className={saveError ? "error-text" : `hint ${dirty ? "save-pending" : saveMessage ? "save-ok" : ""}`} role={saveError ? "alert" : undefined}>{saveError || (dirty ? "저장하지 않은 변경이 있습니다" : saveMessage || (editor.listing.status === "published" ? "공개 중 — 저장하면 손님 화면에 바로 반영됩니다." : "비공개 — 저장해도 손님에게는 보이지 않습니다."))}</p>
         {editor.kind === "dataset" ? <button className="btn btn-ghost btn-sm" type="button" disabled={saving} onClick={() => setDeleteId(editor.listing.id)}>삭제</button> : null}
         {editor.listing.status === "published" ? <><button className="btn btn-ghost btn-sm" type="button" disabled={saving} onClick={() => void save("draft")}>비공개로 전환</button>
           {product && !dirty

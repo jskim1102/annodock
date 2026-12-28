@@ -250,9 +250,13 @@ function ChartCard({ type, metrics, totalEpochs, segmentation = false }: { type:
   );
 }
 
-export function RunDetailPage({ runId }: { runId: number }) {
+export function RunDetailPage({ runId, marketWorkspaceId }: { runId: number; marketWorkspaceId?: number }) {
   const { active } = useWorkspace();
-  const canManage = active?.role === "owner";
+  // 마켓 관리가 연 마켓 모델 run: run 이 든 워크스페이스로 읽고 마켓 관리로 돌아간다.
+  const market = marketWorkspaceId !== undefined;
+  const canManage = market || active?.role === "owner";
+  const back = market ? { href: appHref("/admin/market?tab=dataset"), label: "마켓 관리로 돌아가기" }
+    : { href: appHref("/runs"), label: "AI 학습으로 돌아가기" };
   const [run, setRun] = useState<RunStatus | null>(null);
   const [metrics, setMetrics] = useState<RunMetric[]>([]);
   const [log, setLog] = useState("");
@@ -264,7 +268,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
   const [search, setSearch] = useState("");
   const [follow, setFollow] = useState(true);
   const [refreshVersion, setRefreshVersion] = useState(0);
-  const creators = useRunCreators(run?.created_by != null, refreshVersion);
+  const creators = useRunCreators(!market && run?.created_by != null, refreshVersion);
   const [canceling, setCanceling] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const consoleRef = useRef<HTMLDivElement>(null);
@@ -297,7 +301,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
     const refresh = async () => {
       if (signal.aborted) return;
       try {
-        const next = await getRunStatus(runId, signal);
+        const next = await getRunStatus(runId, signal, marketWorkspaceId);
         if (signal.aborted) return;
         const previous = observedRunStateRef.current;
         if (previous && ACTIVE_STATES.has(previous) && !ACTIVE_STATES.has(next.state)) {
@@ -343,7 +347,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
           ? lastMetric.current : undefined;
         pending = undefined;
         try {
-          const rows = await getRunMetrics(runId, signal, from);
+          const rows = await getRunMetrics(runId, signal, from, marketWorkspaceId);
           if (signal.aborted) return;
           lastMetric.current = rows.at(-1)?.epoch;
           // The boundary epoch is inclusive so corrected values replace it.
@@ -390,7 +394,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
     const read = async () => {
       let delay = 500;
       try {
-        show(await getRunLog(runId, signal, show));
+        show(await getRunLog(runId, signal, show, marketWorkspaceId));
       } catch (reason) {
         if (signal.aborted) return;
         setLogError(errorMessage(reason, "학습 출력을 불러오지 못했습니다."));
@@ -433,7 +437,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
     return (
       <main className="not-found">
         <h1>학습 run을 찾을 수 없습니다.</h1>
-        <a onClick={followAppLink} href={appHref("/runs")}>AI 학습 목록으로 돌아가기</a>
+        <a onClick={followAppLink} href={back.href}>{market ? back.label : "AI 학습 목록으로 돌아가기"}</a>
       </main>
     );
   }
@@ -451,7 +455,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
     setNotice(null);
     statusRequest.current?.abort();
     try {
-      const result = await cancelRun(runId);
+      const result = await cancelRun(runId, marketWorkspaceId);
       setRun((current) => current === null ? null : { ...current, state: result.state });
       setNotice("학습을 취소했습니다.");
     } catch (reason: unknown) {
@@ -468,7 +472,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
     setActionError(null);
     setNotice(null);
     try {
-      await downloadArtifact(runId, "best.pt");
+      await downloadArtifact(runId, "best.pt", marketWorkspaceId);
       setNotice("best.pt 다운로드를 시작했습니다.");
     } catch (reason: unknown) {
       setActionError(errorMessage(reason, "best.pt를 다운로드하지 못했습니다."));
@@ -478,18 +482,18 @@ export function RunDetailPage({ runId }: { runId: number }) {
   };
 
   return (
-    <AppShell active="runs" mainClassName="run-detail" trainingActive={run && ACTIVE_STATES.has(run.state) ? true : undefined}>
+    <AppShell active={market ? "admin-market" : "runs"} mainClassName="run-detail" trainingActive={run && ACTIVE_STATES.has(run.state) ? true : undefined}>
       <header className="page-head">
         <div>
-          <p className="kicker" aria-hidden={!run?.run_name}>AI Training / {run?.run_name ? `run ${runId}` : "Run details"}</p>
+          <p className="kicker" aria-hidden={!run?.run_name}>{market ? "Market Training" : "AI Training"} / {run?.run_name ? `run ${runId}` : "Run details"}</p>
           <div className="run-title-row">
             <h1 title={run?.run_name ?? undefined}>{run?.run_name ?? `run ${runId}`}</h1>
             {statusTag(run?.state ?? null)}
-            {run?.created_by != null && <RunCreatorTag id={run.created_by} names={creators} />}
+            {!market && run?.created_by != null && <RunCreatorTag id={run.created_by} names={creators} />}
           </div>
         </div>
         <div className="page-head-actions">
-          <a className="btn btn-ghost" href={appHref("/runs")} onClick={followAppLink}><Icon name="chevron-left" size={16} />AI 학습으로 돌아가기</a>
+          <a className="btn btn-ghost" href={back.href} onClick={followAppLink}><Icon name="chevron-left" size={16} />{back.label}</a>
           {canManage ? <button className="btn btn-danger" type="button" disabled={!canCancel || canceling} onClick={() => void handleCancel()}>{canceling ? "취소 중…" : "취소"}</button> : null}
           {run?.market_trial ? <span className="tag tag-accent">구매 전 테스트</span> :
           <button className="btn btn-primary" type="button" disabled={!canDownload || downloading} onClick={() => void handleDownload()}><Icon name="download" size={17} />{downloading ? "다운로드 중…" : "best.pt 다운로드"}</button>}
@@ -518,7 +522,7 @@ export function RunDetailPage({ runId }: { runId: number }) {
       </section>
 
       {canInfer ? <InferenceViewer key={runId} runId={runId} split={run.split_mode === "3way" ? "test" : "valid"}
-        segmentation={run.weights.endsWith("-seg.pt")} /> : null}
+        segmentation={run.weights.endsWith("-seg.pt")} workspaceId={marketWorkspaceId} /> : null}
       {charts}
       <section className="card training-terminal" aria-labelledby="terminal-title">
         <header className="terminal-toolbar">
@@ -554,11 +558,12 @@ export function RunDetailPage({ runId }: { runId: number }) {
 }
 
 
-export function InferenceViewer({ runId, split, segmentation, trial }: {
+export function InferenceViewer({ runId, split, segmentation, trial, workspaceId }: {
   runId: number;
   split: "valid" | "test";
   segmentation: boolean;
   trial?: string;
+  workspaceId?: number;
 }) {
   const [inferencePage, setInferencePage] = useState<InferenceImagePage | null>(null);
   const [inferenceTotal, setInferenceTotal] = useState<number | null>(null);
@@ -584,15 +589,15 @@ export function InferenceViewer({ runId, split, segmentation, trial }: {
     setInferenceError(null);
     setInferenceZoom(100);
     const queue = createInferenceQueue(
-      (id, signal) => inferRunImage(runId, id, signal),
-      (ids, selected, signal) => inferRunBatch(runId, ids, selected, signal, trial),
+      (id, signal) => inferRunImage(runId, id, signal, workspaceId),
+      (ids, selected, signal) => inferRunBatch(runId, ids, selected, signal, trial, workspaceId),
     );
     queueRef.current = queue;
     return () => {
       queue.close();
       queueRef.current = null;
     };
-  }, [runId, trial]);
+  }, [runId, trial, workspaceId]);
 
   const selectedImage = imageIndex % INFERENCE_PAGE_SIZE;
   const pageOffset = imageIndex - selectedImage;
@@ -604,7 +609,7 @@ export function InferenceViewer({ runId, split, segmentation, trial }: {
     setInferenceLoading(true);
     setInferenceError(null);
     setInferencePage(null);
-    void getRunInferenceImages(runId, pageOffset, INFERENCE_PAGE_SIZE, signal, trial)
+    void getRunInferenceImages(runId, pageOffset, INFERENCE_PAGE_SIZE, signal, trial, workspaceId)
       .then((page) => {
         if (signal.aborted) return;
         setInferencePage(page);
@@ -621,7 +626,7 @@ export function InferenceViewer({ runId, split, segmentation, trial }: {
         if (!signal.aborted) setInferenceLoading(false);
       });
     return () => controller.abort();
-  }, [nearViewer, pageOffset, runId, pageAttempt, trial]);
+  }, [nearViewer, pageOffset, runId, pageAttempt, trial, workspaceId]);
 
   const selectedInferenceImage = inferencePage?.items[selectedImage];
   const imageId = selectedInferenceImage?.id;

@@ -4,7 +4,7 @@ import { AppShell, useAdminNavigation } from "./components/AppShell";
 import { AuthCard, LoginPage, OAuthCallbackPage, PasswordResetPage, SignupPage, VerifyEmailPage } from "./pages/AuthPages";
 import {
   AdminMarketPage, AdminPage, AutoLabelPage, AutoLabelReview, InviteAcceptPage, LabelingMarketPage, LabelingReviewPage,
-  LabelingWorkPage, MarketPage, MarketTestPage, MembersPage, MyWorkPage, ProjectsPage, RunDetailPage, RunsPage, TrainPage, UploadPage, ViewerPage,
+  LabelingWorkPage, MarketPage, MarketRunPage, MarketTestPage, MembersPage, MyWorkPage, ProjectsPage, RunDetailPage, RunsPage, TrainPage, UploadPage, ViewerPage,
 } from "./pages/lazyPages";
 import { appHref, followAppLink, getLocationSnapshot, navigateWithinApp, subscribeNavigation } from "./navigation";
 import { AuthApiError, getCurrentUser, refreshAuthSession } from "./api/auth";
@@ -176,7 +176,10 @@ function matchRoute(path: string, search: URLSearchParams): AppRoute {
   }
   if (path === "/upload") return { section: "projects", page: <UploadPage key={search.get("project_id")} /> };
   if (path === "/admin") return { section: "admin", page: <AdminPage /> };
-  if (path === "/admin/market") return { section: "admin-market", page: <AdminMarketPage inspectPath={search.get("inspect")} /> };
+  if (path === "/admin/market") return { section: "admin-market", page: <AdminMarketPage inspectPath={search.get("inspect")} tab={search.get("tab") === "dataset" ? "dataset" : undefined} /> };
+  // 상품 줄의 학습 결과 — 그 상품의 모델 run 을 AI 학습 상세와 같은 화면으로 연다
+  const marketRun = path.match(/^\/admin\/market\/training\/([1-9]\d{0,8})$/);
+  if (marketRun) return { section: "admin-market", page: <MarketRunPage key={marketRun[1]} listingId={Number(marketRun[1])} /> };
   // 라벨링 검수 — 마켓 관리 옆 화면 (막대에서는 마켓 관리가 켜진다)
   if (path === "/admin/labeling-review") return { section: "admin-market", page: <LabelingReviewPage /> };
   if (path === "/labeling-work") return { section: "labeling-work", page: <MyWorkPage /> };

@@ -12,6 +12,7 @@ export const UploadPage = lazy(() => import("./UploadPage").then(m => ({ default
 export const ViewerPage = lazy(() => import("./Viewer").then(m => ({ default: m.ViewerPage })));
 export const TrainPage = lazy(() => import("./TrainPage").then(m => ({ default: m.TrainPage })));
 export const RunDetailPage = lazy(() => import("./RunDetailPage").then(m => ({ default: m.RunDetailPage })));
+export const MarketRunPage = lazy(() => import("./MarketRunPage").then(m => ({ default: m.MarketRunPage })));
 export const InviteAcceptPage = lazy(() => import("./InviteAcceptPage").then(m => ({ default: m.InviteAcceptPage })));
 export const AdminPage = lazy(() => import("./AdminPage").then(m => ({ default: m.AdminPage })));
 export const AdminMarketPage = lazy(() => import("./AdminPage").then(m => ({ default: m.AdminMarketPage })));
