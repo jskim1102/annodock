@@ -657,6 +657,7 @@ async def _import_locked(application, job_id):
                         MarketListing.dataset_id == dataset_id, MarketListing.status == "published",
                     ).with_for_update())
                     if listing:
+                        listing.pending_run_id = None
                         listing.test_run_id = None
                         listing.test_state = "queued"
                         await session.commit()

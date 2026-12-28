@@ -364,3 +364,58 @@ async def test_phone_upload_keeps_label_pairing_and_uses_trainer_pixels(client, 
                 assert opened.format == "JPEG" and opened.size == (64, 48)
             label = files / "labels" / photo.parent.name / (photo.stem + ".txt")
             assert list(map(float, label.read_text().split()[1:])) == [.5, .5, .25, .25]
+
+
+@pytest.mark.parametrize("outcome", ["done", "failed", "canceled"])
+async def test_retrain_keeps_serving_until_success(client, app, market_admin, monkeypatch, outcome):
+    from app.services.market_training import train_next_listing
+
+    listing = await publish(client, app, market_admin)
+    edit = f"/api/admin/market/listings/{listing}"
+    trial = f"/api/market/listings/{listing}/trial"
+    fake_worker(monkeypatch)
+    await train_next_listing(app)
+    async with app.state.session_factory() as session:
+        original = (await session.get(MarketListing, listing)).test_run_id
+        run = await session.get(TrainingRun, original)
+        run.state = "done"
+        run.weights, run.imgsz, run.epochs, run.batch = "yolo26m.pt", 1280, 50, 2
+        run.training_args = {**run.training_args, "mosaic": 0.25}
+        (app.state.settings.storage_dir / run.out_dir / "artifacts/best.pt").write_bytes(b"old")
+        await session.commit()
+
+    request = {"prepare_model": True}
+    response = await client.patch(edit, json=request)
+    assert response.status_code == 200
+    assert response.json()["test_state"] == "queued"
+    assert (await client.get(trial)).json()["state"] == "ready"
+    async def no_resplit(*args, **kwargs):
+        pytest.fail("must reuse run_images")
+    monkeypatch.setattr(training, "prepare_splits", no_resplit)
+    await train_next_listing(app)
+    assert (await client.patch(edit, json=request)).status_code == 409
+    assert (await client.patch(edit, json={"price": 123})).json()["test_state"] == "running"
+    assert (await client.get(trial)).json()["state"] == "ready"
+    async with app.state.session_factory() as session:
+        row = await session.get(MarketListing, listing)
+        assert row.test_run_id == original
+        new = await session.get(TrainingRun, row.pending_run_id)
+        new_id = new.id
+        assert (new.weights, new.imgsz, new.epochs, new.batch) == ("yolo26m.pt", 1280, 50, 2)
+        assert new.training_args["mosaic"] == 0.25
+        async def assignments(key):
+            return set((await session.execute(select(RunImage.image_id, RunImage.split)
+                                              .where(RunImage.run_id == key))).all())
+        assert await assignments(original) == await assignments(new_id)
+        new.state = outcome
+        if outcome == "done":
+            (app.state.settings.storage_dir / new.out_dir / "artifacts/best.pt").write_bytes(b"new")
+        await session.commit()
+    async with app.state.session_factory() as session:
+        row = await session.get(MarketListing, listing)
+        assert row.test_run_id == (new_id if outcome == "done" else original)
+        assert row.pending_run_id is None
+    assert (await client.get(trial)).json()["state"] == "ready"
+    result = (await client.patch(edit, json={"title": "updated"})).json()
+    assert result["test_state"] == ("ready" if outcome == "done" else "failed")
+    assert result["has_test_model"]

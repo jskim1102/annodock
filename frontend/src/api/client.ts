@@ -1070,6 +1070,7 @@ export type MarketCard = Omit<MarketListing, "id" | "label_type" | "image_count"
 };
 export interface MarketCatalog { fields: string[]; listings: MarketCard[] }
 export interface AdminMarketListing extends MarketListing {
+  has_test_model?: boolean;
   test_state?: "unprepared" | "queued" | "running" | "ready" | "failed";
   field_from_source: boolean;
   dataset_id: number;

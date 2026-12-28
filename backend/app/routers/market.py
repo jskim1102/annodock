@@ -81,7 +81,7 @@ async def listing_rows(session: AsyncSession, categories: MarketCategories, *, a
                 TrainingRun.id, TrainingRun.state, TrainingRun.artifacts_deleted_at,
             ).where(TrainingRun.id.in_(run_ids))):
                 model_states[run_id] = ("failed" if deleted else
-                    {"done": "ready", "running": "running", "queued": "queued"}.get(state, "failed"))
+                    {"done": "ready", "running": "running", "canceling": "running", "queued": "queued"}.get(state, "failed"))
     covers = set()
     if storage_dir is not None:
         published = {row.id for row, _ in listings if row.status == "published"}
@@ -97,8 +97,14 @@ async def listing_rows(session: AsyncSession, categories: MarketCategories, *, a
         if storage_dir is not None:
             payload["has_cover"] = row.id in covers
         if admin:
-            payload["test_state"] = model_states.get(row.test_run_id,
-                "failed" if row.test_state == "submitted" else row.test_state or "unprepared")
+            current = model_states.get(row.test_run_id)
+            payload["has_test_model"] = current == "ready"
+            if row.pending_run_id:
+                payload["test_state"] = "running"
+            elif row.test_state in ("queued", "failed"):
+                payload["test_state"] = row.test_state
+            else:
+                payload["test_state"] = current or ("failed" if row.test_state == "submitted" else "unprepared")
             payload.update(field_from_source=source_field is not None, dataset_id=row.dataset_id, source_folder=row.source_folder, status=row.status,
                            updated_at=row.updated_at.isoformat())
         result.append(payload)

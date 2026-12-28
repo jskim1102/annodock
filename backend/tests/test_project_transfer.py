@@ -786,6 +786,8 @@ async def test_upload_creation_holds_dataset_lock_until_publish_before_transfer_
                 ), {"upload_pid": upload_pid})).scalars().all()
                 if waiting:
                     break
+                # Refresh pg_stat_activity so the next poll sees newly opened connections.
+                await observer.rollback()
                 if transfer.done():
                     pytest.fail("transfer passed an upload's checked dataset before its session was published")
                 await asyncio.sleep(.01)
@@ -893,6 +895,8 @@ async def _wait_for_lock_waiter(app, holder_pid, waiter):
             ), {"holder_pid": holder_pid})).scalars().all()
             if blocked:
                 return
+            # Refresh pg_stat_activity so the next poll sees newly opened connections.
+            await observer.rollback()
             if waiter.done():
                 pytest.fail("the competing request completed without waiting for the acquired row lock")
             await asyncio.sleep(.01)

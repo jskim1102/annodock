@@ -572,13 +572,12 @@ async def admin_market_listing_update(listing_id: int, body: ListingUpdate, _adm
     if changes.pop("prepare_model", False):
         if listing.status != "published" or changes:
             raise HTTPException(422, "공개된 상품을 선택한 뒤 학습을 요청해 주세요.")
-        if listing.test_state == "queued":
+        if listing.test_state == "queued" or listing.pending_run_id:
             raise HTTPException(409, "이미 모델 학습 대기열에 추가된 상품입니다.")
         if listing.test_run_id:
             run = await session.get(TrainingRun, listing.test_run_id)
-            if run and run.artifacts_deleted_at is None and run.state in ("running", "done", "queued"):
-                raise HTTPException(409, "이미 모델을 학습 중이거나 학습을 완료했습니다.")
-        listing.test_run_id = None
+            if run and run.state in ("running", "canceling", "queued"):
+                raise HTTPException(409, "이미 모델을 학습 중입니다.")
         listing.test_state = "queued"
     if "field" in changes:
         source_field = categories.for_source(listing.source_folder)
@@ -591,6 +590,7 @@ async def admin_market_listing_update(listing_id: int, body: ListingUpdate, _adm
                 raise HTTPException(422, "NAS 분류 목록에서 분야를 선택해 주세요.")
     if listing.status != "published" and changes.get("status") == "published":
         listing.test_state = "queued"
+        listing.pending_run_id = None
         listing.test_run_id = None
     for key, value in changes.items():
         setattr(listing, key, value)

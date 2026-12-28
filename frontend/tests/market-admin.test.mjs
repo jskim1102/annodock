@@ -228,10 +228,37 @@ test("only a manual request queues an already published dataset with no model", 
   });
   open(h);
   assert.equal(h.context.calls.some(([name]) => name === "updateAdminMarketListing"), false);
-  h.button("모델 학습 요청").props.onClick();
+  h.button("학습").props.onClick();
   await h.flush();
   assert.match(h.text(), /학습 대기 중/);
+  assert.equal(h.button("학습").props.disabled, true);
   assert.doesNotMatch(h.text(), /모델 학습 요청/);
+});
+
+test("published model confirms retraining and switches between save and train", async t => {
+  const existing = { ...listing, status: "published", price: 500, test_state: "ready" };
+  const calls = [];
+  const h = await market(t, {
+    getAdminMarketListings: () => ({ fields: [], listings: [existing] }),
+    updateAdminMarketListing: (_, body) => {
+      calls.push(body);
+      return body.prepare_model ? { ...existing, test_state: "running" } : { ...existing, ...body };
+    },
+  });
+  open(h);
+  assert.match(h.text(), /준비 완료/);
+  window.confirm = () => false;
+  h.button("학습").props.onClick();
+  assert.equal(calls.length, 0);
+  input(h, "amk-price", "600");
+  h.button("저장").props.onClick();
+  await h.flush();
+  assert.equal(calls[0].price, 600);
+  window.confirm = () => true;
+  h.button("학습").props.onClick();
+  await h.flush();
+  assert.deepEqual(calls[1], { prepare_model: true });
+  assert.equal(h.button("학습").props.disabled, true);
 });
 
 test('labeling tab lists only registered items with the same filters as the dataset tab', async t => {

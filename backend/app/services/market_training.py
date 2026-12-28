@@ -113,10 +113,22 @@ async def train_next_listing(app):
             return
         listing, workspace_id, owner = row
         try:
+            if listing.test_run_id:
+                source = await guard.get(TrainingRun, listing.test_run_id)
+                if not source or source.dataset_id != listing.dataset_id or source.workspace_id != workspace_id:
+                    raise TrainingRequestError(409, "상품과 학습 데이터가 일치하지 않습니다.")
+                config = TrainingConfig(
+                    weights=source.weights, epochs=source.epochs, imgsz=source.imgsz, batch=source.batch,
+                    split_mode=source.split_mode, ratios=source.ratios, seed=source.seed,
+                    exclude_unlabeled_images=False, include_unlabeled_images_in_test=False,
+                    training_args={k: v for k, v in source.training_args.items() if not k.startswith("_")},
+                )
+            else:
+                config = config_for(listing.label_type, f"마켓 모델 · {listing.title}")
             async with factory() as session:
                 await start_training(
                     session, app.state.settings, listing.dataset_id, workspace_id,
-                    config_for(listing.label_type, f"마켓 모델 · {listing.title}"),
+                    config, source_run_id=listing.test_run_id,
                     created_by=owner, publication=listing.id,
                 )
         except Exception as exc:

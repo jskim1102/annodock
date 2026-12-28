@@ -25,7 +25,7 @@ from ultralytics.utils import is_online
 from app.config import Settings
 from app.db import set_local_lock_timeout
 from app.deps import lock_actor_workspace
-from app.models import Dataset, DatasetClass, Image, MarketListing, Project, TrainingRun, Workspace
+from app.models import Dataset, DatasetClass, Image, MarketListing, Project, RunImage, TrainingRun, Workspace
 from app.training_params import AUTOBATCH_FLOOR
 from app.inference.models_dir import is_preset
 from app.services.cleanup import stage_run_workdir_async
@@ -47,6 +47,7 @@ from app.services.storage import (
 from app.services.proc_identity import read_process_identity
 from app.services.split import (
     ImageSnapshot,
+    SplitResult,
     prepare_splits,
     read_dataset_images,
     resolve_snapshot_paths,
@@ -431,6 +432,7 @@ async def start_training(
     extra_dataset_ids: Sequence[int] = (),
     trial: Trial | None = None,
     publication: int | None = None,
+    source_run_id: int | None = None,
 ) -> StartTrainingResult:
     """Prepare a consistent snapshot, then atomically publish it and claim the GPU.
 
@@ -532,6 +534,12 @@ async def start_training(
         select(training_data_version()).select_from(Image).join(Dataset, Dataset.id == Image.dataset_id)
         .where(Image.dataset_id.in_(dataset_ids))
     )
+    previous = None
+    if source_run_id:
+        previous = (await session.execute(
+            select(RunImage.image_id, RunImage.split).where(RunImage.run_id == source_run_id)
+            .order_by(RunImage.id)
+        )).all()
     all_images = await read_dataset_images(
         session, dataset_ids,
         dataset_projects=dataset_projects,
@@ -556,10 +564,10 @@ async def start_training(
             else:
                 images.append(image)
     await asyncio.to_thread(_map_run_labels, images, catalog, remap, label_type)
-    if publication and 2 <= len(images) < 5:
+    if publication and not source_run_id and 2 <= len(images) < 5:
         config = replace(config, ratios={"train": (len(images) - 1) / len(images), "valid": 1 / len(images)})
     try:
-        if not trial:
+        if not trial and not source_run_id:
             validate_split_size(len(images), config.ratios)
     except ValueError as error:
         raise TrainingRequestError(400, SMALL_DATASET_DETAIL) from error
@@ -569,7 +577,17 @@ async def start_training(
 
     seed = config.seed if config.seed is not None else secrets.randbits(31)
     try:
-        if trial:
+        if previous is not None:
+            by_image = {image.id: image for image in images}
+            groups = {name: [] for name in config.ratios}
+            for image_id, split in previous:
+                if image_id not in by_image or split not in groups:
+                    raise TrainingRequestError(409, SNAPSHOT_CHANGED_DETAIL)
+                groups[split].append(by_image[image_id])
+            if not groups.get("train") or not groups.get("valid"):
+                raise TrainingRequestError(409, SNAPSHOT_CHANGED_DETAIL)
+            split_result = SplitResult({key: tuple(rows) for key, rows in groups.items()}, ())
+        elif trial:
             from app.services.market_training import trial_splits
             split_result = await trial_splits(images, seller_project, trial.test_percent, seed)
         else:
@@ -582,7 +600,7 @@ async def start_training(
     warnings.extend(split_result.warnings)
     batch = config.batch
     train_count = len(split_result.assignments["train"])
-    if batch == -1 and train_count < AUTOBATCH_FLOOR:
+    if not source_run_id and batch == -1 and train_count < AUTOBATCH_FLOOR:
         # AutoBatch caps the result at train_count, below the worker's four-image floor.
         batch = train_count
         warnings.append(f"분할 후 train 이미지가 {train_count}장이라 batch를 {batch}로 설정했습니다.")
@@ -630,6 +648,7 @@ async def start_training(
         if publication:
             listing = await session.scalar(select(MarketListing).where(
                 MarketListing.id == publication, MarketListing.dataset_id == dataset_id,
+                MarketListing.test_run_id == source_run_id,
                 MarketListing.status == "published", MarketListing.test_state == "queued",
             ).with_for_update())
             if not listing:
@@ -669,7 +688,10 @@ async def start_training(
         except IntegrityError as error:
             raise TrainingRequestError(409, ACTIVE_RUN_DETAIL) from error
         if publication:
-            listing.test_run_id = run_id
+            if source_run_id:
+                listing.pending_run_id = run_id
+            else:
+                listing.test_run_id = run_id
             listing.test_state = "submitted"
         await persist_run_images(
             session, run_id, split_result.assignments,

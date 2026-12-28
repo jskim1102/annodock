@@ -1031,6 +1031,35 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const initial = editor ? marketEdit(editor.kind, editor.listing) : null;
   const dirty = !!editor && !!initial && (["title", "description", "price", "field", "priceObject", "priceEmpty"] as const).some(key => editor[key] !== initial[key]);
+  const product = editor?.kind === "dataset" && editor.listing.status === "published"
+    ? editor.listing as AdminMarketListing : null;
+  const training = product?.test_state === "queued" || product?.test_state === "running";
+  const trainingId = training ? product.id : null;
+  useEffect(() => {
+    if (trainingId === null || saving) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const result = await getAdminMarketListings(signal);
+        if (signal.aborted) return;
+        const item = result.listings.find(row => row.id === trainingId);
+        if (!item) return;
+        const state = { test_state: item.test_state, has_test_model: item.has_test_model };
+        setListings(rows => rows.map(row => row.id === trainingId ? { ...row, ...state } : row));
+        setEditor(current => current?.kind === "dataset" && current.listing.id === trainingId
+          ? { ...current, listing: { ...current.listing, ...state } } : current);
+        if (item.test_state !== "queued") setSaveMessage(message =>
+          message === "테스트 모델을 학습 대기열에 추가했습니다." ? "" : message);
+      } catch {
+        if (signal.aborted) return;
+      }
+      timer = window.setTimeout(poll, 5000);
+    };
+    timer = window.setTimeout(poll, 5000);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [trainingId, saving]);
   // 클래스를 주지 않는 서버(옛 응답)면 모른다 — 그때는 막지 않고 서버의 422 를 보인다.
   const listingClasses = editor?.kind === "labeling" && "classes" in editor.listing ? editor.listing.classes : undefined;
   const noClasses = Array.isArray(listingClasses) && listingClasses.length === 0;
@@ -1249,12 +1278,14 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
     finally { savingRef.current = false; if (mounted.current) setSaving(false); }
   };
   const prepareModel = async () => {
-    if (!editor || editor.kind !== "dataset" || dirty || savingRef.current) return;
+    if (!product || training || dirty || savingRef.current) return;
+    if ((product.has_test_model || product.test_state === "ready") &&
+        !window.confirm("구매 전 테스트 모델을 다시 학습할까요? 새 모델이 준비될 때까지 기존 모델을 사용합니다.")) return;
     savingRef.current = true;
     setSaving(true);
     setSaveError("");
     try {
-      const updated = await updateAdminMarketListing(editor.listing.id, { prepare_model: true });
+      const updated = await updateAdminMarketListing(product.id, { prepare_model: true });
       if (!mounted.current) return;
       setListings(current => current.map(item => item.id === updated.id ? updated : item));
       setEditor(marketEdit("dataset", updated));
@@ -1433,9 +1464,6 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
               <span>구매 전 테스트 모델 · {editor.listing.status === "draft" ? "공개 시 자동 학습" : ({
                 unprepared: "미준비", queued: "학습 대기 중", running: "학습 중", ready: "준비 완료", failed: "학습 실패",
               })[editor.listing.test_state]}</span>
-              {editor.listing.status === "published" && ["unprepared", "failed"].includes(editor.listing.test_state) &&
-                <button className="btn btn-secondary btn-sm" type="button" disabled={dirty || saving}
-                  onClick={() => void prepareModel()}>모델 학습 요청</button>}
             </div>}
           <div className="field is-wide"><label htmlFor="amk-title">제목</label><input id="amk-title" className="input" maxLength={255} value={editor.title} disabled={saving} onChange={event => edit("title", event.currentTarget.value)} /></div>
           {editor.kind === "dataset" ? <><div className="field">
@@ -1477,7 +1505,10 @@ function MarketAdminPanel({ inspectPath }: { inspectPath: string | null }) {
       <footer className="admin-market-sheet-foot" hidden={!!pending || deleteId === editor.listing.id}>
         <p className={saveError ? "error-text" : `hint ${dirty ? "save-pending" : saveMessage ? "save-ok" : ""}`} role={saveError ? "alert" : undefined}>{saveError || (dirty ? "저장하지 않은 변경이 있습니다" : saveMessage || (editor.listing.status === "published" ? "공개 중 — 저장하면 손님 화면에 바로 반영됩니다." : "초안 — 저장해도 손님에게는 보이지 않습니다."))}</p>
         {editor.kind === "dataset" ? <button className="btn btn-ghost btn-sm" type="button" disabled={saving} onClick={() => setDeleteId(editor.listing.id)}>삭제</button> : null}
-        {editor.listing.status === "published" ? <><button className="btn btn-ghost btn-sm" type="button" disabled={saving} onClick={() => void save("draft")}>비공개로 전환</button><button className="btn btn-primary btn-sm" type="button" disabled={saving || !dirty} onClick={() => void save("published")}>저장</button></>
+        {editor.listing.status === "published" ? <><button className="btn btn-ghost btn-sm" type="button" disabled={saving} onClick={() => void save("draft")}>비공개로 전환</button>
+          {product && !dirty
+            ? <button className="btn btn-primary btn-sm" type="button" disabled={saving || training} onClick={() => void prepareModel()}>학습</button>
+            : <button className="btn btn-primary btn-sm" type="button" disabled={saving || !dirty} onClick={() => void save("published")}>저장</button>}</>
           : <><button className="btn btn-secondary btn-sm" type="button" disabled={saving || !dirty} onClick={() => void save("draft")}>저장</button><button className="btn btn-primary btn-sm" type="button" disabled={saving || noClasses} aria-describedby={noClasses ? "amk-class-reason" : undefined} onClick={() => void save("published")}>저장하고 공개</button></>}
       </footer>
       {editor.kind === "dataset" && deleteId === editor.listing.id ? <div className="admin-market-discard" role="alert"><span>이 상품과 불러온 이미지 {marketNumber(editor.listing.image_count)}장을 삭제합니다. NAS 원본 폴더는 그대로예요.</span>
