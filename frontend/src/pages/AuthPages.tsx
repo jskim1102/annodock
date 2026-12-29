@@ -2,6 +2,7 @@ import { type FormEvent, type InputHTMLAttributes, type ReactNode, useEffect, us
 
 import {
   AuthApiError,
+  RecoveryAccountMismatch,
   authErrorCode,
   establishAuthSession,
   exchangeOAuthCodeOnce,
@@ -132,10 +133,32 @@ function SignedInAgain() {
   return <AuthCard><p role="status">로그인했습니다. 이 탭을 닫고 원래 작업 탭으로 돌아가세요.</p></AuthCard>;
 }
 
+function useAccountSwitch(setError: (message: string) => void) {
+  const [mismatch, setMismatch] = useState<RecoveryAccountMismatch | null>(null);
+  const switchAccount = async () => {
+    if (!mismatch || !window.confirm("원래 탭의 업로드와 저장이 중단되고 저장하지 않은 변경 사항이 사라질 수 있습니다. 선택한 계정으로 전환할까요?")) return;
+    try {
+      mismatch.switchAccount();
+      navigate(await destinationAfterLogin(null));
+    } catch (reason) {
+      setError(authErrorMessage(reason, "계정을 전환하지 못했습니다."));
+    } finally {
+      setMismatch(null);
+    }
+  };
+  const button = mismatch && (
+    <button type="button" className="btn btn-primary auth-submit" onClick={switchAccount}>
+      선택한 계정으로 전환
+    </button>
+  );
+  return { setMismatch, button };
+}
+
 export function LoginPage() {
   const resumeUserId = resumeAccount(pathAfterLogin());
   const [resumed, setResumed] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { setMismatch, button: switchButton } = useAccountSwitch(setError);
   const [unverified, setUnverified] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -148,6 +171,7 @@ export function LoginPage() {
     setSubmitting(true);
     setError(null);
     setUnverified(null);
+    setMismatch(null);
     try {
       const tokens = await login(identifier, password);
       await establishAuthSession(tokens, resumeUserId);
@@ -156,6 +180,7 @@ export function LoginPage() {
       if (market) window.location.assign(market);
       else navigate(await destinationAfterLogin());
     } catch (reason: unknown) {
+      if (reason instanceof RecoveryAccountMismatch) setMismatch(reason);
       if (authErrorCode(reason) === "email_not_verified") setUnverified(identifier);
       else setError(reason instanceof AuthApiError && reason.status === 401
         ? "아이디 또는 비밀번호가 올바르지 않습니다."
@@ -235,6 +260,7 @@ export function LoginPage() {
             </form>
 
             {error ? <div className="banner-danger auth-banner" role="alert">{error}</div> : null}
+            {switchButton}
             {unverified !== null ? <>
               <div className="banner-info auth-banner" role="status">이메일 인증이 필요해요. 가입할 때 받은 메일의 링크로 인증하세요.</div>
               <ResendVerification email={unverified.includes("@") ? unverified : undefined} />
@@ -769,6 +795,7 @@ export function PasswordResetPage() {
 
 export function OAuthCallbackPage() {
   const [error, setError] = useState<string | null>(null);
+  const { setMismatch, button: switchButton } = useAccountSwitch(setError);
   const params = new URLSearchParams(window.location.search);
   const code = params.get("code");
   const providerError = params.get("error");
@@ -807,20 +834,23 @@ export function OAuthCallbackPage() {
         if (active) navigate(destination);
       })
       .catch((reason: unknown) => {
-        if (active) setError(authErrorMessage(reason, "OAuth 로그인을 완료하지 못했습니다."));
+        if (!active) return;
+        if (reason instanceof RecoveryAccountMismatch) setMismatch(reason);
+        setError(authErrorMessage(reason, "OAuth 로그인을 완료하지 못했습니다."));
       });
     return () => { active = false; };
   }, [code, providerError, needsRecovery, returnPath]);
 
   if (resumed) return <SignedInAgain />;
   return (
-    <AuthCard kicker="Sign in">
+    <AuthCard kicker="Sign in" className="oauth-callback">
       <h1>소셜 로그인</h1>
       {error
         ? <div className="banner-danger auth-lead" role="alert">{error}</div>
         : <div className="banner-info auth-lead" role="status">로그인을 완료하는 중입니다…</div>}
+      {switchButton}
       {needsRecovery && <a className="btn btn-primary auth-submit" href={appHref("/password-reset")}>비밀번호 찾기</a>}
-      <p className="auth-card-link"><a href={appHref(authPathWithNext("/login", returnPath))}>로그인으로 돌아가기<Icon name="arrow-right" size={16} /></a></p>
+      <p className="auth-card-link"><a href={appHref(authPathWithNext("/login", returnPath))}>{switchButton ? "원래 계정으로 다시 로그인" : "로그인으로 돌아가기"}<Icon name="arrow-right" size={16} /></a></p>
     </AuthCard>
   );
 }

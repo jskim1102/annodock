@@ -76,7 +76,7 @@ export function SessionGuard({ session }: { session: AuthSnapshot }) {
     <dialog ref={dialog} className="dialog session-recovery" aria-labelledby="session-title"
       onKeyDown={event => event.stopPropagation()} onCancel={event => event.preventDefault()}>
       <h2 className="dialog-title" id="session-title">작업을 계속하려면 다시 로그인해 주세요</h2>
-      <p>이 탭을 열어 두세요. 새 탭에서 같은 계정으로 로그인하면 업로드와 저장을 자동으로 이어갑니다.</p>
+      <p>이 탭을 열어 두세요. 새 탭에서 <strong>{session.user.email || session.user.username || "같은 계정"}</strong>으로 로그인하면 업로드와 저장을 자동으로 이어갑니다.</p>
       <div className="dialog-actions">
         <button type="button" className="btn btn-secondary" onClick={discard}>작업 종료</button>
         <a className="btn btn-primary" href={`/login?next=/login/resume/${session.user.id}`} target="_blank" rel="noopener">다시 로그인</a>

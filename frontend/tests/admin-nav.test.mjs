@@ -163,6 +163,7 @@ async function harness(t, options = {}) {
       window.dispatchEvent(new Event(STORAGE_QUOTA_INVALIDATED_EVENT));
     };
     export const useTheme = () => ({ theme: "light" });
+    export class RecoveryAccountMismatch extends Error {}
     export class AuthApiError extends Error {
       constructor(status, message) { super(message); this.status = status; }
     }

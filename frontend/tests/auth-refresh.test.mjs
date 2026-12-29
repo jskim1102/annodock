@@ -70,6 +70,7 @@ async function loadAuthApi(harness) {
       harness.snapshot = { accessToken: null, user: null };
     };
     export const getAuthSnapshot = () => harness.snapshot;
+    export const switchRecoveryAccount = () => { throw new Error("unexpected account switch"); };
     export const setAuthSession = (tokens, user) => {
       harness.snapshot = {
         accessToken: tokens.access_token,

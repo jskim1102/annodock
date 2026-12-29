@@ -11,7 +11,7 @@ async function apiModules() {
   const storeModule = moduleUrl(`
     export const requireSignIn = () => {}, waitForSignIn = () => {},
       clearAuthSession = () => {}, getAuthSnapshot = () => ({}),
-      setAuthSession = () => {}, setAuthTokens = () => {}, syncAuthSessionFromStorage = () => {};
+      switchRecoveryAccount = () => {}, setAuthSession = () => {}, setAuthTokens = () => {}, syncAuthSessionFromStorage = () => {};
   `);
   const compile = async (path, dependencies) => {
     const source = await readFile(new URL(path, import.meta.url), "utf8");

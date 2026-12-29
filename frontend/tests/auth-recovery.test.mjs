@@ -116,8 +116,35 @@ for (const method of ["password", "OAuth"]) {
     assert.equal(h.store.getAuthSnapshot().needsLogin, true);
     assert.deepEqual(JSON.parse(window.localStorage.getItem(key)), { reauthenticateUserId: user.id });
     assert.equal(h.requests.length, 2);
+    const pending = h.client.apiFetch("/api/projects", { method: "POST" });
+    const aborted = assert.rejects(pending, { name: "AbortError" });
+    const switchButton = find(h.render(), node => node.type === "button" && textOf(node).includes("계정으로 전환"));
+    assert.ok(switchButton);
+    window.confirm = () => false;
+    await switchButton.props.onClick();
+    assert.equal(h.store.getAuthSnapshot().needsLogin, true);
+    window.confirm = message => message.includes("저장하지 않은");
+    await switchButton.props.onClick();
+    await aborted;
+    assert.equal(h.store.getAuthSnapshot().user.id, 383);
+    assert.equal(h.destinations.at(-1), "/projects");
+    assert.equal(h.requests.some(r => r.url === "/api/projects"), false);
   });
 }
+
+test("a stale account switch cannot overwrite a newer session", async t => {
+  const h = await workspace(t, url => {
+    if (url === "/auth/me") return response({ ...user, id: 383 });
+  });
+  h.store.requireSignIn();
+  h.visit("/login?next=/login/resume/" + user.id);
+  await h.submit(h.mount("LoginPage"), { identifier: "test", password: "password" });
+  h.store.setAuthSession(newTokens, { ...user, id: 512 });
+  window.confirm = () => true;
+  await find(h.render(), node => node.type === "button" && textOf(node).includes("계정으로 전환")).props.onClick();
+  assert.equal(h.store.getAuthSnapshot().user.id, 512);
+  assert.match(textOf(h.render()), /로그인 상태가 바뀌었습니다/);
+});
 
 test("a client clock ahead of the server does not keep rotating freshly issued tokens", async t => {
   const h = await workspace(t, url => {
@@ -137,4 +164,30 @@ test("a late login callback cannot restore a session after explicit logout", asy
   assert.throws(() => h.store.setAuthSession(newTokens, user, user.id), /로그인 상태가 바뀌었습니다/);
   assert.equal(h.store.getAuthSnapshot().user, null);
   assert.equal(window.localStorage.getItem(key), null);
+});
+
+test("retrying OAuth with the original account resumes the existing tab", async t => {
+  let wrongAccount = true;
+  const h = await workspace(t, url => {
+    if (url === "/auth/me") return response(wrongAccount ? { ...user, id: 383 } : user);
+  });
+  h.store.requireSignIn();
+  const pending = h.store.waitForSignIn(user.id);
+  h.visit("/login?next=/login/resume/" + user.id);
+  h.oauth(h.mount("LoginPage"));
+  h.visit("/auth/callback?code=first");
+  h.mount("OAuthCallbackPage", { strictMode: true });
+  await settle();
+  const retry = find(h.render(), node => node.type === "a" && textOf(node).includes("원래 계정"));
+  wrongAccount = false;
+  h.visit(retry.props.href);
+  h.oauth(h.mount("LoginPage"));
+  h.visit("/auth/callback?code=second");
+  h.mount("OAuthCallbackPage", { strictMode: true });
+  await settle();
+  window.close = () => {};
+  assert.match(textOf(h.render()), /원래 작업 탭/);
+  assert.equal(await pending, tokens.access_token);
+  assert.equal(h.store.getAuthSnapshot().user.id, user.id);
+  assert.equal(h.requests.filter(r => r.url === "/auth/oauth/exchange").length, 2);
 });

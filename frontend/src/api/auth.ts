@@ -5,6 +5,7 @@ import {
   waitForSignIn,
   setAuthSession,
   setAuthTokens,
+  switchRecoveryAccount,
   syncAuthSessionFromStorage,
   type AuthTokens,
   type AuthUser,
@@ -145,11 +146,21 @@ export async function getCurrentUser(accessToken: string): Promise<AuthUser> {
   return await response.json() as AuthUser;
 }
 
+export class RecoveryAccountMismatch extends Error {
+  readonly switchAccount: () => void;
+
+  constructor(tokens: AuthTokens, user: AuthUser, previousId: number) {
+    super("작업하던 계정과 다릅니다. 작업을 이어가려면 원래 계정으로 다시 로그인해 주세요.");
+    // Keep credentials out of serialized errors and storage until confirmed.
+    this.switchAccount = () => switchRecoveryAccount(tokens, user, previousId);
+  }
+}
+
 export async function establishAuthSession(tokens: AuthTokens, resumeUserId?: number): Promise<AuthUser> {
   const validTokens = assertTokens(tokens);
   const user = await getCurrentUser(validTokens.access_token);
   if (resumeUserId !== undefined && user.id !== resumeUserId) {
-    throw new Error("작업하던 계정과 다릅니다. 원래 계정으로 다시 로그인해 주세요.");
+    throw new RecoveryAccountMismatch(validTokens, user, resumeUserId);
   }
   setAuthSession(validTokens, user, resumeUserId);
   return user;

@@ -929,6 +929,24 @@ body:has(.auth-screen + .site-footer)::after {
   text-align: center;
 }
 
+/* 재로그인 탭이 좁아도 두 계정 선택지가 모두 보이게 한다. */
+body:has(.oauth-callback) {
+  min-width: 0;
+}
+
+.auth-card-screen:has(.oauth-callback) {
+  overflow: clip;
+  min-height: 100vh;
+  padding-inline: 16px;
+}
+
+.auth-card.oauth-callback {
+  max-width: 100%;
+  padding-inline: clamp(16px, 6vw, 45px);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
 .auth-card .kicker {
   justify-content: center;
 }

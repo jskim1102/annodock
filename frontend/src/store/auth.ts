@@ -131,13 +131,27 @@ export function setAuthTokens(tokens: AuthTokens): void {
   });
 }
 
+function checkRecovery(userId: number) {
+  const stored = readStoredJson(SESSION_KEY) as { reauthenticateUserId?: number } | null;
+  if (stored?.reauthenticateUserId !== userId) {
+    throw new Error("로그인 상태가 바뀌었습니다. 원래 작업 탭에서 상태를 확인해 주세요.");
+  }
+}
+
+export function switchRecoveryAccount(tokens: AuthTokens, user: AuthUser, previousId: number): void {
+  checkRecovery(previousId);
+  saveLogin(tokens, user, true);
+}
+
 export function setAuthSession(tokens: AuthTokens, user: AuthUser, resumeUserId?: number): void {
   if (resumeUserId !== undefined) {
-    const stored = readStoredJson(SESSION_KEY) as { reauthenticateUserId?: number } | null;
-    if (stored?.reauthenticateUserId !== resumeUserId || user.id !== resumeUserId) {
-      throw new Error("로그인 상태가 바뀌었습니다. 원래 작업 탭에서 상태를 확인해 주세요.");
-    }
+    checkRecovery(resumeUserId);
+    if (user.id !== resumeUserId) throw new Error("작업하던 계정과 다릅니다.");
   }
+  saveLogin(tokens, user, resumeUserId !== undefined);
+}
+
+function saveLogin(tokens: AuthTokens, user: AuthUser, requireStorage: boolean): void {
   if (!tokens.access_token) {
     throw new Error("인증 서버가 올바른 토큰을 반환하지 않았습니다.");
   }
@@ -147,7 +161,7 @@ export function setAuthSession(tokens: AuthTokens, user: AuthUser, resumeUserId?
   persist({
     accessToken: tokens.access_token,
     user,
-  }, resumeUserId !== undefined);
+  }, requireStorage);
 }
 
 export function requireSignIn(): void {
