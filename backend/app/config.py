@@ -80,7 +80,10 @@ class Settings(BaseSettings):
     def docker_auth_database_url(cls, value: str | None) -> str | None:
         """.env keeps the host address; a docker container reaches the shared pg by its network name."""
         if value and os.getenv("ANNODOCK_RUNTIME") == "docker":
-            return value.replace("@localhost:5435/", "@harness-shared-postgres:5432/")
+            port = os.getenv("HARNESS_PG_PORT", "5435")
+            for host in ("127.0.0.1", "localhost"):
+                value = value.replace(f"@{host}:{port}/", "@harness-shared-postgres:5432/")
+            return value
         return value
 
     @field_validator("storage_dir", mode="after")

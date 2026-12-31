@@ -103,6 +103,9 @@ def load_detector():
 
 
 def main(jobs: Path) -> None:
+    from app.services.gpu_policy import reserve_mosaic
+
+    reserve_mosaic()
     detect = load_detector()
     for source, target in json.loads(jobs.read_text(encoding="utf-8")):
         row = {"source": source, "faces": 0}

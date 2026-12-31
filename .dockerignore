@@ -22,3 +22,7 @@ backend/webgpu_models
 
 # Auth has its own Docker build context and runtime secrets.
 auth/
+deploy/
+marketing/
+docs/
+new/

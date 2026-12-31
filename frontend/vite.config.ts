@@ -27,14 +27,13 @@ export default defineConfig(({ command, mode }) => {
           );
           const backendPort = requiredPort(env.BACKEND_PORT, "BACKEND_PORT");
           const apiTarget = requiredUrl(
-            env.VITE_API_TARGET ?? `http://localhost:${backendPort}`,
+            env.VITE_API_TARGET ?? `http://127.0.0.1:${backendPort}`,
             "VITE_API_TARGET",
           );
           const authTarget = requiredUrl(env.AUTH_BASE_URL, "AUTH_BASE_URL");
 
           return {
-            host: true,
-            allowedHosts: true,
+            host: "127.0.0.1",
             port: frontendPort,
             strictPort: true,
             proxy: {

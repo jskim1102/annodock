@@ -16,12 +16,12 @@ project_services() {
   : "${AUTH_PORT:?AUTH_PORT is required in .env}"
   # Host processes reach the shared PostgreSQL instance through its published
   # port, while containers keep the shared-network DNS URL from .env.
-  DATABASE_URL="${DATABASE_URL//harness-shared-postgres/localhost}"
-  DATABASE_URL="${DATABASE_URL//:5432/:5435}"
+  local pg_port=${HARNESS_PG_PORT:-5435}
+  DATABASE_URL="${DATABASE_URL/@harness-shared-postgres:5432/@127.0.0.1:$pg_port}"
   export DATABASE_URL
   SERVICES=(
-    "backend|backend|.venv/bin/alembic upgrade head && exec .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port ${BACKEND_PORT} --reload"
-    "frontend|frontend|exec npm run dev -- --host 0.0.0.0 --port ${FRONTEND_PORT}"
+    "backend|backend|.venv/bin/alembic upgrade head && exec .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port ${BACKEND_PORT} --reload"
+    "frontend|frontend|exec npm run dev -- --host 127.0.0.1 --port ${FRONTEND_PORT} --strictPort"
   )
   # up 에서 port-free 를 확인할 포트 (기본: backend+frontend)
   PORTS=("${BACKEND_PORT}" "${FRONTEND_PORT}")
@@ -57,10 +57,9 @@ pre_up() {
     : "${AUTH_BASE_URL:?AUTH_BASE_URL is required for shared auth}"
     return 0
   fi
-  # Compose inspection remains available without provider keys, while the
-  # actual host-managed auth startup fails closed before touching Docker.
   require_oauth_credentials
-  docker compose -f docker-compose.auth.yml up -d auth
+  check_shared_host up
+  docker compose -f docker-compose.auth.yml up -d --wait auth
 }
 post_down() {
   [ "${AUTH_SHARED:-false}" = true ] && return 0
@@ -97,6 +96,37 @@ wait_port_free() {
   echo "warn: port $1 이 비워지지 않음" >&2; return 1
 }
 
+check_shared_host() {
+DEV_BIND_ADDRESS=0.0.0.0
+dev_hostname=$(hostname -s) || exit 1
+if [[ "$dev_hostname" == deepi-a6000 && "${1:-}" =~ ^(up|down)$ ]]; then
+  DEV_BIND_ADDRESS=127.0.0.1
+  CUDA_VISIBLE_DEVICES=$(python3 -IB - "$1" <<'PY'
+import os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path.home() / "harness"))
+from engine import host, ports
+try:
+    if not host.is_shared() or Path(".dev.pids").is_symlink():
+        raise RuntimeError("호스트와 PID 파일을 확인하세요")
+    host.require_rootless()
+    published, dev, _ = ports.checked_project_ports(Path.cwd(), os.environ)
+    if sys.argv[1] == "down":
+        if not dev:
+            raise RuntimeError("이 빌드가 실행한 dev 프로세스를 확인하지 못했습니다")
+    else:
+        if dev or published.intersection({os.getenv("BACKEND_PORT"), os.getenv("FRONTEND_PORT")}):
+            raise RuntimeError("이미 실행 중입니다")
+        print("")
+except RuntimeError as exc:
+    sys.exit(str(exc))
+PY
+  ) || exit 1
+  export CUDA_VISIBLE_DEVICES
+  export HARNESS_GPU_POLICY="$HOME/harness/engine/host.py" TMPDIR="$HOME/tmp"
+fi
+}
+
 case "${1:-}" in
   up)
     project_services
@@ -111,6 +141,7 @@ case "${1:-}" in
       if port_in_use "$port"; then echo "error: port $port 사용중 — 선점 프로세스 확인" >&2; exit 1; fi
     done
     mkdir -p "$LOGDIR"
+    if [[ "${AUTH_SHARED:-false}" == true ]]; then check_shared_host up; fi
     pre_up
     for svc in "${SERVICES[@]}"; do
       name="${svc%%|*}"; rest="${svc#*|}"; dir="${rest%%|*}"; cmd="${rest#*|}"
@@ -125,6 +156,7 @@ case "${1:-}" in
     echo "up — ports: ${PORTS[*]} (logs: $LOGDIR/)"
     ;;
   down)
+    check_shared_host down
     project_services
     [ -f "$PIDFILE" ] || { echo "not running"; exit 0; }
     while read -r pid; do kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true; done <"$PIDFILE"

@@ -19,6 +19,8 @@ from PIL import ImageOps
 from ultralytics import YOLO
 from ultralytics.engine.results import Results
 
+from app.services import gpu_policy
+
 
 pillow_heif.register_heif_opener()
 
@@ -73,6 +75,14 @@ def render_prediction_file(
 ) -> bytes:
     """Return a PNG with the checkpoint's boxes and, for segmentation, masks."""
 
+    if gpu_policy.managed():
+        rendered = gpu_policy.preview(model_path, {0: image_path}, imgsz, 0, single=True)
+        if rendered is not None:
+            return rendered[0]
+    return _render_file(model_path, image_path, imgsz, "cpu")
+
+
+def _render_file(model_path, image_path, imgsz, device):
     image = _decode_image(image_path)
     try:
         resolved_model = model_path.resolve(strict=True)
@@ -87,7 +97,7 @@ def render_prediction_file(
                 source=image,
                 imgsz=imgsz,
                 # Passing "cpu" makes Ultralytics hide GPUs from subsequent training requests.
-                device=torch.device("cpu"),
+                device=torch.device(device),
                 verbose=False,
             )
             if len(results) != 1:
@@ -151,6 +161,15 @@ def render_prediction_batch(
     allow_gpu: bool,
 ) -> dict[int, bytes]:
     """Render in memory. CPU serves one image so selections can preempt pending thumbnails."""
+    if allow_gpu and gpu_policy.managed():
+        rendered = gpu_policy.preview(model_path, paths, imgsz, selected)
+        if rendered is not None:
+            return rendered
+        allow_gpu = False
+    return _render_batch(model_path, paths, imgsz, selected, allow_gpu)
+
+
+def _render_batch(model_path, paths, imgsz, selected, allow_gpu):
     resolved = model_path.resolve(strict=True)
     stat = resolved.stat()
     first = selected if selected is not None else next(iter(paths))

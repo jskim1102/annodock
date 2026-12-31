@@ -105,10 +105,12 @@ async def test_health_and_cors_use_the_configured_whitelist(
     assert "access-control-allow-origin" not in rejected_origin.headers
 
 
+@pytest.mark.parametrize("port", ["5435", "5345"])
 def test_auth_database_url_uses_docker_network_name_only_in_docker(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, port: str,
 ) -> None:
-    host_url = "postgresql+asyncpg://u:p@localhost:5435/auth"
+    monkeypatch.setenv("HARNESS_PG_PORT", port)
+    host_url = f"postgresql+asyncpg://u:p@localhost:{port}/auth"
     monkeypatch.setenv("AUTH_DATABASE_URL", host_url)
 
     monkeypatch.delenv("ANNODOCK_RUNTIME", raising=False)

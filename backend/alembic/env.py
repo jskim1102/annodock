@@ -46,7 +46,7 @@ def _database_url() -> str:
 
     if os.getenv("ANNODOCK_RUNTIME") != "docker":
         database_url = database_url.replace(
-            "harness-shared-postgres:5432", "localhost:5435"
+            "harness-shared-postgres:5432", "127.0.0.1:" + os.getenv("HARNESS_PG_PORT", "5435")
         )
     return database_url
 

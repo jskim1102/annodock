@@ -9,6 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from app.services import gpu_policy
+
+if __name__ == "__main__":
+    gpu_policy.reserve_training()
+
 import psycopg
 from psycopg.rows import dict_row
 from ultralytics import YOLO
@@ -225,12 +230,16 @@ def run_training(run_id: int, workspace_id: int, dsn: str) -> None:
             "on_fit_epoch_end",
             make_epoch_callback(run_id, config.workspace_id, dsn),
         )
+        arguments = ultralytics_training_args(config.training_args)
+        if gpu_policy.managed():
+            # Numeric device=0 would replace the UUID selected for this worker.
+            arguments["device"] = None
         model.train(
             data=str(data_yaml),
             epochs=config.epochs,
             imgsz=config.imgsz,
             batch=config.batch,
-            **ultralytics_training_args(config.training_args),
+            **arguments,
             project=str((config.out_dir / "workdir").resolve()),
             name="train",
             exist_ok=True,

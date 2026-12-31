@@ -125,7 +125,7 @@ def _auth_base_url(values: dict[str, str]) -> str:
 def _host_database_url(values: dict[str, str]) -> str:
     return _required_env(values, "DATABASE_URL").replace(
         "harness-shared-postgres:5432",
-        "localhost:5435",
+        "127.0.0.1:" + values["HARNESS_PG_PORT"] if values.get("HARNESS_PG_PORT") else "localhost:5435",
     )
 
 

@@ -13,7 +13,7 @@ from app.services.cleanup import stage_training_run_deletion_async
 from app.services.quota import decrease_bytes_used, run_accounted_bytes
 from app.services.split import ImageSnapshot, SplitResult, prepare_splits
 from app.services.storage import commit_deletions
-from app.services.training import ACTIVE_RUN_DETAIL, TrainingConfig, TrainingRequestError, start_training
+from app.services.training import ACTIVE_RUN_DETAIL, GPU_DETAIL, TrainingConfig, TrainingRequestError, start_training
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +135,7 @@ async def train_next_listing(app):
                     created_by=owner, publication=listing.id,
                 )
         except Exception as exc:
-            if isinstance(exc, TrainingRequestError) and exc.detail == ACTIVE_RUN_DETAIL:
+            if isinstance(exc, TrainingRequestError) and exc.detail in (ACTIVE_RUN_DETAIL, GPU_DETAIL):
                 return
             logger.exception("Could not prepare market model %s", listing.id)
             await guard.refresh(listing, with_for_update=True)

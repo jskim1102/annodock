@@ -23,6 +23,7 @@ from sqlalchemy.orm import contains_eager
 from ultralytics.utils import is_online
 
 from app.config import Settings
+from app.services import gpu_policy
 from app.db import set_local_lock_timeout
 from app.deps import lock_actor_workspace
 from app.models import Dataset, DatasetClass, Image, MarketListing, Project, RunImage, TrainingRun, Workspace
@@ -61,12 +62,12 @@ if TYPE_CHECKING:
 
 
 ACTIVE_RUN_DETAIL = (
-    "이미 학습 중인 run 이 있습니다. GPU 가 1장이라 동시 학습은 하나만 됩니다. "
+    "이미 학습 중인 작업이 있습니다. 한 번에 하나씩 학습할 수 있습니다. "
     "진행 중인 학습이 끝나거나 취소된 뒤 다시 시도하세요."
 )
 GPU_DETAIL = (
     "GPU 를 사용할 수 없습니다. "
-    "학습은 GPU(RTX 3090)가 있는 dev.sh 호스트 환경에서만 됩니다."
+    "사용 가능한 GPU가 있는 호스트에서 다시 시도하세요."
 )
 GAPPED_CLASS_DETAIL = (
     "클래스 인덱스에 빈 번호가 있어(예: 0,2) 학습할 수 없습니다. "
@@ -154,6 +155,8 @@ def is_container_environment() -> bool:
 
 
 def _vram_warnings() -> list[str]:
+    if gpu_policy.managed():
+        return []
     try:
         free_bytes, total_bytes = torch.cuda.mem_get_info()
     except (OSError, RuntimeError):
@@ -487,7 +490,7 @@ async def start_training(
     workspaces = {workspace_id} if trial else {workspace_id} | {row.workspace_id for row in datasets}
     # End the request's read-only preflight (including workspace resolution).
     await session.rollback()
-    if not await asyncio.to_thread(torch.cuda.is_available):
+    if not await asyncio.to_thread(gpu_policy.available):
         raise TrainingRequestError(400, GPU_DETAIL)
 
     # One consistent view across class and paged image queries. No writer

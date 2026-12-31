@@ -2,6 +2,7 @@ package ai.deepi.auth.reset;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -101,6 +102,8 @@ class PasswordResetApiTest extends IntegrationTest {
         String used = createReset(userId);
         db.sql("UPDATE password_resets SET used = true WHERE token_hash = ?").param(SecureTokens.sha256Hex(used)).update();
 
+        // Exclude the dummy hash created when the login service starts with a fresh test context.
+        clearInvocations(passwordHasher);
         for (String unusable : List.of(token, used, "unknown", "", "un\0known")) {
             assertInvalid(reset(unusable, NEW_PASSWORD));
         }
